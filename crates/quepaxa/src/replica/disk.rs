@@ -53,7 +53,10 @@ impl Disk {
     /// Writes up to `id` are durable. Caught up from a shared stall, it records when
     /// (`resumed`), which the hedge delay of entries held meanwhile counts from.
     pub(super) fn completed(&mut self, id: u64, now: Timestamp, d: u64) {
-        if matches!(self.health(now, d), Health::SharedStall { .. }) {
+        let health = self.health(now, d);
+        let shared_stall = matches!(health, Health::SharedStall { .. });
+        let stuck_alone = matches!(health, Health::Stuck { .. });
+        if shared_stall {
             self.resumed = now;
         }
         self.wrote = now;
@@ -62,7 +65,14 @@ impl Disk {
         {
             self.writes.pop_front();
             let sample = now.0.saturating_sub(at.0);
-            self.usual = Some(self.usual.map_or(sample, |avg| avg - avg / 8 + sample / 8));
+            // A write completing while this disk alone is stuck (or that waited at least δ while
+            // another replica decided a slot since it was issued, outside a shared stall) reflects
+            // local disk degradation, not usual persist latency: folding it into `usual` stretches
+            // `4 * usual` past `alone_at` / `Health::Stuck` and disables stepping aside.
+            let slow_alone = stuck_alone || (!shared_stall && sample >= d && self.decided_elsewhere > at);
+            if self.usual.is_none() || !slow_alone {
+                self.usual = Some(self.usual.map_or(sample, |avg| avg - avg / 8 + sample / 8));
+            }
         }
     }
 

@@ -171,3 +171,28 @@ fn commits_emitted_during_disk_stall_do_not_stretch_delta() {
     assert_eq!(r.commit_latency, baseline, "stalled-disk commit must not inflate delta");
     let _ = id;
 }
+
+#[test]
+fn completing_writes_while_stuck_alone_does_not_inflate_usual() {
+    let mut disk = writing();
+    disk.issued(2, t(2));
+    disk.decided_elsewhere(t(10));
+    assert!(matches!(disk.health(t(150), D), Health::Stuck { .. }));
+    disk.completed(2, t(150), D);
+    assert_eq!(disk.resumed(), t(0), "others decided: only this disk was stuck");
+    assert_eq!(disk.usual(), Some(MS), "stuck-alone completion must not inflate usual persist time");
+}
+
+#[test]
+fn slow_writes_while_peers_decide_do_not_ratchet_usual_past_delta() {
+    let mut disk = writing();
+    disk.assume_usual(30 * MS);
+    disk.decided_elsewhere(t(50));
+    assert_eq!(disk.health(t(100), D), Health::Writing);
+    disk.completed(1, t(100), D);
+    assert_eq!(
+        disk.usual(),
+        Some(30 * MS),
+        "slow write >= delta while peers decided must not ratchet 4 * usual"
+    );
+}
