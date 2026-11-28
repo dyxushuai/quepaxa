@@ -179,7 +179,15 @@ impl Disk {
             d > 0 ==> !final(self).quiet(now, d),
     {
         let h = self.health(now, d);
-        if let Health::SharedStall { .. } = h {
+        let shared_stall = match h {
+            Health::SharedStall { .. } => true,
+            _ => false,
+        };
+        let stuck_alone = match h {
+            Health::Stuck { .. } => true,
+            _ => false,
+        };
+        if shared_stall {
             self.resumed = now;
         }
         let ghost done0 = self.done@;
@@ -215,14 +223,19 @@ impl Disk {
             }
             // DEV: `saturating_sub` spelled out.
             let sample = if now >= at { now - at } else { 0 };
-            self.usual = Some(match self.usual {
-                None => sample,
+            let slow_alone = stuck_alone || (!shared_stall && sample >= d && self.decided_elsewhere > at);
+            match self.usual {
+                None => {
+                    self.usual = Some(sample);
+                }
                 Some(avg) => {
-                    assert(avg - avg / 8 + sample / 8 <= u64::MAX) by (nonlinear_arith)
-                        requires avg <= u64::MAX, sample <= u64::MAX;
-                    avg - avg / 8 + sample / 8
-                },
-            });
+                    if !slow_alone {
+                        assert(avg - avg / 8 + sample / 8 <= u64::MAX) by (nonlinear_arith)
+                            requires avg <= u64::MAX, sample <= u64::MAX;
+                        self.usual = Some(avg - avg / 8 + sample / 8);
+                    }
+                }
+            }
         }
         proof {
             // What is left is past `id`: ids grow along the queue.
