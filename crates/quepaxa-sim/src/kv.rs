@@ -150,6 +150,49 @@ impl Kv {
 
     /// Checks every completed read; returns a description of the first violation.
     pub fn check(&self) -> Result<(), String> {
+        type Pos = Option<(u64, usize)>;
+        type WriteMap<'a> = HashMap<u8, Vec<(u64, Pos, &'a Bytes)>>;
+        type ReadMap<'a> = HashMap<u8, Vec<(u64, Pos, &'a Option<Bytes>)>>;
+        let mut writes_by_key: WriteMap<'_> = HashMap::new();
+        for (p, w) in &self.writes {
+            if let Some(c) = w.completed {
+                writes_by_key.entry(key_of(p)).or_default().push((c, self.positions.get(p).copied(), p));
+            }
+        }
+        let mut write_max: WriteMap<'_> = HashMap::new();
+        for (k, mut list) in writes_by_key {
+            list.sort_unstable_by_key(|w| w.0);
+            let mut best: Option<(Pos, &Bytes)> = None;
+            let mut prefix = Vec::with_capacity(list.len());
+            for (c, pos, p) in list {
+                if best.as_ref().is_none_or(|(bp, _)| pos > *bp) {
+                    best = Some((pos, p));
+                }
+                let (mp, mp_p) = best.expect("just set");
+                prefix.push((c, mp, mp_p));
+            }
+            write_max.insert(k, prefix);
+        }
+
+        let mut reads_by_key: ReadMap<'_> = HashMap::new();
+        for r in &self.reads {
+            reads_by_key.entry(r.key).or_default().push((r.completed, self.pos(&r.value), &r.value));
+        }
+        let mut read_max: ReadMap<'_> = HashMap::new();
+        for (k, mut list) in reads_by_key {
+            list.sort_unstable_by_key(|r| r.0);
+            let mut best: Option<(Pos, &Option<Bytes>)> = None;
+            let mut prefix = Vec::with_capacity(list.len());
+            for (c, pos, v) in list {
+                if best.as_ref().is_none_or(|(bp, _)| pos > *bp) {
+                    best = Some((pos, v));
+                }
+                let (mp, mv) = best.expect("just set");
+                prefix.push((c, mp, mv));
+            }
+            read_max.insert(k, prefix);
+        }
+
         for r in &self.reads {
             let seen = self.pos(&r.value);
             if let Some(v) = &r.value {
@@ -158,18 +201,21 @@ impl Kv {
                     return Err(format!("read of {v:?} completed before the write was invoked"));
                 }
             }
-            for (p, w) in &self.writes {
-                let completed_before = w.completed.is_some_and(|c| c < r.invoked);
-                if key_of(p) == r.key && completed_before && self.positions.get(p).copied() > seen {
+            if let Some(ws) = write_max.get(&r.key) {
+                let idx = ws.partition_point(|w| w.0 < r.invoked);
+                if idx > 0 && ws[idx - 1].1 > seen {
+                    let p = ws[idx - 1].2;
                     return Err(format!(
                         "stale read: {:?} returned although {p:?} completed before it",
                         r.value
                     ));
                 }
             }
-            for earlier in &self.reads {
-                if earlier.key == r.key && earlier.completed < r.invoked && self.pos(&earlier.value) > seen {
-                    return Err(format!("read went backwards: {:?} after {:?}", r.value, earlier.value));
+            if let Some(rs) = read_max.get(&r.key) {
+                let idx = rs.partition_point(|e| e.0 < r.invoked);
+                if idx > 0 && rs[idx - 1].1 > seen {
+                    let earlier_val = rs[idx - 1].2;
+                    return Err(format!("read went backwards: {:?} after {:?}", r.value, earlier_val));
                 }
             }
         }

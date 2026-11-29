@@ -468,6 +468,10 @@ pub(crate) fn decode(buf: &Bytes) -> Result<Vec<Item>, DecodeError> {
     Ok(items)
 }
 
+#[cfg(kani)]
+#[path = "batch_proofs.rs"]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

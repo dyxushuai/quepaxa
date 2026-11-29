@@ -1041,3 +1041,80 @@ fn fetch_ring_falls_back_to_current_epoch_and_known_members() {
         "falls back to current/known members: {ring:?}"
     );
 }
+
+#[test]
+fn compaction_preserves_live_fetch_after_stale_parked_slot() {
+    let mut rep = replica_as(1);
+    let mut out = Vec::new();
+    let id = data_id(2, 7);
+    let bytes = content();
+    let r = Ref { id, len: bytes.len() as u32, crc: crc32c(&bytes) };
+    let missing_prop = Proposal {
+        priority: 0,
+        key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 7 },
+        value: batch::encode_pieces(&[batch::Piece::Ref(r)]),
+    };
+    // Park slot 0 on `id`, then overwrite slot 0 with a plain decision so parked[0] clears
+    // while `fetches[id]` remains in the table.
+    rep.handle(
+        Timestamp(10),
+        from_peer(2, 1, Body::RecordRequest { slot: Slot(0), step: 4, proposal: missing_prop.clone() }),
+    )
+    .unwrap();
+    out.clear();
+    rep.poll_actions(&mut out);
+    assert_eq!(rep.fetch_slot(id), Some(Slot(0)));
+
+    let inline_prop = proposal(0, 0, 1);
+    rep.handle(
+        Timestamp(11),
+        from_peer(0, 1, Body::Decided { slot: Slot(0), priority: 0, key: inline_prop.key }),
+    )
+    .unwrap();
+    out.clear();
+    rep.poll_actions(&mut out);
+    drain_persists(&mut rep, &mut out, Timestamp(11));
+    rep.handle(
+        Timestamp(12),
+        from_peer(
+            0,
+            1,
+            Body::Entries { first: Slot(0), proposals: alloc::vec![inline_prop], content: Vec::new() },
+        ),
+    )
+    .unwrap();
+    out.clear();
+    rep.poll_actions(&mut out);
+    drain_persists(&mut rep, &mut out, Timestamp(12));
+    assert_eq!(rep.emitted_index(), 1);
+
+    // Now slot 1 decides `missing_prop` reusing the in-flight fetch for `id`.
+    rep.handle(
+        Timestamp(13),
+        from_peer(
+            2,
+            1,
+            Body::Entries { first: Slot(1), proposals: alloc::vec![missing_prop], content: Vec::new() },
+        ),
+    )
+    .unwrap();
+    out.clear();
+    rep.poll_actions(&mut out);
+    drain_persists(&mut rep, &mut out, Timestamp(13));
+    assert_eq!(rep.fetch_slot(id), Some(Slot(1)));
+
+    // Compacting slot 0 must preserve the live fetch needed by decided slot 1.
+    let cs = rep.core_state();
+    rep.compact(Timestamp(14), Slot(0), cs).unwrap();
+    out.clear();
+    rep.poll_actions(&mut out);
+    drain_persists(&mut rep, &mut out, Timestamp(14));
+    assert_eq!(rep.fetch_slot(id), Some(Slot(1)));
+
+    // Delivering `Body::Data` completes the fetch and emits slot 1.
+    rep.handle(Timestamp(15), from_peer(2, 1, Body::Data { id, bytes })).unwrap();
+    out.clear();
+    rep.poll_actions(&mut out);
+    drain_persists(&mut rep, &mut out, Timestamp(15));
+    assert_eq!(rep.emitted_index(), 2);
+}

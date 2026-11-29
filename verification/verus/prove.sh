@@ -63,6 +63,8 @@ verus "$here/placement.rs"
 verus "$here/retirement.rs"
 verus "$here/entries.rs"
 verus "$here/recovery.rs"
+verus "$here/follow.rs"
+verus "$here/content.rs"
 
 # Each bug: the file, a name, then a sed expression that plants it. The proof must fail on
 # every one.
@@ -136,6 +138,10 @@ bugs=(
   recovery requested-forgets-to-clear-defer    '/pub fn requested/,/^    \}/ s/^        self\.defer_since = None;$//'
   recovery advanced-forgets-to-clear-defer     '/pub fn advanced/,/^    \}/ s/^            self\.defer_since = None;$//'
   recovery outside-delayed-by-defer            '/pub fn deadline_with/,/^    \}/ s/if outside \{/if false {/'
+  follow   unpolled-cancels-alternate          's/if from == target \{/if true {/'
+  follow   keeps-removed-peer-on-timeout       '/pub fn fire/,/^    \}/ s/if contains_exec\(peers, p\)/if true/'
+  content  raise-floor-drops-active-fetch      's/fetches\.set\(i, Fetch \{ id: f\.id, slot: ws \}\);/if f.slot < floor { fetches.remove(i); continue; } fetches.set(i, Fetch { id: f.id, slot: ws });/'
+  content  evict-pinned-batch                  's/if !h\.pinned_exec\(self\.floor\) && h\.len > 0 \{/if h.len > 0 {/'
 )
 mkdir -p "$work"
 status=0

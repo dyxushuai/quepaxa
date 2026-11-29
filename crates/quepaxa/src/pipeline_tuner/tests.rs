@@ -327,6 +327,19 @@ fn zero_slot_rtt_falls_back_to_residence_score() {
 }
 
 #[test]
+fn probe_scoring_saturates_on_extreme_latencies() {
+    let mut tuner = PipelineTuner::new(8, MIB, Timestamp(0));
+    let mut t = 0u64;
+    let extreme = u64::MAX / 4;
+    for _ in 0..80 {
+        t = t.saturating_add(20 * MS);
+        let _ = tuner.on_peer_commit(NodeId(1), 1, 1, Timestamp(t), 200 * MS);
+        let _ = tuner.on_slot_committed(1024, extreme, extreme, Timestamp(t));
+    }
+    assert!(tuner.current() >= 1 && tuner.current() <= 8);
+}
+
+#[test]
 fn arbitrary_event_sequences_keep_bounds_and_never_panic() {
     use proptest::prelude::*;
     proptest!(|(

@@ -224,7 +224,7 @@ impl Replica {
         }
         let origin = proposal.key.origin;
         let (priority, key) = (proposal.priority, proposal.key);
-        self.log.insert(slot, Decision { proposal });
+        self.log.insert(slot, Decision::new(proposal));
         if !missing.is_empty() {
             let target = hint.unwrap_or(origin);
             self.note_missing_slot(slot, hint);

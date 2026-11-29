@@ -321,9 +321,12 @@ impl Replica {
         let interval = self.cfg.retransmit_interval;
         for &r in missing {
             let delay = if self.content.was_evicted(r.id) { 0 } else { grace };
-            if let Some(in_flight) = self.fetching.fetches.get_mut(&r.id) {
-                in_flight.slot = in_flight.slot.min(slot);
-                let upgrade = (delay == 0 && !in_flight.sent).then_some((in_flight.slot, in_flight.first));
+            if self.fetching.fetches.contains_key(&r.id) {
+                let active = self.active_waiter_slot(r.id).map_or(slot, |s| s.min(slot));
+                let upgrade = self.fetching.fetches.get_mut(&r.id).and_then(|in_flight| {
+                    in_flight.slot = active;
+                    (delay == 0 && !in_flight.sent).then_some((in_flight.slot, in_flight.first))
+                });
                 if let Some((s, f)) = upgrade {
                     let ring = self.fetch_ring(s, r.id.origin, f);
                     if let Some(&target) = ring.first()
@@ -719,11 +722,19 @@ impl Replica {
         if self.fetching.fetches.is_empty() {
             return;
         }
-        let needed = self.needed_data_ids();
+        let needed = self.needed_data_slots();
         let floor = self.floor;
-        self.fetching
-            .fetches
-            .retain(|id, f| f.slot.0 >= floor && self.content.get(id).is_none() && needed.contains(id));
+        self.fetching.fetches.retain(|id, f| {
+            if let Some(&slot) = needed.get(id)
+                && slot.0 >= floor
+                && self.content.get(id).is_none()
+            {
+                f.slot = slot;
+                true
+            } else {
+                false
+            }
+        });
         let interval = self.cfg.retransmit_interval;
         let due: Vec<(DataId, Slot, NodeId, bool, u32)> = self
             .fetching
@@ -770,25 +781,67 @@ impl Replica {
         }
     }
 
-    fn needed_data_ids(&self) -> BTreeSet<DataId> {
-        let mut needed = BTreeSet::new();
-        for slot in self.fetching.missing_log.keys() {
-            if let Some(d) = self.log.get(slot) {
-                needed.extend(batch::refs(&d.proposal.value).into_iter().map(|r| r.id));
+    fn active_waiter_slot(&self, target: DataId) -> Option<Slot> {
+        let mut best: Option<Slot> = None;
+        let mut consider = |s: Slot| best = Some(best.map_or(s, |b| b.min(s)));
+        for &slot in self.fetching.missing_log.keys() {
+            if let Some(d) = self.log.get(&slot)
+                && batch::refs(&d.proposal.value).iter().any(|r| r.id == target)
+            {
+                consider(slot);
             }
         }
-        for p in self.fetching.parked.values() {
-            needed.extend(batch::refs(&p.proposal.value).into_iter().map(|r| r.id));
+        for ((slot, _), p) in &self.fetching.parked {
+            if batch::refs(&p.proposal.value).iter().any(|r| r.id == target) {
+                consider(*slot);
+            }
         }
-        for pf in &self.fetching.pending_forwards {
-            for p in &pf.pieces {
-                if let Piece::Ref(r) = *p {
-                    needed.insert(r.id);
+        for (&slot, a) in self.proposers.iter().filter(|(_, a)| a.waiting_content) {
+            if batch::refs(&a.prop.working().value).iter().any(|r| r.id == target) {
+                consider(slot);
+            }
+        }
+        let tip = Slot(self.committed.max(self.floor));
+        if self
+            .fetching
+            .pending_forwards
+            .iter()
+            .any(|pf| pf.pieces.iter().any(|p| matches!(p, Piece::Ref(r) if r.id == target)))
+        {
+            consider(tip);
+        }
+        best
+    }
+
+    fn needed_data_slots(&self) -> BTreeMap<DataId, Slot> {
+        let mut needed: BTreeMap<DataId, Slot> = BTreeMap::new();
+        let mut note = |id: DataId, slot: Slot| {
+            needed.entry(id).and_modify(|s| *s = (*s).min(slot)).or_insert(slot);
+        };
+        for &slot in self.fetching.missing_log.keys() {
+            if let Some(d) = self.log.get(&slot) {
+                for r in batch::refs(&d.proposal.value) {
+                    note(r.id, slot);
                 }
             }
         }
-        for a in self.proposers.values().filter(|a| a.waiting_content) {
-            needed.extend(batch::refs(&a.prop.working().value).into_iter().map(|r| r.id));
+        for ((slot, _), p) in &self.fetching.parked {
+            for r in batch::refs(&p.proposal.value) {
+                note(r.id, *slot);
+            }
+        }
+        let tip = Slot(self.committed.max(self.floor));
+        for pf in &self.fetching.pending_forwards {
+            for p in &pf.pieces {
+                if let Piece::Ref(r) = *p {
+                    note(r.id, tip);
+                }
+            }
+        }
+        for (&slot, a) in self.proposers.iter().filter(|(_, a)| a.waiting_content) {
+            for r in batch::refs(&a.prop.working().value) {
+                note(r.id, slot);
+            }
         }
         needed
     }
@@ -852,6 +905,11 @@ impl Replica {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn fetch_slot(&self, id: DataId) -> Option<Slot> {
+        self.fetching.fetches.get(&id).map(|f| f.slot)
+    }
+
     /// Cleans up content tracking when compaction raises the floor.
     pub(super) fn raise_floor_content(&mut self, next: u64) {
         let floor = Slot(next);
@@ -866,7 +924,19 @@ impl Replica {
         });
         self.fetching.missing_log = self.fetching.missing_log.split_off(&floor);
         self.fetching.mismatched_log = self.fetching.mismatched_log.split_off(&floor);
-        self.fetching.fetches.retain(|_, f| f.slot >= floor);
+        if !self.fetching.fetches.is_empty() {
+            let needed = self.needed_data_slots();
+            self.fetching.fetches.retain(|id, f| {
+                if let Some(&slot) = needed.get(id)
+                    && slot >= floor
+                {
+                    f.slot = slot;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         for id in released {
             self.maybe_release_content(id);
         }
