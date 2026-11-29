@@ -297,3 +297,36 @@ fn a_slow_resent_slot_still_raises_the_round_trip() {
     decide_at_the_first_step(&mut r, at, slot, &own);
     assert_eq!(r.request_rtt, Some(60 * MS));
 }
+
+#[test]
+fn pin_mismatch_releases_local_batch_and_keeps_e6() {
+    let (mut r, slot, own) = leading();
+    let id = crate::batch::DataId { origin: NodeId(1), incarnation: 1, seq: 9 };
+    let stored = Bytes::from_static(b"held-bytes");
+    r.content.insert(id, stored.clone());
+    let mismatch = crate::batch::Ref { id, len: stored.len() as u32, crc: crate::crc::crc32c(&stored) ^ 1 };
+    let bad = Proposal {
+        priority: 0,
+        key: crate::proposal::ValueKey { origin: NodeId(1), incarnation: 1, seq: 9 },
+        value: crate::batch::encode_pieces(&[crate::batch::Piece::Ref(mismatch)]),
+    };
+    // Adopt `bad` referencing mismatched content while `r` holds an active LocalBatch in `slot`.
+    r.handle(
+        r.now,
+        from_peer(
+            1,
+            0,
+            Body::RecordReply {
+                slot,
+                req_step: 4,
+                step: 6,
+                first: Some(reply_proposal(&bad, own.key)),
+                prev_agg: None,
+            },
+        ),
+    )
+    .unwrap();
+    r.poll_actions(&mut Vec::new());
+    assert!(!r.proposers.contains_key(&slot), "mismatched proposer must be removed");
+    assert_eq!(r.check_entries(), Ok(()), "entries invariant E6 must remain intact");
+}

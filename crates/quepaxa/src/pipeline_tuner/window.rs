@@ -53,6 +53,9 @@ impl<const N: usize> TailWindow<N> {
         if self.len == 0 {
             return 0;
         }
+        if self.len == 1 {
+            return self.samples[0];
+        }
         let slice = &mut self.samples[..self.len];
         slice.sort_unstable();
         slice[((self.len - 1) * 9) / 10]

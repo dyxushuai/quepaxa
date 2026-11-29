@@ -129,7 +129,10 @@ impl Replica {
             match self.pin_ref_list_for_proposer(&refs, slot) {
                 Err(()) => {
                     if let Some(a) = self.proposers.remove(&slot) {
-                        self.release_value_refs(&a.prop.working().value);
+                        if a.waiting_content {
+                            self.release_value_refs(&a.prop.working().value);
+                        }
+                        self.lost_slot(a.batch, self.me, a.started);
                     }
                     return;
                 }

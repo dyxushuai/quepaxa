@@ -16,11 +16,14 @@ impl Sim {
         for _ in 0..copies {
             let base = self.cfg.links_ms.as_ref().map_or(0, |l| l[from][to] * MS);
             let at = self.now + 1 + base + self.rng.below(self.cfg.max_latency_ms * MS);
-            self.push(at, Event::Deliver { to, bytes: out.bytes.to_vec() });
+            self.push(at, Event::Deliver { to, bytes: out.bytes.clone() });
         }
     }
 
     pub(crate) fn drain(&mut self, i: usize) {
+        if i < 64 {
+            self.touched_nodes |= 1u64 << i;
+        }
         let mut actions = Vec::new();
         let Some(r) = self.nodes[i].replica.as_mut() else {
             return;
@@ -365,20 +368,42 @@ impl Sim {
         Ok(())
     }
 
-    /// G1, G3–G6 across every replica's state and durable disks, and where each keeps its
-    /// entries (`Replica::check_entries`).
+    /// G1, G3–G6 across every touched replica's state and durable disks, and where each keeps
+    /// its entries (`Replica::check_entries`).
     pub(crate) fn check_internal(&mut self) -> Result<(), String> {
-        let entries =
-            self.nodes.iter().filter_map(|n| n.replica.as_ref()).try_for_each(Replica::check_entries);
-        let live: Vec<_> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| n.replica.as_ref().map(|r| (i, r.inspect())))
-            .collect();
-        let result = entries
-            .and_then(|()| self.history.observe(&self.epochs, &live))
-            .and_then(|()| self.custody.check_decided(&self.epochs, self.history.decided()));
-        result.map_err(|e| self.fail(&e))
+        let mut mask = core::mem::take(&mut self.touched_nodes);
+        if self.nodes.len() > 64 {
+            let entries =
+                self.nodes.iter().filter_map(|n| n.replica.as_ref()).try_for_each(Replica::check_entries);
+            let live: Vec<_> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| n.replica.as_ref().map(|r| (i, r.inspect())))
+                .collect();
+            let result = entries
+                .and_then(|()| self.history.observe(&self.epochs, &live))
+                .and_then(|()| self.custody.check_decided(&self.epochs, self.history.decided()));
+            return result.map_err(|e| self.fail(&e));
+        }
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(r) = self.nodes[i].replica.as_ref() {
+                if let Err(e) = r.check_entries() {
+                    return Err(self.fail(&e));
+                }
+                if let Err(e) = self.history.observe_replica(&self.epochs, i, r, || {
+                    self.nodes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, n)| n.replica.as_ref().map(|p| (j, p)))
+                        .collect()
+                }) {
+                    return Err(self.fail(&e));
+                }
+            }
+        }
+        self.custody.check_decided(&self.epochs, self.history.decided()).map_err(|e| self.fail(&e))
     }
 }

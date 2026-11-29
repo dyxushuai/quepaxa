@@ -7,7 +7,7 @@
 //!   is below that replica's durable floor (`Compacted`), at a majority of the slot's
 //!   members ([`Epochs::members`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use quepaxa::inspect::{self, DataIdView, DiskCustody};
@@ -40,6 +40,7 @@ impl Custody {
             return Ok(());
         }
         self.disks[node].apply(added).map_err(|e| format!("G6a content custody: n{node} {e}"))?;
+        self.sync_disk_decided(node);
         self.dirty = true;
         Ok(())
     }
@@ -48,8 +49,22 @@ impl Custody {
     pub fn on_replace(&mut self, node: usize, records: &[Bytes]) -> Result<(), String> {
         self.disks[node] =
             inspect::custody(records).map_err(|e| format!("G6a content custody: n{node} {e}"))?;
+        self.sync_disk_decided(node);
         self.dirty = true;
         Ok(())
+    }
+
+    fn sync_disk_decided(&mut self, node: usize) {
+        for (&slot, refs) in &self.disks[node].decided {
+            if !refs.is_empty() {
+                self.decided_refs.entry(slot).or_insert_with(|| refs.clone());
+            }
+        }
+    }
+
+    /// Whether `check_decided` has work to do.
+    pub fn needs_check(&self, epochs: &Epochs, decided: &BTreeMap<u64, (u32, u64, u64, u64)>) -> bool {
+        self.dirty || decided.len() != self.known_decided || epochs.applied.len() != self.known_epochs
     }
 
     /// Checks G6b for every decided slot across all replicas' durable disks.
@@ -61,35 +76,33 @@ impl Custody {
         if !self.dirty && decided.len() == self.known_decided && epochs.applied.len() == self.known_epochs {
             return Ok(());
         }
-        for disk in &self.disks {
-            for (&slot, refs) in &disk.decided {
-                if !refs.is_empty() {
-                    self.decided_refs.entry(slot).or_insert_with(|| refs.clone());
+        if decided.len() != self.known_decided {
+            for (&slot, val) in decided {
+                if self.decided_refs.contains_key(&slot) {
+                    continue;
                 }
-            }
-        }
-        for (&slot, val) in decided {
-            if self.decided_refs.contains_key(&slot) {
-                continue;
-            }
-            if let Some(refs) = self.disks.iter().find_map(|d| d.value_refs.get(val))
-                && !refs.is_empty()
-            {
-                self.decided_refs.insert(slot, refs.clone());
+                if let Some(refs) = self.disks.iter().find_map(|d| d.value_refs.get(val))
+                    && !refs.is_empty()
+                {
+                    self.decided_refs.insert(slot, refs.clone());
+                }
             }
         }
         for (&slot, refs) in &self.decided_refs {
             let members = epochs.members(slot);
-            let covered: BTreeSet<usize> = members
-                .iter()
-                .copied()
-                .filter(|&m| {
-                    self.disks
-                        .get(m)
-                        .is_some_and(|d| d.floor > slot || refs.iter().all(|id| d.data.contains(id)))
-                })
-                .collect();
-            if !epochs.majority(slot, &covered) {
+            let mut covered_mask = 0u64;
+            for &m in members {
+                if self
+                    .disks
+                    .get(m)
+                    .is_some_and(|d| d.floor > slot || refs.iter().all(|id| d.data.contains(id)))
+                    && m < 64
+                {
+                    covered_mask |= 1u64 << m;
+                }
+            }
+            if !epochs.majority_mask(slot, covered_mask) {
+                let covered: Vec<usize> = (0..64).filter(|i| (covered_mask & (1u64 << i)) != 0).collect();
                 return Err(format!(
                     "G6b content custody: slot {slot} refs {refs:?} covered durably only at {covered:?} of members {members:?}"
                 ));
@@ -122,6 +135,7 @@ mod tests {
         compacted_record, data_record, decided_record, incarnation_record, proposal_value, recorder_record,
         ref_batch,
     };
+    use std::collections::BTreeSet;
 
     fn id(origin: u32, seq: u64) -> DataIdView {
         DataIdView { origin, incarnation: 1, seq }

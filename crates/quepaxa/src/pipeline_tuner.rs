@@ -395,14 +395,14 @@ impl PipelineTuner {
             }
             Mode::DrainProbe { .. } => None,
             Mode::Probe { origin, origin_score, origin_lag } => {
-                let lag_slack = (origin_lag * 30 / 100).max(PROBE_LAG_SLACK_NS);
+                let lag_slack = (origin_lag.saturating_mul(30) / 100).max(PROBE_LAG_SLACK_NS);
                 let lag_ok = peer_lag <= origin_lag.saturating_add(lag_slack);
                 let upward = self.current > origin;
                 let won = if upward {
-                    let gain_req = (origin_score * 8 / 100).max(UP_GAIN_SLACK_NS);
+                    let gain_req = (origin_score.saturating_mul(8) / 100).max(UP_GAIN_SLACK_NS);
                     !distress && lag_ok && score.saturating_add(gain_req) <= origin_score
                 } else {
-                    let tol = (origin_score * 5 / 100).max(DOWN_TOL_SLACK_NS);
+                    let tol = (origin_score.saturating_mul(5) / 100).max(DOWN_TOL_SLACK_NS);
                     !distress
                         && lag_ok
                         && self.current >= w_floor
@@ -529,5 +529,7 @@ fn build_ladder(max_w: u32) -> ([u32; MAX_LADDER], usize) {
     (ladder, len)
 }
 
+#[cfg(kani)]
+mod proofs;
 #[cfg(test)]
 mod tests;

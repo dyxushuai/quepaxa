@@ -15,6 +15,79 @@ use crate::proposal::{Proposal, ValueKey};
 use crate::recorder::Register;
 use crate::types::{NodeId, Slot};
 
+/// Word-wise 64-bit FxHash-style hasher for model checking and sim fingerprints.
+#[derive(Clone, Debug)]
+pub struct FastHasher(u64);
+
+impl Default for FastHasher {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(Self::K);
+    }
+}
+
+impl core::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.mix(u64::from_le_bytes(*c));
+        }
+        if !rest.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rest.len()].copy_from_slice(rest);
+            self.mix(u64::from_le_bytes(tail));
+        }
+        self.mix(bytes.len() as u64);
+    }
+}
+
+/// Computes a fast 64-bit digest of `bytes`.
+#[inline]
+pub fn fast_hash64(bytes: &[u8]) -> u64 {
+    let mut h = FastHasher::default();
+    core::hash::Hasher::write(&mut h, bytes);
+    core::hash::Hasher::finish(&h)
+}
+
 /// A proposal: priority, value key, and a digest of the value bytes (keys can collide
 /// when a crash loses the incarnation record, so identity includes the bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -27,7 +100,7 @@ pub struct ProposalView {
     pub incarnation: u64,
     /// Origin batch sequence.
     pub seq: u64,
-    /// FNV-1a of the value bytes.
+    /// Digest of the value bytes.
     pub digest: u64,
 }
 
@@ -36,14 +109,10 @@ impl ProposalView {
     pub fn value(&self) -> (u32, u64, u64, u64) {
         (self.origin, self.incarnation, self.seq, self.digest)
     }
-}
 
-impl From<&Proposal> for ProposalView {
-    fn from(p: &Proposal) -> Self {
-        let digest = p
-            .value
-            .iter()
-            .fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    /// Constructs a view using a precomputed value digest.
+    #[inline]
+    pub(crate) fn with_digest(p: &Proposal, digest: u64) -> Self {
         Self {
             priority: p.priority,
             origin: p.key.origin.0,
@@ -51,6 +120,12 @@ impl From<&Proposal> for ProposalView {
             seq: p.key.seq,
             digest,
         }
+    }
+}
+
+impl From<&Proposal> for ProposalView {
+    fn from(p: &Proposal) -> Self {
+        Self::with_digest(p, fast_hash64(&p.value))
     }
 }
 
@@ -76,6 +151,16 @@ impl From<&Register> for RegisterView {
             prev_agg: r.prev_agg.as_ref().map(Into::into),
         }
     }
+}
+
+/// Single item visited during [`crate::Replica::observe_state`].
+pub enum Observation {
+    /// Entry in the decided log.
+    Decided(u64, ProposalView),
+    /// Locally decided proposal with step.
+    DecidedHere(u64, ProposalView, u32),
+    /// Live recorder register.
+    Register(u64, RegisterView),
 }
 
 /// Snapshot of a replica's protocol state.

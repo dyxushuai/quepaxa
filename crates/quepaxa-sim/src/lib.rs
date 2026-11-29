@@ -31,12 +31,12 @@ const MS: u64 = 1_000_000;
 enum Event {
     Deliver {
         to: usize,
-        bytes: Vec<u8>,
+        bytes: Bytes,
     },
     /// A message a slow machine takes up when it is free: its turn was set on arrival.
     Handle {
         to: usize,
-        bytes: Vec<u8>,
+        bytes: Bytes,
     },
     PersistDone {
         node: usize,
@@ -133,6 +133,8 @@ pub struct Sim {
     /// Every announced epoch, and so the members (and majority) of every slot.
     epochs: invariants::Epochs,
     progress: invariants::Progress,
+    /// Bitmask of nodes whose replica state mutated since the last `check_internal`.
+    touched_nodes: u64,
 }
 
 fn cluster_id() -> [u8; 16] {
@@ -193,6 +195,7 @@ impl Sim {
             epoch: 0,
             epochs: invariants::Epochs { initial, applied: BTreeMap::new() },
             progress: invariants::Progress::default(),
+            touched_nodes: 0,
         };
         if let Some((node, at)) = sim.cfg.kill {
             sim.push(at * MS, Event::Kill { node });
@@ -510,8 +513,7 @@ impl Sim {
                 let Some(r) = self.nodes[to].replica.as_mut() else {
                     return Ok(());
                 };
-                r.handle(Timestamp(self.now), Input::Message(Bytes::from(bytes)))
-                    .map_err(|e| e.to_string())?;
+                r.handle(Timestamp(self.now), Input::Message(bytes)).map_err(|e| e.to_string())?;
                 self.drain(to);
             }
             Event::PersistDone { node, generation, id } => {

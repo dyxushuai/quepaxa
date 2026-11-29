@@ -52,6 +52,25 @@ use crate::types::{MAX_SLOT, MAX_STEP, NodeId, PersistId, Slot, Timestamp};
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
 struct Decision {
     proposal: Proposal,
+    #[cfg(feature = "model")]
+    digest: u64,
+}
+
+impl Decision {
+    fn new(proposal: Proposal) -> Self {
+        #[cfg(feature = "model")]
+        let digest = crate::inspect::fast_hash64(&proposal.value);
+        Self {
+            proposal,
+            #[cfg(feature = "model")]
+            digest,
+        }
+    }
+
+    #[cfg(feature = "model")]
+    fn view(&self) -> crate::inspect::ProposalView {
+        crate::inspect::ProposalView::with_digest(&self.proposal, self.digest)
+    }
 }
 
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
@@ -255,7 +274,7 @@ impl Replica {
                     if content.pin_refs(&proposal.value, slot) == Err(PinError::Mismatch) {
                         return Err(Error::CorruptRecord { index });
                     }
-                    log.insert(slot, Decision { proposal });
+                    log.insert(slot, Decision::new(proposal));
                     decided_at.insert(slot, index);
                 }
                 Record::Compacted { through, core_state } => {
@@ -490,27 +509,40 @@ impl Replica {
         crate::inspect::Inspection {
             registers: self.registers.iter().map(|(s, r)| (s.0, r.into())).collect(),
             decided_here: self.decided_steps.iter().map(|(s, (p, step))| (s.0, p.into(), *step)).collect(),
-            decided: self.log.iter().map(|(s, d)| (s.0, (&d.proposal).into())).collect(),
+            decided: self.log.iter().map(|(s, d)| (s.0, d.view())).collect(),
             local_batches: self.entries.batch_count(),
             entries: self.entry_probes(),
         }
     }
 
+    /// Visits protocol-internal state without heap allocations for invariant checking in tests.
+    #[doc(hidden)]
+    pub fn observe_state<E>(
+        &self,
+        mut visit: impl FnMut(crate::inspect::Observation) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for (s, d) in &self.log {
+            visit(crate::inspect::Observation::Decided(s.0, d.view()))?;
+        }
+        for (s, (p, step)) in &self.decided_steps {
+            visit(crate::inspect::Observation::DecidedHere(s.0, p.into(), *step))?;
+        }
+        for (s, r) in &self.registers {
+            visit(crate::inspect::Observation::Register(s.0, r.into()))?;
+        }
+        Ok(())
+    }
+
+    /// Single slot's register view for incremental G3 verification.
+    #[doc(hidden)]
+    pub fn register_view(&self, slot: u64) -> Option<crate::inspect::RegisterView> {
+        self.registers.get(&Slot(slot)).map(Into::into)
+    }
+
     /// Hash of the complete replica state, for state-space exploration in tests only.
     #[doc(hidden)]
     pub fn fingerprint(&self) -> u64 {
-        struct Fnv(u64);
-        impl core::hash::Hasher for Fnv {
-            fn finish(&self) -> u64 {
-                self.0
-            }
-            fn write(&mut self, bytes: &[u8]) {
-                for &b in bytes {
-                    self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-                }
-            }
-        }
-        let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+        let mut h = crate::inspect::FastHasher::default();
         core::hash::Hash::hash(self, &mut h);
         core::hash::Hasher::finish(&h)
     }
