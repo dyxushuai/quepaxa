@@ -49,14 +49,17 @@ Two lanes, so day-to-day changes merge fast and the expensive checks run where t
 
 - **Every PR and push** (CI, fast lane): `scripts/check.sh`, the same commands CI's fast
   jobs run: fmt, clippy, docs, unit and property tests, the model checker, placement,
-  shuttle, `no_std` and `cargo deny`. Rows above marked "every PR" outside this list run in
-  the release check instead.
+  shuttle, `no_std` and `cargo deny`, plus a 3-seed scenario smoke (`scenarios-smoke`) across
+  `placement`, `disk_faults`, and `leader_loss`. Rows above marked "every PR" outside this
+  list run in the release check instead.
 - **Before a release** (the release check): `scripts/check.sh release X.Y.Z` pushes
   `origin/main` as `release/X.Y.Z` and dispatches both workflows on it: CI's heavy lane
   (MSRV, the C ABI, Miri, tier-1 platforms, wasm, Android, iOS, semver, the canaries) and
-  the nightly workflow (everything marked "nightly" or "weekly" above, mutation testing
-  included). `scripts/check.sh tag X.Y.Z` tags that commit only when both runs passed on
-  it. Neither workflow runs on a schedule.
+  the nightly workflow (with `simulation` capped at `max-parallel: 8` so PR checks keep
+  runner slots, and 8-shard `mutants-diff` testing mutations in the diff since the last
+  release tag; pass `full_mutants=true` to run all 24 full-crate shards by hand).
+  `scripts/check.sh tag X.Y.Z` tags that commit only when both runs passed on it. Full
+  24-shard `mutants` (`max-parallel: 12`) runs on the weekly `schedule` (`0 3 * * 0`).
 
 ## Running it locally
 

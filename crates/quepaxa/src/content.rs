@@ -277,9 +277,7 @@ impl Store {
             unloose(&mut self.loose, origin, len);
             let cur = (id.incarnation, id.seq);
             let mark = self.evicted.entry(origin).or_insert(cur);
-            if cur > *mark {
-                *mark = cur;
-            }
+            *mark = (*mark).max(cur);
         }
     }
 }

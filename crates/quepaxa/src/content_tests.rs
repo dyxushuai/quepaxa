@@ -224,3 +224,46 @@ fn was_evicted_tracks_trimmed_batches_per_origin() {
     s.prune_evicted(|o| o == NodeId(0));
     assert!(!s.was_evicted(id(1, 0)));
 }
+
+#[test]
+fn get_checked_requires_both_len_and_crc_to_match() {
+    let mut s = Store::new(100);
+    let bytes = batch(10, 7);
+    s.insert(id(1, 0), bytes.clone());
+    let good = reference(id(1, 0), &bytes);
+    assert_eq!(s.get_checked(good), Some(&bytes));
+    assert_eq!(s.get_checked(Ref { len: 9, ..good }), None);
+    assert_eq!(s.get_checked(Ref { crc: good.crc ^ 1, ..good }), None);
+}
+
+#[test]
+fn is_written_tracks_durable_writes_and_checkpoints() {
+    let mut s = Store::new(100);
+    let i = id(1, 0);
+    let p = id(1, 1);
+    let p_bytes = batch(8, 9);
+    assert!(!s.is_written(&i));
+    assert!(s.insert(i, batch(8, 3)));
+    assert!(s.insert(p, p_bytes.clone()));
+    s.pin(reference(p, &p_bytes), Slot(0)).unwrap();
+    assert!(!s.is_written(&i), "insert alone does not mark written");
+    assert_eq!(s.take_unwritten(&i), Some(batch(8, 3)));
+    assert!(s.is_written(&i));
+    assert!(!s.is_written(&p));
+    s.mark_checkpointed();
+    assert!(!s.is_written(&i), "unpinned batch written mark resets on checkpoint");
+    assert!(s.is_written(&p), "pinned batch at/above floor stays written on checkpoint");
+}
+
+#[test]
+fn pin_refs_keeps_mismatch_over_later_missing() {
+    let mut s = Store::new(100);
+    let held = batch(8, 4);
+    let r0 = reference(id(1, 0), &held);
+    s.insert(id(1, 0), held);
+    let mismatch = Ref { crc: r0.crc ^ 1, ..r0 };
+    let missing = reference(id(1, 1), &batch(8, 5));
+    let val =
+        crate::batch::encode_pieces(&[crate::batch::Piece::Ref(mismatch), crate::batch::Piece::Ref(missing)]);
+    assert_eq!(s.pin_refs(&val, Slot(0)), Err(PinError::Mismatch));
+}

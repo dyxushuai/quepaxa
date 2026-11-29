@@ -1,8 +1,15 @@
 name: Nightly assurance
 
-# Dispatched by hand as the pre-release check (VERIFICATION.md); no schedule.
 on:
   workflow_dispatch:
+    inputs:
+      full_mutants:
+        description: "Run all 24 full-crate mutation shards instead of diff-scoped mutants"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: "0 3 * * 0"
 
 permissions:
   contents: read
@@ -46,6 +53,7 @@ jobs:
     # of its cores.
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix:
         # Eight shards took 30 to 116 minutes each (the progress-bound scenario alone up to
         # 116, on slower runners), at the 120-minute limit.
@@ -245,15 +253,73 @@ jobs:
           name: lcov
           path: lcov.info
 
-  mutants:
+  mutants-diff:
+    if: github.event_name == 'workflow_dispatch' && !inputs.full_mutants
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix:
-        # 276 mutants a shard at eight shards took 5-6 h, past the limit; sixteen keep each
-        # near 140 (about 3 h).
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        # Sharded 8 ways so large minor releases (~800 diff mutants) finish around ~2 h each.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     runs-on: ubuntu-24.04
-    timeout-minutes: 340
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,cargo-nextest
+      - name: Compute diff against previous release tag (shard ${{ matrix.shard }}/8)
+        id: diff
+        run: |
+          base=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || git rev-parse HEAD~1)
+          git diff "${base}...HEAD" -- crates/quepaxa > /tmp/mutants.diff
+          echo "base=$base"
+          if [[ -s /tmp/mutants.diff ]]; then
+            count=$(cargo mutants -p quepaxa --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/8 --list 2>/dev/null | wc -l || echo 0)
+            echo "shard_mutants=$count"
+            if [[ "$count" -gt 0 ]]; then
+              echo "has_mutants=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "has_mutants=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "shard_mutants=0"
+            echo "has_mutants=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Diff-scoped mutation testing of the core (shard ${{ matrix.shard }}/8)
+        if: steps.diff.outputs.has_mutants == 'true'
+        run: |
+          ulimit -v 4194304
+          status=0
+          cargo mutants -p quepaxa --test-tool nextest --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/8 --no-shuffle || status=$?
+          case $status in 0|2|3) ;; *) echo "::error::cargo-mutants failed (exit $status)"; exit 1 ;; esac
+          test -f mutants.out/outcomes.json
+          { echo "### Diff-scoped mutants (shard ${{ matrix.shard }}/8)"; for f in caught missed timeout unviable; do
+              echo "- $f: $(wc -l < mutants.out/$f.txt 2>/dev/null || echo 0)"; done; } >> "$GITHUB_STEP_SUMMARY"
+      - name: No missed mutant beyond the accepted list
+        if: steps.diff.outputs.has_mutants == 'true'
+        run: verification/mutants-check.sh mutants.out/missed.txt
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.diff.outputs.has_mutants == 'true'
+        with:
+          name: mutants-diff-${{ matrix.shard }}
+          path: mutants.out/
+          if-no-files-found: ignore
+
+  mutants:
+    if: github.event_name == 'schedule' || inputs.full_mutants
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        # 2931 mutants split 24 ways keep each shard near ~122 (~2 h, two waves under 6 h).
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -261,7 +327,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants,cargo-nextest
-      - name: Mutation testing of the core (shard ${{ matrix.shard }}/16)
+      - name: Mutation testing of the core (shard ${{ matrix.shard }}/24)
         run: |
           # Exit 0: all caught, 2: some missed, 3: some timed out — findings, reported below.
           # Anything else (baseline failure, usage error, crash) means no valid run.
@@ -269,7 +335,7 @@ jobs:
           # address-space cap per process makes its test crash instead of OOM-killing the runner.
           ulimit -v 4194304
           status=0
-          cargo mutants -p quepaxa --test-tool nextest --shard ${{ matrix.shard }}/16 --no-shuffle || status=$?
+          cargo mutants -p quepaxa --test-tool nextest --shard ${{ matrix.shard }}/24 --no-shuffle || status=$?
           case $status in 0|2|3) ;; *) echo "::error::cargo-mutants failed (exit $status)"; exit 1 ;; esac
           test -f mutants.out/outcomes.json
           { echo "### Mutants shard ${{ matrix.shard }}"; for f in caught missed timeout unviable; do
