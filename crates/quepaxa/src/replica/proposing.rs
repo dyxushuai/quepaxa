@@ -562,36 +562,60 @@ impl Replica {
     }
 
     pub(super) fn earliest_timer(&self) -> Option<Timestamp> {
-        let resend = self.proposers.values().filter(|a| !a.waiting_content).map(|a| a.resend_at);
-        let stall = self.stalled().map(|(_, at)| at);
-        let hedge = self.entries.forwarded_since().filter_map(|(id, at)| self.hedge_at(id, at)).min();
+        let mut earliest: Option<Timestamp> = None;
+        let mut consider = |t: Option<Timestamp>| {
+            if let Some(ts) = t {
+                earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+            }
+        };
+        if !self.proposers.is_empty() {
+            for a in self.proposers.values() {
+                if !a.waiting_content {
+                    consider(Some(a.resend_at));
+                }
+            }
+        }
+        if !self.seen.is_empty() {
+            for (_, at) in self.stalled() {
+                consider(Some(at));
+            }
+        }
+        if self.entries.has_forwarded() {
+            for (id, at) in self.entries.forwarded_since() {
+                consider(self.hedge_at(id, at));
+            }
+        }
         // Behind a peer: retry bulk catch-up on the timer, not only when a message arrives.
         let outside = self.outside();
-        let catch_up = self.catch_up.deadline_with(
+        consider(self.catch_up.deadline_with(
             self.committed,
             outside,
             self.catch_up_window(),
             self.last_committed_at,
             self.now,
             self.cfg.retransmit_interval,
-        );
-        resend
-            .chain(stall)
-            .chain(hedge)
-            .chain(catch_up)
-            .chain(self.follow.deadline(outside, self.cfg.follow_interval))
-            .chain(self.retirement.probe_at())
-            .chain(self.reads.resend_at())
-            .chain(self.phase.probe_at())
-            .chain(self.watch.ack_due.values().copied())
-            .chain(self.forward_flush_at())
-            .chain(self.slot_pace_at())
-            .chain(self.watch.fwd.due())
-            .chain(self.aside_at().filter(|_| !self.watch.aside))
-            .chain(self.placement.next_probe)
-            .chain(self.earliest_unresolved())
-            .chain(self.earliest_fetch())
-            .min()
+        ));
+        consider(self.follow.deadline(outside, self.cfg.follow_interval));
+        consider(self.retirement.probe_at());
+        consider(self.reads.resend_at());
+        consider(self.phase.probe_at());
+        if !self.watch.ack_due.is_empty() {
+            for &at in self.watch.ack_due.values() {
+                consider(Some(at));
+            }
+        }
+        consider(self.forward_flush_at());
+        consider(self.slot_pace_at());
+        consider(self.watch.fwd.due());
+        if !self.watch.aside {
+            consider(self.aside_at());
+        }
+        consider(self.placement.next_probe);
+        if !self.unresolved.is_empty() {
+            consider(self.earliest_unresolved());
+        }
+        consider(self.earliest_fetch());
+        earliest
     }
 
     pub(super) fn fire_timers(&mut self) {

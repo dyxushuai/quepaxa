@@ -249,7 +249,28 @@ pub(crate) fn is_hedge(buf: &Bytes) -> bool {
         return false;
     }
     let header = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    (header & HEDGE_FLAG) != 0 && decode_pieces(buf).is_ok()
+    (header & HEDGE_FLAG) != 0 && validate_pieces(buf)
+}
+
+fn validate_pieces(buf: &Bytes) -> bool {
+    let mut r = Reader::new(buf);
+    let Ok(n) = read_count(&mut r) else { return false };
+    for _ in 0..n {
+        let Ok(hdr) = r.take(25) else { return false };
+        let id = u64::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19]]);
+        if id == u64::MAX {
+            return false;
+        }
+        let tag = hdr[20];
+        let len = u32::from_le_bytes([hdr[21], hdr[22], hdr[23], hdr[24]]) as usize;
+        let Ok(payload) = r.take(len) else { return false };
+        match tag {
+            ENTRY_APP | ENTRY_BARRIER | ENTRY_RECONFIGURE => {}
+            ENTRY_REF if payload.len() == REF_PAYLOAD => {}
+            _ => return false,
+        }
+    }
+    r.finish().is_ok()
 }
 
 /// The membership changes in an encoded batch, in order: `(key, payload)`. Allocates only
