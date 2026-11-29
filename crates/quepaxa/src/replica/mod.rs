@@ -549,6 +549,8 @@ impl Replica {
 }
 
 #[cfg(test)]
+mod bug_props;
+#[cfg(test)]
 mod content_tests;
 #[cfg(test)]
 mod decided_tests;

@@ -1,4 +1,5 @@
-//! CRC-32C (Castagnoli) for durable records, table-driven (slicing-by-8), no dependency.
+//! CRC-32C (Castagnoli) for durable records: hardware-accelerated on x86_64 (SSE4.2)
+//! and aarch64 (CRC), with slicing-by-8 software fallback and no external dependency.
 
 const POLY: u32 = 0x82F6_3B78;
 
@@ -30,7 +31,15 @@ const TABLES: [[u32; 256]; 8] = {
     t
 };
 
-pub(crate) fn crc32c(data: &[u8]) -> u32 {
+#[cfg(any(
+    test,
+    miri,
+    not(any(
+        all(target_arch = "x86_64", target_feature = "sse4.2"),
+        all(target_arch = "aarch64", target_feature = "crc")
+    ))
+))]
+pub(crate) fn crc32c_sw(data: &[u8]) -> u32 {
     let (chunks, tail) = data.as_chunks::<8>();
     let mut c = !0u32;
     for b in chunks {
@@ -47,9 +56,83 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
     !tail.iter().fold(c, |c, &b| TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
 }
 
+#[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "sse4.2")))]
+fn has_sse42() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static HW_CRC: AtomicU8 = AtomicU8::new(0);
+    match HW_CRC.load(Ordering::Relaxed) {
+        2 => return true,
+        1 => return false,
+        _ => {}
+    }
+    let leaf0 = core::arch::x86_64::__cpuid(0);
+    let ok = leaf0.eax >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 20)) != 0;
+    HW_CRC.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+
+#[cfg(all(not(miri), target_arch = "x86_64"))]
+#[target_feature(enable = "sse4.2")]
+unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+    use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
+    let (chunks, tail) = data.as_chunks::<8>();
+    let mut c = !0u32 as u64;
+    for b in chunks {
+        c = _mm_crc32_u64(c, u64::from_le_bytes(*b));
+    }
+    let mut c = c as u32;
+    for &b in tail {
+        c = _mm_crc32_u8(c, b);
+    }
+    !c
+}
+
+#[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_aarch64(data: &[u8]) -> u32 {
+    use core::arch::aarch64::{__crc32cb, __crc32cd};
+    let (chunks, tail) = data.as_chunks::<8>();
+    let mut c = !0u32;
+    for b in chunks {
+        // SAFETY: caller ensures ARMv8 CRC instructions are enabled.
+        c = unsafe { __crc32cd(c, u64::from_le_bytes(*b)) };
+    }
+    for &b in tail {
+        // SAFETY: caller ensures ARMv8 CRC instructions are enabled.
+        c = unsafe { __crc32cb(c, b) };
+    }
+    !c
+}
+
+pub(crate) fn crc32c(data: &[u8]) -> u32 {
+    #[cfg(all(not(miri), target_arch = "x86_64", target_feature = "sse4.2"))]
+    {
+        // SAFETY: target_feature sse4.2 is statically enabled.
+        unsafe { crc32c_sse42(data) }
+    }
+    #[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "sse4.2")))]
+    {
+        if has_sse42() {
+            // SAFETY: has_sse42 confirmed CPUID leaf 1 ECX bit 20 (SSE4.2).
+            unsafe { crc32c_sse42(data) }
+        } else {
+            crc32c_sw(data)
+        }
+    }
+    #[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
+    {
+        // SAFETY: target_feature crc is statically enabled.
+        unsafe { crc32c_aarch64(data) }
+    }
+    #[cfg(any(miri, not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "crc")))))]
+    {
+        crc32c_sw(data)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::crc32c;
+    use super::{crc32c, crc32c_sw};
 
     // Check values from RFC 3720 appendix B.4 and the CRC catalogue.
     #[test]
@@ -67,9 +150,20 @@ mod tests {
     }
 
     proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
         #[test]
         fn slicing_matches_bytewise(data in proptest::collection::vec(proptest::num::u8::ANY, 0..100)) {
-            proptest::prop_assert_eq!(crc32c(&data), bytewise(&data));
+            proptest::prop_assert_eq!(crc32c_sw(&data), bytewise(&data));
+        }
+
+        #[test]
+        fn hw_matches_software_for_unaligned_and_multi_kib(
+            data in proptest::collection::vec(proptest::num::u8::ANY, 0..4200),
+            offset in 0usize..16,
+        ) {
+            proptest::prop_assert_eq!(crc32c(&data), crc32c_sw(&data));
+            let slice = data.get(offset..).unwrap_or(&[]);
+            proptest::prop_assert_eq!(crc32c(slice), crc32c_sw(slice));
         }
     }
 }

@@ -127,20 +127,27 @@ impl Store {
 
     /// Adds a received batch, unpinned; older unpinned batches of its origin (or this one,
     /// if it is the oldest) are evicted beyond the cap. Whether the store holds it after.
+    #[cfg(test)]
     pub fn insert(&mut self, id: DataId, bytes: Bytes) -> bool {
+        let crc = crc32c(&bytes);
+        self.insert_with_crc(id, bytes, crc)
+    }
+
+    /// Adds a received batch using a caller-verified CRC-32C (`debug_assert` checked).
+    pub fn insert_with_crc(&mut self, id: DataId, bytes: Bytes, crc: u32) -> bool {
         if !self.batches.contains_key(&id) {
-            self.insert_raw(id, bytes, false);
+            self.insert_raw_with_crc(id, bytes, false, crc);
             self.trim(id.origin);
         }
         self.batches.contains_key(&id)
     }
 
-    /// Adds a received batch without trimming yet, so callers that immediately pin or keep
-    /// a fetched batch do not have it evicted ahead of newer unpinned batches from the same
-    /// origin. Follow with [`Store::trim_origin`].
-    pub fn insert_untrimmed(&mut self, id: DataId, bytes: Bytes) {
+    /// Adds a received batch without trimming yet using a caller-verified CRC-32C, so
+    /// callers that immediately pin or keep a fetched batch do not have it evicted ahead of
+    /// newer unpinned batches from the same origin. Follow with [`Store::trim_origin`].
+    pub fn insert_untrimmed_with_crc(&mut self, id: DataId, bytes: Bytes, crc: u32) {
         if !self.batches.contains_key(&id) {
-            self.insert_raw(id, bytes, false);
+            self.insert_raw_with_crc(id, bytes, false, crc);
         }
     }
 
@@ -152,10 +159,12 @@ impl Store {
     /// Adds a batch from a durable `Data` record, unpinned and without evicting anything:
     /// records later in the replay may pin it. [`Store::raise_floor`] applies the cap after.
     pub fn restore(&mut self, id: DataId, bytes: Bytes) {
-        self.insert_raw(id, bytes, true);
+        let crc = crc32c(&bytes);
+        self.insert_raw_with_crc(id, bytes, true, crc);
     }
 
-    fn insert_raw(&mut self, id: DataId, bytes: Bytes, written: bool) {
+    fn insert_raw_with_crc(&mut self, id: DataId, bytes: Bytes, written: bool, crc: u32) {
+        debug_assert_eq!(crc, crc32c(&bytes));
         if let Some(old) = self.batches.get(&id) {
             if old.pinned(self.floor) {
                 return;
@@ -163,7 +172,7 @@ impl Store {
             unloose(&mut self.loose, id.origin, old.bytes.len());
         }
         *self.loose.entry(id.origin).or_default() += bytes.len();
-        let held = Held { crc: crc32c(&bytes), bytes, slot: None, kept: false, written };
+        let held = Held { crc, bytes, slot: None, kept: false, written };
         self.batches.insert(id, held);
     }
 
