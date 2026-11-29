@@ -72,3 +72,10 @@ crates/quepaxa/src/replica/watch.rs: replace < with <= in Replica::heard_from
 # this replica; heard_from learns R only from on_message, which drops a replica's own
 # messages (its sends to itself go straight to the inbox).
 crates/quepaxa/src/replica/watch.rs: replace match guard leader != self.me with true in Replica::takeover_at
+
+# Equivalent: start_probe rejects candidate == self.current and every other mutation of
+# self.current exits Probe, so self.current == origin is unreachable in Mode::Probe.
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_distress
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_peer_commit
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_slot_committed
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish_window

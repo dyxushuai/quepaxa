@@ -32,6 +32,9 @@ fn ladder_covers_powers_of_two_and_cap() {
     assert_eq!(&l[..n], &[1]);
     let (l, n) = build_ladder(64);
     assert_eq!(&l[..n], &[1, 2, 4, 8, 16, 32, 64]);
+    let (l, n) = build_ladder(256);
+    assert_eq!(n, MAX_LADDER);
+    assert_eq!(&l[..n], &[1, 2, 4, 8, 16, 32, 64, 128]);
 }
 
 #[test]
@@ -288,6 +291,39 @@ fn overload_rtt_inflation_does_not_lock_w_floor_and_suppresses_saturation() {
         tuner.on_saturated(Timestamp(t)).is_some(),
         "on_saturated resumes once clean windows clear distress"
     );
+}
+
+#[test]
+fn upward_probe_requires_eight_percent_gain_above_slack() {
+    // At baseline residence 300 ms, 8% required gain is 24 ms (> 10 ms slack): a 5% gain
+    // (285 ms) must be rejected instead of falling through to the downward-tolerance branch.
+    let mut tuner = PipelineTuner::new(8, MIB, Timestamp(0));
+    let mut t = 0u64;
+    let mut saw_probe_2 = false;
+    for _ in 0..200 {
+        t += 20 * MS;
+        let res = if tuner.current() == 1 { 300 * MS } else { 285 * MS };
+        let _ = tuner.on_slot_committed(1024, res, 20 * MS, Timestamp(t));
+        if tuner.current() == 2 {
+            saw_probe_2 = true;
+        }
+        assert!(tuner.current() <= 2, "must not climb when W=2 gains only 5% (< 8%)");
+    }
+    assert!(saw_probe_2, "tuner must probe W=2 at least once");
+    assert_eq!(tuner.current(), 1, "5% gain at W=2 must revert to W=1");
+}
+
+#[test]
+fn zero_slot_rtt_falls_back_to_residence_score() {
+    // When `slot_rtt_ns == 0`, `raw_rtt` must fall back to `score.max(1)` rather than
+    // collapsing `min_rtt` to 1 ns (which would crush `bpr` and `w_floor` to 1).
+    let mut tuner = PipelineTuner::new(16, MIB, Timestamp(0));
+    let mut t = 0u64;
+    for _ in 0..80 {
+        t += 20 * MS;
+        let _ = tuner.on_slot_committed(200 * 1024, 200 * MS, 0, Timestamp(t));
+    }
+    assert!(tuner.current() >= 4, "w_floor fallback to residence score must lift W, got {}", tuner.current());
 }
 
 #[test]
