@@ -3,6 +3,30 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0 any minor version may be breaking.
 
+## 0.10.0 — 2026-11-30
+
+Hardware-accelerated CRC-32C and core hot-path optimizations, content/proposal/tuner
+edge-case fixes (Q1–Q3), expanded Verus and Kani formal proofs, faster simulation and
+model checking, and bug-history property tests.
+
+- `quepaxa` (#278): add CPUID-cached SSE4.2 (`x86_64`) and CRC (`aarch64`) hardware
+  CRC-32C paths with software fallback, eliminate double CRC passes on content store
+  insertion (`insert_with_crc`, `insert_untrimmed_with_crc`), add zero-allocation
+  `validate_pieces` for hedge classification, fast-skip empty maps in `earliest_timer()`,
+  and add Q1–Q7 bug-regression property tests.
+- `quepaxa` (#277): track minimum active-waiter slots so stale cleared `parked` slots
+  cannot cause compaction to evict live fetches, release local batches via `lost_slot`
+  on `PinError::Mismatch` in `send_requests`, and use saturating arithmetic in
+  `PipelineTuner` probe scoring with a `len == 1` fast path in `TailWindow::p90`.
+- `verification` (#277): add Verus proofs and seeded mutation checks for `Follow` and
+  `content::Store` / `raise_floor_fetches` (`verification/verus/{follow,content}.rs`)
+  and Kani harnesses for `PipelineTuner` and `batch` piece/header framing.
+- `quepaxa-sim` & `quepaxa-ffi` (#277, #278): optimize simulator and model-checker hot
+  paths (`FastHasher`, cached `Decision::digest`, zero-alloc `Replica::observe_state`,
+  bitmask `History`/`Custody`, `O((W+R) log (W+R))` `Kv::check`, `Arc` CoW states) and
+  split oversized modules (`quepaxa-ffi/src/ops.rs`, `quepaxa/src/replica/content_wake.rs`,
+  `quepaxa-sim/src/model/{mod,state,steps}.rs`).
+
 ## 0.9.0 — 2026-11-28
 
 Non-voting observer replicas, online adaptive `in_flight_slots` tuning, FFI ABI 0.12
