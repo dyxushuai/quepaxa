@@ -580,9 +580,7 @@ impl Replica {
                 consider(Some(at));
             }
         }
-        for (id, at) in self.entries.forwarded_since() {
-            consider(self.hedge_at(id, at));
-        }
+        consider(self.earliest_forwarded_hedge_at());
         // Behind a peer: retry bulk catch-up on the timer, not only when a message arrives.
         let outside = self.outside();
         consider(self.catch_up.deadline_with(
@@ -647,7 +645,7 @@ impl Replica {
             self.send_requests(slot, true);
         }
         self.resend_forwards();
-        if self.entries.forwarded_since().any(|(_, at)| self.silent_at(at).is_some_and(|t| t <= now)) {
+        if self.earliest_silent_at().is_some_and(|t| t <= now) {
             self.suspect_target();
         }
         // The target talks but is slow: entries it left uncommitted too long are proposed here;

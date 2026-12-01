@@ -18,12 +18,20 @@ use crate::invariants::Epochs;
 #[derive(Clone, Debug, Default)]
 pub struct Custody {
     disks: Vec<DiskCustody>,
+    /// Per-disk contiguous decided prefix already synced into `decided_refs`.
+    disk_synced: Vec<u64>,
     /// Referenced data ids of every decided slot known to have at least one reference.
     decided_refs: BTreeMap<u64, Vec<DataIdView>>,
+    /// Slots newly added to `decided_refs` awaiting incremental G6b verification.
+    pending_slots: Vec<u64>,
+    /// Contiguous prefix of `History::decided` already scanned for reference extraction.
+    decided_seen: u64,
     /// Number of decided slots already scanned from `History::decided`.
     known_decided: usize,
     /// Number of applied epochs already accounted for.
     known_epochs: usize,
+    /// Set on `on_replace` (disk replacement may drop data records, requiring full G6b re-scan).
+    recheck_all: bool,
     /// Whether any disk changed since the last G6b check.
     dirty: bool,
 }
@@ -31,7 +39,7 @@ pub struct Custody {
 impl Custody {
     /// Fresh custody state for `nodes` empty disks.
     pub fn new(nodes: usize) -> Self {
-        Self { disks: vec![DiskCustody::default(); nodes], ..Self::default() }
+        Self { disks: vec![DiskCustody::default(); nodes], disk_synced: vec![0; nodes], ..Self::default() }
     }
 
     /// Checks newly appended records on `node`'s disk against G6a.
@@ -49,22 +57,53 @@ impl Custody {
     pub fn on_replace(&mut self, node: usize, records: &[Bytes]) -> Result<(), String> {
         self.disks[node] =
             inspect::custody(records).map_err(|e| format!("G6a content custody: n{node} {e}"))?;
+        self.disk_synced[node] = 0;
         self.sync_disk_decided(node);
+        self.recheck_all = true;
         self.dirty = true;
         Ok(())
     }
 
     fn sync_disk_decided(&mut self, node: usize) {
-        for (&slot, refs) in &self.disks[node].decided {
-            if !refs.is_empty() {
-                self.decided_refs.entry(slot).or_insert_with(|| refs.clone());
+        let mut seen = self.disk_synced[node];
+        let floor = self.disks[node].floor;
+        if floor > seen {
+            seen = floor;
+        }
+        for (&slot, refs) in self.disks[node].decided.range(seen..) {
+            if !refs.is_empty() && !self.decided_refs.contains_key(&slot) {
+                self.decided_refs.insert(slot, refs.clone());
+                self.pending_slots.push(slot);
+            }
+            if slot == seen {
+                seen += 1;
             }
         }
+        self.disk_synced[node] = seen;
     }
 
     /// Whether `check_decided` has work to do.
     pub fn needs_check(&self, epochs: &Epochs, decided: &BTreeMap<u64, (u32, u64, u64, u64)>) -> bool {
         self.dirty || decided.len() != self.known_decided || epochs.applied.len() != self.known_epochs
+    }
+
+    fn verify_slot(&self, epochs: &Epochs, slot: u64, refs: &[DataIdView]) -> Result<(), String> {
+        let members = epochs.members(slot);
+        let mut covered_mask = 0u64;
+        for &m in members {
+            if self.disks.get(m).is_some_and(|d| d.floor > slot || refs.iter().all(|id| d.data.contains(id)))
+                && m < 64
+            {
+                covered_mask |= 1u64 << m;
+            }
+        }
+        if !epochs.majority_mask(slot, covered_mask) {
+            let covered: Vec<usize> = (0..64).filter(|i| (covered_mask & (1u64 << i)) != 0).collect();
+            return Err(format!(
+                "G6b content custody: slot {slot} refs {refs:?} covered durably only at {covered:?} of members {members:?}"
+            ));
+        }
+        Ok(())
     }
 
     /// Checks G6b for every decided slot across all replicas' durable disks.
@@ -77,35 +116,33 @@ impl Custody {
             return Ok(());
         }
         if decided.len() != self.known_decided {
-            for (&slot, val) in decided {
-                if self.decided_refs.contains_key(&slot) {
-                    continue;
-                }
-                if let Some(refs) = self.disks.iter().find_map(|d| d.value_refs.get(val))
+            let mut seen = self.decided_seen;
+            for (&slot, val) in decided.range(seen..) {
+                if !self.decided_refs.contains_key(&slot)
+                    && let Some(refs) = self.disks.iter().find_map(|d| d.value_refs.get(val))
                     && !refs.is_empty()
                 {
                     self.decided_refs.insert(slot, refs.clone());
+                    self.pending_slots.push(slot);
+                }
+                if slot == seen {
+                    seen += 1;
                 }
             }
+            self.decided_seen = seen;
         }
-        for (&slot, refs) in &self.decided_refs {
-            let members = epochs.members(slot);
-            let mut covered_mask = 0u64;
-            for &m in members {
-                if self
-                    .disks
-                    .get(m)
-                    .is_some_and(|d| d.floor > slot || refs.iter().all(|id| d.data.contains(id)))
-                    && m < 64
-                {
-                    covered_mask |= 1u64 << m;
-                }
+        if self.recheck_all || epochs.applied.len() != self.known_epochs {
+            for (&slot, refs) in &self.decided_refs {
+                self.verify_slot(epochs, slot, refs)?;
             }
-            if !epochs.majority_mask(slot, covered_mask) {
-                let covered: Vec<usize> = (0..64).filter(|i| (covered_mask & (1u64 << i)) != 0).collect();
-                return Err(format!(
-                    "G6b content custody: slot {slot} refs {refs:?} covered durably only at {covered:?} of members {members:?}"
-                ));
+            self.pending_slots.clear();
+            self.recheck_all = false;
+        } else if !self.pending_slots.is_empty() {
+            let slots = core::mem::take(&mut self.pending_slots);
+            for slot in slots {
+                if let Some(refs) = self.decided_refs.get(&slot) {
+                    self.verify_slot(epochs, slot, refs)?;
+                }
             }
         }
         self.dirty = false;

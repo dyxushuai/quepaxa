@@ -13,9 +13,9 @@ pub mod invariants;
 mod kv;
 pub mod model;
 mod rng;
+mod trace;
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
-use std::fmt::Write as _;
 
 use bytes::Bytes;
 use quepaxa::{
@@ -121,7 +121,7 @@ pub struct Sim {
     /// The agreed log, as first committed by any replica.
     ledger: invariants::Ledger,
     report: Report,
-    trace: String,
+    trace: trace::TraceLog,
     last_new_slot_at: u64,
     kv: kv::Kv,
     pending_installs: Vec<(usize, usize, u64)>,
@@ -185,7 +185,7 @@ impl Sim {
                 bytes_sent: vec![0; nodes_len],
                 ..Report::default()
             },
-            trace: String::new(),
+            trace: trace::TraceLog::new(),
             last_new_slot_at: 0,
             kv: kv::Kv::new(nodes_len),
             pending_installs: Vec::new(),
@@ -234,9 +234,10 @@ impl Sim {
                 self.report.slots = self.ledger.slots() as u64;
                 self.report.entries = self.ledger.entries();
                 self.report.proposals = self.ledger.proposals();
-                self.report.trace_hash = fnv(self.trace.as_bytes());
-                let lines: Vec<&str> = self.trace.lines().collect();
-                self.report.trace_tail = lines[lines.len().saturating_sub(400)..].join("\n");
+                self.report.trace_hash = self.trace.hash();
+                if std::env::var_os("QPX_TRACE").is_some() {
+                    self.report.trace_tail = self.trace.tail(400);
+                }
                 self.report.reads = self.kv.reads();
                 self.report.local_batches = self
                     .nodes
@@ -271,12 +272,8 @@ impl Sim {
     }
 
     fn fail(&self, what: &str) -> String {
-        let tail: Vec<&str> = self
-            .trace
-            .lines()
-            .rev()
-            .take(std::env::var("QPX_TAIL").ok().and_then(|s| s.parse().ok()).unwrap_or(40))
-            .collect();
+        let tail_len = std::env::var("QPX_TAIL").ok().and_then(|s| s.parse().ok()).unwrap_or(40);
+        let tail = self.trace.tail(tail_len);
         let nodes: Vec<String> = self
             .nodes
             .iter()
@@ -297,7 +294,7 @@ impl Sim {
             self.cfg.seed,
             self.ledger.slots(),
             nodes.join("\n"),
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            tail
         )
     }
 
@@ -314,7 +311,7 @@ impl Sim {
         self.faults_on = false;
         self.cut.clear();
         self.progress.clear();
-        let _ = writeln!(self.trace, "{} heal", self.now);
+        self.trace.line(format!("{} heal", self.now));
         for i in 0..self.nodes.len() {
             if self.nodes[i].replica.is_none() {
                 self.push(self.now, Event::Restart { node: i });
@@ -398,7 +395,7 @@ impl Sim {
         node.timer_at = None;
         node.past_deadline = None;
         node.emit_stuck = None;
-        let _ = writeln!(self.trace, "{} start n{i} g{}", self.now, node.generation);
+        self.trace.line(format!("{} start n{i} g{}", self.now, node.generation));
         self.drain(i);
         // The application's snapshot may be newer than the replica's last durable compaction.
         if let Some(snap) = self.nodes[i].snapshot.clone()
@@ -437,7 +434,7 @@ impl Sim {
         node.disk_next_group = None;
         node.emit_stuck = None;
         self.report.crashes += 1;
-        let _ = writeln!(self.trace, "{} crash n{i}", self.now);
+        self.trace.line(format!("{} crash n{i}", self.now));
         let down = 50 * MS + self.rng.below(500 * MS);
         self.push(self.now + down, Event::Restart { node: i });
         Ok(())
@@ -628,7 +625,7 @@ impl Sim {
         match r.propose_reconfiguration(Timestamp(self.now), members, Vec::new()) {
             Ok(id) => {
                 self.nodes[i].changes.insert(id);
-                let _ = writeln!(self.trace, "{} n{i} proposes members {pool:?}", self.now);
+                self.trace.line(format!("{} n{i} proposes members {pool:?}", self.now));
             }
             Err(quepaxa::Error::ReconfigurationPending | quepaxa::Error::Busy) => {}
             Err(e) => return Err(self.fail(&format!("propose_reconfiguration failed: {e}"))),
@@ -649,7 +646,7 @@ impl Sim {
         match r.propose_leader_order(Timestamp(self.now), ids) {
             Ok(id) => {
                 self.nodes[i].changes.insert(id);
-                let _ = writeln!(self.trace, "{} n{i} proposes order {order:?}", self.now);
+                self.trace.line(format!("{} n{i} proposes order {order:?}", self.now));
             }
             // The replica may know a newer membership than the simulator's view.
             Err(
@@ -674,7 +671,7 @@ impl Sim {
         match r.propose_reconfiguration(Timestamp(self.now), members, ids) {
             Ok(id) => {
                 self.nodes[i].changes.insert(id);
-                let _ = writeln!(self.trace, "{} n{i} proposes order {order:?}", self.now);
+                self.trace.line(format!("{} n{i} proposes order {order:?}", self.now));
             }
             Err(e) => return Err(self.fail(&format!("reorder failed: {e}"))),
         }
@@ -690,21 +687,21 @@ impl Sim {
             let on = (at * MS..(at + ms) * MS).contains(&self.now);
             if on != self.cut.contains(&x) {
                 self.cut = if on { BTreeSet::from([x]) } else { BTreeSet::new() };
-                let _ = writeln!(self.trace, "{} isolate {:?}", self.now, self.cut);
+                self.trace.line(format!("{} isolate {:?}", self.now, self.cut));
             }
         } else if cut_members > (n - 1) / 2 {
             // A change left the partition holding half of the members or more.
             self.cut.clear();
-            let _ = writeln!(self.trace, "{} heal-partition", self.now);
+            self.trace.line(format!("{} heal-partition", self.now));
         } else if self.cut.is_empty() && n > 2 && self.chance(self.cfg.partition) {
             while self.cut.len() < (n - 1) / 2 {
                 let x = self.member();
                 self.cut.insert(x);
             }
-            let _ = writeln!(self.trace, "{} partition {:?}", self.now, self.cut);
+            self.trace.line(format!("{} partition {:?}", self.now, self.cut));
         } else if !self.cut.is_empty() && self.chance(20) {
             self.cut.clear();
-            let _ = writeln!(self.trace, "{} heal-partition", self.now);
+            self.trace.line(format!("{} heal-partition", self.now));
         }
         // Keep a majority up so the fault phase still makes progress.
         let down = self.members.iter().filter(|&&m| self.nodes[m].replica.is_none()).count();
@@ -752,10 +749,6 @@ impl Sim {
         self.drain(i);
         Ok(())
     }
-}
-
-fn fnv(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 
 // Compiles and runs the README's code blocks as doctests. It lives here because this crate

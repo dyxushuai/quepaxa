@@ -519,12 +519,23 @@ impl Replica {
     #[doc(hidden)]
     pub fn observe_state<E>(
         &self,
+        visit: impl FnMut(crate::inspect::Observation) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.observe_state_from(0, visit)
+    }
+
+    /// Visits protocol-internal state starting from `min_slot` for `log` and `decided_steps`,
+    /// avoiding O(S^2) re-scans of already-verified decided prefixes.
+    #[doc(hidden)]
+    pub fn observe_state_from<E>(
+        &self,
+        min_slot: u64,
         mut visit: impl FnMut(crate::inspect::Observation) -> Result<(), E>,
     ) -> Result<(), E> {
-        for (s, d) in &self.log {
+        for (s, d) in self.log.range(Slot(min_slot)..) {
             visit(crate::inspect::Observation::Decided(s.0, d.view()))?;
         }
-        for (s, (p, step)) in &self.decided_steps {
+        for (s, (p, step)) in self.decided_steps.range(Slot(min_slot)..) {
             visit(crate::inspect::Observation::DecidedHere(s.0, p.into(), *step))?;
         }
         for (s, r) in &self.registers {

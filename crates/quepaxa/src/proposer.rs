@@ -4,7 +4,7 @@
 //! no durable state: safety comes from the recorders, so a restarted proposer may start
 //! a slot afresh (except for the leader priority, which the replica guards).
 
-use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 use bytes::Bytes;
 
@@ -36,17 +36,21 @@ pub(crate) enum Progress {
 
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
 pub(crate) struct SlotProposer {
+    /// Original recorder order (determines `rng.priority()` draw order).
     recorders: Vec<NodeId>,
+    /// Sorted unique recorders (indexes `sent` and `replies` in ascending `NodeId` order).
+    peers: Vec<NodeId>,
     quorum: usize,
     /// Whether this proposer is the slot's agreed leader (may use `H` at the first step).
     leader: bool,
     step: Step,
     /// Working proposal `p`.
     p: Proposal,
-    /// Per-recorder proposals `p_j` sent at the current step.
-    sent: BTreeMap<NodeId, Proposal>,
-    /// Same-step replies at the current step, one per recorder.
-    replies: BTreeMap<NodeId, Reply>,
+    /// Per-recorder proposals `p_j` sent at the current step, indexed by `peers`.
+    sent: Vec<Proposal>,
+    /// Same-step replies at the current step, one per recorder, indexed by `peers`.
+    replies: Vec<Option<Reply>>,
+    reply_count: usize,
     decided: Option<Proposal>,
     /// How many times the current step's requests were sent again.
     resends: u32,
@@ -55,21 +59,31 @@ pub(crate) struct SlotProposer {
 impl SlotProposer {
     /// Starts at round 1, phase 0 proposing `value` (its priority is chosen here).
     pub fn new(recorders: Vec<NodeId>, leader: bool, value: Proposal, rng: &mut ChaCha20) -> Self {
+        let mut peers = recorders.clone();
+        peers.sort_unstable();
+        peers.dedup();
         let quorum = recorders.len() / 2 + 1;
         let p = Proposal { priority: LEADER_PRIORITY, ..value };
+        let n = peers.len();
         let mut s = Self {
             recorders,
+            peers,
             quorum,
             leader,
             step: FIRST_STEP,
             p,
-            sent: BTreeMap::new(),
-            replies: BTreeMap::new(),
+            sent: Vec::with_capacity(n),
+            replies: vec![None; n],
+            reply_count: 0,
             decided: None,
             resends: 0,
         };
         s.prepare(rng);
         s
+    }
+
+    fn peer_index(&self, j: NodeId) -> Option<usize> {
+        self.peers.iter().position(|&p| p == j)
     }
 
     pub fn step(&self) -> Step {
@@ -89,9 +103,10 @@ impl SlotProposer {
     /// The value this proposer holds under `key`: its working proposal, a request it sent,
     /// or one a recorder reported.
     pub fn value_of(&self, key: ValueKey) -> Option<&Bytes> {
-        let replies = self.replies.values().flat_map(|r| [r.first.as_ref(), r.prev_agg.as_ref()]).flatten();
+        let replies =
+            self.replies.iter().flatten().flat_map(|r| [r.first.as_ref(), r.prev_agg.as_ref()]).flatten();
         core::iter::once(&self.p)
-            .chain(self.sent.values())
+            .chain(self.sent.iter())
             .chain(replies)
             .find(|p| p.key == key)
             .map(|p| &p.value)
@@ -99,7 +114,7 @@ impl SlotProposer {
 
     /// The request for recorder `j` at the current step.
     pub fn request_for(&self, j: NodeId) -> Option<&Proposal> {
-        self.sent.get(&j)
+        self.peer_index(j).and_then(|i| self.sent.get(i))
     }
 
     /// Counts a retransmission of the current step's requests; returns how many came before.
@@ -115,28 +130,36 @@ impl SlotProposer {
 
     /// Current-step requests not yet answered (for first send and retransmission).
     pub fn requests(&self) -> impl Iterator<Item = (NodeId, &Proposal)> {
-        self.sent.iter().filter(|(j, _)| !self.replies.contains_key(j)).map(|(j, p)| (*j, p))
+        self.peers
+            .iter()
+            .zip(&self.sent)
+            .enumerate()
+            .filter(|(i, _)| self.replies[*i].is_none())
+            .map(|(_, (j, p))| (*j, p))
     }
 
     /// Paper Alg. 4 loop head: the per-recorder proposals for the current step.
     fn prepare(&mut self, rng: &mut ChaCha20) {
         let randomize = self.step.is_multiple_of(4) && (self.step > FIRST_STEP || !self.leader);
-        self.sent = self
-            .recorders
-            .iter()
-            .map(|&j| {
-                let priority = if randomize { rng.priority() } else { self.p.priority };
-                (j, Proposal { priority, ..self.p.clone() })
-            })
-            .collect();
-        self.replies.clear();
+        self.sent.clear();
+        self.sent.resize(self.peers.len(), self.p.clone());
+        if randomize {
+            for &j in &self.recorders {
+                let priority = rng.priority();
+                if let Some(idx) = self.peer_index(j) {
+                    self.sent[idx].priority = priority;
+                }
+            }
+        }
+        self.replies.fill(None);
+        self.reply_count = 0;
         self.resends = 0;
         // Later phases may carry an adopted leader proposal, so only phase 0 is checked.
         debug_assert!(
             !self.step.is_multiple_of(4)
                 || self
                     .sent
-                    .values()
+                    .iter()
                     .all(|q| q.priority != LEADER_PRIORITY || (self.leader && self.step == FIRST_STEP)),
             "P3: phase-0 H only from the leader at the first step"
         );
@@ -150,7 +173,10 @@ impl SlotProposer {
     }
 
     pub fn on_reply(&mut self, from: NodeId, reply: Reply, rng: &mut ChaCha20) -> Progress {
-        if self.decided.is_some() || reply.req_step != self.step || !self.sent.contains_key(&from) {
+        let Some(idx) = self.peer_index(from) else {
+            return Progress::Waiting;
+        };
+        if self.decided.is_some() || reply.req_step != self.step {
             return Progress::Waiting;
         }
         debug_assert!(reply.step >= reply.req_step, "P1: recorder replied with an older step");
@@ -166,12 +192,14 @@ impl SlotProposer {
         if reply.step < self.step {
             return Progress::Waiting;
         }
-        self.replies.insert(from, reply);
-        if self.replies.len() < self.quorum {
+        if self.replies[idx].replace(reply).is_none() {
+            self.reply_count += 1;
+        }
+        if self.reply_count < self.quorum {
             return Progress::Waiting;
         }
-        let firsts = || self.replies.values().map(|r| r.first.as_ref());
-        let best_agg = self.replies.values().filter_map(|r| r.prev_agg.as_ref()).max().cloned();
+        let firsts = || self.replies.iter().flatten().map(|r| r.first.as_ref());
+        let best_agg = self.replies.iter().flatten().filter_map(|r| r.prev_agg.as_ref()).max().cloned();
         match self.step % 4 {
             0 => {
                 if self.step == FIRST_STEP

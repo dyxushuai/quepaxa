@@ -209,21 +209,17 @@ impl Replica {
     /// Expired members from earlier unpruned epochs are excluded so the observer never
     /// stays pinned to a removed member after a reconfiguration takes effect.
     fn follow_peers(&self) -> Vec<NodeId> {
-        let mut peers: Vec<NodeId> = self
-            .schedule
-            .member_sets_from(Slot(self.committed))
-            .flatten()
+        self.schedule
+            .read_members_union(Slot(self.committed))
+            .iter()
             .copied()
             .filter(|&m| m != self.me)
-            .collect();
-        peers.sort_unstable();
-        peers.dedup();
-        peers
+            .collect()
     }
 
     /// Whether `node` is a voting member in any active or pending epoch from `committed` on.
     pub(super) fn is_follow_peer(&self, node: NodeId) -> bool {
-        self.schedule.member_sets_from(Slot(self.committed)).any(|s| s.contains(&node))
+        self.schedule.read_members_union(Slot(self.committed)).binary_search(&node).is_ok()
     }
 
     /// Starts following the log on startup when configured and outside the latest epoch.

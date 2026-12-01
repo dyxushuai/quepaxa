@@ -75,22 +75,29 @@ fn parse_ref_and_hedge_header_invariants() {
     assert!(parse_ref(id, &ref_bytes[..bad_len]).is_none());
 
     let n: u32 = kani::any();
-    kani::assume(n < HEDGE_FLAG);
+    kani::assume(n < (1 << 29));
     let hedge: bool = kani::any();
-    let raw = n | if hedge { HEDGE_FLAG } else { 0 };
-    assert!((raw & !HEDGE_FLAG) == n);
+    let has_refs: bool = kani::any();
+    let has_changes: bool = kani::any();
+    let raw = n
+        | if hedge { HEDGE_FLAG } else { 0 }
+        | if has_refs { HAS_REFS_FLAG } else { 0 }
+        | if has_changes { HAS_CHANGES_FLAG } else { 0 };
+    assert!((raw & !HEADER_FLAGS) == n);
     assert!(((raw & HEDGE_FLAG) != 0) == hedge);
+    assert!(((raw & HAS_REFS_FLAG) != 0) == has_refs);
+    assert!(((raw & HAS_CHANGES_FLAG) != 0) == has_changes);
 
     for (hdr, expected_count, expected_hedge) in [
         (&b"\x00\x00\x00\x00"[..], 0usize, false),
         (&b"\x01\x00\x00\x80"[..], 1usize, true),
-        (&b"\xff\xff\xff\x7f"[..], (HEDGE_FLAG - 1) as usize, false),
-        (&b"\xff\xff\xff\xff"[..], (HEDGE_FLAG - 1) as usize, true),
+        (&b"\xff\xff\xff\x1f"[..], ((1u32 << 29) - 1) as usize, false),
+        (&b"\xff\xff\xff\x9f"[..], ((1u32 << 29) - 1) as usize, true),
     ] {
         let buf = Bytes::from_static(hdr);
         let mut reader = Reader::new(&buf);
-        let count = read_count(&mut reader).expect("4-byte header parses");
+        let (count, flags) = read_header(&mut reader).expect("4-byte header parses");
         assert!(count == expected_count);
-        assert!(((u32::from_le_bytes(hdr.try_into().unwrap()) & HEDGE_FLAG) != 0) == expected_hedge);
+        assert!(((flags & HEDGE_FLAG) != 0) == expected_hedge);
     }
 }

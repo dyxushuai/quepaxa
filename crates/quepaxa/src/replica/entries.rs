@@ -119,6 +119,8 @@ pub(super) struct Entries {
     oldest_pending: Option<Timestamp>,
     oldest_relayed: Option<Timestamp>,
     forwarded: BTreeMap<ProposalId, (Item, Timestamp)>,
+    forwarded_by_time: BTreeSet<(Timestamp, ProposalId)>,
+    forwarded_unacked: BTreeSet<(Timestamp, ProposalId)>,
     batches: BTreeMap<u64, LocalBatch>,
     own: BTreeMap<ProposalId, Own>,
     next_batch: u64,
@@ -173,6 +175,8 @@ impl Entries {
             oldest_pending: None,
             oldest_relayed: None,
             forwarded: BTreeMap::new(),
+            forwarded_by_time: BTreeSet::new(),
+            forwarded_unacked: BTreeSet::new(),
             batches: BTreeMap::new(),
             own: BTreeMap::new(),
             next_batch: 0,
@@ -343,6 +347,33 @@ impl Entries {
         self.forwarded.iter().map(|(id, (_, at))| (*id, *at))
     }
 
+    pub(super) fn forwarded_is_empty(&self) -> bool {
+        self.forwarded.is_empty()
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn forwarded_len(&self) -> usize {
+        self.forwarded.len()
+    }
+
+    pub(super) fn oldest_forwarded(&self) -> Option<(ProposalId, Timestamp)> {
+        self.forwarded_by_time.first().map(|&(t, id)| (id, t))
+    }
+
+    pub(super) fn earliest_forwarded_since(&self, min_at: Timestamp) -> Option<(ProposalId, Timestamp)> {
+        self.forwarded_by_time.range((min_at, ProposalId(0))..).next().map(|&(t, id)| (id, t))
+    }
+
+    pub(super) fn oldest_forwarded_unacked(&self) -> Option<(ProposalId, Timestamp)> {
+        self.forwarded_unacked.first().map(|&(t, id)| (id, t))
+    }
+
+    pub(super) fn mark_forwarded_acked(&mut self, id: ProposalId) {
+        if let Some((_, at)) = self.forwarded.get(&id) {
+            self.forwarded_unacked.remove(&(*at, id));
+        }
+    }
+
     /// Own entry `id`, if it waits on the target.
     pub(super) fn forwarded_item(&self, id: ProposalId) -> Option<&Item> {
         self.forwarded.get(&id).map(|(i, _)| i)
@@ -442,11 +473,17 @@ impl Entries {
                 continue;
             }
             let id = i.entry.id;
-            let _earlier = self.forwarded.insert(id, (i.clone(), now));
-            #[cfg(feature = "model")]
-            if _earlier.is_some_and(|(_, at)| at < now) {
-                self.probes.d2_restarts += 1;
+            let earlier = self.forwarded.insert(id, (i.clone(), now));
+            if let Some((_, old_at)) = earlier {
+                self.forwarded_by_time.remove(&(old_at, id));
+                self.forwarded_unacked.remove(&(old_at, id));
+                #[cfg(feature = "model")]
+                if old_at < now {
+                    self.probes.d2_restarts += 1;
+                }
             }
+            self.forwarded_by_time.insert((now, id));
+            self.forwarded_unacked.insert((now, id));
             if let Some(o) = self.own.get_mut(&id) {
                 // A copy forwarded over the entry restarts its clock (D2, D3).
                 match o.at {
@@ -647,7 +684,10 @@ impl Entries {
     /// An own entry is resolved (committed, superseded, or internal): no longer handed to
     /// anyone nor awaited.
     pub(super) fn resolved(&mut self, id: ProposalId) -> Option<Left> {
-        self.forwarded.remove(&id);
+        if let Some((_, at)) = self.forwarded.remove(&id) {
+            self.forwarded_by_time.remove(&(at, id));
+            self.forwarded_unacked.remove(&(at, id));
+        }
         self.leave(id)
     }
 

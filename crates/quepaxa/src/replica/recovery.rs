@@ -344,7 +344,7 @@ impl Replica {
             .members
             .iter()
             .copied()
-            .chain(self.schedule.everyone())
+            .chain(self.schedule.everyone().iter().copied())
             .filter(|&m| m != self.me)
             .collect();
         // Nobody to ask (a single member): nothing to wait for either.
@@ -404,7 +404,7 @@ impl Replica {
         for &m in self.schedule.members(Slot(self.committed)) {
             push(m);
         }
-        for m in self.schedule.everyone() {
+        for &m in self.schedule.everyone() {
             push(m);
         }
         for &m in &self.cfg.members {

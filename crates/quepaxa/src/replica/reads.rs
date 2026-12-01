@@ -125,19 +125,8 @@ impl Replica {
     }
 
     /// Member sets of every epoch from the decided prefix on, without repeats.
-    fn read_member_sets(&self) -> Vec<Vec<NodeId>> {
-        let mut sets: Vec<Vec<NodeId>> = self
-            .schedule
-            .member_sets_from(Slot(self.committed))
-            .map(|order| {
-                let mut set = order.to_vec();
-                set.sort_unstable();
-                set
-            })
-            .collect();
-        sets.sort_unstable();
-        sets.dedup();
-        sets
+    fn read_member_sets(&self) -> &[Vec<NodeId>] {
+        self.schedule.read_member_sets(Slot(self.committed))
     }
 
     fn ask(&mut self, number: u64, members: impl IntoIterator<Item = NodeId>) {
@@ -167,17 +156,21 @@ impl Replica {
                 return;
             }
             let sets = self.read_member_sets();
-            let short: Vec<&Vec<NodeId>> = sets
-                .iter()
-                .filter(|set| 2 * set.iter().filter(|m| round.answers.contains_key(m)).count() <= set.len())
-                .collect();
-            if !short.is_empty() {
-                let new: BTreeSet<NodeId> = short
-                    .iter()
-                    .flat_map(|s| s.iter().copied())
-                    .filter(|m| !round.asked.contains(m))
-                    .collect();
+            let mut is_short = false;
+            let mut new: Vec<NodeId> = Vec::new();
+            for set in sets {
+                if 2 * set.iter().filter(|m| round.answers.contains_key(m)).count() <= set.len() {
+                    is_short = true;
+                    for &m in set {
+                        if !round.asked.contains(&m) && !new.contains(&m) {
+                            new.push(m);
+                        }
+                    }
+                }
+            }
+            if is_short {
                 if !new.is_empty() {
+                    new.sort_unstable();
                     let number = round.number;
                     if let Some(r) = self.reads.round.as_mut() {
                         r.asked.extend(new.iter().copied());
@@ -196,18 +189,17 @@ impl Replica {
     fn start_round(&mut self) {
         let number = self.reads.next_round;
         self.reads.next_round += 1;
-        let asked: BTreeSet<NodeId> = self.read_member_sets().into_iter().flatten().collect();
+        let members = self.schedule.read_members_union(Slot(self.committed));
+        let asked: BTreeSet<NodeId> = members.iter().copied().collect();
+        let n_members = members.len();
         let reads = mem::take(&mut self.reads.queued);
         let resend_at = self.now.after(self.cfg.retransmit_interval);
-        self.reads.round = Some(Round {
-            number,
-            reads,
-            asked: asked.clone(),
-            answers: BTreeMap::new(),
-            started_at: self.now,
-            resend_at,
-        });
-        self.ask(number, asked);
+        self.reads.round =
+            Some(Round { number, reads, asked, answers: BTreeMap::new(), started_at: self.now, resend_at });
+        for i in 0..n_members {
+            let m = self.schedule.read_members_union(Slot(self.committed))[i];
+            self.send(m, Body::ReadQuery { incarnation: self.incarnation, round: number });
+        }
     }
 
     /// Below K: the next slot is driven if nobody else does (on a fresh cluster nobody has

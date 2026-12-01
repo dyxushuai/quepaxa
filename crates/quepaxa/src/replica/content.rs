@@ -90,13 +90,7 @@ impl Replica {
         let Some(bytes) = content.get_checked(r) else {
             return false;
         };
-        let Ok(items) = batch::decode_content(bytes) else {
-            return false;
-        };
-        items.iter().all(|i| {
-            let (o, inc, id) = i.key();
-            dedup.contains(o, inc, id)
-        })
+        batch::all_content_keys(bytes, |o, inc, id| dedup.contains(o, inc, id))
     }
 
     /// Encodes a chunk of application entries; if larger than `inline_batch_bytes`, sends it
@@ -114,10 +108,13 @@ impl Replica {
         self.content.insert_with_crc(id, bytes.clone(), crc);
         self.content.keep(id);
         self.fetching.own_data.insert(id, items.iter().map(Item::key).collect());
-        let peers: Vec<NodeId> = self.schedule.everyone().into_iter().filter(|&m| m != self.me).collect();
-        for peer in peers {
-            self.metrics.data_sent += 1;
-            self.send(peer, Body::Data { id, bytes: bytes.clone() });
+        let n_peers = self.schedule.everyone().len();
+        for i in 0..n_peers {
+            let peer = self.schedule.everyone()[i];
+            if peer != self.me {
+                self.metrics.data_sent += 1;
+                self.send(peer, Body::Data { id, bytes: bytes.clone() });
+            }
         }
         alloc::vec![Piece::Ref(Ref { id, len, crc })]
     }
@@ -307,7 +304,7 @@ impl Replica {
         for &m in self.schedule.members(Slot(self.committed)) {
             push(m);
         }
-        for m in self.schedule.everyone() {
+        for &m in self.schedule.everyone() {
             push(m);
         }
         ring

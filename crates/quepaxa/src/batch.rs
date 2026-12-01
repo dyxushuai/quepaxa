@@ -19,10 +19,19 @@ const ENTRY_REF: u8 = 3;
 /// The payload of an `ENTRY_REF` item: the batch's length and CRC-32C.
 const REF_PAYLOAD: usize = 8;
 
-/// High bit of the batch item count header: set when a follower proposed the batch while
-/// hedging around a live leader so `Schedule::observe` leaves the miss streak unchanged (#258).
-/// Valid item counts stay far below 2^31 because each encoded item is at least 25 bytes.
+/// High bits of the batch item count header:
+/// - bit 31 (`HEDGE_FLAG`): set when a follower proposed the batch while hedging around a
+///   live leader so `Schedule::observe` leaves the miss streak unchanged (#258).
+/// - bit 30 (`HAS_REFS_FLAG`): set iff the batch may contain `ENTRY_REF` items, letting
+///   `refs()` skip scanning inline batches in O(1).
+/// - bit 29 (`HAS_CHANGES_FLAG`): set iff the batch may contain `ENTRY_RECONFIGURE` items,
+///   letting `changes()` skip scanning normal batches in O(1).
+///
+/// Valid item counts stay far below 2^29 because each encoded item is at least 25 bytes.
 const HEDGE_FLAG: u32 = 1 << 31;
+const HAS_REFS_FLAG: u32 = 1 << 30;
+const HAS_CHANGES_FLAG: u32 = 1 << 29;
+const HEADER_FLAGS: u32 = HEDGE_FLAG | HAS_REFS_FLAG | HAS_CHANGES_FLAG;
 
 /// One application payload committed in the log, tagged with where it was proposed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,8 +214,11 @@ fn put_ref(out: &mut Vec<u8>, r: Ref) {
 }
 
 pub(crate) fn encode(items: &[Item]) -> Bytes {
+    debug_assert!(items.len() < (1 << 29));
     let mut out = Vec::with_capacity(HEADER + items.iter().map(encoded_len).sum::<usize>());
-    out.put_u32_le(items.len() as u32);
+    let has_changes = items.iter().any(|i| i.kind == Kind::Reconfigure);
+    let count = (items.len() as u32) | if has_changes { HAS_CHANGES_FLAG } else { 0 };
+    out.put_u32_le(count);
     for item in items {
         put_item(&mut out, item);
     }
@@ -218,16 +230,35 @@ pub(crate) fn encode_pieces(pieces: &[Piece]) -> Bytes {
 }
 
 pub(crate) fn encode_pieces_flagged(pieces: &[Piece], hedge: bool) -> Bytes {
-    debug_assert!(pieces.len() < HEDGE_FLAG as usize);
-    let wire_len: usize = pieces
-        .iter()
-        .map(|p| match p {
-            Piece::Entry(i) => encoded_len(i),
-            Piece::Ref(_) => REF_ENCODED_LEN,
-        })
-        .sum();
+    debug_assert!(pieces.len() < (1 << 29));
+    let mut has_refs = false;
+    let mut has_changes = false;
+    let mut wire_len = 0usize;
+    for p in pieces {
+        match p {
+            Piece::Entry(i) => {
+                if i.kind == Kind::Reconfigure {
+                    has_changes = true;
+                }
+                wire_len += encoded_len(i);
+            }
+            Piece::Ref(_) => {
+                has_refs = true;
+                wire_len += REF_ENCODED_LEN;
+            }
+        }
+    }
     let mut out = Vec::with_capacity(HEADER + wire_len);
-    let count = (pieces.len() as u32) | if hedge { HEDGE_FLAG } else { 0 };
+    let mut count = pieces.len() as u32;
+    if hedge {
+        count |= HEDGE_FLAG;
+    }
+    if has_refs {
+        count |= HAS_REFS_FLAG;
+    }
+    if has_changes {
+        count |= HAS_CHANGES_FLAG;
+    }
     out.put_u32_le(count);
     for piece in pieces {
         match piece {
@@ -238,8 +269,9 @@ pub(crate) fn encode_pieces_flagged(pieces: &[Piece], hedge: bool) -> Bytes {
     Bytes::from(out)
 }
 
-fn read_count(r: &mut Reader<'_>) -> Result<usize, DecodeError> {
-    Ok((r.u32()? & !HEDGE_FLAG) as usize)
+fn read_header(r: &mut Reader<'_>) -> Result<(usize, u32), DecodeError> {
+    let raw = r.u32()?;
+    Ok(((raw & !HEADER_FLAGS) as usize, raw & HEADER_FLAGS))
 }
 
 /// Whether an encoded slot value was proposed while hedging around a talking leader.
@@ -254,7 +286,9 @@ pub(crate) fn is_hedge(buf: &Bytes) -> bool {
 
 fn validate_pieces(buf: &Bytes) -> bool {
     let mut r = Reader::new(buf);
-    let Ok(n) = read_count(&mut r) else { return false };
+    let Ok((n, flags)) = read_header(&mut r) else { return false };
+    let has_refs = (flags & HAS_REFS_FLAG) != 0;
+    let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
     for _ in 0..n {
         let Ok(hdr) = r.take(25) else { return false };
         let id = u64::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19]]);
@@ -265,8 +299,9 @@ fn validate_pieces(buf: &Bytes) -> bool {
         let len = u32::from_le_bytes([hdr[21], hdr[22], hdr[23], hdr[24]]) as usize;
         let Ok(payload) = r.take(len) else { return false };
         match tag {
-            ENTRY_APP | ENTRY_BARRIER | ENTRY_RECONFIGURE => {}
-            ENTRY_REF if payload.len() == REF_PAYLOAD => {}
+            ENTRY_APP | ENTRY_BARRIER => {}
+            ENTRY_RECONFIGURE if has_changes => {}
+            ENTRY_REF if has_refs && payload.len() == REF_PAYLOAD => {}
             _ => return false,
         }
     }
@@ -274,12 +309,19 @@ fn validate_pieces(buf: &Bytes) -> bool {
 }
 
 /// The membership changes in an encoded batch, in order: `(key, payload)`. Allocates only
-/// when there is one, so it is cheap on every decided slot. Control entries are always
-/// inline, so well-formed references are skipped; a batch [`decode_pieces`] rejects has none.
+/// when there is one, and skips scanning in O(1) when `HAS_CHANGES_FLAG` is unset.
 pub(crate) fn changes(buf: &Bytes) -> Vec<((NodeId, u64, ProposalId), Bytes)> {
+    if buf.len() < HEADER {
+        return Vec::new();
+    }
+    let header = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if (header & HAS_CHANGES_FLAG) == 0 {
+        return Vec::new();
+    }
+    let has_refs = (header & HAS_REFS_FLAG) != 0;
     let mut found = Vec::new();
     let mut r = Reader::new(buf);
-    let Ok(n) = read_count(&mut r) else { return found };
+    let Ok((n, _)) = read_header(&mut r) else { return found };
     for _ in 0..n {
         let (Ok(origin), Ok(incarnation), Ok(id), Ok(kind), Ok(len)) =
             (r.u32(), r.u64(), r.u64(), r.u8(), r.u32())
@@ -302,7 +344,9 @@ pub(crate) fn changes(buf: &Bytes) -> Vec<((NodeId, u64, ProposalId), Bytes)> {
                 ));
             }
             ENTRY_REF => {
-                if parse_ref(DataId { origin: NodeId(origin), incarnation, seq: id }, payload).is_none() {
+                if !has_refs
+                    || parse_ref(DataId { origin: NodeId(origin), incarnation, seq: id }, payload).is_none()
+                {
                     return Vec::new();
                 }
             }
@@ -312,12 +356,20 @@ pub(crate) fn changes(buf: &Bytes) -> Vec<((NodeId, u64, ProposalId), Bytes)> {
     if r.finish().is_err() { Vec::new() } else { found }
 }
 
-/// The references in an encoded batch, in order. Allocates only when there is one. A batch
-/// that is malformed apart from its references has none.
+/// The references in an encoded batch, in order. Allocates only when there is one, and skips
+/// scanning in O(1) when `HAS_REFS_FLAG` is unset.
 pub(crate) fn refs(buf: &Bytes) -> Vec<Ref> {
+    if buf.len() < HEADER {
+        return Vec::new();
+    }
+    let header = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if (header & HAS_REFS_FLAG) == 0 {
+        return Vec::new();
+    }
+    let has_changes = (header & HAS_CHANGES_FLAG) != 0;
     let mut found = Vec::new();
     let mut r = Reader::new(buf);
-    let Ok(n) = read_count(&mut r) else { return found };
+    let Ok((n, _)) = read_header(&mut r) else { return found };
     for _ in 0..n {
         let Ok(hdr) = r.take(25) else { return Vec::new() };
         let origin = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -328,14 +380,19 @@ pub(crate) fn refs(buf: &Bytes) -> Vec<Ref> {
         let kind = hdr[20];
         let len = u32::from_le_bytes([hdr[21], hdr[22], hdr[23], hdr[24]]);
         let Ok(payload) = r.take(len as usize) else { return Vec::new() };
-        if !matches!(kind, ENTRY_APP | ENTRY_BARRIER | ENTRY_RECONFIGURE | ENTRY_REF) || seq == u64::MAX {
+        if seq == u64::MAX {
             return Vec::new();
         }
-        if kind == ENTRY_REF {
-            let Some(r) = parse_ref(DataId { origin: NodeId(origin), incarnation, seq }, payload) else {
-                return Vec::new();
-            };
-            found.push(r);
+        match kind {
+            ENTRY_APP | ENTRY_BARRIER => {}
+            ENTRY_RECONFIGURE if has_changes => {}
+            ENTRY_REF => {
+                let Some(r) = parse_ref(DataId { origin: NodeId(origin), incarnation, seq }, payload) else {
+                    return Vec::new();
+                };
+                found.push(r);
+            }
+            _ => return Vec::new(),
         }
     }
     if r.finish().is_err() { Vec::new() } else { found }
@@ -354,7 +411,7 @@ fn parse_ref(id: DataId, payload: &[u8]) -> Option<Ref> {
 pub(crate) fn push_ref(batch: &Bytes, r: Ref) -> Bytes {
     let mut out = batch.to_vec();
     let header = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-    let updated = (header & HEDGE_FLAG) | ((header & !HEDGE_FLAG) + 1);
+    let updated = (header & HEADER_FLAGS) | HAS_REFS_FLAG | ((header & !HEADER_FLAGS) + 1);
     out[..4].copy_from_slice(&updated.to_le_bytes());
     out.put_u32_le(r.id.origin.0);
     out.put_u64_le(r.id.incarnation);
@@ -369,7 +426,9 @@ pub(crate) fn push_ref(batch: &Bytes, r: Ref) -> Bytes {
 /// The pieces (inline items and data-batch references) of an encoded slot value or forward.
 pub(crate) fn decode_pieces(buf: &Bytes) -> Result<Vec<Piece>, DecodeError> {
     let mut r = Reader::new(buf);
-    let n = read_count(&mut r)?;
+    let (n, flags) = read_header(&mut r)?;
+    let has_refs = (flags & HAS_REFS_FLAG) != 0;
+    let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
     // Each entry takes at least 25 bytes, which bounds the allocation by the input size.
     let mut pieces = Vec::with_capacity(n.min(buf.len() / 25));
     for _ in 0..n {
@@ -385,16 +444,22 @@ pub(crate) fn decode_pieces(buf: &Bytes) -> Result<Vec<Piece>, DecodeError> {
         let start = r.pos();
         let payload = r.take(len)?;
         match tag {
-            ENTRY_APP | ENTRY_BARRIER | ENTRY_RECONFIGURE => {
-                let kind = match tag {
-                    ENTRY_APP => Kind::App,
-                    ENTRY_BARRIER => Kind::Barrier,
-                    _ => Kind::Reconfigure,
-                };
+            ENTRY_APP | ENTRY_BARRIER => {
+                let kind = if tag == ENTRY_APP { Kind::App } else { Kind::Barrier };
                 let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
                 pieces.push(Piece::Entry(Item { entry, kind }));
             }
+            ENTRY_RECONFIGURE => {
+                if !has_changes {
+                    return Err(DecodeError::BadTag);
+                }
+                let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
+                pieces.push(Piece::Entry(Item { entry, kind: Kind::Reconfigure }));
+            }
             ENTRY_REF => {
+                if !has_refs {
+                    return Err(DecodeError::BadTag);
+                }
                 let id = DataId { origin, incarnation, seq: id.0 };
                 let reference = parse_ref(id, payload).ok_or(DecodeError::BadTag)?;
                 pieces.push(Piece::Ref(reference));
@@ -413,7 +478,9 @@ pub(crate) fn decode_expanded(
     mut expand: impl FnMut(Ref) -> Result<Vec<Item>, DecodeError>,
 ) -> Result<Vec<Item>, DecodeError> {
     let mut r = Reader::new(buf);
-    let n = read_count(&mut r)?;
+    let (n, flags) = read_header(&mut r)?;
+    let has_refs = (flags & HAS_REFS_FLAG) != 0;
+    let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
     let mut items = Vec::with_capacity(n.min(buf.len() / 25));
     for _ in 0..n {
         let origin = NodeId(r.u32()?);
@@ -427,16 +494,22 @@ pub(crate) fn decode_expanded(
         let start = r.pos();
         let payload = r.take(len)?;
         match tag {
-            ENTRY_APP | ENTRY_BARRIER | ENTRY_RECONFIGURE => {
-                let kind = match tag {
-                    ENTRY_APP => Kind::App,
-                    ENTRY_BARRIER => Kind::Barrier,
-                    _ => Kind::Reconfigure,
-                };
+            ENTRY_APP | ENTRY_BARRIER => {
+                let kind = if tag == ENTRY_APP { Kind::App } else { Kind::Barrier };
                 let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
                 items.push(Item { entry, kind });
             }
+            ENTRY_RECONFIGURE => {
+                if !has_changes {
+                    return Err(DecodeError::BadTag);
+                }
+                let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
+                items.push(Item { entry, kind: Kind::Reconfigure });
+            }
             ENTRY_REF => {
+                if !has_refs {
+                    return Err(DecodeError::BadTag);
+                }
                 let id = DataId { origin, incarnation, seq: id.0 };
                 let reference = parse_ref(id, payload).ok_or(DecodeError::BadTag)?;
                 items.extend(expand(reference)?);
@@ -452,7 +525,11 @@ pub(crate) fn decode_expanded(
 /// nested references).
 pub(crate) fn decode_content(buf: &Bytes) -> Result<Vec<Item>, DecodeError> {
     let mut r = Reader::new(buf);
-    let n = r.u32()? as usize;
+    let header = r.u32()?;
+    if (header & HEADER_FLAGS) != 0 {
+        return Err(DecodeError::BadTag);
+    }
+    let n = header as usize;
     let mut items = Vec::with_capacity(n.min(buf.len() / 25));
     for _ in 0..n {
         let origin = NodeId(r.u32()?);
@@ -473,6 +550,33 @@ pub(crate) fn decode_content(buf: &Bytes) -> Result<Vec<Item>, DecodeError> {
     }
     r.finish()?;
     Ok(items)
+}
+
+/// Returns `true` iff `buf` is a well-formed data batch (same rules as [`decode_content`])
+/// and `pred` holds for every entry key inside it, without allocating.
+pub(crate) fn all_content_keys(buf: &Bytes, mut pred: impl FnMut(NodeId, u64, ProposalId) -> bool) -> bool {
+    let mut r = Reader::new(buf);
+    let Ok(header) = r.u32() else { return false };
+    if (header & HEADER_FLAGS) != 0 {
+        return false;
+    }
+    let n = header as usize;
+    for _ in 0..n {
+        let Ok(hdr) = r.take(25) else { return false };
+        let origin = NodeId(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+        let incarnation =
+            u64::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let seq =
+            u64::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19]]);
+        if seq == u64::MAX || hdr[20] != ENTRY_APP {
+            return false;
+        }
+        let len = u32::from_le_bytes([hdr[21], hdr[22], hdr[23], hdr[24]]) as usize;
+        if r.take(len).is_err() || !pred(origin, incarnation, ProposalId(seq)) {
+            return false;
+        }
+    }
+    r.finish().is_ok()
 }
 
 /// The inline items of an encoded batch (no references).
@@ -575,13 +679,28 @@ mod tests {
     #[test]
     fn a_reference_matches_golden_bytes_in_33_bytes() {
         let bytes = push_ref(&encode(&[]), reference());
-        let golden = "01000000 03000000 0400000000000000 0500000000000000 03 08000000 02010000 d4c3b2a1";
+        let golden = "01000040 03000000 0400000000000000 0500000000000000 03 08000000 02010000 d4c3b2a1";
         let golden: Vec<u8> = golden
             .split(' ')
             .flat_map(|w| (0..w.len()).step_by(2).map(move |i| u8::from_str_radix(&w[i..i + 2], 16).unwrap()))
             .collect();
         assert_eq!(bytes.to_vec(), golden);
         assert_eq!(bytes.len() - HEADER, 33);
+    }
+
+    #[test]
+    fn missing_header_flags_are_rejected_for_refs_and_changes() {
+        let mut bad_ref = encode_pieces(&[Piece::Ref(reference())]).to_vec();
+        bad_ref[3] &= !(HAS_REFS_FLAG >> 24) as u8;
+        let bad_ref = Bytes::from(bad_ref);
+        assert_eq!(decode_pieces(&bad_ref), Err(DecodeError::BadTag));
+        assert!(refs(&bad_ref).is_empty());
+
+        let mut bad_chg = encode(&[entry(1, 2, b"\x01\0\0\0\x05\0\0\0")]).to_vec();
+        bad_chg[3] &= !(HAS_CHANGES_FLAG >> 24) as u8;
+        let bad_chg = Bytes::from(bad_chg);
+        assert_eq!(decode_pieces(&bad_chg), Err(DecodeError::BadTag));
+        assert!(changes(&bad_chg).is_empty());
     }
 
     #[test]

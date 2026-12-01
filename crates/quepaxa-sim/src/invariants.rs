@@ -60,7 +60,7 @@ impl Epochs {
 }
 
 /// Evidence observed so far in one execution.
-#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct History {
     decided: BTreeMap<u64, Value>,
     lock_step: BTreeMap<u64, u32>,
@@ -72,6 +72,33 @@ pub struct History {
     node_step4: BTreeMap<usize, BTreeMap<u64, Value>>,
     /// Step-4 fast-path locks per slot, with the replica bitmask forming the majority.
     fast_locked: BTreeMap<u64, (Value, u64)>,
+    /// Per-replica contiguous decided prefix already checked in `observe_replica`.
+    /// Pure observation cache; excluded from `PartialEq`/`Hash` for model-checker state dedup.
+    node_log_seen: BTreeMap<usize, u64>,
+}
+
+impl PartialEq for History {
+    fn eq(&self, other: &Self) -> bool {
+        self.decided == other.decided
+            && self.lock_step == other.lock_step
+            && self.leader_values == other.leader_values
+            && self.step4_firsts == other.step4_firsts
+            && self.node_step4 == other.node_step4
+            && self.fast_locked == other.fast_locked
+    }
+}
+
+impl Eq for History {}
+
+impl std::hash::Hash for History {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.decided.hash(state);
+        self.lock_step.hash(state);
+        self.leader_values.hash(state);
+        self.step4_firsts.hash(state);
+        self.node_step4.hash(state);
+        self.fast_locked.hash(state);
+    }
 }
 
 fn bit(replica: usize) -> u64 {
@@ -112,6 +139,7 @@ impl History {
 
     /// A replica crashed: evidence only its volatile state showed is gone.
     pub fn forget(&mut self, epochs: &Epochs, replica: usize) {
+        self.node_log_seen.remove(&replica);
         let clear = !bit(replica);
         for values in self.leader_values.values_mut() {
             for seen in values.values_mut() {
@@ -272,10 +300,11 @@ impl History {
         let b = bit(replica);
         let prev_step4 = this.node_step4.get(&replica);
         let expected_step4 = prev_step4.map_or(0, BTreeMap::len);
+        let prev_seen = this.node_log_seen.get(&replica).copied().unwrap_or(0);
         let mut matched_step4 = 0usize;
         let mut needs_mut = false;
 
-        target.observe_state(|obs| match obs {
+        target.observe_state_from(prev_seen, |obs| match obs {
             Observation::Decided(slot, v) => {
                 match this.decided.get(&slot) {
                     Some(d) if *d != v.value() => {
@@ -345,9 +374,10 @@ impl History {
         target: &Replica,
         peers: impl FnOnce() -> Vec<(usize, &'a Replica)>,
     ) -> Result<(), String> {
+        let prev_seen = self.node_log_seen.get(&replica).copied().unwrap_or(0);
         let mut changed_slots = Vec::new();
         let mut next_step4 = BTreeMap::new();
-        target.observe_state(|obs| match obs {
+        target.observe_state_from(prev_seen, |obs| match obs {
             Observation::Decided(slot, v) => {
                 if self.record_decision(slot, &v, None)? {
                     changed_slots.push(slot);
@@ -363,6 +393,10 @@ impl History {
             Observation::Register(slot, reg) => self.record_register(replica, slot, &reg, &mut next_step4),
         })?;
         self.finish_step4(epochs, replica, next_step4)?;
+        let tip = target.commit_index();
+        if tip > prev_seen {
+            self.node_log_seen.insert(replica, tip);
+        }
         if !changed_slots.is_empty() {
             let other_peers = peers();
             for slot in changed_slots {

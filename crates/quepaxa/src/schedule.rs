@@ -64,6 +64,10 @@ pub(crate) fn decode_change(b: &bytes::Bytes) -> Option<(u64, Vec<NodeId>)> {
 pub(crate) struct Schedule {
     /// `(first slot it applies to, order)`, ascending; the first entry starts at slot 0.
     history: Vec<(u64, Vec<NodeId>)>,
+    /// Cached per-suffix unique sorted member sets and unions for zero-alloc `everyone()`
+    /// and `read_member_sets()` lookups; rebuilt whenever `history` changes.
+    suffix_sets: Vec<Vec<Vec<NodeId>>>,
+    suffix_union: Vec<Vec<NodeId>>,
     streak: u32,
     /// No new rotation is counted until the last one takes effect.
     quiet_until: u64,
@@ -87,13 +91,44 @@ impl Schedule {
 
     /// A schedule whose first leaders are `order`, first to last.
     pub fn with_order(order: Vec<NodeId>) -> Self {
-        Self {
+        let mut s = Self {
             history: alloc::vec![(0, order)],
+            suffix_sets: Vec::new(),
+            suffix_union: Vec::new(),
             streak: 0,
             quiet_until: 0,
             epoch: 0,
             epoch_from: 0,
             generation: 0,
+        };
+        s.rebuild_caches();
+        s
+    }
+
+    fn rebuild_caches(&mut self) {
+        let n = self.history.len();
+        self.suffix_sets.clear();
+        self.suffix_union.clear();
+        self.suffix_sets.reserve(n);
+        self.suffix_union.reserve(n);
+        let sorted_orders: Vec<Vec<NodeId>> = self
+            .history
+            .iter()
+            .map(|(_, o)| {
+                let mut set = o.clone();
+                set.sort_unstable();
+                set
+            })
+            .collect();
+        for i in 0..n {
+            let mut sets: Vec<Vec<NodeId>> = sorted_orders[i..].to_vec();
+            sets.sort_unstable();
+            sets.dedup();
+            let mut union: Vec<NodeId> = sets.iter().flat_map(|s| s.iter().copied()).collect();
+            union.sort_unstable();
+            union.dedup();
+            self.suffix_sets.push(sets);
+            self.suffix_union.push(union);
         }
     }
 
@@ -129,7 +164,7 @@ impl Schedule {
 
     /// Whether `node` is a member of any epoch still in the schedule (current or pending).
     pub fn knows(&self, node: NodeId) -> bool {
-        self.history.iter().any(|(_, order)| order.contains(&node))
+        self.everyone().binary_search(&node).is_ok()
     }
 
     /// The member sets of every epoch in force at `slot` or later, with repeats where an
@@ -139,12 +174,21 @@ impl Schedule {
         self.history[first..].iter().map(|(_, order)| order.as_slice())
     }
 
-    /// Everyone in any epoch still in the schedule, without duplicates.
-    pub fn everyone(&self) -> Vec<NodeId> {
-        let mut all: Vec<NodeId> = self.history.iter().flat_map(|(_, o)| o.iter().copied()).collect();
-        all.sort_unstable();
-        all.dedup();
-        all
+    /// Unique sorted member sets of every epoch in force at `slot` or later (cached).
+    pub fn read_member_sets(&self, slot: Slot) -> &[Vec<NodeId>] {
+        let first = self.history.partition_point(|(from, _)| *from <= slot.0).saturating_sub(1);
+        &self.suffix_sets[first]
+    }
+
+    /// Sorted deduplicated union of every member in force at `slot` or later (cached).
+    pub fn read_members_union(&self, slot: Slot) -> &[NodeId] {
+        let first = self.history.partition_point(|(from, _)| *from <= slot.0).saturating_sub(1);
+        &self.suffix_union[first]
+    }
+
+    /// Everyone in any epoch still in the schedule, sorted and without duplicates (cached).
+    pub fn everyone(&self) -> &[NodeId] {
+        self.suffix_union.first().map_or(&[], Vec::as_slice)
     }
 
     /// Whether every order change counted so far (membership change or rotation) is in
@@ -183,6 +227,7 @@ impl Schedule {
         self.streak = 0;
         self.quiet_until = from;
         self.prune(slot);
+        self.rebuild_caches();
         Some((self.epoch, from))
     }
 
@@ -252,7 +297,18 @@ impl Schedule {
         if history.is_empty() || !history.is_sorted_by_key(|(f, _)| *f) {
             return Err(DecodeError::BadTag);
         }
-        Ok(Self { history, streak, quiet_until, epoch, epoch_from, generation })
+        let mut s = Self {
+            history,
+            suffix_sets: Vec::new(),
+            suffix_union: Vec::new(),
+            streak,
+            quiet_until,
+            epoch,
+            epoch_from,
+            generation,
+        };
+        s.rebuild_caches();
+        Ok(s)
     }
 
     /// Whether this could be the schedule after feeding every slot below `next`: the
@@ -307,6 +363,7 @@ impl Schedule {
             self.streak = 0;
             self.quiet_until = from;
             self.prune(slot);
+            self.rebuild_caches();
         }
     }
 }
@@ -410,7 +467,7 @@ mod tests {
         assert_eq!(s.members(Slot(10 + LAG - 1)), ids(&[0, 1, 2]));
         assert_eq!((s.members(Slot(10 + LAG)), s.leader(Slot(10 + LAG))), (&ids(&[3, 1, 2])[..], NodeId(3)));
         assert!(s.knows(NodeId(3)) && s.knows(NodeId(0)));
-        assert_eq!(s.everyone(), ids(&[0, 1, 2, 3]));
+        assert_eq!(s.everyone(), &ids(&[0, 1, 2, 3])[..]);
     }
 
     #[test]
