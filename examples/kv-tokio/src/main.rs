@@ -278,13 +278,26 @@ async fn within_stall(io: impl Future<Output = std::io::Result<()>>) -> bool {
 /// lose time to the timer's 1 ms granularity on every pause.
 const BULK_CHUNK: usize = 32 << 10;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FramePacing {
+    Unpaced,
+    Paced,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialMode {
+    #[cfg(all(test, not(feature = "shuttle")))]
+    Eager,
+    Lazy,
+}
+
 /// Writes one length-prefixed frame, giving up if the socket stops taking bytes for `STALL`.
-/// A `bulk` frame is paced (see `BULK_CHUNK`).
-async fn send_frame(w: &mut (impl AsyncWrite + Unpin), frame: &[u8], bulk: bool) -> bool {
+/// A `Paced` frame yields between chunks (see `BULK_CHUNK`).
+async fn send_frame(w: &mut (impl AsyncWrite + Unpin), frame: &[u8], pacing: FramePacing) -> bool {
     if !within_stall(w.write_u32_le(frame.len() as u32)).await {
         return false;
     }
-    if !bulk {
+    if pacing == FramePacing::Unpaced {
         for chunk in frame.chunks(CHUNK) {
             if !within_stall(w.write_all(chunk)).await {
                 return false;
@@ -315,26 +328,26 @@ const MAX_BACKOFF: Duration = Duration::from_secs(1);
 /// a connection carries a frame); lost frames are retransmitted by the protocol. A connect
 /// that takes longer than `STALL`, or a socket that takes no bytes for that long, gives the
 /// connection up: on a link that silently drops packets (a partition), TCP would otherwise
-/// keep retrying with its own backoff and resume seconds after the link heals. A `bulk`
+/// keep retrying with its own backoff and resume seconds after the link heals. A `Paced`
 /// connection paces its frames (see `BULK_CHUNK`).
 #[cfg(all(test, not(feature = "shuttle")))]
-async fn outbound<S, C>(me: u32, connect: impl Fn() -> C, rx: tmpsc::Receiver<Vec<u8>>, bulk: bool)
+async fn outbound<S, C>(me: u32, connect: impl Fn() -> C, rx: tmpsc::Receiver<Vec<u8>>, pacing: FramePacing)
 where
     S: AsyncWrite + Unpin,
     C: Future<Output = std::io::Result<S>>,
 {
-    outbound_with(me, connect, rx, bulk, false).await;
+    outbound_with(me, connect, rx, pacing, DialMode::Eager).await;
 }
 
 /// Keeps a connection to `peer`, optionally waiting until the first queued frame before
-/// dialing (`lazy`) so idle bulk/data channels open no sockets and TCP starts with the link's
-/// live RTT rather than an empty startup handshake.
+/// dialing (`DialMode::Lazy`) so idle bulk/data channels open no sockets and TCP starts with
+/// the link's live RTT rather than an empty startup handshake.
 async fn outbound_with<S, C>(
     me: u32,
     connect: impl Fn() -> C,
     mut rx: tmpsc::Receiver<Vec<u8>>,
-    bulk: bool,
-    lazy: bool,
+    pacing: FramePacing,
+    dial: DialMode,
 ) where
     S: AsyncWrite + Unpin,
     C: Future<Output = std::io::Result<S>>,
@@ -342,18 +355,18 @@ async fn outbound_with<S, C>(
     let mut backoff = MIN_BACKOFF;
     let mut pending: Option<Vec<u8>> = None;
     loop {
-        if lazy && pending.is_none() {
+        if dial == DialMode::Lazy && pending.is_none() {
             let Some(frame) = rx.recv().await else { return };
             pending = Some(frame);
         }
         if let Ok(Ok(s)) = tokio::time::timeout(STALL, connect()).await {
             // Frames queued while the previous batch was written go out in one syscall.
             let mut w = BufWriter::with_capacity(CHUNK, s);
-            let mut ok = send_frame(&mut w, &me.to_le_bytes(), false).await;
+            let mut ok = send_frame(&mut w, &me.to_le_bytes(), FramePacing::Unpaced).await;
             if ok && let Some(frame) = pending.take() {
-                ok = send_frame(&mut w, &frame, bulk).await;
+                ok = send_frame(&mut w, &frame, pacing).await;
                 while ok && let Ok(frame) = rx.try_recv() {
-                    ok = send_frame(&mut w, &frame, bulk).await;
+                    ok = send_frame(&mut w, &frame, pacing).await;
                 }
                 ok = ok && within_stall(w.flush()).await;
                 if ok {
@@ -364,9 +377,9 @@ async fn outbound_with<S, C>(
             }
             while ok {
                 let Some(frame) = rx.recv().await else { return };
-                ok = send_frame(&mut w, &frame, bulk).await;
+                ok = send_frame(&mut w, &frame, pacing).await;
                 while ok && let Ok(frame) = rx.try_recv() {
-                    ok = send_frame(&mut w, &frame, bulk).await;
+                    ok = send_frame(&mut w, &frame, pacing).await;
                 }
                 if !ok || !within_stall(w.flush()).await {
                     break;
@@ -399,13 +412,13 @@ where
     C: Future<Output = std::io::Result<S>> + Send + 'static,
 {
     let (ctrl, rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, false, true));
+    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
     let (msgs, rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, false, true));
+    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
     let (data, rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, false, true));
+    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
     let (bulk, rx) = tmpsc::channel(BULK_QUEUE);
-    tokio::spawn(outbound_with(me, connect, rx, true, true));
+    tokio::spawn(outbound_with(me, connect, rx, FramePacing::Paced, DialMode::Lazy));
     PeerLink::new(ctrl, msgs, data, bulk)
 }
 
@@ -729,7 +742,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (tx, rx) = tmpsc::channel(4096);
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(outbound(0, move || dial(addr), rx, false));
+        tokio::spawn(outbound(0, move || dial(addr), rx, FramePacing::Unpaced));
         // The first connection is accepted and never read, like a link that drops packets.
         let (_stuck, _) = listener.accept().await.unwrap();
         tokio::spawn(async move { while tx.send(vec![0; 64 << 10]).await.is_ok() {} });
@@ -742,7 +755,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (tx, rx) = tmpsc::channel(4);
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(outbound(0, move || dial(addr), rx, true));
+        tokio::spawn(outbound(0, move || dial(addr), rx, FramePacing::Paced));
         let (s, _) = listener.accept().await.unwrap();
         const LEN: usize = 16 << 20; // a large snapshot
         tx.send(vec![7; LEN]).await.unwrap();
@@ -792,8 +805,8 @@ mod tests {
                 Err::<tokio::io::DuplexStream, _>(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
             },
             rx,
-            false,
-            true,
+            FramePacing::Unpaced,
+            DialMode::Lazy,
         ));
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(tx);

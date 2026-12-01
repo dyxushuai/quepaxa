@@ -459,7 +459,7 @@ mod tests {
             first: Some(crate::codec::WireProposal {
                 priority: 9,
                 key: prop_ab.key,
-                value: Some(prop_ab.value.clone()),
+                value: Some(prop_ab.value),
             }),
             prev_agg: None,
         };

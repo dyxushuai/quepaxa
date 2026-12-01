@@ -295,7 +295,7 @@ fn rule_p_holds_proposer_requests_until_adopted_content_arrives() {
         first: Some(crate::codec::WireProposal {
             priority: adopted.priority,
             key: adopted.key,
-            value: Some(adopted.value.clone()),
+            value: Some(adopted.value),
         }),
         prev_agg: None,
     };
@@ -533,7 +533,7 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
         first: Some(crate::codec::WireProposal {
             priority: adopted.priority,
             key: adopted.key,
-            value: Some(adopted.value.clone()),
+            value: Some(adopted.value),
         }),
         prev_agg: None,
     };
@@ -1242,7 +1242,7 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
         first: Some(crate::codec::WireProposal {
             priority: 9,
             key: two_prop.key,
-            value: Some(two_prop.value.clone()),
+            value: Some(two_prop.value),
         }),
         prev_agg: None,
     };

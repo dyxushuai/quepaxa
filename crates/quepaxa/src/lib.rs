@@ -143,4 +143,14 @@ const _: () = {
     assert_send_sync::<Timestamp>();
     assert_send_sync::<ProposalId>();
     assert_send_sync::<PersistId>();
+    #[cfg(feature = "model")]
+    {
+        assert_send_sync::<inspect::FastHasher>();
+        assert_send_sync::<inspect::ProposalView>();
+        assert_send_sync::<inspect::RegisterView>();
+        assert_send_sync::<inspect::Observation>();
+        assert_send_sync::<inspect::Inspection>();
+        assert_send_sync::<inspect::EntryProbes>();
+        assert_send_sync::<inspect::DataIdView>();
+    }
 };

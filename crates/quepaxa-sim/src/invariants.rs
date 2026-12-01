@@ -41,6 +41,7 @@ pub struct Epochs {
 
 impl Epochs {
     /// The members of `slot`.
+    #[must_use]
     pub fn members(&self, slot: u64) -> &[usize] {
         // Epochs start in increasing slots.
         self.applied.values().rev().find(|(from, _)| *from <= slot).map_or(&self.initial, |(_, m)| m)
@@ -501,21 +502,25 @@ impl Ledger {
     }
 
     /// Whether `payload` was committed in some slot.
+    #[must_use]
     pub fn is_committed(&self, payload: &Bytes) -> bool {
         self.committed_at.contains_key(payload)
     }
 
     /// Slots decided so far.
+    #[must_use]
     pub fn slots(&self) -> usize {
         self.log.len()
     }
 
     /// Entries committed so far.
+    #[must_use]
     pub fn entries(&self) -> usize {
         self.committed_at.len()
     }
 
     /// Payloads proposed so far.
+    #[must_use]
     pub fn proposals(&self) -> usize {
         self.proposed.len()
     }
@@ -543,6 +548,7 @@ impl Progress {
     }
 
     /// Whether `node` is in the majority, its writes held to the bound.
+    #[must_use]
     pub fn holds(&self, node: usize) -> bool {
         self.held.contains_key(&node)
     }

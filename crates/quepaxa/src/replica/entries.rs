@@ -31,6 +31,7 @@ use bytes::Bytes;
 use crate::batch::{self, DataId, Item, Kind, Piece, Ref};
 use crate::dedup::Dedup;
 use crate::proposal::ValueKey;
+use crate::schedule::BatchKind;
 use crate::types::{NodeId, ProposalId, Slot, Timestamp};
 
 /// A batch this replica proposes, in at most one slot at a time until it is decided.
@@ -519,14 +520,14 @@ impl Entries {
     }
 
     /// Cuts the next batch: relayed pieces always, pending ones only when proposing them
-    /// directly (`lead`). `hedge` marks batches proposed while hedging around a talking
+    /// directly (`lead`). `batch` marks batches proposed while hedging around a talking
     /// leader so `Schedule::observe` leaves the miss streak unchanged (#258). Returns the new
     /// batch sequence (if any), whether cutting stopped at `max_bytes` with more pieces
     /// queued, and the data batch ids of any already-committed references skipped.
     pub(super) fn cut(
         &mut self,
         lead: bool,
-        hedge: bool,
+        batch: BatchKind,
         max_bytes: usize,
         now: Timestamp,
         dedup: &Dedup,
@@ -581,7 +582,7 @@ impl Entries {
         let weight = pieces.size().min(u32::MAX as usize) as u32;
         let items = pieces.take();
         self.batched(&items, from_relayed, seq);
-        let seq = self.new_batch_with(items, hedge, weight, enqueued_at.unwrap_or(now));
+        let seq = self.new_batch_with(&items, batch, weight, enqueued_at.unwrap_or(now));
         (Some(seq), saturated, skipped_refs)
     }
 
@@ -626,14 +627,14 @@ impl Entries {
     }
 
     /// A new local batch of `pieces`, not yet in a slot.
-    pub(super) fn new_batch(&mut self, pieces: Vec<Piece>) -> u64 {
-        self.new_batch_with(pieces, false, 0, Timestamp(0))
+    pub(super) fn new_batch(&mut self, pieces: &[Piece]) -> u64 {
+        self.new_batch_with(pieces, BatchKind::Normal, 0, Timestamp(0))
     }
 
     fn new_batch_with(
         &mut self,
-        pieces: Vec<Piece>,
-        hedge: bool,
+        pieces: &[Piece],
+        batch: BatchKind,
         weight: u32,
         enqueued_at: Timestamp,
     ) -> u64 {
@@ -643,7 +644,7 @@ impl Entries {
         let mut ids = Vec::new();
         let mut refs = Vec::new();
         let mut changes = 0;
-        for p in &pieces {
+        for p in pieces {
             match p {
                 Piece::Entry(i) => {
                     ids.push(i.key());
@@ -652,7 +653,8 @@ impl Entries {
                 Piece::Ref(r) => refs.push(*r),
             }
         }
-        let value = batch::encode_pieces_flagged(&pieces, hedge);
+        let hedge = batch == BatchKind::Hedged;
+        let value = if hedge { batch::encode_hedged_pieces(pieces) } else { batch::encode_pieces(pieces) };
         let b = LocalBatch {
             key,
             value,

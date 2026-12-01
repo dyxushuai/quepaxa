@@ -274,7 +274,11 @@ impl Replica {
         let as_leader = self.leads_now() && direct;
         let deputy = self.entries.deputy();
         let mut cap = if direct || deputy { self.driving_window(as_leader) } else { 1 };
-        let hedge = !direct && !deputy && self.leader_talking();
+        let batch = if !direct && !deputy && self.leader_talking() {
+            crate::schedule::BatchKind::Hedged
+        } else {
+            crate::schedule::BatchKind::Normal
+        };
         while (self.proposers.len() as u64) < cap {
             // Nothing to propose: skip the search for a slot, which probes the log per slot
             // and ran on every input.
@@ -293,7 +297,7 @@ impl Replica {
                 None => {
                     let (cut, saturated, skipped_refs) = {
                         let (content, dedup) = (&self.content, &self.dedup);
-                        self.entries.cut(direct, hedge, max, self.now, dedup, |r| {
+                        self.entries.cut(direct, batch, max, self.now, dedup, |r| {
                             Self::ref_all_committed(content, dedup, r)
                         })
                     };
@@ -308,7 +312,7 @@ impl Replica {
             self.start(slot, seq);
             if saturated
                 && direct
-                && !hedge
+                && batch == crate::schedule::BatchKind::Normal
                 && (self.proposers.len() as u64) >= cap
                 && let Some(w) = self.tuner.as_mut().and_then(|t| t.on_saturated(self.now))
             {
@@ -356,7 +360,7 @@ impl Replica {
             if !chunk.is_empty() {
                 let ps = chunk.take();
                 let ids = own_ids(&ps);
-                this.send_forward(leader, ps, ids, Vec::new());
+                this.send_forward(leader, &ps, ids, Vec::new());
             }
         };
         if self.cfg.inline_batch_bytes >= self.cfg.max_batch_bytes {
@@ -382,7 +386,7 @@ impl Replica {
                 if let [Piece::Ref(r)] = disseminated.as_slice() {
                     flush_inline(this, chunk);
                     let r = *r;
-                    this.send_forward(leader, disseminated, ids, alloc::vec![r]);
+                    this.send_forward(leader, &disseminated, ids, alloc::vec![r]);
                 } else {
                     for p in disseminated {
                         if !chunk.fits(&p) {
@@ -702,7 +706,7 @@ impl Replica {
         self.fire_follow();
         let stalled: Vec<Slot> = self.stalled().filter(|(_, at)| *at <= now).map(|(s, _)| s).collect();
         for slot in stalled {
-            let seq = self.entries.new_batch(Vec::new());
+            let seq = self.entries.new_batch(&[]);
             self.start(slot, seq);
         }
     }

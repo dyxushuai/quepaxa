@@ -188,13 +188,13 @@ impl Replica {
     pub(super) fn send_forward(
         &mut self,
         to: NodeId,
-        pieces: Vec<Piece>,
+        pieces: &[Piece],
         own_ids: Vec<ProposalId>,
         refs: Vec<Ref>,
     ) {
         let (now, due) = (self.now, self.now.after(self.forward_wait(to, None)));
         let seq = self.watch.fwd.sent(to, own_ids, refs, now, due);
-        self.send(to, Body::Forward { seq, batch: batch::encode_pieces(&pieces) });
+        self.send(to, Body::Forward { seq, batch: batch::encode_pieces(pieces) });
         self.metrics.forwarded += 1;
     }
 

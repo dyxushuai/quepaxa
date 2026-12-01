@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::ops::{Applied, RangeReq, Request, Response};
 
+#[derive(Debug)]
 pub enum Cmd {
     /// A request that goes through the log (put, delete range, transaction).
     Write(Request),

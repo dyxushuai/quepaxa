@@ -100,13 +100,16 @@ proptest! {
                 }));
             }
         }
-        let ref_offset = batch::encode_pieces_flagged(&pieces, hedge).len();
+        let encode = |ps: &[Piece]| {
+            if hedge { batch::encode_hedged_pieces(ps) } else { batch::encode_pieces(ps) }
+        };
+        let ref_offset = encode(&pieces).len();
         pieces.push(Piece::Ref(Ref {
             id: DataId { origin: NodeId(9), incarnation: 1, seq: 99 },
             len: 3,
             crc: crc32c(b"abc"),
         }));
-        let mut raw = batch::encode_pieces_flagged(&pieces, hedge).to_vec();
+        let mut raw = encode(&pieces).to_vec();
         match mutation {
             1 => raw[16..24].copy_from_slice(&u64::MAX.to_le_bytes()),
             2 => raw.push(0xAA),
@@ -218,7 +221,7 @@ proptest! {
             let id = DataId { origin: NodeId(0), incarnation: 1, seq };
             let payload = Bytes::from(alloc::vec![seq as u8; 20]);
             let crc = crc32c(&payload);
-            if store.insert_with_crc(id, payload.clone(), crc) {
+            if store.insert_with_crc(id, payload, crc) {
                 if keep {
                     store.keep(id);
                     kept.insert(seq);

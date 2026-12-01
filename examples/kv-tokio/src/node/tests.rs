@@ -227,7 +227,7 @@ fn the_admission_bound_is_independent_of_in_flight_slots() {
     let expected = 16 * u64::from(default_cfg.max_batch_bytes);
     assert_eq!(admission_bytes(&default_cfg), expected);
 
-    let mut narrow = default_cfg.clone();
+    let mut narrow = default_cfg;
     narrow.max_in_flight_slots = 1;
     assert_eq!(admission_bytes(&narrow), expected, "lowering static W must not shrink admission");
 }

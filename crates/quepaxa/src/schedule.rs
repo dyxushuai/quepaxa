@@ -639,8 +639,7 @@ mod tests {
             ..s.clone()
         };
         assert!(!tied.fits(10));
-        let far =
-            Schedule { history: alloc::vec![(0, ids(&[0, 1, 2])), (10 + LAG, ids(&[1, 2, 0]))], ..s.clone() };
+        let far = Schedule { history: alloc::vec![(0, ids(&[0, 1, 2])), (10 + LAG, ids(&[1, 2, 0]))], ..s };
         assert!(!far.fits(10) && far.fits(11));
     }
 

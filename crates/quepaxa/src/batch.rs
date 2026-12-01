@@ -226,10 +226,14 @@ pub(crate) fn encode(items: &[Item]) -> Bytes {
 }
 
 pub(crate) fn encode_pieces(pieces: &[Piece]) -> Bytes {
-    encode_pieces_flagged(pieces, false)
+    encode_pieces_with(pieces, false)
 }
 
-pub(crate) fn encode_pieces_flagged(pieces: &[Piece], hedge: bool) -> Bytes {
+pub(crate) fn encode_hedged_pieces(pieces: &[Piece]) -> Bytes {
+    encode_pieces_with(pieces, true)
+}
+
+fn encode_pieces_with(pieces: &[Piece], hedge: bool) -> Bytes {
     debug_assert!(pieces.len() < (1 << 29));
     let mut has_refs = false;
     let mut has_changes = false;
@@ -737,24 +741,24 @@ mod tests {
             Piece::Ref(reference()),
         ];
         let plain = encode_pieces(&pieces);
-        let hedged = encode_pieces_flagged(&pieces, true);
+        let hedged = encode_hedged_pieces(&pieces);
         assert_eq!(hedged.len(), plain.len(), "hedge flag adds no bytes");
         assert!(!is_hedge(&plain));
         assert!(is_hedge(&hedged));
-        assert_eq!(decode_pieces(&hedged), Ok(pieces.clone()));
+        assert_eq!(decode_pieces(&hedged), Ok(pieces));
         assert_eq!(refs(&hedged), vec![reference()]);
         assert_eq!(changes(&hedged).len(), 1);
         assert_eq!(decode_expanded(&hedged, |_| Ok(vec![entry(2, 4, b"data")])).map(|v| v.len()), Ok(3));
         // Data batch content rejects the hedge flag.
         let app = vec![Piece::Entry(Item { kind: Kind::App, ..entry(1, 1, b"a") })];
-        assert!(decode_content(&encode_pieces_flagged(&app, true)).is_err());
+        assert!(decode_content(&encode_hedged_pieces(&app)).is_err());
         // A corrupt batch with bit 31 set is not treated as a hedge.
         let mut corrupt = hedged.to_vec();
         corrupt.push(0);
         assert!(!is_hedge(&Bytes::from(corrupt)));
         assert!(!is_hedge(&Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFF])));
         // A cleanly framed hedged batch whose ENTRY_REF payload length != REF_PAYLOAD is invalid.
-        let mut bad_ref = encode_pieces_flagged(&[Piece::Ref(reference())], true).to_vec();
+        let mut bad_ref = encode_hedged_pieces(&[Piece::Ref(reference())]).to_vec();
         bad_ref[25..29].copy_from_slice(&7u32.to_le_bytes());
         bad_ref.truncate(29 + 7);
         let bad_ref = Bytes::from(bad_ref);
@@ -799,7 +803,7 @@ mod tests {
         let rf = Piece::Ref(reference());
 
         // Valid mixed batch has both HAS_CHANGES_FLAG and HAS_REFS_FLAG set.
-        let both = encode_pieces_flagged(&[reconf.clone(), rf], true);
+        let both = encode_hedged_pieces(&[reconf.clone(), rf]);
         assert!(is_hedge(&both));
         assert_eq!(changes(&both).len(), 1);
         assert_eq!(refs(&both), vec![reference()]);
@@ -816,7 +820,7 @@ mod tests {
         assert!(matches!(decode_expanded(&no_ref, |_| Ok(Vec::new())), Err(DecodeError::BadTag)));
 
         // Reconfigure-only hedged batch without HAS_CHANGES_FLAG is rejected even when HAS_REFS_FLAG is false.
-        let reconf_only_bad = clear_header_bits(&encode_pieces_flagged(&[reconf], true), HAS_CHANGES_FLAG);
+        let reconf_only_bad = clear_header_bits(&encode_hedged_pieces(&[reconf]), HAS_CHANGES_FLAG);
         assert!(!is_hedge(&reconf_only_bad));
         assert!(matches!(decode_expanded(&reconf_only_bad, |_| Ok(Vec::new())), Err(DecodeError::BadTag)));
 

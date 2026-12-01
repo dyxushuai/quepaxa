@@ -30,12 +30,14 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use bytes::Bytes;
 
-use crate::api::{Action, Config, DropReason, Error, Metrics, Outbound};
+use crate::api::{Action, Config, DropReason, Error, Metrics};
 #[cfg(test)]
-use crate::api::{Input, MemberView};
+use crate::api::{Input, MemberView, Outbound};
 #[cfg(test)]
 use crate::batch::{self, Entry, Item, Kind, Piece};
-use crate::codec::{Body, Envelope, Message, WireCtx};
+use crate::codec::{Body, WireCtx};
+#[cfg(test)]
+use crate::codec::{Envelope, Message};
 use crate::content::{PinError, Store};
 use crate::core_state::CoreState;
 use crate::dedup::Dedup;
@@ -526,6 +528,7 @@ impl Replica {
 impl Replica {
     /// Protocol-internal state for invariant checking in tests only.
     #[doc(hidden)]
+    #[must_use]
     pub fn inspect(&self) -> crate::inspect::Inspection {
         crate::inspect::Inspection {
             registers: self.registers.iter().map(|(s, r)| (s.0, r.into())).collect(),
@@ -567,12 +570,14 @@ impl Replica {
 
     /// Single slot's register view for incremental G3 verification.
     #[doc(hidden)]
+    #[must_use]
     pub fn register_view(&self, slot: u64) -> Option<crate::inspect::RegisterView> {
         self.registers.get(&Slot(slot)).map(Into::into)
     }
 
     /// Hash of the complete replica state, for state-space exploration in tests only.
     #[doc(hidden)]
+    #[must_use]
     pub fn fingerprint(&self) -> u64 {
         let mut h = crate::inspect::FastHasher::default();
         core::hash::Hash::hash(self, &mut h);
