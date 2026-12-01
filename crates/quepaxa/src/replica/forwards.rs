@@ -87,8 +87,15 @@ impl Forwards {
         seq
     }
 
-    /// `from` acknowledged forwards `seqs` at `now`.
-    pub(super) fn acked(&mut self, from: NodeId, seqs: &[u64], now: Timestamp) {
+    /// `from` acknowledged forwards `seqs` at `now`; invokes `on_acked` for each own entry
+    /// whose latest forward transitioned to acknowledged.
+    pub(super) fn acked(
+        &mut self,
+        from: NodeId,
+        seqs: &[u64],
+        now: Timestamp,
+        mut on_acked: impl FnMut(ProposalId),
+    ) {
         for seq in seqs {
             if !self.unacked.get(seq).is_some_and(|u| u.to == from) {
                 continue;
@@ -111,6 +118,7 @@ impl Forwards {
                     && l.0 == *seq
                 {
                     l.1 = true;
+                    on_acked(id);
                 }
             }
         }

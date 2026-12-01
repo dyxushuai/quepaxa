@@ -247,15 +247,18 @@ impl Replica {
         if self.fetching.own_data.is_empty() {
             return;
         }
-        let done: Vec<DataId> = self
-            .fetching
-            .own_data
-            .iter()
-            .filter(|(_, keys)| keys.iter().all(|&(o, inc, id)| self.dedup.contains(o, inc, id)))
-            .map(|(id, _)| *id)
-            .collect();
-        for id in done {
-            self.fetching.own_data.remove(&id);
+        let mut released = Vec::new();
+        let dedup = &self.dedup;
+        self.fetching.own_data.retain(|&id, keys| {
+            keys.retain(|&(o, inc, pid)| !dedup.contains(o, inc, pid));
+            if keys.is_empty() {
+                released.push(id);
+                false
+            } else {
+                true
+            }
+        });
+        for id in released {
             self.maybe_release_content(id);
         }
     }

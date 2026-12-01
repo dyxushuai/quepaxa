@@ -44,7 +44,7 @@ impl Sim {
             n.generation += 1;
             // Clients reading there get no answer, as from any replica that shuts down.
             self.kv.abandon_reads(i);
-            let _ = writeln!(self.trace, "{} n{i} retires", self.now);
+            self.trace.line(format!("{} n{i} retires", self.now));
             return;
         }
         if let Some(r) = self.nodes[i].replica.as_ref() {
@@ -151,7 +151,7 @@ impl Sim {
                 self.kv.read_dropped(i, id);
             }
             Action::Reconfigured { epoch, members, from } => {
-                let _ = writeln!(self.trace, "{} n{i} epoch {epoch} from {}: {members:?}", self.now, from.0);
+                self.trace.line(format!("{} n{i} epoch {epoch} from {}: {members:?}", self.now, from.0));
                 let next: Vec<usize> = members.iter().map(|m| m.0 as usize).collect();
                 if let Some(seen) = self.epochs.applied.get(&epoch) {
                     assert!(
@@ -172,7 +172,7 @@ impl Sim {
                     let n = &mut self.nodes[back];
                     n.retiring = false;
                     if std::mem::take(&mut n.retired) {
-                        let _ = writeln!(self.trace, "{} n{back} rejoins", self.now);
+                        self.trace.line(format!("{} n{back} rejoins", self.now));
                         self.push(self.now, Event::Restart { node: back });
                     }
                 }
@@ -183,7 +183,7 @@ impl Sim {
                     "{}",
                     self.fail(&format!("permanent observer n{i} retired from epoch {epoch}"))
                 );
-                let _ = writeln!(self.trace, "{} n{i} retired from epoch {epoch}", self.now);
+                self.trace.line(format!("{} n{i} retired from epoch {epoch}", self.now));
                 // A replica that has not caught up with a later change adding it back may
                 // still report the older epoch; the operator knows better and keeps it.
                 let back = self
@@ -215,7 +215,7 @@ impl Sim {
                 self.nodes[gone].outstanding.clear();
                 self.kv.abandon_reads(gone);
             }
-            let _ = writeln!(self.trace, "{} epoch {} in force: {next:?}", self.now, self.epoch);
+            self.trace.line(format!("{} epoch {} in force: {next:?}", self.now, self.epoch));
             if self.cfg.reorder.is_some() {
                 self.report.reorder_in_force_us.get_or_insert(self.now / 1_000);
             }
@@ -232,7 +232,7 @@ impl Sim {
             self.nodes[i].next_commit += 1;
             self.kv.apply(i, &payloads);
         }
-        let _ = writeln!(self.trace, "{} n{i} commit {} ({} entries)", self.now, slot.0, entries.len());
+        self.trace.commit(self.now, i, slot.0, entries.len());
         match self.ledger.commit(slot.0, &entries) {
             Err(e) => panic!("{}", self.fail(&e)),
             Ok(false) => {}
@@ -288,7 +288,7 @@ impl Sim {
             self.nodes[i].snapshot = Some(snap.clone());
             self.nodes[i].installed = Some(snap.through);
             self.report.snapshots_installed += 1;
-            let _ = writeln!(self.trace, "{} n{i} install snapshot through {}", self.now, snap.through);
+            self.trace.line(format!("{} n{i} install snapshot through {}", self.now, snap.through));
             self.drain(i);
         }
     }

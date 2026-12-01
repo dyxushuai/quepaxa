@@ -168,6 +168,8 @@ impl Entries {
     /// counted as hedged. Returns how many.
     pub(in crate::replica) fn suspect(&mut self) -> u64 {
         let mut hedged = 0;
+        self.forwarded_by_time.clear();
+        self.forwarded_unacked.clear();
         for (id, (e, _)) in core::mem::take(&mut self.forwarded).into_iter().rev() {
             if let Some(o) = self.own.get_mut(&id) {
                 o.hedged = true;
@@ -188,6 +190,8 @@ impl Entries {
         let mut hedged = 0;
         for id in late {
             if let Some((e, since)) = self.forwarded.remove(&id) {
+                self.forwarded_by_time.remove(&(since, id));
+                self.forwarded_unacked.remove(&(since, id));
                 let from = At::Forwarded { since };
                 if aside {
                     self.moved(id, from, At::Pending);
@@ -233,6 +237,8 @@ impl Entries {
         self.pending.clear();
         self.relayed.clear();
         self.forwarded.clear();
+        self.forwarded_by_time.clear();
+        self.forwarded_unacked.clear();
         self.batches.clear();
         self.unslotted.clear();
         self.foreign = 0;

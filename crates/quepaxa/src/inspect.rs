@@ -6,7 +6,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use bytes::{BufMut, Bytes};
+use bytes::Bytes;
 
 use crate::batch::{self, DataId};
 use crate::crc::crc32c;
@@ -349,18 +349,17 @@ pub fn custody(records: &[Bytes]) -> Result<DiskCustody, String> {
 /// Encodes a batch value carrying `ENTRY_REF` items for `refs` (each `(id, content)`), for
 /// unit-testing G6 custody checks on hand-built record lists.
 pub fn ref_batch(refs: &[(DataIdView, &[u8])]) -> Bytes {
-    let mut out = Vec::with_capacity(4 + refs.len() * 33);
-    out.put_u32_le(u32::try_from(refs.len()).unwrap_or(u32::MAX));
-    for &(id, bytes) in refs {
-        out.put_u32_le(id.origin);
-        out.put_u64_le(id.incarnation);
-        out.put_u64_le(id.seq);
-        out.put_u8(3);
-        out.put_u32_le(8);
-        out.put_u32_le(u32::try_from(bytes.len()).unwrap_or(u32::MAX));
-        out.put_u32_le(crc32c(bytes));
-    }
-    Bytes::from(out)
+    let pieces: Vec<batch::Piece> = refs
+        .iter()
+        .map(|&(id, bytes)| {
+            batch::Piece::Ref(batch::Ref {
+                id: id.into(),
+                len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+                crc: crc32c(bytes),
+            })
+        })
+        .collect();
+    batch::encode_pieces(&pieces)
 }
 
 /// Encodes a durable `Incarnation` record, for unit-testing G6 custody checks.

@@ -243,6 +243,13 @@ impl Entries {
         {
             return Err(format!("E4: batch {seq} has nothing left to commit, and no prune is due"));
         }
+        if self.forwarded_by_time.len() != self.forwarded.len() {
+            return Err(format!(
+                "E4: forwarded_by_time len {} != forwarded len {}",
+                self.forwarded_by_time.len(),
+                self.forwarded.len()
+            ));
+        }
         Ok(())
     }
 }

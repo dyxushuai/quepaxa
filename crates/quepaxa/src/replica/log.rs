@@ -244,7 +244,9 @@ impl Replica {
 
     /// Announces `slot` decided to every known replica in the current or pending epoch.
     pub(super) fn broadcast_decided(&mut self, slot: Slot, priority: u64, key: ValueKey) {
-        for peer in self.schedule.everyone() {
+        let n = self.schedule.everyone().len();
+        for i in 0..n {
+            let peer = self.schedule.everyone()[i];
             if peer != self.me {
                 self.send(peer, Body::Decided { slot, priority, key });
             }

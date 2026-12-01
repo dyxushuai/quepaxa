@@ -292,11 +292,13 @@ impl Replica {
     }
 
     /// Whether `node` has said nothing since `t`.
+    #[cfg(any(test, debug_assertions))]
     fn silent_since(&self, node: NodeId, t: Timestamp) -> bool {
         self.watch.heard.get(&node).is_none_or(|h| *h <= t)
     }
 
     /// When the target has been silent for σ since `at`, if it has.
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn silent_at(&self, at: Timestamp) -> Option<Timestamp> {
         let target = self.target();
         let (to, since) = self.watch.forwarded_to?;
@@ -354,9 +356,68 @@ impl Replica {
 
     /// When own entry `id`, forwarded at `at`, is acted on: hedged when late, or sooner,
     /// with its target suspected, if the target stays silent.
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn hedge_at(&self, id: ProposalId, at: Timestamp) -> Option<Timestamp> {
         let (late, silent) = (self.lateness(id, at).map(|(t, _)| t), self.silent_at(at));
         late.into_iter().chain(silent).min()
+    }
+
+    /// Earliest `silent_at` across all forwarded own entries, in O(log P) via `forwarded_by_time`.
+    pub(super) fn earliest_silent_at(&self) -> Option<Timestamp> {
+        if self.entries.forwarded_is_empty() {
+            return None;
+        }
+        let target = self.target();
+        let (to, since) = self.watch.forwarded_to?;
+        if to != target {
+            return None;
+        }
+        let sigma = self.silence_wait(target)?;
+        let min_at = self.watch.heard.get(&target).copied().filter(|&h| h > since);
+        let (_, at) = match min_at {
+            Some(h) => self.entries.earliest_forwarded_since(h)?,
+            None => self.entries.oldest_forwarded()?,
+        };
+        Some(at.max(since).after(sigma))
+    }
+
+    /// Earliest `hedge_at` across all forwarded own entries without an O(P) full scan.
+    pub(super) fn earliest_forwarded_hedge_at(&self) -> Option<Timestamp> {
+        if self.entries.forwarded_is_empty() {
+            return None;
+        }
+        let mut earliest = self.earliest_silent_at();
+        let mut consider = |t: Option<Timestamp>| {
+            if let Some(ts) = t {
+                earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+            }
+        };
+        if let Some((min_id, min_at)) = self.entries.oldest_forwarded() {
+            let progressed = self.watch.progressed;
+            if min_at >= progressed {
+                consider(self.late(min_at, false).map(|(t, _)| t));
+            } else {
+                if let Some((_, s1_at)) = self.entries.earliest_forwarded_since(progressed) {
+                    consider(self.late(s1_at, false).map(|(t, _)| t));
+                }
+                if !self.watch.fwd.is_acked(min_id) {
+                    consider(self.late(min_at, false).map(|(t, _)| t));
+                } else {
+                    consider(self.late(min_at, true).map(|(t, _)| t));
+                    if let Some((_, unacked_at)) = self.entries.oldest_forwarded_unacked()
+                        && unacked_at < progressed
+                    {
+                        consider(self.late(unacked_at, false).map(|(t, _)| t));
+                    }
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        if self.entries.forwarded_len() <= 64 {
+            let expected = self.entries.forwarded_since().filter_map(|(id, at)| self.hedge_at(id, at)).min();
+            debug_assert_eq!(earliest, expected, "earliest_forwarded_hedge_at diverged from scan");
+        }
+        earliest
     }
 
     /// When to take over `slot`, seen at `seen`, from whoever started it.
