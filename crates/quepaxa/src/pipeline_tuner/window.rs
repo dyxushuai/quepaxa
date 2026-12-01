@@ -149,17 +149,24 @@ impl PeerTracker {
         let (continuous, advanced) = match self.peers.get_mut(&peer) {
             Some(p) => {
                 let gap = now.0.saturating_sub(p.last_heard.0);
-                p.last_heard = now;
                 if gap > silence_limit_ns {
+                    p.last_heard = now;
                     p.last_committed = peer_committed;
                     p.max_stall_ns = 0;
                     p.high_streak = 0;
                     (false, false)
-                } else if peer_committed > p.last_committed {
-                    p.last_committed = peer_committed;
-                    (true, true)
+                } else if peer_committed < p.last_committed {
+                    // Out-of-order envelope (e.g. reordered UDP or bulk stream): ignore
+                    // rather than feeding an already-passed commit index into stall detection.
+                    return None;
                 } else {
-                    (true, false)
+                    p.last_heard = now;
+                    if peer_committed > p.last_committed {
+                        p.last_committed = peer_committed;
+                        (true, true)
+                    } else {
+                        (true, false)
+                    }
                 }
             }
             None => {
@@ -216,6 +223,11 @@ impl PeerTracker {
             p.max_stall_ns = 0;
             p.high_streak = 0;
         }
+    }
+
+    #[cfg(kani)]
+    pub(super) fn peer_state(&self, peer: NodeId) -> Option<(u64, u64, u8)> {
+        self.peers.get(&peer).map(|p| (p.last_committed, p.max_stall_ns, p.high_streak))
     }
 
     fn lookup_slot_age(

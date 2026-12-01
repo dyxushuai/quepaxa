@@ -428,7 +428,7 @@ impl State {
             Arc::make_mut(&mut self.nodes[i]).refresh_fp();
             if self.down != Some(i) {
                 let n = &self.nodes[i];
-                n.replica.check_entries()?;
+                crate::invariants::check_replica(&n.replica)?;
                 crate::invariants::History::observe_replica_cow(
                     &mut self.history,
                     &self.epochs,

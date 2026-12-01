@@ -7,7 +7,7 @@ use bytes::Bytes;
 use super::Replica;
 use crate::batch::{self, DataId, Piece};
 use crate::content::PinError;
-use crate::types::{NodeId, Slot};
+use crate::types::{MAX_SLOT, NodeId, Slot};
 
 impl Replica {
     pub(in crate::replica) fn wake_pending_forwards(&mut self) {
@@ -196,10 +196,9 @@ impl Replica {
                 bump(slot);
             }
         }
-        let tip = Slot(self.committed.max(self.floor));
         for pf in &self.fetching.pending_forwards {
             if pf.pieces.iter().any(|p| matches!(p, Piece::Ref(r) if r.id == target)) {
-                bump(tip);
+                bump(Slot(MAX_SLOT));
             }
         }
         for (&slot, a) in &self.proposers {
@@ -227,11 +226,10 @@ impl Replica {
                 bump(r.id, slot);
             }
         }
-        let tip = Slot(self.committed.max(self.floor));
         for pf in &self.fetching.pending_forwards {
             for p in &pf.pieces {
                 if let Piece::Ref(r) = *p {
-                    bump(r.id, tip);
+                    bump(r.id, Slot(MAX_SLOT));
                 }
             }
         }
@@ -296,6 +294,40 @@ impl Replica {
     #[cfg(test)]
     pub(in crate::replica) fn fetch_slot(&self, id: DataId) -> Option<Slot> {
         self.fetching.fetches.get(&id).map(|f| f.slot)
+    }
+
+    #[cfg(any(test, feature = "model"))]
+    pub(in crate::replica) fn check_fetch_slots(&self) -> Result<(), alloc::string::String> {
+        for (&id, f) in &self.fetching.fetches {
+            if f.slot.0 > MAX_SLOT {
+                return Err(alloc::format!("Q1: fetch {id:?} has out-of-range slot {}", f.slot.0));
+            }
+        }
+        if !self.fetching.pending_forwards.is_empty() {
+            let needed = self.needed_data_slots();
+            for pf in &self.fetching.pending_forwards {
+                for p in &pf.pieces {
+                    if let Piece::Ref(r) = *p {
+                        let expected = self.active_waiter_slot(r.id);
+                        if needed.get(&r.id).copied() != expected {
+                            return Err(alloc::format!(
+                                "Q1: needed_data_slots {:?} disagrees with active_waiter_slot {:?} for {:?}",
+                                needed.get(&r.id),
+                                expected,
+                                r.id
+                            ));
+                        }
+                        if expected.is_none() {
+                            return Err(alloc::format!(
+                                "Q1: pending_forwards ref {:?} missing from active_waiter_slot",
+                                r.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Cleans up content tracking when compaction raises the floor.

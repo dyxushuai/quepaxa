@@ -390,7 +390,7 @@ impl Sim {
             let i = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if let Some(r) = self.nodes[i].replica.as_ref() {
-                if let Err(e) = r.check_entries() {
+                if let Err(e) = invariants::check_replica(r) {
                     return Err(self.fail(&e));
                 }
                 if let Err(e) = self.history.observe_replica(&self.epochs, i, r, || {

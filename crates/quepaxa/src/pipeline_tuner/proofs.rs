@@ -58,7 +58,7 @@ fn state_transitions_preserve_window_bounds() {
     tuner.current = cur;
 
     let now = Timestamp(t0.saturating_add(kani::any()));
-    match kani::any::<u8>() % 4 {
+    match kani::any::<u8>() % 6 {
         0 => {
             let _ = tuner.on_saturated(now);
         }
@@ -68,9 +68,61 @@ fn state_transitions_preserve_window_bounds() {
         2 => {
             let _ = tuner.on_slot_committed(kani::any(), kani::any(), kani::any(), now);
         }
+        3 => {
+            tuner.note_decided(Slot(kani::any()), now);
+        }
+        4 => {
+            let _ = tuner.on_peer_commit(NodeId(kani::any()), kani::any(), kani::any(), now, kani::any());
+        }
         _ => {
             tuner.reset(kani::any(), now);
         }
     }
     assert!(tuner.current() >= 1 && tuner.current() <= tuner.max_w);
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+fn peer_tracker_ignores_out_of_order_commits() {
+    let mut tracker = PeerTracker::new();
+    let peer = NodeId(1);
+    let t0: u64 = kani::any();
+    let dt: u64 = kani::any();
+    let silence_limit: u64 = kani::any();
+    kani::assume(dt <= silence_limit);
+    let t1 = Timestamp(t0.saturating_add(dt));
+
+    let first_slot: u64 = kani::any();
+    let prev_c: u64 = kani::any();
+    let stale_c: u64 = kani::any();
+    let local_c: u64 = kani::any();
+    kani::assume(stale_c < prev_c);
+
+    tracker.note_decided(Slot(first_slot), Timestamp(t0));
+    let _ = tracker.observe(
+        PeerReport {
+            peer,
+            committed: prev_c,
+            local_committed: local_c,
+            now: Timestamp(t0),
+            silence_limit_ns: silence_limit,
+        },
+        false,
+        Some(kani::any()),
+    );
+    let before = tracker.peer_state(peer);
+
+    let out = tracker.observe(
+        PeerReport {
+            peer,
+            committed: stale_c,
+            local_committed: local_c,
+            now: t1,
+            silence_limit_ns: silence_limit,
+        },
+        false,
+        Some(kani::any()),
+    );
+    assert!(out.is_none());
+    assert!(tracker.peer_state(peer) == before);
 }

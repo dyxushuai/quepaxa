@@ -497,6 +497,27 @@ impl PipelineTuner {
         self.peers.reset_window();
     }
 
+    #[cfg(test)]
+    pub(crate) fn max_peer_lag_ns(&mut self) -> u64 {
+        self.peers.max_lag_ns()
+    }
+
+    #[cfg(any(test, feature = "model"))]
+    pub(crate) fn check_invariants(&self) -> Result<(), alloc::string::String> {
+        if !(1..=self.max_w).contains(&self.current) {
+            return Err(alloc::format!("Q2: tuner current {} outside 1..={}", self.current, self.max_w));
+        }
+        if self.ladder_len == 0 || self.ladder_len > MAX_LADDER || self.ladder[0] != 1 {
+            return Err(alloc::format!("Q2: tuner ladder invalid len={}", self.ladder_len));
+        }
+        for i in 1..self.ladder_len {
+            if self.ladder[i - 1] >= self.ladder[i] {
+                return Err(alloc::format!("Q2: tuner ladder non-increasing at {i}"));
+            }
+        }
+        Ok(())
+    }
+
     fn next_rung(&self, w: u32) -> u32 {
         self.ladder[..self.ladder_len].iter().copied().find(|&r| r > w).unwrap_or(self.max_w)
     }

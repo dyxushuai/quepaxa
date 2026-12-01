@@ -524,3 +524,26 @@ impl Progress {
 fn show(p: &ProposalView) -> String {
     format!("prio {:#x} value {:?}", p.priority, p.value())
 }
+
+/// Checks per-replica internal invariants enforced across every simulation step:
+/// entry accounting (E1/E2/E4/E5/E6), Q1 fetch-slot / `pending_forwards` `MAX_SLOT`
+/// consistency, and Q2 `PipelineTuner` bounds.
+pub fn check_replica(r: &Replica) -> Result<(), String> {
+    r.check_entries()?;
+    r.check_fetch_and_tuner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quepaxa::{Config, Timestamp};
+
+    #[test]
+    fn check_replica_enforces_q1_and_q2_invariants() {
+        let mut cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]);
+        cfg.max_in_flight_slots = 8;
+        cfg.tune_in_flight_slots = true;
+        let r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        assert_eq!(check_replica(&r), Ok(()));
+    }
+}
