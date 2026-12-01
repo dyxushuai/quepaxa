@@ -292,11 +292,13 @@ impl Replica {
     }
 
     /// Whether `node` has said nothing since `t`.
+    #[cfg(any(test, debug_assertions))]
     fn silent_since(&self, node: NodeId, t: Timestamp) -> bool {
         self.watch.heard.get(&node).is_none_or(|h| *h <= t)
     }
 
     /// When the target has been silent for σ since `at`, if it has.
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn silent_at(&self, at: Timestamp) -> Option<Timestamp> {
         let target = self.target();
         let (to, since) = self.watch.forwarded_to?;
