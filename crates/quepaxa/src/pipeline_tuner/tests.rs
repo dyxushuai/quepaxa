@@ -195,6 +195,7 @@ fn downward_probe_rejected_when_follower_lag_spikes() {
     tuner.on_peer_commit(peer, 0, 0, Timestamp(t), 500 * MS);
 
     let mut decided_times: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let mut last_peer_c = 0u64;
     for _ in 0..600 {
         let w = tuner.current();
         let dt = (80 / u64::from(w)).max(10);
@@ -205,13 +206,45 @@ fn downward_probe_rejected_when_follower_lag_spikes() {
 
         let peer_lag_ms = if w < 8 { 900 } else { 200 };
         let cutoff = t.saturating_sub(peer_lag_ms * MS);
-        let peer_c = decided_times.partition_point(|&ts| ts <= cutoff) as u64;
+        let peer_c = (decided_times.partition_point(|&ts| ts <= cutoff) as u64).max(last_peer_c);
+        last_peer_c = peer_c;
         let _ = tuner.on_peer_commit(peer, peer_c, committed, Timestamp(t), 500 * MS);
 
         let res_ms = if w < 8 { 140 } else { 135 };
         let _ = tuner.on_slot_committed(40 * 1024, res_ms * MS, 80 * MS, Timestamp(t));
     }
     assert_eq!(tuner.current(), 8, "must reject downward probe to W=4 when follower lag spikes");
+}
+
+#[test]
+fn out_of_order_peer_commit_does_not_create_phantom_stall_or_abort_probe() {
+    let mut tuner = PipelineTuner::new(8, MIB, Timestamp(0));
+    let mut t = 0u64;
+    let peer = NodeId(2);
+    // Record slots 0..10 and advance peer smoothly to commit_index=10 with low lag.
+    for s in 0..10u64 {
+        t += 20 * MS;
+        tuner.note_decided(Slot(s), Timestamp(t));
+        let _ = tuner.on_peer_commit(peer, s + 1, s + 1, Timestamp(t), 500 * MS);
+        let _ = tuner.on_slot_committed(32 * 1024, 150 * MS, 20 * MS, Timestamp(t));
+    }
+    // Enter an upward probe (e.g. W=2) and keep peer caught up at 10.
+    while tuner.current() == 1 {
+        t += 20 * MS;
+        let _ = tuner.on_slot_committed(32 * 1024, 150 * MS, 20 * MS, Timestamp(t));
+    }
+    let probed_w = tuner.current();
+    assert!(probed_w > 1);
+    let lag_before = tuner.max_peer_lag_ns();
+
+    // Deliver 5 out-of-order stale envelopes (commit_index=1 < 10) within silence_limit.
+    for _ in 0..5 {
+        t += 10 * MS;
+        let changed = tuner.on_peer_commit(peer, 1, 10, Timestamp(t), 500 * MS);
+        assert_eq!(changed, None, "out-of-order peer_committed must not abort upward probe");
+    }
+    assert_eq!(tuner.current(), probed_w);
+    assert_eq!(tuner.max_peer_lag_ns(), lag_before, "out-of-order commit must not record phantom stall");
 }
 
 #[test]

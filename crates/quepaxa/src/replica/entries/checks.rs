@@ -50,6 +50,16 @@ impl Replica {
         self.entries.check(may_hold_pending, &self.dedup).map_err(|e| format!("n{}: {e}", self.me.0))
     }
 
+    /// Checks Q1 (in-flight fetch slot bounds and `pending_forwards` `MAX_SLOT` preservation)
+    /// and Q2 (pipeline tuner window bounds).
+    #[doc(hidden)]
+    pub fn check_fetch_and_tuner(&self) -> Result<(), String> {
+        if let Some(t) = &self.tuner {
+            t.check_invariants().map_err(|e| format!("n{}: {e}", self.me.0))?;
+        }
+        self.check_fetch_slots().map_err(|e| format!("n{}: {e}", self.me.0))
+    }
+
     /// Own entries of this incarnation both waiting to be handed on (or handed on) and in a
     /// local batch that is in a slot.
     #[cfg(feature = "model")]

@@ -320,7 +320,7 @@ impl Replica {
     }
 
     pub(super) fn fetch_refs_after(&mut self, slot: Slot, first: NodeId, missing: &[Ref], grace: u64) {
-        let mut by_target: BTreeMap<NodeId, Vec<DataId>> = BTreeMap::new();
+        let mut by_target: BTreeMap<(Slot, NodeId), Vec<DataId>> = BTreeMap::new();
         let interval = self.cfg.retransmit_interval;
         for &r in missing {
             let delay = if self.content.was_evicted(r.id) { 0 } else { grace };
@@ -337,7 +337,7 @@ impl Replica {
                     {
                         in_flight.sent = true;
                         in_flight.due = self.now.after(interval);
-                        by_target.entry(target).or_default().push(r.id);
+                        by_target.entry((s, target)).or_default().push(r.id);
                     }
                 }
                 continue;
@@ -357,7 +357,7 @@ impl Replica {
                         due: self.now.after(interval),
                     },
                 );
-                by_target.entry(target).or_default().push(r.id);
+                by_target.entry((slot, target)).or_default().push(r.id);
             } else {
                 self.fetching.fetches.insert(
                     r.id,
@@ -373,9 +373,9 @@ impl Replica {
                 );
             }
         }
-        for (target, ids) in by_target {
+        for ((fetch_slot, target), ids) in by_target {
             self.metrics.fetches += ids.len() as u64;
-            self.send(target, Body::Fetch { slot, ids });
+            self.send(target, Body::Fetch { slot: fetch_slot, ids });
         }
     }
 

@@ -5,7 +5,9 @@ use alloc::vec::Vec;
 use bytes::Bytes;
 use proptest::prelude::*;
 
+use crate::api::{Action, Config, Input};
 use crate::batch::{self, DataId, Entry, Item, Kind, Piece, Ref};
+use crate::codec::{Body, Envelope, Message, WireCtx, reply_proposal};
 use crate::crc::crc32c;
 use crate::dedup::Dedup;
 use crate::durable::Record;
@@ -13,9 +15,11 @@ use crate::pipeline_tuner::PipelineTuner;
 use crate::placement_policy::{PROBE_INTERVAL, Periods, Policy, WRITE_FLOOR};
 use crate::proposal::{LEADER_PRIORITY, Proposal, ValueKey};
 use crate::proposer::{Progress, Reply, SlotProposer};
+use crate::replica::Replica;
+use crate::replica::tests::{data_id, from_peer, replica_as};
 use crate::rng::ChaCha20;
 use crate::schedule::{LAG, Schedule};
-use crate::types::{NodeId, ProposalId, Slot, Timestamp};
+use crate::types::{MAX_SLOT, NodeId, ProposalId, Slot, Timestamp};
 
 fn prop_val(prio: u64, o: u32, inc: u64, seq: u64, byte: u8) -> Proposal {
     Proposal {
@@ -25,21 +29,64 @@ fn prop_val(prio: u64, o: u32, inc: u64, seq: u64, byte: u8) -> Proposal {
     }
 }
 
+fn mk_chunk(origin: u32, seq: u64, fill: u8) -> (DataId, Bytes, Ref) {
+    let entry = Entry {
+        origin: NodeId(origin),
+        incarnation: 1,
+        id: ProposalId(seq),
+        payload: Bytes::from(alloc::vec![fill; 70]),
+    };
+    let bytes = batch::encode(&[Item { entry, kind: Kind::App }]);
+    let id = data_id(origin, seq);
+    let rf = Ref { id, len: bytes.len() as u32, crc: crc32c(&bytes) };
+    (id, bytes, rf)
+}
+
+fn drain_persists(r: &mut Replica, out: &mut Vec<Action>, now: Timestamp) {
+    let mut i = 0;
+    while i < out.len() {
+        if let Action::Persist { id, .. } = out[i] {
+            r.handle(now, Input::Persisted(id)).unwrap();
+            r.poll_actions(out);
+        }
+        i += 1;
+    }
+}
+
+fn decode_fetches(out: &[Action]) -> Vec<(Slot, Vec<DataId>)> {
+    let wire = WireCtx {
+        cluster_id: [3; 16],
+        config_epoch: 0,
+        max_message_bytes: 1 << 20,
+        max_value_bytes: 1 << 19,
+    };
+    out.iter()
+        .filter_map(|a| match a {
+            Action::Send(o) => match Message::decode(&o.bytes, &wire).ok()?.body {
+                Body::Fetch { slot, ids } => Some((slot, ids)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// Q1: `batch::is_hedge` never allocates and matches `decode_pieces().is_ok()` + HEDGE_FLAG;
-    /// `u64::MAX` item ids or malformed frames return `false`.
+    /// Q1/Q-4: `batch::is_hedge` never allocates and matches `decode_pieces().is_ok()` + HEDGE_FLAG;
+    /// `u64::MAX` item ids, bad tags, or `ENTRY_REF` payload length mutations return `false`.
     #[test]
     fn q1_batch_is_hedge_matches_decode_and_bounds(
         count in 0usize..4,
         hedge in any::<bool>(),
-        corrupt_tail in any::<bool>(),
-        flip_max_id in any::<bool>(),
+        mutation in 0u8..6,
+        bad_tag in 4u8..=255,
+        bad_ref_len in prop_oneof![0u32..8, 9u32..24],
     ) {
         let mut pieces = Vec::new();
         for i in 0..count {
-            let id = if flip_max_id && i == 0 { u64::MAX - 1 } else { i as u64 + 1 };
+            let id = i as u64 + 1;
             if i % 2 == 0 {
                 pieces.push(Piece::Entry(Item {
                     entry: Entry {
@@ -58,16 +105,26 @@ proptest! {
                 }));
             }
         }
-        let mut buf = batch::encode_pieces_flagged(&pieces, hedge);
-        if flip_max_id && count > 0 {
-            let mut raw = buf.to_vec();
-            raw[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
-            buf = Bytes::from(raw);
-        } else if corrupt_tail {
-            let mut raw = buf.to_vec();
-            raw.push(0xAA);
-            buf = Bytes::from(raw);
+        let ref_offset = batch::encode_pieces_flagged(&pieces, hedge).len();
+        pieces.push(Piece::Ref(Ref {
+            id: DataId { origin: NodeId(9), incarnation: 1, seq: 99 },
+            len: 3,
+            crc: crc32c(b"abc"),
+        }));
+        let mut raw = batch::encode_pieces_flagged(&pieces, hedge).to_vec();
+        match mutation {
+            1 => raw[16..24].copy_from_slice(&u64::MAX.to_le_bytes()),
+            2 => raw.push(0xAA),
+            3 => raw[ref_offset + 20] = bad_tag,
+            4 => {
+                raw[ref_offset + 21..ref_offset + 25].copy_from_slice(&bad_ref_len.to_le_bytes());
+                raw.truncate(ref_offset + 25);
+                raw.extend(core::iter::repeat_n(0u8, bad_ref_len as usize));
+            }
+            5 => raw[ref_offset + 21..ref_offset + 25].copy_from_slice(&(bad_ref_len.max(9)).to_le_bytes()),
+            _ => {}
         }
+        let buf = Bytes::from(raw);
         let decoded_ok = batch::decode_pieces(&buf).is_ok();
         let flagged = (u32::from_le_bytes(buf[..4].try_into().unwrap()) & (1 << 31)) != 0;
         prop_assert_eq!(batch::is_hedge(&buf), decoded_ok && flagged);
@@ -225,32 +282,68 @@ proptest! {
         }
     }
 
-    /// Q6: `PipelineTuner` stays in `1..=max_w` and saturates on `u64::MAX` latencies (Bug Q3).
+    /// Q6/Q-3: `PipelineTuner` stays in `1..=max_w` under extreme latencies, `note_decided`,
+    /// and `on_peer_commit` lags; out-of-order peer commits and bulk `Body::Data` envelopes
+    /// never inject phantom stalls.
     #[test]
     fn q6_pipeline_tuner_extreme_latencies_never_overflow_and_stay_bounded(
         max_w in 1u32..64,
-        events in proptest::collection::vec((0u8..4, any::<u32>(), any::<u64>(), any::<u64>()), 1..24),
+        events in proptest::collection::vec((0u8..6, any::<u32>(), any::<u64>(), any::<u64>()), 1..24),
+        stale_delta in 1u64..10,
     ) {
         let mut t = PipelineTuner::new(max_w, 1024, Timestamp(1));
         let mut now = 1u64;
         for (op, w, res, rtt) in events {
             now = now.saturating_add(300_000_000);
             match op {
-                0 => {
-                    let _ = t.on_saturated(Timestamp(now));
+                0 => { let _ = t.on_saturated(Timestamp(now)); }
+                1 => { let _ = t.on_distress(Timestamp(now)); }
+                2 => { let _ = t.on_slot_committed(w, res, rtt, Timestamp(now)); }
+                3 => t.note_decided(Slot(res % 1024), Timestamp(now)),
+                4 => {
+                    let _ = t.on_peer_commit(NodeId(w % 4), res, rtt, Timestamp(now), 500_000_000);
                 }
-                1 => {
-                    let _ = t.on_distress(Timestamp(now));
-                }
-                2 => {
-                    let _ = t.on_slot_committed(w, res, rtt, Timestamp(now));
-                }
-                _ => {
-                    t.reset(w, Timestamp(now));
-                }
+                _ => t.reset(w, Timestamp(now)),
             }
             prop_assert!((1..=max_w.max(1)).contains(&t.current()));
         }
+        // Out-of-order peer_committed within silence_limit must not inject a phantom stall.
+        let mut t2 = PipelineTuner::new(8, 1 << 20, Timestamp(0));
+        let mut ts = 0u64;
+        for s in 0..12u64 {
+            ts += 20_000_000;
+            t2.note_decided(Slot(s), Timestamp(ts));
+            let _ = t2.on_peer_commit(NodeId(1), s + 1, s + 1, Timestamp(ts), 500_000_000);
+        }
+        let lag_before = t2.max_peer_lag_ns();
+        let stale = 12u64.saturating_sub(stale_delta);
+        ts += 10_000_000;
+        prop_assert_eq!(t2.on_peer_commit(NodeId(1), stale, 12, Timestamp(ts), 500_000_000), None);
+        prop_assert_eq!(t2.max_peer_lag_ns(), lag_before);
+
+        // Bulk-stream Body::Data with a stale commit_index must not feed PipelineTuner.
+        let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+        cfg.max_in_flight_slots = 8;
+        cfg.tune_in_flight_slots = true;
+        let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        let mut out = Vec::new();
+        r.poll_actions(&mut out);
+        drain_persists(&mut r, &mut out, Timestamp(0));
+        r.committed = 10;
+        if let Some(tn) = r.tuner.as_mut() {
+            for s in 0..10u64 {
+                tn.note_decided(Slot(s), Timestamp((s + 1) * 20_000_000));
+            }
+            let _ = tn.on_peer_commit(NodeId(1), 10, 10, Timestamp(200_000_000), 500_000_000);
+        }
+        let lag0 = r.tuner.as_mut().unwrap().max_peer_lag_ns();
+        let stale_data = Message {
+            env: Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(1), to: NodeId(0), commit_index: 0 },
+            body: Body::Data { id: data_id(1, 77), bytes: batch::encode(&[]) },
+        }
+        .encode();
+        r.handle(Timestamp(250_000_000), Input::Message(stale_data)).unwrap();
+        prop_assert_eq!(r.tuner.as_mut().unwrap().max_peer_lag_ns(), lag0);
     }
 
     /// Q7: `Follow` never postpones `deadline` when `on_heard` sees a non-advancing
@@ -297,5 +390,189 @@ proptest! {
                 }
             }
         }
+    }
+
+    /// Q-1: `pending_forwards` preserves `Slot(MAX_SLOT)` across `retry_fetches` and
+    /// `raise_floor_content`, compaction retains live fetches after stale parked slots clear,
+    /// and `fetch_refs_after` upgrades send `in_flight.slot` rather than caller's `slot`.
+    #[test]
+    fn q1_fetch_slot_compaction_and_pending_forward_max_slot(
+        stale_slot in 0u64..4,
+        live_gap in 1u64..6,
+        floor_extra in 0u64..3,
+        seq in 1u64..50,
+    ) {
+        let live_slot = stale_slot + live_gap;
+        let floor = stale_slot + 1 + floor_extra.min(live_gap - 1);
+        let (id_pf, _, ref_pf) = mk_chunk(2, seq, 0x11);
+        let (id_live, _, ref_live) = mk_chunk(2, seq + 100, 0x22);
+
+        // 1. Staged forward keeps Slot(MAX_SLOT) across retry_fetches & raise_floor_content.
+        let mut r = replica_as(0);
+        let mut out = Vec::new();
+        r.stage_forward(NodeId(2), seq, true, alloc::vec![Piece::Ref(ref_pf)], &[ref_pf]);
+        r.poll_actions(&mut out);
+        prop_assert_eq!(r.active_waiter_slot(id_pf), Some(Slot(MAX_SLOT)));
+        prop_assert_eq!(r.needed_data_slots().get(&id_pf).copied(), Some(Slot(MAX_SLOT)));
+        prop_assert_eq!(r.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
+        out.clear();
+        r.now = Timestamp(r.cfg.retransmit_interval * 2);
+        r.retry_fetches();
+        r.poll_actions(&mut out);
+        prop_assert_eq!(r.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
+        prop_assert!(decode_fetches(&out).iter().all(|(s, _)| *s == Slot(MAX_SLOT)));
+        r.raise_floor_content(floor);
+        prop_assert_eq!(r.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
+        prop_assert_eq!(r.check_entries(), Ok(()));
+        prop_assert_eq!(r.check_fetch_and_tuner(), Ok(()));
+
+        // 2. Compaction preserves live fetch after stale parked slot clears, and fetch
+        //    upgrades emit `in_flight.slot` rather than the caller's `slot` parameter.
+        let mut r2 = replica_as(1);
+        let p_live = Proposal {
+            priority: 0,
+            key: ValueKey { origin: NodeId(2), incarnation: 1, seq },
+            value: batch::encode_pieces(&[Piece::Ref(ref_live)]),
+        };
+        r2.park_request(Slot(stale_slot), NodeId(2), 4, p_live.clone(), &[ref_live]);
+        r2.park_request(Slot(live_slot), NodeId(1), 4, p_live, &[ref_live]);
+        r2.clear_parked_slot(Slot(stale_slot));
+        r2.raise_floor_content(floor);
+        prop_assert_eq!(r2.fetch_slot(id_live), Some(Slot(live_slot)));
+        let p_pf = Proposal {
+            priority: 0,
+            key: ValueKey { origin: NodeId(2), incarnation: 1, seq: seq + 200 },
+            value: batch::encode_pieces(&[Piece::Ref(ref_pf)]),
+        };
+        r2.park_request(Slot(live_slot), NodeId(2), 4, p_pf, &[]);
+        r2.fetch_refs_after(Slot(live_slot), NodeId(2), &[ref_pf], 10_000_000);
+        r2.poll_actions(&mut out);
+        out.clear();
+        r2.fetch_refs_after(Slot(MAX_SLOT), NodeId(2), &[ref_pf], 0);
+        r2.poll_actions(&mut out);
+        let sent = decode_fetches(&out);
+        prop_assert!(sent.iter().any(|(s, ids)| *s == Slot(live_slot) && ids.contains(&id_pf)));
+    }
+
+    /// Q-2: Proposer pin mismatch (CRC or length) removes the proposer, releases its local
+    /// batch, and preserves entries invariant E6.
+    #[test]
+    fn q2_proposer_pin_mismatch_preserves_e6(
+        seq in 1u64..100,
+        wrong_len in any::<bool>(),
+        crc_xor in 1u32..=u32::MAX,
+    ) {
+        let c = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+        let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+        let mut out = Vec::new();
+        r.poll_actions(&mut out);
+        drain_persists(&mut r, &mut out, Timestamp(0));
+        out.clear();
+
+        r.propose(Timestamp(1), Bytes::from_static(b"own-op")).unwrap();
+        r.poll_actions(&mut out);
+        drain_persists(&mut r, &mut out, Timestamp(1));
+        out.clear();
+        let slot = Slot(0);
+        let own_key = r.proposers.get(&slot).unwrap().prop.working().key;
+
+        let id = data_id(1, seq);
+        let stored = Bytes::from_static(b"held-bytes");
+        r.content.insert(id, stored.clone());
+        let bad_ref = Ref {
+            id,
+            len: if wrong_len { stored.len() as u32 + 1 } else { stored.len() as u32 },
+            crc: if wrong_len { crc32c(&stored) } else { crc32c(&stored) ^ crc_xor },
+        };
+        let bad = Proposal {
+            priority: 0,
+            key: ValueKey { origin: NodeId(1), incarnation: 1, seq },
+            value: batch::encode_pieces(&[Piece::Ref(bad_ref)]),
+        };
+        r.handle(
+            Timestamp(2),
+            from_peer(
+                1,
+                0,
+                Body::RecordReply {
+                    slot,
+                    req_step: 4,
+                    step: 6,
+                    first: Some(reply_proposal(&bad, own_key)),
+                    prev_agg: None,
+                },
+            ),
+        )
+        .unwrap();
+        r.poll_actions(&mut out);
+        prop_assert!(!r.proposers.contains_key(&slot));
+        prop_assert_eq!(r.check_entries(), Ok(()));
+        prop_assert_eq!(r.check_fetch_and_tuner(), Ok(()));
+    }
+
+    /// Q-5: Multi-ref proposals survive arbitrary valid `Body::Data` arrival permutations
+    /// interspersed with tampered frames (corrupt bytes, wrong length, `seq == u64::MAX`).
+    #[test]
+    fn q5_multi_ref_partial_data_permutations_and_tamper(
+        n_refs in 2usize..=4,
+        perm_seed in any::<u64>(),
+        tamper_kind in 0u8..3,
+    ) {
+        let mut r = replica_as(1);
+        let mut out = Vec::new();
+        let chunks: Vec<_> = (0..n_refs).map(|i| mk_chunk(2, 10 + i as u64, (i + 1) as u8)).collect();
+        let pieces: Vec<Piece> = chunks.iter().map(|(_, _, rf)| Piece::Ref(*rf)).collect();
+        let key = ValueKey { origin: NodeId(2), incarnation: 1, seq: 10 };
+        let prop = Proposal {
+            priority: 0,
+            key,
+            value: batch::encode_pieces(&pieces),
+        };
+        r.handle(
+            Timestamp(10),
+            from_peer(2, 1, Body::RecordRequest { slot: Slot(0), step: 4, proposal: prop }),
+        )
+        .unwrap();
+        r.poll_actions(&mut out);
+
+        let mut order: Vec<usize> = (0..n_refs).collect();
+        let mut rng = perm_seed | 1;
+        for i in (1..n_refs).rev() {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let j = (rng as usize) % (i + 1);
+            order.swap(i, j);
+        }
+        for (pos, &idx) in order.iter().enumerate() {
+            let (id, ref bytes, _) = chunks[idx];
+            let rej_before = r.metrics().messages_rejected;
+            let tampered = match tamper_kind {
+                0 => {
+                    let mut bad = bytes.to_vec();
+                    bad[0] ^= 0xFF;
+                    (id, Bytes::from(bad))
+                }
+                1 => (id, bytes.slice(..bytes.len() - 1)),
+                _ => (DataId { origin: id.origin, incarnation: id.incarnation, seq: u64::MAX }, bytes.clone()),
+            };
+            r.handle(
+                Timestamp(11 + pos as u64),
+                from_peer(2, 1, Body::Data { id: tampered.0, bytes: tampered.1 }),
+            )
+            .unwrap();
+            prop_assert_eq!(r.metrics().messages_rejected, rej_before + 1);
+            prop_assert!(r.fetch_slot(id).is_some());
+
+            r.handle(Timestamp(20 + pos as u64), from_peer(2, 1, Body::Data { id, bytes: bytes.clone() }))
+                .unwrap();
+            r.poll_actions(&mut out);
+            drain_persists(&mut r, &mut out, Timestamp(20 + pos as u64));
+            prop_assert_eq!(r.fetch_slot(id), None);
+            if pos + 1 < n_refs {
+                prop_assert!(r.parked_value(Slot(0), key).is_some());
+            }
+        }
+        prop_assert!(r.parked_value(Slot(0), key).is_none());
+        prop_assert_eq!(r.check_entries(), Ok(()));
+        prop_assert_eq!(r.check_fetch_and_tuner(), Ok(()));
     }
 }

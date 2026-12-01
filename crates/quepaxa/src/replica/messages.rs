@@ -73,6 +73,7 @@ impl Replica {
                     | Body::RttReply { .. }
                     | Body::CatchUp { .. }
                     | Body::Entries { .. }
+                    | Body::Data { .. }
             )
             && self.schedule.members(Slot(self.committed)).contains(&from)
         {
