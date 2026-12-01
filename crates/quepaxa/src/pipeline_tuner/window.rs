@@ -274,3 +274,168 @@ pub(super) fn smooth_u64(prev: u64, sample: u64) -> u64 {
 pub(super) fn smooth_u128(prev: u128, sample: u128) -> u128 {
     if prev == 0 { sample } else { prev - prev / 4 + sample / 4 }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_tracker_observe_prune_and_reset_boundaries() {
+        let mut pt = PeerTracker::new();
+        let peer = NodeId(2);
+        let silence = 100;
+        let limit = 50;
+
+        pt.note_decided(Slot(0), Timestamp(10));
+        pt.note_decided(Slot(1), Timestamp(20));
+
+        // Initial observation registers peer continuously from `t = 100`.
+        assert_eq!(
+            pt.observe(
+                PeerReport {
+                    peer,
+                    committed: 1,
+                    local_committed: 2,
+                    now: Timestamp(100),
+                    silence_limit_ns: silence
+                },
+                false,
+                Some(limit)
+            ),
+            None
+        );
+
+        // `gap == silence` stays continuous; `peer_committed == 1 < local_committed (2)` hits stall age:
+        // age of slot 1 at t = 200 is `200 - 20 = 180 > limit (50)`, so streak becomes 1.
+        assert_eq!(
+            pt.observe(
+                PeerReport {
+                    peer,
+                    committed: 1,
+                    local_committed: 2,
+                    now: Timestamp(200),
+                    silence_limit_ns: silence
+                },
+                false,
+                Some(limit)
+            ),
+            Some(1)
+        );
+        assert_eq!(pt.max_lag_ns(), 180);
+
+        // `gap == silence + 1` resets continuous streak and returns None.
+        assert_eq!(
+            pt.observe(
+                PeerReport {
+                    peer,
+                    committed: 1,
+                    local_committed: 2,
+                    now: Timestamp(301),
+                    silence_limit_ns: silence
+                },
+                false,
+                Some(limit)
+            ),
+            None
+        );
+        assert_eq!(pt.max_lag_ns(), 0);
+
+        // Next in-order advancement (`committed: 2 > 1`) measures slot 1 (`330 - 20 = 310`).
+        pt.observe(
+            PeerReport {
+                peer,
+                committed: 2,
+                local_committed: 2,
+                now: Timestamp(330),
+                silence_limit_ns: silence,
+            },
+            false,
+            Some(limit),
+        );
+        assert_eq!(pt.max_lag_ns(), 310);
+
+        // Exact `lag == limit` resets `high_streak` to 0 (`> limit` vs `>= limit`).
+        pt.note_decided(Slot(2), Timestamp(340));
+        assert_eq!(
+            pt.observe(
+                PeerReport {
+                    peer,
+                    committed: 3,
+                    local_committed: 3,
+                    now: Timestamp(390),
+                    silence_limit_ns: silence
+                },
+                false,
+                Some(limit)
+            ),
+            Some(0)
+        );
+        // `lag == limit + 1` increments streak to 1.
+        pt.note_decided(Slot(3), Timestamp(400));
+        assert_eq!(
+            pt.observe(
+                PeerReport {
+                    peer,
+                    committed: 4,
+                    local_committed: 4,
+                    now: Timestamp(451),
+                    silence_limit_ns: silence
+                },
+                false,
+                Some(limit)
+            ),
+            Some(1)
+        );
+
+        // Out-of-order lower `committed = 1 < last_committed (4)` must be ignored (`None`), leaving streak untouched.
+        assert_eq!(
+            pt.observe(
+                PeerReport {
+                    peer,
+                    committed: 1,
+                    local_committed: 4,
+                    now: Timestamp(460),
+                    silence_limit_ns: silence
+                },
+                false,
+                Some(limit)
+            ),
+            None
+        );
+
+        // `reset_window()` clears lag, max_stall_ns, and high_streak.
+        pt.reset_window();
+        assert_eq!(pt.max_lag_ns(), 0);
+
+        // `prune(now)` keeps peer at exact `PEER_PRUNE_NS` boundary and drops at `PEER_PRUNE_NS + 1`.
+        let mut pt2 = PeerTracker::new();
+        pt2.observe(
+            PeerReport {
+                peer: NodeId(7),
+                committed: 0,
+                local_committed: 0,
+                now: Timestamp(100),
+                silence_limit_ns: silence,
+            },
+            false,
+            None,
+        );
+        pt2.note_decided(Slot(0), Timestamp(0));
+        pt2.observe(
+            PeerReport {
+                peer: NodeId(7),
+                committed: 1,
+                local_committed: 1,
+                now: Timestamp(100),
+                silence_limit_ns: silence,
+            },
+            false,
+            None,
+        );
+        assert_eq!(pt2.max_lag_ns(), 100);
+        pt2.prune(Timestamp(100 + PEER_PRUNE_NS));
+        assert_eq!(pt2.max_lag_ns(), 100);
+        pt2.prune(Timestamp(100 + PEER_PRUNE_NS + 1));
+        assert_eq!(pt2.max_lag_ns(), 0);
+    }
+}

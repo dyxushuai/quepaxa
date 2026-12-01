@@ -355,9 +355,6 @@ impl Replica {
 
     /// Earliest `silent_at` across all forwarded own entries, in O(log P) via `forwarded_by_time`.
     pub(super) fn earliest_silent_at(&self) -> Option<Timestamp> {
-        if self.entries.forwarded_is_empty() {
-            return None;
-        }
         let target = self.target();
         let (to, since) = self.watch.forwarded_to?;
         if to != target {
@@ -404,9 +401,6 @@ impl Replica {
 
     /// Earliest `hedge_at` across all forwarded own entries without an O(P) full scan.
     pub(super) fn earliest_forwarded_hedge_at(&self) -> Option<Timestamp> {
-        if self.entries.forwarded_is_empty() {
-            return None;
-        }
         let earliest = match (self.earliest_silent_at(), self.earliest_forwarded_late_at()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

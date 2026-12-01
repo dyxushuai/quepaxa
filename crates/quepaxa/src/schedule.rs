@@ -659,4 +659,12 @@ mod tests {
         let epoch = Schedule { epoch_from: 1, ..s };
         assert!(!two.fits(0) && !later.fits(0) && !quiet.fits(0) && !epoch.fits(0));
     }
+
+    #[test]
+    fn read_members_union_excludes_retired_past_epochs() {
+        let mut s = Schedule::new(&ids(&[0, 1, 2]));
+        let (_, from) = s.reconfigure(Slot(0), 0, ids(&[1, 2, 3])).unwrap();
+        assert_eq!(s.read_members_union(Slot(from - 1)), &ids(&[0, 1, 2, 3]));
+        assert_eq!(s.read_members_union(Slot(from)), &ids(&[1, 2, 3]));
+    }
 }

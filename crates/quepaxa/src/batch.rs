@@ -785,4 +785,46 @@ mod tests {
             let _ = changes(&buf);
         });
     }
+
+    fn clear_header_bits(bytes: &Bytes, bits: u32) -> Bytes {
+        let mut raw = bytes.to_vec();
+        let header = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) & !bits;
+        raw[0..4].copy_from_slice(&header.to_le_bytes());
+        Bytes::from(raw)
+    }
+
+    #[test]
+    fn batch_flag_mismatch_and_all_content_keys_rejected() {
+        let reconf = Piece::Entry(Item { kind: Kind::Reconfigure, ..entry(1, 2, b"\x01") });
+        let rf = Piece::Ref(reference());
+
+        // Valid mixed batch has both HAS_CHANGES_FLAG and HAS_REFS_FLAG set.
+        let both = encode_pieces_flagged(&[reconf.clone(), rf], true);
+        assert!(is_hedge(&both));
+        assert_eq!(changes(&both).len(), 1);
+        assert_eq!(refs(&both), vec![reference()]);
+
+        // Missing HAS_CHANGES_FLAG with ENTRY_RECONFIGURE present is rejected everywhere.
+        let no_chg = clear_header_bits(&both, HAS_CHANGES_FLAG);
+        assert!(!is_hedge(&no_chg));
+        assert!(refs(&no_chg).is_empty());
+        assert!(matches!(decode_expanded(&no_chg, |_| Ok(Vec::new())), Err(DecodeError::BadTag)));
+
+        // Missing HAS_REFS_FLAG with ENTRY_REF present is rejected everywhere.
+        let no_ref = clear_header_bits(&both, HAS_REFS_FLAG);
+        assert!(changes(&no_ref).is_empty());
+        assert!(matches!(decode_expanded(&no_ref, |_| Ok(Vec::new())), Err(DecodeError::BadTag)));
+
+        // Reconfigure-only hedged batch without HAS_CHANGES_FLAG is rejected even when HAS_REFS_FLAG is false.
+        let reconf_only_bad = clear_header_bits(&encode_pieces_flagged(&[reconf], true), HAS_CHANGES_FLAG);
+        assert!(!is_hedge(&reconf_only_bad));
+        assert!(matches!(decode_expanded(&reconf_only_bad, |_| Ok(Vec::new())), Err(DecodeError::BadTag)));
+
+        // `all_content_keys` must reject `seq == u64::MAX` (even when ENTRY_APP) and non-ENTRY_APP tags.
+        let mut max_seq = encode(&[Item { kind: Kind::App, ..entry(1, 0, b"a") }]).to_vec();
+        max_seq[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(!all_content_keys(&Bytes::from(max_seq), |_, _, _| true));
+        let barrier = encode(&[Item { kind: Kind::Barrier, ..entry(1, 1, b"") }]);
+        assert!(!all_content_keys(&barrier, |_, _, _| true));
+    }
 }
