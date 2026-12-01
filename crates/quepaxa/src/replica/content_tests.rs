@@ -443,7 +443,7 @@ fn mismatched_data_and_refs_are_rejected() {
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     let before = r.metrics().messages_rejected;
-    // Delivering wrong bytes under (1, 1, 0) is rejected and does not satisfy the fetch.
+    // Delivering wrong bytes with a different length under (1, 1, 0) is rejected.
     r.handle(
         Timestamp(2),
         from_peer(0, 2, Body::Data { id: data_id(1, 0), bytes: Bytes::from_static(b"wrong") }),
@@ -452,6 +452,20 @@ fn mismatched_data_and_refs_are_rejected() {
     out.clear();
     r.poll_actions(&mut out);
     assert_eq!(r.metrics().messages_rejected, before + 1);
+    assert!(r.content.get(&data_id(1, 0)).is_none());
+    // Same expected length with wrong CRC must also be rejected without clearing valid bytes.
+    r.handle(
+        Timestamp(3),
+        from_peer(
+            0,
+            2,
+            Body::Data { id: data_id(1, 0), bytes: Bytes::from(alloc::vec![0u8; content().len()]) },
+        ),
+    )
+    .unwrap();
+    out.clear();
+    r.poll_actions(&mut out);
+    assert_eq!(r.metrics().messages_rejected, before + 2);
     assert!(r.content.get(&data_id(1, 0)).is_none());
     // Inline_batch_bytes < 64 is rejected at config validation.
     let mut bad_cfg = cfg();
@@ -489,7 +503,8 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
         }
     };
 
-    // 1. Staged forward dropped on mismatch releases its kept sibling ref.
+    // 1. Staged forward dropped on mismatch releases its kept sibling ref and bumps reject metric.
+    let rej_before = r.metrics().messages_rejected;
     let (id_a, bytes_a, ref_a) = make_data(0);
     let (id_b, _, ref_b) = make_data(1);
     r.content.insert(id_a, bytes_a);
@@ -502,12 +517,13 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
     // triggers `wake_pending_forwards` mismatch path and must release `id_a`.
     r.content.insert(id_b, Bytes::from(alloc::vec![9u8; ref_b.len as usize]));
     r.on_data(NodeId(1), data_id(2, 0), Bytes::from_static(b"wake"));
+    assert_eq!(r.metrics().messages_rejected, rej_before + 1);
     flood(&mut r, 100);
     assert!(r.content.get(&id_a).is_none(), "sibling ref released when staged forward dropped");
 
-    // 2. Proposer waiting on missing content dropped by `learn` releases its kept sibling ref.
-    let (id_c, bytes_c, ref_c) = make_data(2);
-    let (_, _, ref_d) = make_data(3);
+    // 2. Proposer waiting on missing content retains kept sibling ref until `learn` releases it.
+    let (id_c, bytes_c, ref_c) = make_data(150);
+    let (_, _, ref_d) = make_data(151);
     r.content.insert(id_c, bytes_c);
     r.propose(Timestamp(3), Bytes::from_static(b"x")).unwrap();
     out.clear();
@@ -530,6 +546,8 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
     out.clear();
     r.poll_actions(&mut out);
     assert!(r.proposers[&Slot(0)].waiting_content);
+    flood(&mut r, 160);
+    assert!(r.content.get(&id_c).is_some(), "waiting proposer must keep sibling ref");
     // Slot 0 decides with an inline value instead, removing the waiting proposer.
     r.learn(Slot(0), proposal(10, 2, 0), false, None, false);
     flood(&mut r, 200);
@@ -661,6 +679,7 @@ fn waking_missing_log_broadcasts_the_newly_held_tip() {
     out.clear();
     rep.poll_actions(&mut out);
     assert_eq!(rep.held, 2);
+    assert_eq!(rep.active_waiter_slot(data_id), None);
     let decided: Vec<(NodeId, u64, Slot)> = sent(&out)
         .into_iter()
         .filter_map(|o| {
@@ -1117,4 +1136,178 @@ fn compaction_preserves_live_fetch_after_stale_parked_slot() {
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(15));
     assert_eq!(rep.emitted_index(), 2);
+}
+
+fn make_two_refs(
+    seq0: u64,
+    seq1: u64,
+) -> ((crate::batch::DataId, Bytes, Ref), (crate::batch::DataId, Bytes, Ref), Proposal) {
+    let mk = |seq: u64| {
+        let e = Entry {
+            origin: NodeId(2),
+            incarnation: 1,
+            id: ProposalId(seq),
+            payload: Bytes::from(alloc::vec![seq as u8; 70]),
+        };
+        let bytes = batch::encode(&[Item { entry: e, kind: Kind::App }]);
+        let id = data_id(2, seq);
+        let rf = Ref { id, len: bytes.len() as u32, crc: crc32c(&bytes) };
+        (id, bytes, rf)
+    };
+    let a = mk(seq0);
+    let b = mk(seq1);
+    let prop = Proposal {
+        priority: 0,
+        key: ValueKey { origin: NodeId(2), incarnation: 1, seq: seq0 },
+        value: batch::encode_pieces(&[Piece::Ref(a.2), Piece::Ref(b.2)]),
+    };
+    (a, b, prop)
+}
+
+#[test]
+fn staged_forward_wakes_uncommitted_entries_only_after_missing_ref() {
+    let mut r = replica_as(0);
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    drain_persists(&mut r, &mut out, Timestamp(1));
+
+    let e_new = Entry {
+        origin: NodeId(1),
+        incarnation: 1,
+        id: ProposalId(42),
+        payload: Bytes::from_static(b"fresh-entry"),
+    };
+    let bytes = content();
+    let id = data_id(1, 0);
+    let rf = Ref { id, len: bytes.len() as u32, crc: crc32c(&bytes) };
+    let staged =
+        batch::encode_pieces(&[Piece::Entry(Item { entry: e_new, kind: Kind::App }), Piece::Ref(rf)]);
+    r.handle(Timestamp(2), from_peer(1, 0, Body::Forward { seq: 0, batch: staged })).unwrap();
+    out.clear();
+    r.poll_actions(&mut out);
+    assert!(r.proposers.is_empty());
+
+    r.handle(Timestamp(3), from_peer(1, 0, Body::Data { id, bytes })).unwrap();
+    out.clear();
+    r.poll_actions(&mut out);
+    drain_persists(&mut r, &mut out, Timestamp(3));
+    let proposed = r.proposers.get(&Slot(0)).expect("woken forward must start slot 0");
+    let pieces = batch::decode_pieces(&proposed.prop.working().value).expect("valid proposed pieces");
+    assert!(
+        pieces.iter().any(|p| matches!(p, Piece::Entry(item) if item.entry.id == ProposalId(42))),
+        "woken forward must retain uncommitted entry {pieces:?}"
+    );
+}
+
+#[test]
+fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
+    // 1. Slot 1 in missing_log behind held slot 0 with two missing refs: receiving one keeps
+    // held=1 and broadcasts no spurious `Decided` for slot 0.
+    let ((id_a, bytes_a, ref_a), (id_b, _, _), two_prop) = make_two_refs(10, 11);
+    let mut c0 = cfg();
+    c0.inline_batch_bytes = 64;
+    let p0 = Proposal {
+        priority: crate::proposal::LEADER_PRIORITY,
+        key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 0 },
+        value: Bytes::from_static(b"slot0"),
+    };
+    let records = [
+        Record::Incarnation(1).encode(),
+        Record::Decided { slot: Slot(0), proposal: p0 }.encode(),
+        Record::Decided { slot: Slot(1), proposal: two_prop.clone() }.encode(),
+    ];
+    let mut r_log = Replica::new(c0, records, Timestamp(0)).unwrap();
+    let mut out = Vec::new();
+    r_log.poll_actions(&mut out);
+    drain_persists(&mut r_log, &mut out, Timestamp(1));
+    assert_eq!(r_log.held, 1);
+    r_log.handle(Timestamp(2), from_peer(2, 0, Body::Data { id: id_a, bytes: bytes_a.clone() })).unwrap();
+    out.clear();
+    r_log.poll_actions(&mut out);
+    assert!(r_log.content.get(&id_a).is_some());
+    assert_eq!(r_log.held, 1);
+    assert_eq!(r_log.active_waiter_slot(id_a), Some(Slot(1)));
+    assert!(
+        sent(&out).iter().all(|o| !matches!(decode_msg(&o.bytes).body, Body::Decided { .. })),
+        "non-advancing partial Data must not broadcast Decided"
+    );
+
+    // 2. Parked RecordRequest with two missing refs must not re-park or re-trigger waiting proposer.
+    let mut r = replica_as(0);
+    out.clear();
+    r.poll_actions(&mut out);
+    drain_persists(&mut r, &mut out, Timestamp(1));
+    r.watch.reply.insert(NodeId(2), 50); // ensure fetch_grace > 0 so parked fetches start sent=false
+    r.handle(
+        Timestamp(2),
+        from_peer(2, 0, Body::RecordRequest { slot: Slot(1), step: 4, proposal: two_prop.clone() }),
+    )
+    .unwrap();
+    out.clear();
+    r.poll_actions(&mut out);
+    let parked_before = r.metrics().parked_requests;
+
+    // Waiting proposer at slot 0 adopts `two_prop`; partial Data must not emit Fetch for `id_b`.
+    r.propose(Timestamp(3), Bytes::from_static(b"seed")).unwrap();
+    out.clear();
+    r.poll_actions(&mut out);
+    drain_persists(&mut r, &mut out, Timestamp(3));
+    let reply_ab = Body::RecordReply {
+        slot: Slot(0),
+        req_step: 4,
+        step: 5,
+        first: Some(crate::codec::WireProposal {
+            priority: 9,
+            key: two_prop.key,
+            value: Some(two_prop.value.clone()),
+        }),
+        prev_agg: None,
+    };
+    r.handle(Timestamp(4), from_peer(2, 0, reply_ab)).unwrap();
+    out.clear();
+    r.poll_actions(&mut out);
+    assert!(r.proposers[&Slot(0)].waiting_content);
+
+    r.handle(Timestamp(5), from_peer(2, 0, Body::Data { id: id_a, bytes: bytes_a.clone() })).unwrap();
+    out.clear();
+    r.poll_actions(&mut out);
+    assert_eq!(r.metrics().parked_requests, parked_before);
+    assert!(
+        sent(&out).iter().all(|o| !matches!(decode_msg(&o.bytes).body, Body::Fetch { .. })),
+        "partial arrival must keep still-missing sibling deferred"
+    );
+
+    // 3. Duplicate Data for a proposer whose `waiting_content` is false must not re-send requests.
+    let mut r_idle = replica_as(0);
+    out.clear();
+    r_idle.poll_actions(&mut out);
+    drain_persists(&mut r_idle, &mut out, Timestamp(1));
+    r_idle.content.insert(id_a, bytes_a.clone());
+    r_idle.propose(Timestamp(2), Bytes::from_static(b"seed")).unwrap();
+    out.clear();
+    r_idle.poll_actions(&mut out);
+    drain_persists(&mut r_idle, &mut out, Timestamp(2));
+    let single_val = batch::encode_pieces(&[Piece::Ref(ref_a)]);
+    let reply_a = Body::RecordReply {
+        slot: Slot(0),
+        req_step: 4,
+        step: 5,
+        first: Some(crate::codec::WireProposal {
+            priority: 9,
+            key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 10 },
+            value: Some(single_val),
+        }),
+        prev_agg: None,
+    };
+    r_idle.handle(Timestamp(3), from_peer(2, 0, reply_a)).unwrap();
+    out.clear();
+    r_idle.poll_actions(&mut out);
+    drain_persists(&mut r_idle, &mut out, Timestamp(3));
+    assert!(!r_idle.proposers[&Slot(0)].waiting_content);
+
+    r_idle.handle(Timestamp(4), from_peer(2, 0, Body::Data { id: id_a, bytes: bytes_a })).unwrap();
+    out.clear();
+    r_idle.poll_actions(&mut out);
+    assert!(sent(&out).is_empty(), "idle proposer must not re-send on unsolicited Data");
+    let _ = id_b;
 }

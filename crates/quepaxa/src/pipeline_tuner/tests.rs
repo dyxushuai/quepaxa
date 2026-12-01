@@ -314,6 +314,61 @@ fn upward_probe_requires_eight_percent_gain_above_slack() {
 }
 
 #[test]
+fn upward_probe_allows_thirty_percent_peer_lag_slack() {
+    // At baseline peer_lag = 200 ms, 30% lag slack is 60 ms (> 40 ms floor): an upward
+    // probe whose follower lag rises to 250 ms (+50 ms) must still be accepted.
+    let mut tuner = PipelineTuner::new(8, MIB, Timestamp(0));
+    let mut t = 0u64;
+    let mut committed = 0u64;
+    let peer = NodeId(4);
+    let mut decided_times: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    for _ in 0..240 {
+        let w = tuner.current();
+        t += 20 * MS;
+        tuner.note_decided(Slot(committed), Timestamp(t));
+        decided_times.push(t);
+        committed += 1;
+
+        let peer_lag_ms = if w == 1 { 200 } else { 250 };
+        let cutoff = t.saturating_sub(peer_lag_ms * MS);
+        let peer_c = decided_times.partition_point(|&ts| ts <= cutoff) as u64;
+        let _ = tuner.on_peer_commit(peer, peer_c, committed, Timestamp(t), 500 * MS);
+
+        let res = if w == 1 { 300 * MS } else { 100 * MS };
+        let _ = tuner.on_slot_committed(1024, res, 20 * MS, Timestamp(t));
+    }
+    assert!(
+        tuner.current() >= 2,
+        "250 ms lag within 30% of 200 ms baseline must pass, W={}",
+        tuner.current()
+    );
+}
+
+#[test]
+fn downward_probe_uses_five_percent_score_tolerance() {
+    // Baseline 400 ms allows 5% regression (20 ms > 5 ms slack): 415 ms passes, 430 ms fails.
+    for (probe_ms, should_drop) in [(415, true), (430, false)] {
+        let mut tuner = PipelineTuner::new(8, MIB, Timestamp(0));
+        let mut t = 0u64;
+        for _ in 0..3 {
+            t += 100 * MS;
+            let _ = tuner.on_saturated(Timestamp(t));
+        }
+        assert_eq!(tuner.current(), 8);
+        for _ in 0..400 {
+            t += 20 * MS;
+            let res = if tuner.current() == 8 { 400 * MS } else { probe_ms * MS };
+            let _ = tuner.on_slot_committed(1024, res, 20 * MS, Timestamp(t));
+        }
+        if should_drop {
+            assert!(tuner.current() < 8, "{probe_ms} ms within 5% of 400 ms must step down");
+        } else {
+            assert_eq!(tuner.current(), 8, "{probe_ms} ms (>5% of 400 ms) must stay at W=8");
+        }
+    }
+}
+
+#[test]
 fn zero_slot_rtt_falls_back_to_residence_score() {
     // When `slot_rtt_ns == 0`, `raw_rtt` must fall back to `score.max(1)` rather than
     // collapsing `min_rtt` to 1 ns (which would crush `bpr` and `w_floor` to 1).

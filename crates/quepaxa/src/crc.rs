@@ -1,36 +1,6 @@
 //! CRC-32C (Castagnoli) for durable records: hardware-accelerated on x86_64 (SSE4.2)
 //! and aarch64 (CRC), with slicing-by-8 software fallback and no external dependency.
 
-const POLY: u32 = 0x82F6_3B78;
-
-/// `TABLES[0]` is the byte-at-a-time table; `TABLES[k]` advances a byte through `k` more
-/// zero bytes, so eight input bytes are folded per step ("slicing-by-8").
-const TABLES: [[u32; 256]; 8] = {
-    let mut t = [[0u32; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 { (c >> 1) ^ POLY } else { c >> 1 };
-            k += 1;
-        }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut k = 1;
-    while k < 8 {
-        let mut i = 0;
-        while i < 256 {
-            let prev = t[k - 1][i];
-            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
-            i += 1;
-        }
-        k += 1;
-    }
-    t
-};
-
 #[cfg(any(
     test,
     miri,
@@ -39,21 +9,53 @@ const TABLES: [[u32; 256]; 8] = {
         all(target_arch = "aarch64", target_feature = "crc")
     ))
 ))]
-pub(crate) fn crc32c_sw(data: &[u8]) -> u32 {
-    let (chunks, tail) = data.as_chunks::<8>();
-    let mut c = !0u32;
-    for b in chunks {
-        let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        c = TABLES[7][(lo & 0xFF) as usize]
-            ^ TABLES[6][((lo >> 8) & 0xFF) as usize]
-            ^ TABLES[5][((lo >> 16) & 0xFF) as usize]
-            ^ TABLES[4][(lo >> 24) as usize]
-            ^ TABLES[3][b[4] as usize]
-            ^ TABLES[2][b[5] as usize]
-            ^ TABLES[1][b[6] as usize]
-            ^ TABLES[0][b[7] as usize];
+mod sw {
+    const POLY: u32 = 0x82F6_3B78;
+
+    /// `TABLES[0]` is the byte-at-a-time table; `TABLES[k]` advances a byte through `k` more
+    /// zero bytes, so eight input bytes are folded per step ("slicing-by-8").
+    pub(super) const TABLES: [[u32; 256]; 8] = {
+        let mut t = [[0u32; 256]; 8];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 { (c >> 1) ^ POLY } else { c >> 1 };
+                k += 1;
+            }
+            t[0][i] = c;
+            i += 1;
+        }
+        let mut k = 1;
+        while k < 8 {
+            let mut i = 0;
+            while i < 256 {
+                let prev = t[k - 1][i];
+                t[k][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+                i += 1;
+            }
+            k += 1;
+        }
+        t
+    };
+
+    pub(super) fn crc32c_sw(data: &[u8]) -> u32 {
+        let (chunks, tail) = data.as_chunks::<8>();
+        let mut c = !0u32;
+        for b in chunks {
+            let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            c = TABLES[7][(lo & 0xFF) as usize]
+                ^ TABLES[6][((lo >> 8) & 0xFF) as usize]
+                ^ TABLES[5][((lo >> 16) & 0xFF) as usize]
+                ^ TABLES[4][(lo >> 24) as usize]
+                ^ TABLES[3][b[4] as usize]
+                ^ TABLES[2][b[5] as usize]
+                ^ TABLES[1][b[6] as usize]
+                ^ TABLES[0][b[7] as usize];
+        }
+        !tail.iter().fold(c, |c, &b| TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
     }
-    !tail.iter().fold(c, |c, &b| TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "sse4.2")))]
@@ -65,8 +67,12 @@ fn has_sse42() -> bool {
         1 => return false,
         _ => {}
     }
-    let leaf0 = core::arch::x86_64::__cpuid(0);
-    let ok = leaf0.eax >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 20)) != 0;
+    // SAFETY: CPUID leaf 0 and leaf 1 are always safe to query on x86_64 (`unsafe fn` on MSRV 1.89).
+    #[allow(unused_unsafe)]
+    let ok = unsafe {
+        let leaf0 = core::arch::x86_64::__cpuid(0);
+        leaf0.eax >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 20)) != 0
+    };
     HW_CRC.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
     ok
 }
@@ -94,12 +100,18 @@ unsafe fn crc32c_aarch64(data: &[u8]) -> u32 {
     let (chunks, tail) = data.as_chunks::<8>();
     let mut c = !0u32;
     for b in chunks {
-        // SAFETY: caller ensures ARMv8 CRC instructions are enabled.
-        c = unsafe { __crc32cd(c, u64::from_le_bytes(*b)) };
+        // SAFETY: caller ensures ARMv8 CRC instructions are enabled; `#[allow(unused_unsafe)]` spans MSRV/stable.
+        #[allow(unused_unsafe)]
+        {
+            c = unsafe { __crc32cd(c, u64::from_le_bytes(*b)) };
+        }
     }
     for &b in tail {
-        // SAFETY: caller ensures ARMv8 CRC instructions are enabled.
-        c = unsafe { __crc32cb(c, b) };
+        // SAFETY: caller ensures ARMv8 CRC instructions are enabled; `#[allow(unused_unsafe)]` spans MSRV/stable.
+        #[allow(unused_unsafe)]
+        {
+            c = unsafe { __crc32cb(c, b) };
+        }
     }
     !c
 }
@@ -116,7 +128,7 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
             // SAFETY: has_sse42 confirmed CPUID leaf 1 ECX bit 20 (SSE4.2).
             unsafe { crc32c_sse42(data) }
         } else {
-            crc32c_sw(data)
+            sw::crc32c_sw(data)
         }
     }
     #[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
@@ -126,13 +138,13 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
     }
     #[cfg(any(miri, not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "crc")))))]
     {
-        crc32c_sw(data)
+        sw::crc32c_sw(data)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{crc32c, crc32c_sw};
+    use super::{crc32c, sw};
 
     // Check values from RFC 3720 appendix B.4 and the CRC catalogue.
     #[test]
@@ -146,14 +158,14 @@ mod tests {
     }
 
     fn bytewise(data: &[u8]) -> u32 {
-        !data.iter().fold(!0u32, |c, &b| super::TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
+        !data.iter().fold(!0u32, |c, &b| sw::TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
     }
 
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
         #[test]
         fn slicing_matches_bytewise(data in proptest::collection::vec(proptest::num::u8::ANY, 0..100)) {
-            proptest::prop_assert_eq!(crc32c_sw(&data), bytewise(&data));
+            proptest::prop_assert_eq!(sw::crc32c_sw(&data), bytewise(&data));
         }
 
         #[test]
@@ -161,9 +173,9 @@ mod tests {
             data in proptest::collection::vec(proptest::num::u8::ANY, 0..4200),
             offset in 0usize..16,
         ) {
-            proptest::prop_assert_eq!(crc32c(&data), crc32c_sw(&data));
+            proptest::prop_assert_eq!(crc32c(&data), sw::crc32c_sw(&data));
             let slice = data.get(offset..).unwrap_or(&[]);
-            proptest::prop_assert_eq!(crc32c(slice), crc32c_sw(slice));
+            proptest::prop_assert_eq!(crc32c(slice), sw::crc32c_sw(slice));
         }
     }
 }

@@ -343,10 +343,6 @@ impl Entries {
         self.forwarded.iter().map(|(id, (_, at))| (*id, *at))
     }
 
-    pub(super) fn has_forwarded(&self) -> bool {
-        !self.forwarded.is_empty()
-    }
-
     /// Own entry `id`, if it waits on the target.
     pub(super) fn forwarded_item(&self, id: ProposalId) -> Option<&Item> {
         self.forwarded.get(&id).map(|(i, _)| i)

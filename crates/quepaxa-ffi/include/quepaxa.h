@@ -142,6 +142,46 @@
 // snapshot hid whether it was applied; check the members in force (ABI 0.9).
 #define QPX_DROP_UNRESOLVED 3
 
+// Largest batch of entries per slot, bytes (`u32`).
+#define QPX_CONFIG_MAX_BATCH_BYTES 1
+
+// Largest accepted message, bytes (`u32`).
+#define QPX_CONFIG_MAX_MESSAGE_BYTES 2
+
+// Concurrent slots driven by this replica (`u32`, at most 64).
+#define QPX_CONFIG_MAX_IN_FLIGHT_SLOTS 3
+
+// Outstanding proposals before `QPX_ERR_BUSY` (`u32`).
+#define QPX_CONFIG_MAX_OUTSTANDING_PROPOSALS 4
+
+// Record request retransmission interval, nanoseconds.
+#define QPX_CONFIG_RETRANSMIT_INTERVAL_NS 5
+
+// Lower bound of the hedge delay, nanoseconds.
+#define QPX_CONFIG_HEDGE_MIN_NS 6
+
+// Upper bound of the hedge delay, nanoseconds.
+#define QPX_CONFIG_HEDGE_MAX_NS 7
+
+// Leader placement on this member: 1 on, 0 off (the default). Enable it on every member
+// (ABI 0.10).
+#define QPX_CONFIG_PLACEMENT 8
+
+// How long a member must keep a 20% gain before placement moves the leader to it,
+// nanoseconds (ABI 0.10).
+#define QPX_CONFIG_PLACEMENT_SUSTAIN_NS 9
+
+// How long placement leaves any change of the leader order alone, nanoseconds (ABI 0.10).
+#define QPX_CONFIG_PLACEMENT_HOLD_NS 10
+
+// Largest forwarded chunk that travels inline, bytes (`u32`, at least 64; default `1024`;
+// set to `u32::MAX` to keep every chunk inline). Larger chunks travel by reference as data
+// batches (ABI 0.11).
+#define QPX_CONFIG_INLINE_BATCH_BYTES 11
+
+// Online `in_flight_slots` tuning while leading: 1 on, 0 off (the default) (ABI 0.12).
+#define QPX_CONFIG_TUNE_IN_FLIGHT_SLOTS 12
+
 // Network messages rejected (malformed, foreign or from non-members).
 #define QPX_METRIC_MESSAGES_REJECTED 1
 
@@ -207,46 +247,6 @@
 
 // Times the online pipeline tuner adjusted `in_flight_slots` (ABI 0.12).
 #define QPX_METRIC_PIPELINE_ADJUSTMENTS 22
-
-// Largest batch of entries per slot, bytes (`u32`).
-#define QPX_CONFIG_MAX_BATCH_BYTES 1
-
-// Largest accepted message, bytes (`u32`).
-#define QPX_CONFIG_MAX_MESSAGE_BYTES 2
-
-// Concurrent slots driven by this replica (`u32`, at most 64).
-#define QPX_CONFIG_MAX_IN_FLIGHT_SLOTS 3
-
-// Outstanding proposals before `QPX_ERR_BUSY` (`u32`).
-#define QPX_CONFIG_MAX_OUTSTANDING_PROPOSALS 4
-
-// Record request retransmission interval, nanoseconds.
-#define QPX_CONFIG_RETRANSMIT_INTERVAL_NS 5
-
-// Lower bound of the hedge delay, nanoseconds.
-#define QPX_CONFIG_HEDGE_MIN_NS 6
-
-// Upper bound of the hedge delay, nanoseconds.
-#define QPX_CONFIG_HEDGE_MAX_NS 7
-
-// Leader placement on this member: 1 on, 0 off (the default). Enable it on every member
-// (ABI 0.10).
-#define QPX_CONFIG_PLACEMENT 8
-
-// How long a member must keep a 20% gain before placement moves the leader to it,
-// nanoseconds (ABI 0.10).
-#define QPX_CONFIG_PLACEMENT_SUSTAIN_NS 9
-
-// How long placement leaves any change of the leader order alone, nanoseconds (ABI 0.10).
-#define QPX_CONFIG_PLACEMENT_HOLD_NS 10
-
-// Largest forwarded chunk that travels inline, bytes (`u32`, at least 64; default `1024`;
-// set to `u32::MAX` to keep every chunk inline). Larger chunks travel by reference as data
-// batches (ABI 0.11).
-#define QPX_CONFIG_INLINE_BATCH_BYTES 11
-
-// Online `in_flight_slots` tuning while leading: 1 on, 0 off (the default) (ABI 0.12).
-#define QPX_CONFIG_TUNE_IN_FLIGHT_SLOTS 12
 
 // Replica configuration: create it with `qpx_config_new`, adjust it with `qpx_config_set`
 // and `qpx_config_set_leader_order`, pass it to `qpx_replica_new` (which copies it), and
@@ -323,6 +323,83 @@ int32_t qpx_replica_new(const qpx_config *cfg,
 // # Safety
 // `h` must come from `qpx_replica_new` and not be used afterwards.
 void qpx_replica_free(qpx_replica *h);
+
+// Copies the description of the calling thread's most recent failing call (empty if the
+// last call succeeded) as a NUL-terminated string. Two-call pattern: with too small a
+// `cap` it returns `QPX_BUFFER_TOO_SMALL` after writing the needed size (including the
+// NUL) to `out_len`.
+//
+// # Safety
+// `buf` must be writable for `cap` bytes (or null with `cap` 0); `out_len` writable.
+int32_t qpx_last_error(char *buf, size_t cap, size_t *out_len);
+
+// Takes the next action into `out`, or returns `QPX_EMPTY`.
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_poll(qpx_replica *h, qpx_action *out);
+
+// Record `i` of the current persist action.
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_action_record(qpx_replica *h, size_t i, qpx_bytes *out);
+
+// Message `i` gated on the current persist action, and its destination.
+//
+// # Safety
+// `h` must be a live handle; `to` and `out` writable.
+int32_t qpx_action_then(qpx_replica *h, size_t i, uint32_t *to, qpx_bytes *out);
+
+// Member `i` of the current `QPX_ACTION_RECONFIGURED` action (preferred leaders first).
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_action_member(qpx_replica *h, size_t i, uint32_t *out);
+
+// Entry `i` of the current commit action.
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_action_entry(qpx_replica *h, size_t i, qpx_entry *out);
+
+// Creates a configuration with default settings: `cluster_id` (16 bytes; messages from
+// other clusters are dropped), this replica's `id`, the `members_len` configured members at
+// `members` (including this one; a joining replica lists the original members), and
+// `seed` (32 bytes of fresh CSPRNG output on every start; never reuse it).
+//
+// # Safety
+// `cluster_id` must point to 16 readable bytes, `seed` to 32, `members` to `members_len`
+// ids (or be null when it is 0); `out` must be writable. On success `*out` owns a
+// configuration to release with `qpx_config_free`.
+int32_t qpx_config_new(const uint8_t *cluster_id,
+                       uint32_t id,
+                       const uint32_t *members,
+                       size_t members_len,
+                       const uint8_t *seed,
+                       qpx_config **out);
+
+// Sets option `option` (`QPX_CONFIG_*`) to `value`. An unknown option, or a value too large
+// for it, is `QPX_ERR_INVALID_ARGUMENT`; whether the settings are consistent is checked by
+// `qpx_replica_new` (`QPX_ERR_INVALID_CONFIG`).
+//
+// # Safety
+// `cfg` must come from `qpx_config_new` and not be used concurrently.
+int32_t qpx_config_set(qpx_config *cfg, uint32_t option, uint64_t value);
+
+// Sets the preferred leaders, first to last: every member once, or none (`len` 0) for
+// "by id". Every member must use the same order.
+//
+// # Safety
+// `cfg` must come from `qpx_config_new` and not be used concurrently; `order` must point
+// to `len` ids (or be null when it is 0).
+int32_t qpx_config_set_leader_order(qpx_config *cfg, const uint32_t *order, size_t len);
+
+// Releases a configuration (null is ignored). Replicas created from it are unaffected.
+//
+// # Safety
+// `cfg` must come from `qpx_config_new` and not be used afterwards.
+void qpx_config_free(qpx_config *cfg);
 
 // Queues a write; its id is written to `out_id`.
 //
@@ -432,83 +509,6 @@ int32_t qpx_install_snapshot(qpx_replica *h,
 // # Safety
 // `h` must be a live handle; `out` writable.
 int32_t qpx_metric(qpx_replica *h, uint32_t metric, uint64_t *out);
-
-// Copies the description of the calling thread's most recent failing call (empty if the
-// last call succeeded) as a NUL-terminated string. Two-call pattern: with too small a
-// `cap` it returns `QPX_BUFFER_TOO_SMALL` after writing the needed size (including the
-// NUL) to `out_len`.
-//
-// # Safety
-// `buf` must be writable for `cap` bytes (or null with `cap` 0); `out_len` writable.
-int32_t qpx_last_error(char *buf, size_t cap, size_t *out_len);
-
-// Takes the next action into `out`, or returns `QPX_EMPTY`.
-//
-// # Safety
-// `h` must be a live handle; `out` writable.
-int32_t qpx_poll(qpx_replica *h, qpx_action *out);
-
-// Record `i` of the current persist action.
-//
-// # Safety
-// `h` must be a live handle; `out` writable.
-int32_t qpx_action_record(qpx_replica *h, size_t i, qpx_bytes *out);
-
-// Message `i` gated on the current persist action, and its destination.
-//
-// # Safety
-// `h` must be a live handle; `to` and `out` writable.
-int32_t qpx_action_then(qpx_replica *h, size_t i, uint32_t *to, qpx_bytes *out);
-
-// Member `i` of the current `QPX_ACTION_RECONFIGURED` action (preferred leaders first).
-//
-// # Safety
-// `h` must be a live handle; `out` writable.
-int32_t qpx_action_member(qpx_replica *h, size_t i, uint32_t *out);
-
-// Entry `i` of the current commit action.
-//
-// # Safety
-// `h` must be a live handle; `out` writable.
-int32_t qpx_action_entry(qpx_replica *h, size_t i, qpx_entry *out);
-
-// Creates a configuration with default settings: `cluster_id` (16 bytes; messages from
-// other clusters are dropped), this replica's `id`, the `members_len` configured members at
-// `members` (including this one; a joining replica lists the original members), and
-// `seed` (32 bytes of fresh CSPRNG output on every start; never reuse it).
-//
-// # Safety
-// `cluster_id` must point to 16 readable bytes, `seed` to 32, `members` to `members_len`
-// ids (or be null when it is 0); `out` must be writable. On success `*out` owns a
-// configuration to release with `qpx_config_free`.
-int32_t qpx_config_new(const uint8_t *cluster_id,
-                       uint32_t id,
-                       const uint32_t *members,
-                       size_t members_len,
-                       const uint8_t *seed,
-                       qpx_config **out);
-
-// Sets option `option` (`QPX_CONFIG_*`) to `value`. An unknown option, or a value too large
-// for it, is `QPX_ERR_INVALID_ARGUMENT`; whether the settings are consistent is checked by
-// `qpx_replica_new` (`QPX_ERR_INVALID_CONFIG`).
-//
-// # Safety
-// `cfg` must come from `qpx_config_new` and not be used concurrently.
-int32_t qpx_config_set(qpx_config *cfg, uint32_t option, uint64_t value);
-
-// Sets the preferred leaders, first to last: every member once, or none (`len` 0) for
-// "by id". Every member must use the same order.
-//
-// # Safety
-// `cfg` must come from `qpx_config_new` and not be used concurrently; `order` must point
-// to `len` ids (or be null when it is 0).
-int32_t qpx_config_set_leader_order(qpx_config *cfg, const uint32_t *order, size_t len);
-
-// Releases a configuration (null is ignored). Replicas created from it are unaffected.
-//
-// # Safety
-// `cfg` must come from `qpx_config_new` and not be used afterwards.
-void qpx_config_free(qpx_config *cfg);
 
 #ifdef __cplusplus
 }  // extern "C"
