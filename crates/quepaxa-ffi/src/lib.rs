@@ -510,8 +510,9 @@ pub unsafe extern "C" fn qpx_last_error(buf: *mut std::ffi::c_char, cap: usize, 
 
 const _: () = {
     const fn assert_send<T: Send>() {}
+    const fn assert_send_sync<T: Send + Sync>() {}
     assert_send::<qpx_replica>();
-    assert_send::<qpx_config>();
+    assert_send_sync::<qpx_config>();
 };
 
 #[cfg(test)]

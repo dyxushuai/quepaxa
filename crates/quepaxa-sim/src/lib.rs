@@ -18,9 +18,7 @@ mod trace;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use bytes::Bytes;
-use quepaxa::{
-    Action, Config, Entry, Input, NodeId, Outbound, PersistId, ProposalId, Replica, Slot, Timestamp,
-};
+use quepaxa::{Config, Input, NodeId, Outbound, PersistId, ProposalId, Replica, Slot, Timestamp};
 
 pub use config::{Report, SimConfig, WriteWeights};
 pub use rng::SplitMix64;
@@ -155,6 +153,7 @@ impl std::fmt::Debug for Sim {
 
 impl Sim {
     /// Builds a fresh cluster.
+    #[must_use]
     pub fn new(cfg: SimConfig) -> Self {
         let rng = SplitMix64::new(cfg.seed);
         let nodes_len = cfg.nodes + cfg.spares + cfg.observers;
@@ -543,7 +542,7 @@ impl Sim {
                     return Err(self.fail(&e));
                 }
                 for out in p.then {
-                    self.net_send(node, out);
+                    self.net_send(node, &out);
                 }
                 let r = self.nodes[node].replica.as_mut().expect("live generation");
                 r.handle(Timestamp(self.now), Input::Persisted(PersistId(id))).map_err(|e| e.to_string())?;

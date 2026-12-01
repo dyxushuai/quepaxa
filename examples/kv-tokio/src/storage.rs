@@ -18,6 +18,7 @@ use crate::kv::{Entry, Kv};
 use crate::sync::{Arc, Mutex};
 
 /// The application state persisted with a snapshot.
+#[derive(Debug)]
 pub struct Snapshot {
     /// Last slot the state covers.
     pub through: u64,
@@ -27,6 +28,7 @@ pub struct Snapshot {
     pub kv: Kv,
 }
 
+#[derive(Debug)]
 pub struct Disk {
     dir: PathBuf,
     log: File,
@@ -35,7 +37,7 @@ pub struct Disk {
 
 /// Writes application snapshots, from any thread, never replacing a newer one with an
 /// older one: the log below a saved snapshot may already be gone.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SnapshotWriter {
     dir: PathBuf,
     /// `through` of the newest snapshot saved by this process.
@@ -335,7 +337,7 @@ mod tests {
             let mut bytes = fs::read(&path).unwrap();
             bytes[at] ^= 0x40; // the first record's length (pointing past the end) or payload
             fs::write(&path, &bytes).unwrap();
-            let err = Disk::open(&dir).err().expect("corruption is not a torn tail");
+            let err = Disk::open(&dir).expect_err("corruption is not a torn tail");
             assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{name}");
             assert_eq!(fs::read(&path).unwrap(), bytes, "{name}: nothing was truncated");
         }
@@ -362,7 +364,7 @@ mod tests {
         bytes.extend(frame(&[Bytes::from(vec![3u8; 600])]));
         bytes.extend([0; 2 * SECTOR]);
         fs::write(&path, &bytes).unwrap();
-        assert_eq!(Disk::open(&dir).err().expect("corrupt").kind(), io::ErrorKind::InvalidData);
+        assert_eq!(Disk::open(&dir).expect_err("corrupt").kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
@@ -373,7 +375,7 @@ mod tests {
         let mut bytes = fs::read(&path).unwrap();
         *bytes.last_mut().unwrap() ^= 0x40;
         fs::write(&path, &bytes).unwrap();
-        let err = Disk::open(&dir).err().expect("an acknowledged record is not a torn tail");
+        let err = Disk::open(&dir).expect_err("an acknowledged record is not a torn tail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
@@ -393,7 +395,7 @@ mod tests {
             return;
         }
         assert_eq!(
-            opened.err().expect("the new entry cannot be made durable").kind(),
+            opened.expect_err("the new entry cannot be made durable").kind(),
             io::ErrorKind::PermissionDenied
         );
     }

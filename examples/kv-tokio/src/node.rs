@@ -25,6 +25,7 @@ use crate::sync::{Arc, Condvar, Mutex, MutexGuard, thread};
 pub const MAX_FRAME: usize = 64 << 20;
 
 /// A frame between replicas: `[kind u8][payload]`.
+#[derive(Debug)]
 pub enum PeerFrame {
     Msg(Bytes),
     SnapshotRequest,
@@ -58,6 +59,7 @@ impl PeerFrame {
 /// `ctrl`, consensus messages take `msgs`, bulk payload messages (`Data`, `Entries`) take
 /// `data`, and snapshots take the paced `bulk` queue: liveness never waits behind proposal
 /// payloads, and consensus never waits behind bulk data or a snapshot.
+#[derive(Debug)]
 pub struct PeerLink {
     ctrl: Sender<Vec<u8>>,
     msgs: Sender<Vec<u8>>,
@@ -108,6 +110,7 @@ impl PeerLink {
     }
 }
 
+#[derive(Debug)]
 pub enum Ev {
     Peer {
         from: u32,

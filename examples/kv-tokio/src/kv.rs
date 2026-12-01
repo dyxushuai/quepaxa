@@ -191,6 +191,7 @@ pub fn in_range(key: &[u8], end: &[u8], k: &[u8]) -> bool {
 
 impl Kv {
     /// The store revision: the number of write requests applied.
+    #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -241,6 +242,7 @@ impl Kv {
         out
     }
 
+    #[must_use]
     pub fn len(&self) -> usize {
         self.shards.iter().map(Shard::len).sum()
     }

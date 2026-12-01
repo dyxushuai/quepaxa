@@ -1,10 +1,15 @@
 //! Carrying out a replica's actions: the network, the disks, the application and the
 //! oracles that check every commit.
 
-use super::*;
+use std::collections::BTreeSet;
+
+use bytes::Bytes;
+use quepaxa::{Action, Entry, NodeId, Outbound, Replica, Slot, Timestamp};
+
+use super::{Event, MS, PendingPersist, Sim, Snapshot, invariants};
 
 impl Sim {
-    pub(crate) fn net_send(&mut self, from: usize, out: Outbound) {
+    pub(crate) fn net_send(&mut self, from: usize, out: &Outbound) {
         self.report.bytes_sent[from] += out.bytes.len() as u64;
         let to = out.to.0 as usize;
         if self.faults_on
@@ -83,7 +88,7 @@ impl Sim {
 
     pub(crate) fn on_action(&mut self, i: usize, a: Action) {
         match a {
-            Action::Send(out) => self.net_send(i, out),
+            Action::Send(out) => self.net_send(i, &out),
             Action::Persist { id, records, then, replace } => {
                 // Group commit: writes issued while an fsync runs share the next one.
                 let max_ms = if self.during(&self.cfg.disk_slow, i).is_some() {
@@ -118,7 +123,7 @@ impl Sim {
                 let generation = n.generation;
                 self.push(done, Event::PersistDone { node: i, generation, id: id.0 });
             }
-            Action::Commit { slot, entries } => self.on_commit(i, slot, entries),
+            Action::Commit { slot, entries } => self.on_commit(i, slot, &entries),
             Action::Committed { id, .. } if self.nodes[i].changes.remove(&id) => {}
             Action::Committed { id, slot } => {
                 let n = &mut self.nodes[i];
@@ -224,7 +229,7 @@ impl Sim {
         }
     }
 
-    pub(crate) fn on_commit(&mut self, i: usize, slot: Slot, entries: Vec<Entry>) {
+    pub(crate) fn on_commit(&mut self, i: usize, slot: Slot, entries: &[Entry]) {
         let expected = self.nodes[i].next_commit;
         assert!(slot.0 <= expected, "{}", self.fail(&format!("n{i} commit {} skips {expected}", slot.0)));
         let payloads: Vec<Bytes> = entries.iter().map(|e| e.payload.clone()).collect();
@@ -233,7 +238,7 @@ impl Sim {
             self.kv.apply(i, &payloads);
         }
         self.trace.commit(self.now, i, slot.0, entries.len());
-        match self.ledger.commit(slot.0, &entries) {
+        match self.ledger.commit(slot.0, entries) {
             Err(e) => panic!("{}", self.fail(&e)),
             Ok(false) => {}
             Ok(true) => {

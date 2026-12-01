@@ -1,7 +1,12 @@
 //! Messages: encoding and sending (gated on durability where they report state), and
 //! accepting and dispatching received ones.
 
-use super::*;
+use bytes::Bytes;
+
+use super::Replica;
+use crate::api::Outbound;
+use crate::codec::{Body, Envelope, Message};
+use crate::types::{NodeId, Slot};
 
 impl Replica {
     pub(super) fn encode(&self, to: NodeId, body: Body) -> Outbound {

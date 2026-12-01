@@ -131,6 +131,7 @@ impl SimConfig {
     }
 
     /// A hostile default: lossy, reordering, partitioning, crashing.
+    #[must_use]
     pub fn hostile(nodes: usize, seed: u64) -> Self {
         Self {
             nodes,

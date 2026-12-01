@@ -224,9 +224,9 @@ mod tests {
                     prop_assert_eq!(&r, &before, "R5 stale discard");
                 } else if s == before.step {
                     prop_assert_eq!(&r.first, &before.first, "R2 first write-once");
-                    prop_assert_eq!(&r.agg, &core::cmp::max(before.agg.clone(), Some(v)), "R3");
+                    prop_assert_eq!(&r.agg, &core::cmp::max(before.agg, Some(v)), "R3");
                 } else {
-                    let expect = if s == before.step + 1 { before.agg.clone() } else { None };
+                    let expect = if s == before.step + 1 { before.agg } else { None };
                     prop_assert_eq!(&r.prev_agg, &expect, "R4 prior aggregate");
                     prop_assert_eq!(&r.first, &Some(v), "first value of new step");
                 }
