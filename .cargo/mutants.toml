@@ -1,8 +1,8 @@
 # Replica behaviour is mostly verified by quepaxa-sim (simulation and model checking), so
 # every mutant of the core is tested against the whole workspace.
 test_workspace = true
-# Test support (state fingerprints, inspection, Kani proofs), and capacity hints that only affect allocation sizes.
-exclude_re = ["fingerprint", "inspect", "Hash for Proposal", "Message::payload_len", "proofs::"]
+# Test support (state fingerprints, inspection, Kani proofs/modules, CPUID feature dispatch), and capacity hints that only affect allocation sizes.
+exclude_re = ["fingerprint", "inspect", "observe_state", "has_sse42", "Hash for Proposal", "Message::payload_len", "proofs::", "proofs\\.rs:"]
 # Optimized: unoptimized, the workspace tests take minutes.
 profile = "mutants"
 # The baseline runs only the mutated package's tests (about 1 s), so the auto-set timeout floor

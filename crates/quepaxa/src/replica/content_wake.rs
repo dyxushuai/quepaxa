@@ -343,3 +343,163 @@ impl Replica {
         self.fetching.own_data.clear();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Parked, PendingForward};
+    use crate::api::{Action, Config, Input};
+    use crate::batch::{self, DataId, Entry, Item, Kind, Piece, Ref};
+    use crate::codec::Body;
+    use crate::crc::crc32c;
+    use crate::proposal::{Proposal, ValueKey};
+    use crate::replica::tests::{data_id, from_peer};
+    use crate::replica::{Decision, Replica};
+    use crate::types::{NodeId, ProposalId, Slot, Timestamp};
+    use alloc::vec::Vec;
+    use bytes::Bytes;
+
+    #[test]
+    fn waiter_retention_compaction_and_fencing_invariants() {
+        let mk = |seq: u64| {
+            let e = Entry {
+                origin: NodeId(2),
+                incarnation: 1,
+                id: ProposalId(seq),
+                payload: Bytes::from(alloc::vec![seq as u8; 70]),
+            };
+            let bytes = batch::encode(&[Item { entry: e, kind: Kind::App }]);
+            let id = data_id(2, seq);
+            let rf = Ref { id, len: bytes.len() as u32, crc: crc32c(&bytes) };
+            (id, bytes, rf)
+        };
+        let (id_a, bytes_a, ref_a) = mk(20);
+        let (id_b, bytes_b, ref_b) = mk(21);
+        let other_id = data_id(2, 99);
+        let prop_ab = Proposal {
+            priority: 0,
+            key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 20 },
+            value: batch::encode_pieces(&[Piece::Ref(ref_a), Piece::Ref(ref_b)]),
+        };
+
+        let mut c = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+        c.max_batch_bytes = 128;
+        c.max_in_flight_slots = 1;
+        c.inline_batch_bytes = 64;
+        let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+        let mut out = Vec::new();
+        r.poll_actions(&mut out);
+        for a in out.drain(..) {
+            if let Action::Persist { id, .. } = a {
+                r.handle(Timestamp(1), Input::Persisted(id)).unwrap();
+            }
+        }
+
+        // `active_waiter_slot` across missing_log, parked, and waiting proposers.
+        assert_eq!(r.active_waiter_slot(id_a), None);
+        r.log.insert(Slot(5), Decision::new(prop_ab.clone()));
+        r.fetching.missing_log.insert(Slot(5), None);
+        assert_eq!(r.active_waiter_slot(id_a), Some(Slot(5)));
+        assert_eq!(r.active_waiter_slot(other_id), None);
+        r.fetching.missing_log.clear();
+        r.log.clear();
+
+        r.fetching.parked.insert((Slot(3), NodeId(2)), Parked { step: 4, proposal: prop_ab.clone() });
+        assert_eq!(r.active_waiter_slot(id_a), Some(Slot(3)));
+        assert_eq!(r.active_waiter_slot(other_id), None);
+        assert!(r.still_kept(id_a));
+        assert!(!r.still_kept(other_id));
+        r.fetching.parked.clear();
+
+        r.propose(Timestamp(2), Bytes::from_static(b"p")).unwrap();
+        r.poll_actions(&mut out);
+        for a in out.drain(..) {
+            if let Action::Persist { id, .. } = a {
+                r.handle(Timestamp(2), Input::Persisted(id)).unwrap();
+            }
+        }
+        let reply = Body::RecordReply {
+            slot: Slot(0),
+            req_step: 4,
+            step: 5,
+            first: Some(crate::codec::WireProposal {
+                priority: 9,
+                key: prop_ab.key,
+                value: Some(prop_ab.value.clone()),
+            }),
+            prev_agg: None,
+        };
+        r.handle(Timestamp(3), from_peer(2, 0, reply)).unwrap();
+        r.poll_actions(&mut out);
+        out.clear();
+        assert_eq!(r.active_waiter_slot(id_a), Some(Slot(0)));
+        assert_eq!(r.active_waiter_slot(other_id), None);
+        assert!(r.still_kept(id_a));
+        assert!(!r.still_kept(other_id));
+        r.fetching.fetches.get_mut(&id_b).unwrap().sent = false;
+        r.wake_proposers(id_a);
+        assert!(!r.fetching.fetches[&id_b].sent, "partial wake must not prematurely send fetch for sibling");
+        r.proposers.get_mut(&Slot(0)).unwrap().waiting_content = false;
+        assert_eq!(r.active_waiter_slot(id_a), None);
+        assert!(!r.still_kept(id_a));
+        r.proposers.clear();
+        r.fetching.fetches.clear();
+
+        // `release_committed_own_data` drops own_data once its entries commit, permitting eviction.
+        r.content.insert(id_a, bytes_a);
+        r.content.keep(id_a);
+        let own_key = (NodeId(2), 1, ProposalId(20));
+        r.fetching.own_data.insert(id_a, alloc::vec![own_key]);
+        r.release_committed_own_data();
+        assert!(r.fetching.own_data.contains_key(&id_a));
+        r.dedup.first_time(own_key.0, own_key.1, own_key.2);
+        r.release_committed_own_data();
+        assert!(!r.fetching.own_data.contains_key(&id_a));
+        r.content.insert(data_id(2, 200), Bytes::from(alloc::vec![0u8; 80]));
+        r.content.insert(data_id(2, 201), Bytes::from(alloc::vec![0u8; 80]));
+        assert!(r.content.get(&id_a).is_none());
+
+        // `raise_floor_content` prunes parked < floor, keeps parked >= floor, and drops orphaned fetches.
+        r.content.insert(id_b, bytes_b);
+        r.content.keep(id_b);
+        let single_a = Proposal {
+            priority: 0,
+            key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 20 },
+            value: batch::encode_pieces(&[Piece::Ref(ref_a)]),
+        };
+        let single_b = Proposal {
+            priority: 0,
+            key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 21 },
+            value: batch::encode_pieces(&[Piece::Ref(ref_b)]),
+        };
+        r.fetching.parked.insert((Slot(1), NodeId(2)), Parked { step: 4, proposal: single_b });
+        r.fetching.parked.insert((Slot(4), NodeId(2)), Parked { step: 4, proposal: single_a });
+        r.fetch_refs(Slot(1), NodeId(2), &[ref_a, ref_b]);
+        assert_eq!(r.fetch_slot(id_a), Some(Slot(1)));
+        assert_eq!(r.fetch_slot(id_b), Some(Slot(1)));
+
+        r.raise_floor_content(4);
+        assert!(!r.fetching.parked.contains_key(&(Slot(1), NodeId(2))));
+        assert!(r.fetching.parked.contains_key(&(Slot(4), NodeId(2))));
+        assert_eq!(r.fetch_slot(id_a), Some(Slot(4)));
+        assert_eq!(r.fetch_slot(id_b), None, "orphaned fetch must be dropped below floor");
+
+        // `fence_content` clears all transient fetch/parking maps.
+        r.fetching.pending_forwards.push(PendingForward {
+            from: NodeId(1),
+            seq: 0,
+            to_pending: false,
+            pieces: Vec::new(),
+            expires_at: Timestamp(10),
+        });
+        r.fetching.missing_log.insert(Slot(6), None);
+        r.fetching.mismatched_log.insert(Slot(7));
+        r.fetching.own_data.insert(DataId { origin: NodeId(9), incarnation: 1, seq: 0 }, Vec::new());
+        r.fence_content();
+        assert!(r.fetching.parked.is_empty());
+        assert!(r.fetching.fetches.is_empty());
+        assert!(r.fetching.pending_forwards.is_empty());
+        assert!(r.fetching.missing_log.is_empty());
+        assert!(r.fetching.mismatched_log.is_empty());
+        assert!(r.fetching.own_data.is_empty());
+    }
+}

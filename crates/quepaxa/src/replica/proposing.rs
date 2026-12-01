@@ -580,10 +580,8 @@ impl Replica {
                 consider(Some(at));
             }
         }
-        if self.entries.has_forwarded() {
-            for (id, at) in self.entries.forwarded_since() {
-                consider(self.hedge_at(id, at));
-            }
+        for (id, at) in self.entries.forwarded_since() {
+            consider(self.hedge_at(id, at));
         }
         // Behind a peer: retry bulk catch-up on the timer, not only when a message arrives.
         let outside = self.outside();

@@ -56,6 +56,8 @@ crates/quepaxa/src/replica/snapshot.rs: replace > with >= in Replica::install_sn
 # Leader-side flow control: bounds memory under a flood of forwards; a larger or smaller
 # cap changes only when followers hedge instead.
 crates/quepaxa/src/replica/proposing.rs: replace || with && in Replica::on_forward
+crates/quepaxa/src/replica/content_wake.rs: replace * with + in Replica::wake_pending_forwards
+crates/quepaxa/src/replica/content_wake.rs: replace * with / in Replica::wake_pending_forwards
 
 # Equivalent: drive forwards every pending entry before it cuts a batch unless it proposes
 # directly, so a follower finds `pending` empty (the early break and cut_batch's own-entries

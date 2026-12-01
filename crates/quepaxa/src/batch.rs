@@ -642,6 +642,13 @@ mod tests {
         corrupt.push(0);
         assert!(!is_hedge(&Bytes::from(corrupt)));
         assert!(!is_hedge(&Bytes::from_static(&[0xFF, 0xFF, 0xFF, 0xFF])));
+        // A cleanly framed hedged batch whose ENTRY_REF payload length != REF_PAYLOAD is invalid.
+        let mut bad_ref = encode_pieces_flagged(&[Piece::Ref(reference())], true).to_vec();
+        bad_ref[25..29].copy_from_slice(&7u32.to_le_bytes());
+        bad_ref.truncate(29 + 7);
+        let bad_ref = Bytes::from(bad_ref);
+        assert_eq!(decode_pieces(&bad_ref), Err(DecodeError::BadTag));
+        assert!(!is_hedge(&bad_ref));
     }
 
     #[test]
