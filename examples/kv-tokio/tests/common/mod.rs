@@ -1,6 +1,6 @@
 //! A cluster of real `kv-tokio` processes on loopback, for the end-to-end tests.
 
-#![allow(dead_code)] // each test uses a different part
+#![allow(dead_code, reason = "each test uses a different part")]
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};

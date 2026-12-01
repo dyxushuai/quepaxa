@@ -9,7 +9,7 @@ use bytes::Bytes;
 
 use crate::codec::{Body, DecodeError, Envelope, Message, WireCtx, reply_proposal};
 use crate::proposal::{LEADER_PRIORITY, Proposal, ValueKey};
-use crate::proposer::{Progress, Reply, SlotProposer};
+use crate::proposer::{Progress, ProposerRole, Reply, SlotProposer};
 use crate::recorder::Register;
 use crate::rng::ChaCha20;
 use crate::types::{NodeId, Slot, Step};
@@ -77,8 +77,12 @@ impl Sim {
     /// `n` replicas; the first `k` run proposers, node 0 being the leader.
     pub fn new(seed: [u8; 32], n: usize, k: usize, faults: Faults) -> Self {
         let mut rng = ChaCha20::new(seed);
-        let props: BTreeMap<usize, SlotProposer> =
-            (0..k).map(|i| (i, SlotProposer::new(ids(n), i == 0, value(i), &mut rng))).collect();
+        let props: BTreeMap<usize, SlotProposer> = (0..k)
+            .map(|i| {
+                let role = if i == 0 { ProposerRole::Leader } else { ProposerRole::Follower };
+                (i, SlotProposer::new(ids(n), role, value(i), &mut rng))
+            })
+            .collect();
         let inputs = (0..k).map(|i| value(i).key).collect();
         let mut sim = Self {
             rng,

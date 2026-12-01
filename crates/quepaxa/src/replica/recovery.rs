@@ -226,7 +226,10 @@ impl CatchUp {
 
     /// Whom to ask on the timer: delegates to `deadline_with` so timer scheduling and firing
     /// never disagree; when not behind any peer, falls back to `read_from` once due.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards Replica catch-up context alongside fallback selector"
+    )]
     pub(super) fn retry_with(
         &self,
         committed: u64,

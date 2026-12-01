@@ -117,7 +117,7 @@ async fn connection(
     stats: Arc<Mutex<Stats>>,
 ) {
     let Ok(Ok(s)) = tokio::time::timeout(GRACE, TcpStream::connect(addr)).await else {
-        stats.lock().unwrap().errors += 1;
+        stats.lock().expect("stats lock poisoned").errors += 1;
         return;
     };
     let _ = s.set_nodelay(true);
@@ -130,9 +130,9 @@ async fn connection(
     let reader = tokio::spawn(async move {
         let mut lines = BufReader::new(r).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let Some(at) = reader_sent.lock().unwrap().pop_front() else { continue };
-            let mut st = reader_stats.lock().unwrap();
-            let mut b = reader_backoff.lock().unwrap();
+            let Some(at) = reader_sent.lock().expect("sent lock poisoned").pop_front() else { continue };
+            let mut st = reader_stats.lock().expect("stats lock poisoned");
+            let mut b = reader_backoff.lock().expect("backoff lock poisoned");
             if line.starts_with(BUSY) {
                 st.busy += 1;
                 b.until = Some(Instant::now() + b.next);
@@ -156,14 +156,14 @@ async fn connection(
         }
         tokio::time::sleep_until(next.into()).await;
         if Instant::now() > next + Duration::from_secs(1) {
-            stats.lock().unwrap().missed += 1;
+            stats.lock().expect("stats lock poisoned").missed += 1;
             continue;
         }
-        if backoff.lock().unwrap().until.is_some_and(|u| Instant::now() < u) {
-            stats.lock().unwrap().shed += 1;
+        if backoff.lock().expect("backoff lock poisoned").until.is_some_and(|u| Instant::now() < u) {
+            stats.lock().expect("stats lock poisoned").shed += 1;
             continue;
         }
-        sent.lock().unwrap().push_back(Instant::now());
+        sent.lock().expect("sent lock poisoned").push_back(Instant::now());
         // A server that stops reading must not hold the run past its end.
         let cmd = command(&mut rng, gets, size);
         let write = w.write_all(cmd.as_bytes());
@@ -174,13 +174,13 @@ async fn connection(
     }
     // Give in-flight requests a grace period, then count the rest as unanswered.
     let grace = Instant::now() + GRACE;
-    while !sent.lock().unwrap().is_empty() && Instant::now() < grace && !write_failed {
+    while !sent.lock().expect("sent lock poisoned").is_empty() && Instant::now() < grace && !write_failed {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     reader.abort();
     let _ = w.shutdown().await;
-    let left = sent.lock().unwrap().len() as u64;
-    stats.lock().unwrap().unanswered += left;
+    let left = sent.lock().expect("sent lock poisoned").len() as u64;
+    stats.lock().expect("stats lock poisoned").unanswered += left;
 }
 
 /// The etcd run's summary, in the line protocol's format plus what happened over time.
@@ -320,7 +320,7 @@ async fn main() {
         let _ = t.await;
     }
     {
-        let mut st = stats.lock().unwrap();
+        let mut st = stats.lock().expect("stats lock poisoned");
         st.latencies_us.sort_unstable();
         let done = st.latencies_us.len();
         println!(

@@ -34,6 +34,16 @@ pub(crate) enum Progress {
     Decided(Proposal),
 }
 
+/// Whether a slot proposer acts as the slot's agreed leader at step 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+pub(crate) enum ProposerRole {
+    /// Agreed leader for the slot: uses `LEADER_PRIORITY` on step 4.
+    Leader,
+    /// Non-leader proposer: draws randomized priorities on every phase-0 step.
+    Follower,
+}
+
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
 pub(crate) struct SlotProposer {
     /// Original recorder order (determines `rng.priority()` draw order).
@@ -42,7 +52,7 @@ pub(crate) struct SlotProposer {
     peers: Vec<NodeId>,
     quorum: usize,
     /// Whether this proposer is the slot's agreed leader (may use `H` at the first step).
-    leader: bool,
+    role: ProposerRole,
     step: Step,
     /// Working proposal `p`.
     p: Proposal,
@@ -58,7 +68,7 @@ pub(crate) struct SlotProposer {
 
 impl SlotProposer {
     /// Starts at round 1, phase 0 proposing `value` (its priority is chosen here).
-    pub fn new(recorders: Vec<NodeId>, leader: bool, value: Proposal, rng: &mut ChaCha20) -> Self {
+    pub fn new(recorders: Vec<NodeId>, role: ProposerRole, value: Proposal, rng: &mut ChaCha20) -> Self {
         let mut peers = recorders.clone();
         peers.sort_unstable();
         peers.dedup();
@@ -69,7 +79,7 @@ impl SlotProposer {
             recorders,
             peers,
             quorum,
-            leader,
+            role,
             step: FIRST_STEP,
             p,
             sent: Vec::with_capacity(n),
@@ -140,7 +150,8 @@ impl SlotProposer {
 
     /// Paper Alg. 4 loop head: the per-recorder proposals for the current step.
     fn prepare(&mut self, rng: &mut ChaCha20) {
-        let randomize = self.step.is_multiple_of(4) && (self.step > FIRST_STEP || !self.leader);
+        let is_leader = self.role == ProposerRole::Leader;
+        let randomize = self.step.is_multiple_of(4) && (self.step > FIRST_STEP || !is_leader);
         self.sent.clear();
         self.sent.resize(self.peers.len(), self.p.clone());
         if randomize {
@@ -160,7 +171,7 @@ impl SlotProposer {
                 || self
                     .sent
                     .iter()
-                    .all(|q| q.priority != LEADER_PRIORITY || (self.leader && self.step == FIRST_STEP)),
+                    .all(|q| q.priority != LEADER_PRIORITY || (is_leader && self.step == FIRST_STEP)),
             "P3: phase-0 H only from the leader at the first step"
         );
     }
@@ -287,7 +298,7 @@ mod tests {
     fn leader_alone_decides_on_fast_path_at_first_step() {
         let mut rng = rng();
         let mut regs = vec![Register::default(); 3];
-        let mut p = SlotProposer::new(ids(3), true, prop(0, 1, 0), &mut rng);
+        let mut p = SlotProposer::new(ids(3), ProposerRole::Leader, prop(0, 1, 0), &mut rng);
         assert_eq!(exchange(core::slice::from_mut(&mut p), &mut regs, 0, 0, &mut rng), Progress::Waiting);
         let Progress::Decided(v) = exchange(core::slice::from_mut(&mut p), &mut regs, 0, 1, &mut rng) else {
             panic!()
@@ -299,14 +310,14 @@ mod tests {
     fn non_leader_alone_decides_its_value_at_round_one_phase_two() {
         let mut rng = rng();
         let mut regs = vec![Register::default(); 3];
-        let mut p = SlotProposer::new(ids(3), false, prop(0, 2, 0), &mut rng);
+        let mut p = SlotProposer::new(ids(3), ProposerRole::Follower, prop(0, 2, 0), &mut rng);
         let v = run_alone(&mut p, &mut regs, &mut rng);
         assert_eq!((v.key, p.step()), (prop(0, 2, 0).key, 6));
     }
 
     #[test]
     fn non_leader_sends_a_distinct_random_priority_to_each_recorder() {
-        let p = SlotProposer::new(ids(3), false, prop(0, 2, 0), &mut rng());
+        let p = SlotProposer::new(ids(3), ProposerRole::Follower, prop(0, 2, 0), &mut rng());
         let prios: Vec<u64> = p.requests().map(|(_, q)| q.priority).collect();
         assert!(prios[0] != prios[1] && prios[1] != prios[2] && !prios.contains(&LEADER_PRIORITY));
     }
@@ -314,7 +325,7 @@ mod tests {
     #[test]
     fn phase_zero_adopts_the_best_first_value_of_the_quorum() {
         let mut rng = rng();
-        let mut p = SlotProposer::new(ids(3), false, prop(0, 2, 0), &mut rng);
+        let mut p = SlotProposer::new(ids(3), ProposerRole::Follower, prop(0, 2, 0), &mut rng);
         let reply = |first| Reply { req_step: 4, step: 4, first: Some(first), prev_agg: None };
         p.on_reply(NodeId(0), reply(prop(3, 7, 0)), &mut rng);
         assert_eq!(p.on_reply(NodeId(1), reply(prop(9, 8, 0)), &mut rng), Progress::Advanced);
@@ -336,7 +347,7 @@ mod tests {
     #[test]
     fn phase_two_without_matching_aggregate_continues_to_phase_three() {
         let mut rng = rng();
-        let mut p = SlotProposer::new(ids(3), false, prop(0, 2, 0), &mut rng);
+        let mut p = SlotProposer::new(ids(3), ProposerRole::Follower, prop(0, 2, 0), &mut rng);
         feed(&mut p, &mut rng, 4, prop(5, 2, 0), None);
         feed(&mut p, &mut rng, 5, prop(5, 2, 0), Some(prop(5, 2, 0)));
         assert_eq!(feed(&mut p, &mut rng, 6, prop(5, 2, 0), Some(prop(8, 3, 0))), Progress::Advanced);
@@ -348,7 +359,7 @@ mod tests {
     #[test]
     fn reply_from_a_recorder_ahead_makes_the_proposer_catch_up() {
         let mut rng = rng();
-        let mut p = SlotProposer::new(ids(3), false, prop(0, 2, 0), &mut rng);
+        let mut p = SlotProposer::new(ids(3), ProposerRole::Follower, prop(0, 2, 0), &mut rng);
         let reply = Reply { req_step: 4, step: 9, first: Some(prop(4, 6, 0)), prev_agg: None };
         assert_eq!(p.on_reply(NodeId(2), reply, &mut rng), Progress::Advanced);
         assert_eq!(p.step(), 9);
@@ -359,7 +370,7 @@ mod tests {
     fn leader_catching_up_at_the_first_step_keeps_the_adopted_priority() {
         // Ambiguity A14: the leader must not stamp H onto another proposer's value.
         let mut rng = rng();
-        let mut p = SlotProposer::new(ids(3), true, prop(0, 1, 0), &mut rng);
+        let mut p = SlotProposer::new(ids(3), ProposerRole::Leader, prop(0, 1, 0), &mut rng);
         let reply = Reply { req_step: 4, step: 4, first: Some(prop(4, 6, 0)), prev_agg: None };
         p.on_reply(NodeId(0), reply.clone(), &mut rng);
         p.on_reply(NodeId(1), reply, &mut rng);
@@ -369,7 +380,7 @@ mod tests {
     #[test]
     fn replies_to_older_requests_are_ignored() {
         let mut rng = rng();
-        let mut p = SlotProposer::new(ids(3), false, prop(0, 2, 0), &mut rng);
+        let mut p = SlotProposer::new(ids(3), ProposerRole::Follower, prop(0, 2, 0), &mut rng);
         let stale = Reply { req_step: 3, step: 9, first: Some(prop(4, 6, 0)), prev_agg: None };
         assert_eq!(p.on_reply(NodeId(0), stale, &mut rng), Progress::Waiting);
         assert_eq!(p.step(), 4);
@@ -384,7 +395,10 @@ mod tests {
             let mut rng = ChaCha20::new(seed);
             let mut regs = vec![Register::default(); n_recs];
             let mut ps: Vec<SlotProposer> = (0..n_props)
-                .map(|i| SlotProposer::new(ids(n_recs as u32), i == 0, prop(0, i as u32, 0), &mut rng))
+                .map(|i| {
+                    let role = if i == 0 { ProposerRole::Leader } else { ProposerRole::Follower };
+                    SlotProposer::new(ids(n_recs as u32), role, prop(0, i as u32, 0), &mut rng)
+                })
                 .collect();
             for (pi, j) in order.into_iter().chain((0..2000).map(|k| (k % 4, (k / 4) % 5))) {
                 let (pi, j) = (pi % n_props, j % n_recs);

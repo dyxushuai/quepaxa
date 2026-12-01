@@ -4,6 +4,7 @@ pub struct SplitMix64(u64);
 
 impl SplitMix64 {
     /// Seeds the generator.
+    #[must_use]
     pub fn new(seed: u64) -> Self {
         Self(seed)
     }

@@ -111,12 +111,14 @@ impl SimConfig {
     /// windows: 24 writes over 2 s, 3 over 2.4 s). Eight rounds (4 s there) leave three rounds
     /// of margin for the nightly seed count. At 25% loss, chains of losses outlast any bound
     /// shorter than the fault phase.
+    #[must_use]
     pub fn progress_bound_ms(&self) -> Option<u64> {
         (self.drop <= 50).then_some(8 * (self.hedge_max_ms + 5 * self.retransmit_ms))
     }
 
     /// Long fsyncs, frequent crashes and heavy loss: maximizes the window in which a reply
     /// could escape before its write is durable.
+    #[must_use]
     pub fn durability_stress(nodes: usize, seed: u64) -> Self {
         Self {
             drop: 250,
@@ -289,6 +291,7 @@ pub struct ModelConfig {
 
 impl ModelConfig {
     /// A three-replica cluster with the given writes, no faults beyond the budgets.
+    #[must_use]
     pub fn new(proposals: Vec<usize>, deviations: u32, crashes: u32) -> Self {
         Self {
             nodes: 3,

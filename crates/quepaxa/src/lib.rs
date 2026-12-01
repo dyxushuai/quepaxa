@@ -124,3 +124,23 @@ pub use api::{Action, Config, DropReason, Error, Input, MemberView, Metrics, Out
 pub use batch::Entry;
 pub use replica::Replica;
 pub use types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Replica>();
+    assert_send_sync::<Config>();
+    assert_send_sync::<Input>();
+    assert_send_sync::<Outbound>();
+    assert_send_sync::<OutboundClass>();
+    assert_send_sync::<Action>();
+    assert_send_sync::<DropReason>();
+    assert_send_sync::<MemberView>();
+    assert_send_sync::<Metrics>();
+    assert_send_sync::<Error>();
+    assert_send_sync::<Entry>();
+    assert_send_sync::<NodeId>();
+    assert_send_sync::<Slot>();
+    assert_send_sync::<Timestamp>();
+    assert_send_sync::<ProposalId>();
+    assert_send_sync::<PersistId>();
+};

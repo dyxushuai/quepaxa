@@ -85,8 +85,7 @@
 //! `QPX_ERR_INVALID_ARGUMENT`. The only structs are outputs with a fixed layout (`qpx_bytes`,
 //! `qpx_action`, `qpx_entry`). Before 1.0 a minor ABI bump may be incompatible; the
 //! changelog says when.
-#![expect(non_camel_case_types)]
-// C naming for exported types
+#![expect(non_camel_case_types, reason = "C naming for exported types")]
 // Panics across the C ABI are caught, but production code should not rely on that.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
@@ -204,7 +203,7 @@ pub const QPX_DROP_UNRESOLVED: u32 = 3;
 
 /// A borrowed byte range. `ptr` may be null when `len` is 0.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct qpx_bytes {
     /// First byte.
     pub ptr: *const u8,
@@ -221,6 +220,7 @@ impl qpx_bytes {
 }
 
 /// An opaque replica handle.
+#[derive(Debug)]
 pub struct qpx_replica {
     replica: Replica,
     queue: VecDeque<Action>,
@@ -507,6 +507,12 @@ pub unsafe extern "C" fn qpx_last_error(buf: *mut std::ffi::c_char, cap: usize, 
     }))
     .unwrap_or(QPX_ERR_PANIC)
 }
+
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<qpx_replica>();
+    assert_send::<qpx_config>();
+};
 
 #[cfg(test)]
 mod tests {

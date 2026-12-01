@@ -141,6 +141,18 @@ fn cluster_id() -> [u8; 16] {
     *b"quepaxa-sim-test"
 }
 
+impl std::fmt::Debug for Sim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sim")
+            .field("nodes", &self.nodes.len())
+            .field("now", &self.now)
+            .field("epoch", &self.epoch)
+            .field("members", &self.members)
+            .field("faults_on", &self.faults_on)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Sim {
     /// Builds a fresh cluster.
     pub fn new(cfg: SimConfig) -> Self {

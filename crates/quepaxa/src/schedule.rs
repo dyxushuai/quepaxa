@@ -26,6 +26,15 @@ const ROTATE_AFTER: u32 = 8;
 /// Upper bound on members in one order (keeps decoding allocations bounded).
 pub(crate) const MAX_MEMBERS: usize = 1024;
 
+/// Whether a decided slot's batch was proposed while hedging around a talking leader (#258).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BatchKind {
+    /// Proposed directly without hedging; resets or advances the leader's miss streak.
+    Normal,
+    /// Proposed while hedging around a talking leader; leaves the miss streak unchanged.
+    Hedged,
+}
+
 /// Encodes a membership change: the generation it was computed from (see
 /// [`Schedule::generation`]) and the new order (members, preferred leaders first).
 pub(crate) fn encode_change(base: u64, order: &[NodeId]) -> bytes::Bytes {
@@ -342,7 +351,7 @@ impl Schedule {
     /// Feeds each decided slot exactly once, in slot order, with its value's origin and
     /// whether the batch was proposed while hedging around a talking leader. Hedged slots are
     /// neutral: they neither advance the miss streak nor reset it (#258).
-    pub fn observe(&mut self, slot: Slot, origin: NodeId, hedge: bool) {
+    pub fn observe(&mut self, slot: Slot, origin: NodeId, batch: BatchKind) {
         if slot.0 < self.quiet_until {
             return;
         }
@@ -350,7 +359,7 @@ impl Schedule {
             self.streak = 0;
             return;
         }
-        if hedge {
+        if batch == BatchKind::Hedged {
             return;
         }
         self.streak += 1;
@@ -386,7 +395,7 @@ mod tests {
     fn eight_missed_slots_rotate_the_leader_after_the_lag() {
         let mut s = Schedule::new(&ids(&[0, 1, 2]));
         for slot in 0..8 {
-            s.observe(Slot(slot), NodeId(1), false);
+            s.observe(Slot(slot), NodeId(1), BatchKind::Normal);
         }
         assert_eq!(s.leader(Slot(7 + LAG - 1)), NodeId(0));
         assert_eq!(s.leader(Slot(7 + LAG)), NodeId(1));
@@ -397,11 +406,11 @@ mod tests {
     fn a_slot_led_by_its_leader_resets_the_streak() {
         let mut s = Schedule::new(&ids(&[0, 1, 2]));
         for slot in 0..7 {
-            s.observe(Slot(slot), NodeId(2), false);
+            s.observe(Slot(slot), NodeId(2), BatchKind::Normal);
         }
-        s.observe(Slot(7), NodeId(0), false);
+        s.observe(Slot(7), NodeId(0), BatchKind::Normal);
         for slot in 8..15 {
-            s.observe(Slot(slot), NodeId(2), false);
+            s.observe(Slot(slot), NodeId(2), BatchKind::Normal);
         }
         assert_eq!(s.leader(Slot(200)), NodeId(0));
     }
@@ -411,18 +420,18 @@ mod tests {
         let mut s = Schedule::new(&ids(&[0, 1, 2]));
         // Even many consecutive hedged slots leave the leader unchanged.
         for slot in 0..20 {
-            s.observe(Slot(slot), NodeId(1), true);
+            s.observe(Slot(slot), NodeId(1), BatchKind::Hedged);
         }
         assert_eq!(s.leader(Slot(20 + LAG)), NodeId(0));
         // Interleaved hedges do not reset a real miss streak either.
         for slot in 20..27 {
-            s.observe(Slot(slot), NodeId(1), false);
+            s.observe(Slot(slot), NodeId(1), BatchKind::Normal);
         }
         for slot in 27..35 {
-            s.observe(Slot(slot), NodeId(2), true);
+            s.observe(Slot(slot), NodeId(2), BatchKind::Hedged);
         }
         assert_eq!(s.leader(Slot(35 + LAG)), NodeId(0), "still 7 real misses");
-        s.observe(Slot(35), NodeId(1), false);
+        s.observe(Slot(35), NodeId(1), BatchKind::Normal);
         assert_eq!(s.leader(Slot(35 + LAG)), NodeId(1), "8th real miss rotates");
     }
 
@@ -430,7 +439,7 @@ mod tests {
     fn misses_before_a_rotation_takes_effect_do_not_rotate_again() {
         let mut s = Schedule::new(&ids(&[0, 1, 2]));
         for slot in 0..(8 + LAG) {
-            s.observe(Slot(slot), NodeId(2), false);
+            s.observe(Slot(slot), NodeId(2), BatchKind::Normal);
         }
         assert_eq!(s.leader(Slot(8 + LAG)), NodeId(1));
     }
@@ -496,7 +505,7 @@ mod tests {
         let mut s = Schedule::new(&ids(&[0, 1, 2]));
         let base = s.generation();
         for slot in 0..8 {
-            s.observe(Slot(slot), NodeId(1), false);
+            s.observe(Slot(slot), NodeId(1), BatchKind::Normal);
         }
         assert_eq!(s.generation(), base + 1, "the rotation counts");
         assert_eq!(s.reconfigure(Slot(8 + LAG), base, ids(&[0, 1, 2])), None);
@@ -509,7 +518,7 @@ mod tests {
         // Its proposer computed it before learning that slot, so before the rotation.
         let mut s = Schedule::new(&ids(&[0, 1, 2]));
         for slot in 0..8 {
-            s.observe(Slot(slot), NodeId(1), false);
+            s.observe(Slot(slot), NodeId(1), BatchKind::Normal);
         }
         assert_eq!(s.reconfigure(Slot(7), 0, ids(&[2, 0])), None);
         // Not even one carrying the new generation, which no proposer could have known.
@@ -518,7 +527,7 @@ mod tests {
         // Rotations resume once the change after it takes effect, counted from its leader.
         s.reconfigure(Slot(8 + LAG), 1, ids(&[2, 0])).unwrap();
         for slot in (8 + 2 * LAG)..(8 + 2 * LAG + 8) {
-            s.observe(Slot(slot), NodeId(0), false);
+            s.observe(Slot(slot), NodeId(0), BatchKind::Normal);
         }
         assert_eq!(s.leader(Slot(8 + 3 * LAG + 7)), NodeId(0));
     }
@@ -559,7 +568,7 @@ mod tests {
     fn old_schedules_are_pruned() {
         let mut s = Schedule::new(&ids(&[0, 1, 2]));
         for slot in 0..10_000 {
-            s.observe(Slot(slot), NodeId(9), false);
+            s.observe(Slot(slot), NodeId(9), BatchKind::Normal);
         }
         assert!(s.history.len() <= 2, "{} orders kept", s.history.len());
     }
@@ -607,8 +616,9 @@ mod tests {
         fn same_log_same_leaders(slots in proptest::collection::vec((0u32..3, proptest::bool::ANY), 0..400)) {
             let (mut a, mut b) = (Schedule::new(&ids(&[0, 1, 2])), Schedule::new(&ids(&[2, 1, 0])));
             for (slot, (o, hedge)) in slots.iter().enumerate() {
-                a.observe(Slot(slot as u64), NodeId(*o), *hedge);
-                b.observe(Slot(slot as u64), NodeId(*o), *hedge);
+                let batch = if *hedge { BatchKind::Hedged } else { BatchKind::Normal };
+                a.observe(Slot(slot as u64), NodeId(*o), batch);
+                b.observe(Slot(slot as u64), NodeId(*o), batch);
             }
             for k in 0..(slots.len() as u64 + LAG) {
                 proptest::prop_assert_eq!(a.leader(Slot(k)), b.leader(Slot(k)));

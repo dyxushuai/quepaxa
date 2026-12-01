@@ -30,6 +30,7 @@ pub struct Timestamp(pub u64);
 
 impl Timestamp {
     /// `self + nanos`, saturating.
+    #[must_use]
     pub fn after(self, nanos: u64) -> Self {
         Self(self.0.saturating_add(nanos))
     }

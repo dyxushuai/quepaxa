@@ -68,7 +68,7 @@ fn has_sse42() -> bool {
         _ => {}
     }
     // SAFETY: CPUID leaf 0 and leaf 1 are always safe to query on x86_64 (`unsafe fn` on MSRV 1.89).
-    #[allow(unused_unsafe)]
+    #[allow(unused_unsafe, reason = "__cpuid is unsafe on MSRV 1.89 and safe on newer toolchains")]
     let ok = unsafe {
         let leaf0 = core::arch::x86_64::__cpuid(0);
         leaf0.eax >= 1 && (core::arch::x86_64::__cpuid(1).ecx & (1 << 20)) != 0
@@ -77,6 +77,8 @@ fn has_sse42() -> bool {
     ok
 }
 
+/// # Safety
+/// Caller must ensure SSE4.2 instructions are supported on the current CPU.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
 unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
@@ -93,6 +95,8 @@ unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
     !c
 }
 
+/// # Safety
+/// Caller must ensure ARMv8 CRC instructions are supported on the current CPU.
 #[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
 #[target_feature(enable = "crc")]
 unsafe fn crc32c_aarch64(data: &[u8]) -> u32 {
@@ -101,14 +105,20 @@ unsafe fn crc32c_aarch64(data: &[u8]) -> u32 {
     let mut c = !0u32;
     for b in chunks {
         // SAFETY: caller ensures ARMv8 CRC instructions are enabled; `#[allow(unused_unsafe)]` spans MSRV/stable.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "ARMv8 CRC intrinsics are unsafe on MSRV 1.89 and safe on newer toolchains"
+        )]
         {
             c = unsafe { __crc32cd(c, u64::from_le_bytes(*b)) };
         }
     }
     for &b in tail {
         // SAFETY: caller ensures ARMv8 CRC instructions are enabled; `#[allow(unused_unsafe)]` spans MSRV/stable.
-        #[allow(unused_unsafe)]
+        #[allow(
+            unused_unsafe,
+            reason = "ARMv8 CRC intrinsics are unsafe on MSRV 1.89 and safe on newer toolchains"
+        )]
         {
             c = unsafe { __crc32cb(c, b) };
         }

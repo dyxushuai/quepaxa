@@ -525,13 +525,18 @@ impl Replica {
         let Some((key, value)) = self.entries.start(seq, slot) else { return };
         let proposal = Proposal { priority: 0, key, value };
         let leader = self.schedule.leader(slot) == self.me && self.reservation.may_lead(slot);
+        let role = if leader {
+            crate::proposer::ProposerRole::Leader
+        } else {
+            crate::proposer::ProposerRole::Follower
+        };
         if leader && let Some(through) = self.reservation.extend(slot, 4 * self.window()) {
             self.gate.write(Record::Reservation { through: Slot(through) }.encode());
             self.after_durable(super::Effect::ReservationDurable(through));
         }
         // The slot's epoch is fixed: it was decided at least `LAG` slots before any slot we drive.
         let recorders = self.schedule.members(slot).to_vec();
-        let prop = SlotProposer::new(recorders, leader, proposal, &mut self.rng);
+        let prop = SlotProposer::new(recorders, role, proposal, &mut self.rng);
         self.proposers.insert(
             slot,
             Active {

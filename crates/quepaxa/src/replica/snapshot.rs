@@ -18,12 +18,14 @@ use crate::types::{NodeId, Slot, Timestamp};
 impl Replica {
     /// Number of slots already returned as [`Action::Commit`] or covered by an installed
     /// snapshot: the application state corresponds to this prefix.
+    #[must_use]
     pub fn emitted_index(&self) -> u64 {
         self.emitted
     }
 
     /// Replica state that must be stored with an application snapshot. It covers exactly
     /// the commits already returned by [`Replica::poll_actions`]; take it after applying them.
+    #[must_use]
     pub fn core_state(&self) -> Bytes {
         CoreState {
             next: self.emitted,

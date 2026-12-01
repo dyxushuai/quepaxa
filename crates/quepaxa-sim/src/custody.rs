@@ -38,6 +38,7 @@ pub struct Custody {
 
 impl Custody {
     /// Fresh custody state for `nodes` empty disks.
+    #[must_use]
     pub fn new(nodes: usize) -> Self {
         Self { disks: vec![DiskCustody::default(); nodes], disk_synced: vec![0; nodes], ..Self::default() }
     }
@@ -83,6 +84,7 @@ impl Custody {
     }
 
     /// Whether `check_decided` has work to do.
+    #[must_use]
     pub fn needs_check(&self, epochs: &Epochs, decided: &BTreeMap<u64, (u32, u64, u64, u64)>) -> bool {
         self.dirty || decided.len() != self.known_decided || epochs.applied.len() != self.known_epochs
     }
