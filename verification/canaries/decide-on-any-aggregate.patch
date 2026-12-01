@@ -7,7 +7,7 @@ index 96ff8b1..fd18050 100644
              }
              2 => {
 -                if best_agg.as_ref() == Some(&self.p) {
-+                if self.replies.values().any(|r| r.prev_agg.as_ref() == Some(&self.p)) {
++                if self.replies.iter().flatten().any(|r| r.prev_agg.as_ref() == Some(&self.p)) {
                      let p = self.p.clone();
                      return self.decide(Some(p));
                  }

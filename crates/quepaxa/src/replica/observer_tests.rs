@@ -483,3 +483,11 @@ fn observer_escapes_asymmetrically_partitioned_voter_that_replies_empty() {
     );
     assert!(c.r(3).commit_index() >= 2);
 }
+
+#[test]
+fn observer_is_follow_peer_filters_non_members_and_accepts_voters() {
+    let c = MiniCluster::new(&[0, 1, 2], &[3], 50);
+    let r3 = c.r(3);
+    assert!(r3.is_follow_peer(NodeId(1)), "voting member must be recognized as follow peer");
+    assert!(!r3.is_follow_peer(NodeId(99)), "non-member must not be treated as follow peer");
+}

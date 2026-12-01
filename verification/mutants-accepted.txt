@@ -11,6 +11,13 @@ crates/quepaxa/src/recorder.rs: replace > with >= in Register::record
 crates/quepaxa/src/rng.rs: replace >> with << in ChaCha20::next_u32
 crates/quepaxa/src/rng.rs: replace | with ^ in ChaCha20::next_u64
 crates/quepaxa/src/replica/messages.rs: replace > with >= in Replica::on_message
+crates/quepaxa/src/batch.rs: replace | with ^
+crates/quepaxa/src/batch.rs: replace | with ^
+crates/quepaxa/src/batch.rs: replace | with ^ in encode
+crates/quepaxa/src/batch.rs: replace < with <= in changes
+crates/quepaxa/src/batch.rs: replace < with <= in refs
+crates/quepaxa/src/replica/watch.rs: replace < with <= in Replica::earliest_forwarded_late_at
+crates/quepaxa/src/replica/watch.rs: replace <= with > in Replica::earliest_forwarded_hedge_at
 
 # Equivalent: emit_commits always follows advance_committed (and snapshots set both), so
 # reads are checked with emitted == committed and wait_for is only reached below K.

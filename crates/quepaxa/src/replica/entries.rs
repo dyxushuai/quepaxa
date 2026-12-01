@@ -347,10 +347,6 @@ impl Entries {
         self.forwarded.iter().map(|(id, (_, at))| (*id, *at))
     }
 
-    pub(super) fn forwarded_is_empty(&self) -> bool {
-        self.forwarded.is_empty()
-    }
-
     #[cfg(debug_assertions)]
     pub(super) fn forwarded_len(&self) -> usize {
         self.forwarded.len()
@@ -703,5 +699,42 @@ impl Entries {
     /// Entries committed: a batch waiting for a slot may hold nothing else.
     pub(super) fn dedup_grew(&mut self) {
         self.prune_due |= !self.unslotted.is_empty();
+    }
+}
+
+#[cfg(all(test, feature = "model"))]
+mod route_model_tests {
+    use super::*;
+    use crate::batch::Entry;
+
+    #[test]
+    fn route_increments_d2_restarts_only_on_strictly_later_reforwards() {
+        let mut entries = Entries::new(NodeId(0), 1);
+        let item = Item {
+            entry: Entry {
+                origin: NodeId(0),
+                incarnation: 1,
+                id: ProposalId(1),
+                payload: Bytes::from_static(b"x"),
+            },
+            kind: Kind::App,
+        };
+        entries.submit(Timestamp(10), item.clone());
+        entries.route(false, Timestamp(10));
+        assert_eq!(entries.probes.d2_restarts, 0);
+
+        // Re-routing the same own entry at identical timestamp keeps `old_at < now` false.
+        assert!(entries.received(alloc::vec![Piece::Entry(item.clone())], true, 16, Timestamp(10)));
+        entries.route(false, Timestamp(10));
+        assert_eq!(entries.probes.d2_restarts, 0);
+
+        // Strictly later re-forwards accumulate `d2_restarts` additively (1 -> 2, not *= 1).
+        assert!(entries.received(alloc::vec![Piece::Entry(item.clone())], true, 16, Timestamp(20)));
+        entries.route(false, Timestamp(20));
+        assert_eq!(entries.probes.d2_restarts, 1);
+
+        assert!(entries.received(alloc::vec![Piece::Entry(item)], true, 16, Timestamp(30)));
+        entries.route(false, Timestamp(30));
+        assert_eq!(entries.probes.d2_restarts, 2);
     }
 }

@@ -351,3 +351,17 @@ fn earliest_forwarded_hedge_at_matches_scan_beyond_debug_cutoff() {
     r.poll_actions(&mut out);
     assert_matches(&r, "all acked below progressed");
 }
+
+#[test]
+fn earliest_silent_at_ignores_heard_equal_to_forward_window_start() {
+    let mut r = with_latency(Some(5));
+    let mut out = Vec::new();
+    let sigma = r.silence_wait(NodeId(0)).unwrap();
+    r.propose(Timestamp(10 * MS), Bytes::from_static(b"a")).unwrap();
+    r.poll_actions(&mut out);
+    let since = Timestamp(20 * MS);
+    r.watch.forwarded_to = Some((NodeId(0), since));
+    r.watch.heard.insert(NodeId(0), since);
+    assert_eq!(r.earliest_silent_at(), Some(since.after(sigma)));
+    assert_eq!(r.earliest_silent_at(), r.silent_at(Timestamp(10 * MS)));
+}
