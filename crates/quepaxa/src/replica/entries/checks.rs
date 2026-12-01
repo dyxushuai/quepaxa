@@ -47,7 +47,20 @@ impl Replica {
         let may_hold_pending = self.proposes_directly()
             || (self.forward_flush_at().is_some()
                 && !self.entries.pending_urgent(self.cfg.max_batch_bytes as usize));
-        self.entries.check(may_hold_pending, &self.dedup).map_err(|e| format!("n{}: {e}", self.me.0))
+        self.entries.check(may_hold_pending, &self.dedup).map_err(|e| format!("n{}: {e}", self.me.0))?;
+        let expected_unacked: BTreeSet<(crate::types::Timestamp, ProposalId)> = self
+            .entries
+            .forwarded_since()
+            .filter(|(id, _)| !self.watch.fwd.is_acked(*id))
+            .map(|(id, at)| (at, id))
+            .collect();
+        if self.entries.forwarded_unacked != expected_unacked {
+            return Err(format!(
+                "n{}: E4: forwarded_unacked {:?} disagrees with unacked forwarded entries {:?}",
+                self.me.0, self.entries.forwarded_unacked, expected_unacked
+            ));
+        }
+        Ok(())
     }
 
     /// Checks Q1 (in-flight fetch slot bounds and `pending_forwards` `MAX_SLOT` preservation)
@@ -243,11 +256,12 @@ impl Entries {
         {
             return Err(format!("E4: batch {seq} has nothing left to commit, and no prune is due"));
         }
-        if self.forwarded_by_time.len() != self.forwarded.len() {
+        let expected_by_time: BTreeSet<(crate::types::Timestamp, ProposalId)> =
+            self.forwarded.iter().map(|(&id, &(_, at))| (at, id)).collect();
+        if self.forwarded_by_time != expected_by_time {
             return Err(format!(
-                "E4: forwarded_by_time len {} != forwarded len {}",
-                self.forwarded_by_time.len(),
-                self.forwarded.len()
+                "E4: forwarded_by_time {:?} disagrees with forwarded {:?}",
+                self.forwarded_by_time, expected_by_time
             ));
         }
         Ok(())

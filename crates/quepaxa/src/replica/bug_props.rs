@@ -75,7 +75,7 @@ proptest! {
     fn q1_batch_is_hedge_matches_decode_and_bounds(
         count in 0usize..4,
         hedge in any::<bool>(),
-        mutation in 0u8..6,
+        mutation in 0u8..7,
         bad_tag in 4u8..=255,
         bad_ref_len in prop_oneof![0u32..8, 9u32..24],
     ) {
@@ -117,6 +117,11 @@ proptest! {
                 raw.extend(core::iter::repeat_n(0u8, bad_ref_len as usize));
             }
             5 => raw[ref_offset + 21..ref_offset + 25].copy_from_slice(&(bad_ref_len.max(9)).to_le_bytes()),
+            6 => {
+                // Clear HAS_REFS_FLAG (bit 30) on a batch that carries an ENTRY_REF.
+                let hdr = u32::from_le_bytes(raw[..4].try_into().unwrap()) & !(1 << 30);
+                raw[..4].copy_from_slice(&hdr.to_le_bytes());
+            }
             _ => {}
         }
         let buf = Bytes::from(raw);

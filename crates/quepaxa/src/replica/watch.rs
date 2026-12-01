@@ -372,37 +372,45 @@ impl Replica {
         Some(at.max(since).after(sigma))
     }
 
-    /// Earliest `hedge_at` across all forwarded own entries without an O(P) full scan.
-    pub(super) fn earliest_forwarded_hedge_at(&self) -> Option<Timestamp> {
-        if self.entries.forwarded_is_empty() {
-            return None;
-        }
-        let mut earliest = self.earliest_silent_at();
+    /// Earliest `lateness` deadline across all forwarded own entries without an O(P) full scan.
+    pub(super) fn earliest_forwarded_late_at(&self) -> Option<Timestamp> {
+        let (min_id, min_at) = self.entries.oldest_forwarded()?;
+        let mut earliest: Option<Timestamp> = None;
         let mut consider = |t: Option<Timestamp>| {
             if let Some(ts) = t {
                 earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
             }
         };
-        if let Some((min_id, min_at)) = self.entries.oldest_forwarded() {
-            let progressed = self.watch.progressed;
-            if min_at >= progressed {
+        let progressed = self.watch.progressed;
+        if min_at >= progressed {
+            consider(self.late(min_at, false).map(|(t, _)| t));
+        } else {
+            if let Some((_, s1_at)) = self.entries.earliest_forwarded_since(progressed) {
+                consider(self.late(s1_at, false).map(|(t, _)| t));
+            }
+            if !self.watch.fwd.is_acked(min_id) {
                 consider(self.late(min_at, false).map(|(t, _)| t));
             } else {
-                if let Some((_, s1_at)) = self.entries.earliest_forwarded_since(progressed) {
-                    consider(self.late(s1_at, false).map(|(t, _)| t));
-                }
-                if !self.watch.fwd.is_acked(min_id) {
-                    consider(self.late(min_at, false).map(|(t, _)| t));
-                } else {
-                    consider(self.late(min_at, true).map(|(t, _)| t));
-                    if let Some((_, unacked_at)) = self.entries.oldest_forwarded_unacked()
-                        && unacked_at < progressed
-                    {
-                        consider(self.late(unacked_at, false).map(|(t, _)| t));
-                    }
+                consider(self.late(min_at, true).map(|(t, _)| t));
+                if let Some((_, unacked_at)) = self.entries.oldest_forwarded_unacked()
+                    && unacked_at < progressed
+                {
+                    consider(self.late(unacked_at, false).map(|(t, _)| t));
                 }
             }
         }
+        earliest
+    }
+
+    /// Earliest `hedge_at` across all forwarded own entries without an O(P) full scan.
+    pub(super) fn earliest_forwarded_hedge_at(&self) -> Option<Timestamp> {
+        if self.entries.forwarded_is_empty() {
+            return None;
+        }
+        let earliest = match (self.earliest_silent_at(), self.earliest_forwarded_late_at()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         #[cfg(debug_assertions)]
         if self.entries.forwarded_len() <= 64 {
             let expected = self.entries.forwarded_since().filter_map(|(id, at)| self.hedge_at(id, at)).min();
