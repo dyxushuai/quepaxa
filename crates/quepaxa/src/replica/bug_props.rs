@@ -54,12 +54,7 @@ fn drain_persists(r: &mut Replica, out: &mut Vec<Action>, now: Timestamp) {
 }
 
 fn decode_fetches(out: &[Action]) -> Vec<(Slot, Vec<DataId>)> {
-    let wire = WireCtx {
-        cluster_id: [3; 16],
-        config_epoch: 0,
-        max_message_bytes: 1 << 20,
-        max_value_bytes: 1 << 19,
-    };
+    let wire = WireCtx { cluster_id: [3; 16], max_message_bytes: 1 << 20, max_value_bytes: 1 << 19 };
     out.iter()
         .filter_map(|a| match a {
             Action::Send(o) => match Message::decode(&o.bytes, &wire).ok()?.body {
@@ -338,7 +333,7 @@ proptest! {
         }
         let lag0 = r.tuner.as_mut().unwrap().max_peer_lag_ns();
         let stale_data = Message {
-            env: Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(1), to: NodeId(0), commit_index: 0 },
+            env: Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 },
             body: Body::Data { id: data_id(1, 77), bytes: batch::encode(&[]) },
         }
         .encode();

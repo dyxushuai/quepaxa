@@ -224,13 +224,7 @@ fn control_messages_do_not_trigger_speculative_catch_up() {
     let mut r = with_latency(Some(5));
     let mut out = Vec::new();
     let ack = Message {
-        env: Envelope {
-            cluster_id: [1; 16],
-            config_epoch: 0,
-            from: NodeId(0),
-            to: NodeId(1),
-            commit_index: 10,
-        },
+        env: Envelope { cluster_id: [1; 16], from: NodeId(0), to: NodeId(1), commit_index: 10 },
         body: Body::ForwardAck { seqs: Vec::new() },
     };
     r.handle(Timestamp(2 * MS), Input::Message(ack.encode())).unwrap();

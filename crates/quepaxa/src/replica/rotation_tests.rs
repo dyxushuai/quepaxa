@@ -12,7 +12,7 @@ const MS: u64 = 1_000_000;
 const CLUSTER: [u8; 16] = [9; 16];
 
 fn wire() -> WireCtx {
-    WireCtx { cluster_id: CLUSTER, config_epoch: 0, max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 }
+    WireCtx { cluster_id: CLUSTER, max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 }
 }
 
 /// Deterministic microsecond-resolution 3-node loopback harness modeling kv-tokio on tmpfs.
@@ -188,13 +188,8 @@ fn lagging_leader_skips_slots_already_decided_by_peers() {
         drain_persisting(&mut r, Timestamp(2 * MS));
     }
     let make_msg = |body: Body| {
-        let env = Envelope {
-            cluster_id: r_wire().cluster_id,
-            config_epoch: 0,
-            from: NodeId(1),
-            to: NodeId(0),
-            commit_index: 100,
-        };
+        let env =
+            Envelope { cluster_id: r_wire().cluster_id, from: NodeId(1), to: NodeId(0), commit_index: 100 };
         Input::Message(Message { env, body }.encode())
     };
     let mut req_msgs = 0usize;
@@ -296,7 +291,7 @@ fn outgoing_leader_hands_on_forwards_from_lagging_follower_during_pending_rotati
         let p = proposal(1, 1, slot);
         let env = Envelope {
             cluster_id: r_wire().cluster_id,
-            config_epoch: 0,
+
             from: NodeId(1),
             to: NodeId(0),
             commit_index: slot + 1,
@@ -318,13 +313,7 @@ fn outgoing_leader_hands_on_forwards_from_lagging_follower_during_pending_rotati
         },
         kind: Kind::App,
     };
-    let env = Envelope {
-        cluster_id: r_wire().cluster_id,
-        config_epoch: 0,
-        from: NodeId(2),
-        to: NodeId(0),
-        commit_index: 5,
-    };
+    let env = Envelope { cluster_id: r_wire().cluster_id, from: NodeId(2), to: NodeId(0), commit_index: 5 };
     let body = Body::Forward { seq: 0, batch: batch::encode(&[item]) };
     r.handle(Timestamp(3 * MS), Input::Message(Message { env, body }.encode())).unwrap();
     let sent = drain_persisting(&mut r, Timestamp(3 * MS));

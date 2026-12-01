@@ -247,23 +247,6 @@ fn progress_announced_at_the_forward_itself_is_not_a_backlog() {
 }
 
 #[test]
-fn without_silent_leader_takeover_a_silent_leader_is_waited_for_the_hedge_delay() {
-    let mut r = with_latency(Some(5));
-    r.cfg.silent_leader_takeover = false;
-    let mut out = Vec::new();
-    r.propose(Timestamp(MS), Bytes::from_static(b"x")).unwrap();
-    r.poll_actions(&mut out);
-    assert_eq!(hedge_deadline(&r), Some(Timestamp(MS + 80 * MS)), "δ, as before the option");
-    r.handle_timeout(Timestamp(MS + 80 * MS)).unwrap();
-    r.poll_actions(&mut out);
-    out.clear();
-    let next = r.propose(r.now, Bytes::from_static(b"y")).unwrap();
-    r.poll_actions(&mut out);
-    assert_eq!(forwards_to(&out, 0), 1, "the leader is not suspected");
-    assert!(r.entries.forwarded().contains_key(&next));
-}
-
-#[test]
 fn a_leader_acknowledges_a_forward_before_its_writes_are_durable() {
     let mut r = replica_as(0);
     let mut out = Vec::new();
@@ -353,10 +336,9 @@ fn hedged_slots_around_a_talking_leader_do_not_rotate_it() {
     assert_eq!(r.schedule.leader(Slot(7 + crate::schedule::LAG)), NodeId(0));
     assert_eq!(r.applied_schedule.leader(Slot(7 + crate::schedule::LAG)), NodeId(0));
 
-    // When the leader is silent instead (even with silent_leader_takeover disabled), batches
-    // proposed after δ do not carry the hedge flag and still rotate the leader in 8 slots.
+    // When the leader is silent instead, batches proposed on silent-leader takeover do not
+    // carry the hedge flag and still rotate the leader in 8 slots.
     let mut silent = with_latency(Some(5));
-    silent.cfg.silent_leader_takeover = false;
     let mut t = MS;
     for slot in 0..8u64 {
         silent.propose(Timestamp(t), Bytes::from_static(b"y")).unwrap();
@@ -375,7 +357,12 @@ fn hedged_slots_around_a_talking_leader_do_not_rotate_it() {
         let decided = Proposal { priority: 1, key, value };
         silent.handle(Timestamp(t + MS), from_peer(2, 1, Body::decided(Slot(slot), decided))).unwrap();
         silent.poll_actions(&mut out);
-        out.clear();
+        for a in out.drain(..) {
+            if let Action::Persist { id, .. } = a {
+                silent.handle(Timestamp(t + MS), Input::Persisted(id)).unwrap();
+                silent.poll_actions(&mut Vec::new());
+            }
+        }
         t += 2 * MS;
     }
     assert_eq!(silent.schedule.leader(Slot(7 + crate::schedule::LAG)), NodeId(1));

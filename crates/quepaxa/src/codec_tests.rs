@@ -1,11 +1,10 @@
 use super::*;
 use crate::proposal::tests::prop;
 
-const CTX: WireCtx =
-    WireCtx { cluster_id: [0xAB; 16], config_epoch: 7, max_message_bytes: 1 << 20, max_value_bytes: 1 << 19 };
+const CTX: WireCtx = WireCtx { cluster_id: [0xAB; 16], max_message_bytes: 1 << 20, max_value_bytes: 1 << 19 };
 
 fn env() -> Envelope {
-    Envelope { cluster_id: [0xAB; 16], config_epoch: 7, from: NodeId(1), to: NodeId(2), commit_index: 9 }
+    Envelope { cluster_id: [0xAB; 16], from: NodeId(1), to: NodeId(2), commit_index: 9 }
 }
 
 fn hex(s: &str) -> Vec<u8> {
@@ -13,8 +12,7 @@ fn hex(s: &str) -> Vec<u8> {
     s.chunks(2).map(|c| u8::from_str_radix(core::str::from_utf8(c).unwrap(), 16).unwrap()).collect()
 }
 
-const ENVELOPE_HEX: &str =
-    "5150 02 KK abababababababababababababababab 0700000000000000 01000000 02000000 0900000000000000";
+const ENVELOPE_HEX: &str = "5150 03 KK abababababababababababababababab 01000000 02000000 0900000000000000";
 
 fn golden(kind: &str, body: &str) -> Vec<u8> {
     hex(&ENVELOPE_HEX.replace("KK", kind).replace(' ', "")).into_iter().chain(hex(body)).collect()
@@ -30,13 +28,14 @@ fn request() -> Message {
 }
 
 #[test]
-fn record_request_matches_golden_bytes_v2() {
-    let body = "0600000000000000 04000000 0201000000000000 03000000 0400000000000000 0500000000000000 00 02000000 6869";
+fn record_request_matches_golden_bytes_v3() {
+    let body =
+        "0600000000000000 04000000 0201000000000000 03000000 0400000000000000 0500000000000000 02000000 6869";
     assert_eq!(request().encode().to_vec(), golden("01", body));
 }
 
 #[test]
-fn record_reply_matches_golden_bytes_v2() {
+fn record_reply_matches_golden_bytes_v3() {
     let first = WireProposal {
         priority: 1,
         key: ValueKey { origin: NodeId(3), incarnation: 4, seq: 5 },
@@ -51,14 +50,14 @@ fn record_reply_matches_golden_bytes_v2() {
 }
 
 #[test]
-fn decided_matches_golden_bytes_v2_without_its_value() {
+fn decided_matches_golden_bytes_v3_without_its_value() {
     let key = ValueKey { origin: NodeId(3), incarnation: 4, seq: 5 };
     let msg = Message { env: env(), body: Body::Decided { slot: Slot(6), priority: 0x0102, key } };
     let body = "0600000000000000 0201000000000000 03000000 0400000000000000 0500000000000000";
     let bytes = msg.encode();
     assert_eq!(bytes.to_vec(), golden("03", body));
-    // Envelope 44 bytes, body 36: the leader's per-peer cost of a decision.
-    assert_eq!(bytes.len(), 80);
+    // Envelope 36 bytes, body 36: the leader's per-peer cost of a decision.
+    assert_eq!(bytes.len(), 72);
     assert_eq!(Message::decode(&bytes, &CTX), Ok(msg));
 }
 
@@ -69,16 +68,16 @@ fn data_id() -> DataId {
 }
 
 #[test]
-fn data_and_fetch_match_golden_bytes_v2() {
+fn data_and_fetch_match_golden_bytes_v3() {
     let data = Message { env: env(), body: Body::Data { id: data_id(), bytes: Bytes::from_static(b"hi") } };
-    assert_eq!(data.encode().to_vec(), golden("0d", &[DATA_ID_HEX, "00 02000000 6869"].join(" ")));
+    assert_eq!(data.encode().to_vec(), golden("0d", &[DATA_ID_HEX, "02000000 6869"].join(" ")));
     let fetch = Message { env: env(), body: Body::Fetch { slot: Slot(6), ids: alloc::vec![data_id()] } };
     let body = ["0600000000000000 01000000", DATA_ID_HEX].join(" ");
     assert_eq!(fetch.encode().to_vec(), golden("0e", &body));
 }
 
 #[test]
-fn entries_match_golden_bytes_v2_with_their_content() {
+fn entries_match_golden_bytes_v3_with_their_content() {
     let proposal = Proposal {
         priority: 0x0102,
         key: ValueKey { origin: NodeId(3), incarnation: 4, seq: 5 },
@@ -91,10 +90,10 @@ fn entries_match_golden_bytes_v2_with_their_content() {
     };
     let body = [
         "0600000000000000 01000000",
-        "0201000000000000 03000000 0400000000000000 0500000000000000 00 01000000 76",
+        "0201000000000000 03000000 0400000000000000 0500000000000000 01000000 76",
         "01000000",
         DATA_ID_HEX,
-        "00 02000000 6869",
+        "02000000 6869",
     ]
     .join(" ");
     assert_eq!(msg.encode().to_vec(), golden("05", &body));
@@ -124,26 +123,22 @@ fn a_fetch_longer_than_its_bytes_is_rejected() {
 }
 
 #[test]
-fn forward_ack_matches_golden_bytes_v2() {
+fn forward_ack_matches_golden_bytes_v3() {
     let ack = Message { env: env(), body: Body::ForwardAck { seqs: alloc::vec![7, 9] } };
     assert_eq!(ack.encode().to_vec(), golden("0a", "02000000 0700000000000000 0900000000000000"));
     assert_eq!(Message::decode(&ack.encode(), &CTX), Ok(ack));
 }
 
 #[test]
-fn forward_matches_golden_bytes_v2() {
+fn forward_matches_golden_bytes_v3() {
     let fwd = Message { env: env(), body: Body::Forward { seq: 7, batch: Bytes::from_static(b"ab") } };
-    // The number, then the batch inline.
-    let inline = alloc::format!("{:02x}", super::VALUE_INLINE);
-    assert_eq!(
-        fwd.encode().to_vec(),
-        golden("06", &alloc::format!("0700000000000000 {inline} 02000000 6162"))
-    );
+    // The number, then the batch bytes.
+    assert_eq!(fwd.encode().to_vec(), golden("06", "0700000000000000 02000000 6162"));
     assert_eq!(Message::decode(&fwd.encode(), &CTX), Ok(fwd));
 }
 
 #[test]
-fn rtt_messages_match_golden_bytes_v2() {
+fn rtt_messages_match_golden_bytes_v3() {
     let probe = Message {
         env: env(),
         body: Body::RttProbe {
@@ -172,7 +167,7 @@ fn an_rtt_table_longer_than_its_bytes_is_rejected() {
 }
 
 #[test]
-fn read_query_and_reply_match_golden_bytes_v2() {
+fn read_query_and_reply_match_golden_bytes_v3() {
     let query = Message { env: env(), body: Body::ReadQuery { incarnation: 3, round: 7 } };
     assert_eq!(query.encode().to_vec(), golden("08", "0300000000000000 0700000000000000"));
     let reply =
@@ -188,16 +183,13 @@ fn decode_shares_the_input_buffer() {
 }
 
 #[test]
-fn foreign_cluster_epoch_and_version_are_rejected() {
+fn foreign_cluster_and_version_are_rejected() {
     let bytes = request().encode();
     let mut other = CTX;
     other.cluster_id = [0; 16];
     assert_eq!(Message::decode(&bytes, &other), Err(DecodeError::WrongCluster));
-    let mut other = CTX;
-    other.config_epoch = 8;
-    assert_eq!(Message::decode(&bytes, &other), Err(DecodeError::WrongEpoch));
     let mut v = bytes.to_vec();
-    v[2] = 1;
+    v[2] = 2;
     assert_eq!(Message::decode(&Bytes::from(v), &CTX), Err(DecodeError::BadVersion));
 }
 

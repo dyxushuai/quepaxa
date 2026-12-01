@@ -10,8 +10,7 @@ fn replica() -> Replica {
 }
 
 pub(super) fn replica_as(me: u32) -> Replica {
-    let mut cfg = Config::new([3; 16], NodeId(me), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    cfg.silent_leader_takeover = true;
+    let cfg = Config::new([3; 16], NodeId(me), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
@@ -93,8 +92,7 @@ fn lost_catch_up_request_is_retried_on_the_timer() {
             .count()
     };
     // A peer advertises ten decided slots; the request it triggers is lost.
-    let env =
-        Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(1), to: NodeId(0), commit_index: 10 };
+    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 10 };
     let msg = Message { env, body: Body::CatchUp { from: Slot(0) } }.encode();
     r.handle(Timestamp(1), Input::Message(msg)).unwrap();
     r.poll_actions(&mut out);
@@ -135,13 +133,7 @@ fn misaddressed_and_out_of_range_messages_are_rejected_at_the_exact_bounds() {
     ];
     for (from, to, body, rejected) in cases {
         let mut r = replica();
-        let env = Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(from),
-            to: NodeId(to),
-            commit_index: 0,
-        };
+        let env = Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(to), commit_index: 0 };
         let what = alloc::format!("{from}->{to} {body:?}");
         r.handle(Timestamp(1), Input::Message(Message { env, body }.encode())).unwrap();
         assert_eq!(r.metrics().messages_rejected, u64::from(rejected), "{what}");
@@ -151,8 +143,7 @@ fn misaddressed_and_out_of_range_messages_are_rejected_at_the_exact_bounds() {
 #[test]
 fn a_decided_value_that_is_not_a_batch_commits_nothing_and_is_counted() {
     let mut r = replica();
-    let env =
-        Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(1), to: NodeId(0), commit_index: 0 };
+    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
     let proposal = Proposal { value: Bytes::from_static(b"garbage"), ..proposal(1, 1, 0) };
     let body = Body::Entries { first: Slot(0), proposals: alloc::vec![proposal], content: Vec::new() };
     r.handle(Timestamp(1), Input::Message(Message { env, body }.encode())).unwrap();
@@ -166,13 +157,7 @@ fn a_decided_value_that_is_not_a_batch_commits_nothing_and_is_counted() {
 fn decisions_are_learned_up_to_the_last_valid_slot() {
     for (slot, learned) in [(0, 1), (MAX_SLOT, 1), (MAX_SLOT + 1, 0)] {
         let mut r = replica();
-        let env = Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(1),
-            to: NodeId(0),
-            commit_index: 0,
-        };
+        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
         let body = Body::Entries {
             first: Slot(slot),
             proposals: alloc::vec![proposal(1, 1, 0)],
@@ -250,13 +235,7 @@ fn requests_below_the_floor_or_beyond_the_window_get_no_vote() {
         assert_eq!(r.install_snapshot(Timestamp(1), Slot(9), state.clone()), Ok(true));
         let mut out = Vec::new();
         r.poll_actions(&mut out);
-        let env = Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(1),
-            to: NodeId(0),
-            commit_index: 0,
-        };
+        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
         let body = Body::RecordRequest { slot: Slot(slot), step: 4, proposal: proposal(1, 1, 0) };
         r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
         out.clear();
@@ -280,7 +259,7 @@ fn requests_below_the_floor_or_beyond_the_window_get_no_vote() {
 }
 
 pub(super) fn r_wire() -> WireCtx {
-    WireCtx { cluster_id: [3; 16], config_epoch: 0, max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 }
+    WireCtx { cluster_id: [3; 16], max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 }
 }
 
 #[test]
@@ -310,7 +289,7 @@ proptest! {
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         for (i, (from, body)) in msgs.into_iter().enumerate() {
-            let env = Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(from), to: NodeId(0), commit_index: i as u64 };
+            let env = Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(0), commit_index: i as u64 };
             let bytes = Message { env, body }.encode();
             prop_assert!(r.handle(Timestamp(2 + i as u64), Input::Message(bytes)).is_ok());
             r.poll_actions(&mut out);
@@ -350,13 +329,7 @@ fn a_snapshot_is_asked_for_again_only_after_the_hedge_cap() {
     let mut r = replica();
     let hedge_max = r.cfg.hedge_max;
     let asks = |r: &mut Replica, at: u64| {
-        let env = Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(1),
-            to: NodeId(0),
-            commit_index: 0,
-        };
+        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
         let body = Body::Compacted { through: Slot(9) };
         r.handle(Timestamp(at), Input::Message(Message { env, body }.encode())).unwrap();
         let mut out = Vec::new();
@@ -373,13 +346,7 @@ fn catch_up_replies_wait_for_durability_and_are_sent_even_when_empty() {
     let mut r = replica();
     let mut out = Vec::new();
     let msg = |body| {
-        let env = Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(1),
-            to: NodeId(0),
-            commit_index: 0,
-        };
+        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
         Input::Message(Message { env, body }.encode())
     };
     let entries = |out: &[Action]| -> Vec<(u64, usize)> {
@@ -423,8 +390,7 @@ fn an_empty_catch_up_page_is_retried_only_on_the_timer() {
     let mut r = replica();
     let mut out = Vec::new();
     let from_peer = |commit_index, body| {
-        let env =
-            Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(1), to: NodeId(0), commit_index };
+        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index };
         Input::Message(Message { env, body }.encode())
     };
     // A peer advertises ten slots; the catch-up request comes back empty.
@@ -558,13 +524,7 @@ fn a_catch_up_page_that_also_adds_the_replica_back_does_not_retire_it() {
     let mut r = replica();
     let mut out = Vec::new();
     let from_peer = |body| {
-        let env = Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(1),
-            to: NodeId(0),
-            commit_index: 0,
-        };
+        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
         Input::Message(Message { env, body }.encode())
     };
     let decided = |seq: u64, items: &[Item]| Proposal {
@@ -626,8 +586,7 @@ fn a_change_learned_from_others_blocks_another_until_it_takes_effect() {
         key: ValueKey { origin: NodeId(1), incarnation: 1, seq: 0 },
         value: batch::encode(&[change]),
     };
-    let env =
-        Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(1), to: NodeId(0), commit_index: 0 };
+    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
     let body = Body::Entries { first: Slot(0), proposals: alloc::vec![decided], content: Vec::new() };
     r.handle(Timestamp(1), Input::Message(Message { env, body }.encode())).unwrap();
     r.poll_actions(&mut out);
@@ -666,8 +625,7 @@ fn a_local_change_overtaken_by_another_is_dropped_as_superseded() {
         decided(0, &[item(1, 1, ProposalId(0), &[1, 2])]),
         decided(1, &[item(0, r.incarnation, mine, &[0, 1])]),
     ];
-    let env =
-        Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(1), to: NodeId(0), commit_index: 0 };
+    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
     let body = Body::Entries { first: Slot(0), proposals, content: Vec::new() };
     r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
     out.clear();
@@ -743,8 +701,7 @@ fn a_local_change_decided_twice_in_one_batch_commits_once() {
         key: ValueKey { origin: NodeId(1), incarnation: 1, seq: 0 },
         value: batch::encode(&[copy.clone(), copy]),
     };
-    let env =
-        Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(1), to: NodeId(0), commit_index: 0 };
+    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
     let body = Body::Entries { first: Slot(0), proposals: alloc::vec![decided], content: Vec::new() };
     r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
     out.clear();
@@ -781,13 +738,7 @@ fn a_snapshot_over_a_decided_but_unapplied_local_batch_releases_it() {
     let mut r = replica();
     let mut out = Vec::new();
     let from_peer = |body| {
-        let env = Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(1),
-            to: NodeId(0),
-            commit_index: 0,
-        };
+        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
         Input::Message(Message { env, body }.encode())
     };
     r.handle(
@@ -880,8 +831,7 @@ fn a_hedged_entry_does_not_stretch_the_hedge_delay() {
         .values()
         .find_map(|b| Some((b.slot?, b.key, b.value.clone())))
         .expect("a hedged batch");
-    let env =
-        Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(2), to: NodeId(1), commit_index: 0 };
+    let env = Envelope { cluster_id: [3; 16], from: NodeId(2), to: NodeId(1), commit_index: 0 };
     let decided = Message { env, body: Body::decided(slot, Proposal { priority: 1, key, value }) };
     r.handle(Timestamp(r.now.0 + 500 * MS), Input::Message(decided.encode())).unwrap();
     r.poll_actions(&mut out);
@@ -921,13 +871,7 @@ pub(super) fn announce(r: &mut Replica, at: Timestamp, from: u32, slot: Slot, p:
 }
 
 pub(super) fn from_peer(from: u32, to: u32, body: Body) -> Input {
-    let env = Envelope {
-        cluster_id: [3; 16],
-        config_epoch: 0,
-        from: NodeId(from),
-        to: NodeId(to),
-        commit_index: 0,
-    };
+    let env = Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(to), commit_index: 0 };
     Input::Message(Message { env, body }.encode())
 }
 
@@ -1150,8 +1094,7 @@ fn the_leader_leaves_the_next_leaders_slots_to_it() {
         },
         kind: Kind::App,
     };
-    let env =
-        Envelope { cluster_id: [3; 16], config_epoch: 0, from: NodeId(2), to: NodeId(0), commit_index: 62 };
+    let env = Envelope { cluster_id: [3; 16], from: NodeId(2), to: NodeId(0), commit_index: 62 };
     let body = Body::Forward { seq: 0, batch: batch::encode(&[entry]) };
     r.handle(Timestamp(4), Input::Message(Message { env, body }.encode())).unwrap();
     r.poll_actions(&mut out);
@@ -1291,8 +1234,7 @@ fn timed_out_catch_up_rotates_through_known_peers() {
 
 #[test]
 fn stalled_outside_read_round_triggers_catch_up_fallback() {
-    let mut c = Config::new([3; 16], NodeId(4), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    c.silent_leader_takeover = true;
+    let c = Config::new([3; 16], NodeId(4), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);

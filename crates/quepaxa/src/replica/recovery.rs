@@ -249,31 +249,6 @@ impl CatchUp {
         self.defer_since = None;
         self.peer.filter(|_| self.ahead_of(committed))
     }
-
-    #[cfg(test)]
-    pub(super) fn deadline(
-        &self,
-        committed: u64,
-        outside: bool,
-        now: Timestamp,
-        interval: u64,
-    ) -> Option<Timestamp> {
-        let behind =
-            self.behind(committed, outside) && self.request.or(self.peer.map(|p| (p, now))).is_some();
-        behind.then(|| self.request.map_or(now, |(_, t)| t.after(interval)))
-    }
-
-    #[cfg(test)]
-    pub(super) fn retry(
-        &self,
-        committed: u64,
-        outside: bool,
-        now: Timestamp,
-        interval: u64,
-        read_from: impl FnOnce() -> Option<NodeId>,
-    ) -> Option<NodeId> {
-        self.retry_with(committed, outside, if outside { 0 } else { 1 }, None, now, interval, read_from)
-    }
 }
 
 /// The slots this incarnation may propose at the leader priority in.

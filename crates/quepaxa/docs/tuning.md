@@ -17,7 +17,6 @@ and returns [`Error::InvalidConfig`](crate::Error::InvalidConfig) with the reaso
 | `max_outstanding_proposals` | 4096 | Local proposals not yet committed before [`Busy`](crate::Error::Busy). |
 | `retransmit_interval` | 50 ms | The shortest wait before an unanswered request is sent again; resends back off from there. |
 | `hedge_min`, `hedge_max` | 20 ms, 1 s | Bounds of the adaptive hedge delay. |
-| `silent_leader_takeover` | on | Stop waiting for a leader that has said nothing for about a commit latency since a forward. |
 | `placement` | off | Move the leader to the member that gives writers the lowest commit latency. Enable it on every member or on none. |
 | `placement_sustain`, `placement_hold` | 3 min, 10 min | How long a gain must last before a move, and how long any order change is left alone. |
 | `inline_batch_bytes` | `1024` | Largest forwarded chunk (bytes, at least 64) sent inline; larger chunks travel directly to every member as data batches and by reference in consensus. Set to `u32::MAX` to keep every chunk inline. Per replica. |
@@ -81,16 +80,12 @@ The defaults assume round trips of a few milliseconds.
   not resend sooner once the round trip is known.
 - **`hedge_max`** must exceed the slowest client commit path (forward to the leader, one
   round trip to a majority, decision back). Below it, followers stop waiting for a live
-  leader and propose its entries themselves, which costs throughput.
-- **`silent_leader_takeover`** (on by default): a follower that hears nothing at all from
-  the leader for about a commit latency after forwarding hands its entries to the next
-  member of the leader order and takes over the leader's unfinished slots, instead of
-  waiting up to `hedge_max`. In the repository's five-region benchmark, recovery from a
-  lost leader region drops from several seconds to under a second. A leader acknowledges
-  forwards before any write (at most once per eighth of `retransmit_interval` per
-  follower), so a slow disk does not make it look silent; silence shorter
-  than twice that acknowledgement's round trip, than one round trip plus its cooldown, or
-  than `hedge_min`, is never counted.
+  leader and propose its entries themselves, which costs throughput. A follower that hears
+  nothing at all from the leader for about a commit latency after forwarding hands its
+  entries to the next member of the leader order and takes over the leader's unfinished
+  slots instead of waiting up to `hedge_max`; leaders acknowledge forwards before any write
+  (at most once per eighth of `retransmit_interval` per follower), so a slow disk does not
+  make a leader look silent.
 - **`leader_order`**: put the leader where a majority is closest.
 - **`placement`** (off by default): while writes are being applied, each member probes
   every other member once a second and keeps a smoothed round trip to each; a round trip

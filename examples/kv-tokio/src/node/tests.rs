@@ -164,7 +164,7 @@ fn snapshots_take_the_bulk_queue_and_nothing_else_does() {
     n.send(1, PeerFrame::Msg(Bytes::from_static(b"m")));
     // OutboundClass routes Control (kind 10 = ForwardAck), Consensus (kind 1), Bulk (kind 13 = Data).
     let wire = |kind: u8| {
-        let mut b = vec![b'Q', b'P', 2, kind];
+        let mut b = vec![b'Q', b'P', 3, kind];
         b.extend_from_slice(&[0; 8]);
         quepaxa::Outbound { to: quepaxa::NodeId(1), bytes: Bytes::from(b) }
     };
