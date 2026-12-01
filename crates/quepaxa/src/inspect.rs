@@ -82,6 +82,7 @@ impl core::hash::Hasher for FastHasher {
 
 /// Computes a fast 64-bit digest of `bytes`.
 #[inline]
+#[must_use]
 pub fn fast_hash64(bytes: &[u8]) -> u64 {
     let mut h = FastHasher::default();
     core::hash::Hasher::write(&mut h, bytes);
@@ -106,6 +107,7 @@ pub struct ProposalView {
 
 impl ProposalView {
     /// Identity of the value (independent of priority).
+    #[must_use]
     pub fn value(&self) -> (u32, u64, u64, u64) {
         (self.origin, self.incarnation, self.seq, self.digest)
     }
@@ -154,6 +156,7 @@ impl From<&Register> for RegisterView {
 }
 
 /// Single item visited during [`crate::Replica::observe_state`].
+#[derive(Clone, Copy, Debug)]
 pub enum Observation {
     /// Entry in the decided log.
     Decided(u64, ProposalView),

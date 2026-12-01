@@ -14,11 +14,11 @@ use crate::durable::Record;
 use crate::pipeline_tuner::PipelineTuner;
 use crate::placement_policy::{PROBE_INTERVAL, Periods, Policy, WRITE_FLOOR};
 use crate::proposal::{LEADER_PRIORITY, Proposal, ValueKey};
-use crate::proposer::{Progress, Reply, SlotProposer};
+use crate::proposer::{Progress, ProposerRole, Reply, SlotProposer};
 use crate::replica::Replica;
 use crate::replica::tests::{data_id, from_peer, replica_as};
 use crate::rng::ChaCha20;
-use crate::schedule::{LAG, Schedule};
+use crate::schedule::{BatchKind, LAG, Schedule};
 use crate::types::{MAX_SLOT, NodeId, ProposalId, Slot, Timestamp};
 
 fn prop_val(prio: u64, o: u32, inc: u64, seq: u64, byte: u8) -> Proposal {
@@ -162,7 +162,8 @@ proptest! {
     ) {
         let members = alloc::vec![NodeId(0), NodeId(1), NodeId(2)];
         let mut rng = ChaCha20::new([7; 32]);
-        let mut p = SlotProposer::new(members, leader, prop_val(0, 0, 1, 1, 1), &mut rng);
+        let role = if leader { ProposerRole::Leader } else { ProposerRole::Follower };
+        let mut p = SlotProposer::new(members, role, prop_val(0, 0, 1, 1, 1), &mut rng);
         for (from, step, prio) in replies {
             let before = p.step();
             if before > 4 {
@@ -254,7 +255,7 @@ proptest! {
         prop_assert!(s.reconfigure(Slot(0), bad_base, alloc::vec![NodeId(1), NodeId(2), NodeId(0)]).is_none());
         let leader_before = s.leader(Slot(LAG + 10));
         for slot in 0..hedged_misses {
-            s.observe(Slot(slot), NodeId(1), true);
+            s.observe(Slot(slot), NodeId(1), BatchKind::Hedged);
         }
         prop_assert_eq!(s.leader(Slot(LAG + hedged_misses + 1)), leader_before);
         prop_assert!(s.fits(hedged_misses));

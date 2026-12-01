@@ -7,6 +7,6 @@ diff --git a/crates/quepaxa/src/replica/proposing.rs b/crates/quepaxa/src/replic
          // The slot's epoch is fixed: it was decided at least `LAG` slots before any slot we drive.
 -        let recorders = self.schedule.members(slot).to_vec();
 +        let recorders = self.cfg.members.clone();
-         let prop = SlotProposer::new(recorders, leader, proposal, &mut self.rng);
+         let prop = SlotProposer::new(recorders, role, proposal, &mut self.rng);
          self.proposers.insert(
              slot,

@@ -6,6 +6,7 @@ use crate::*;
 
 /// One action. Borrowed fields stay valid until the next call on the handle.
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct qpx_action {
     /// `QPX_ACTION_*`.
     pub kind: u32,
@@ -27,6 +28,7 @@ pub struct qpx_action {
 
 /// A committed entry.
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct qpx_entry {
     /// Replica that accepted the proposal.
     pub origin: u32,

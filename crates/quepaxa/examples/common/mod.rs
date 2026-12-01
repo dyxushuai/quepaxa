@@ -15,7 +15,7 @@
 //! A production embedding replaces the disk with an fsync'd file, the queue with sockets
 //! and the virtual clock with a monotonic one; see `examples/kv-tokio` in the repository.
 
-#![allow(dead_code)] // each example uses a different part of the driver
+#![allow(dead_code, reason = "each example uses a different part of the driver")]
 
 use std::collections::VecDeque;
 

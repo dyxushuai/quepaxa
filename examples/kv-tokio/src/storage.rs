@@ -50,7 +50,7 @@ impl SnapshotWriter {
     /// Durably replaces `snapshot.bin` with `bytes` (a snapshot through `through`); returns
     /// `false` without writing if a snapshot at least as new was already saved.
     pub fn save(&self, through: u64, bytes: &[u8]) -> io::Result<bool> {
-        let mut newest = self.newest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut newest = self.newest.lock().expect("snapshot writer lock poisoned");
         if newest.is_some_and(|n| n >= through) {
             return Ok(false);
         }

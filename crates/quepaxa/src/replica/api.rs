@@ -11,6 +11,7 @@ use crate::types::{NodeId, ProposalId, READ_ID_BASE, Slot, Timestamp};
 
 impl Replica {
     /// This replica's id.
+    #[must_use]
     pub fn id(&self) -> NodeId {
         self.me
     }
@@ -19,23 +20,27 @@ impl Replica {
     ///
     /// Match it with [`Entry::incarnation`] and [`Replica::id`] when associating committed
     /// entries with current client requests: an older start may have used the same proposal id.
+    #[must_use]
     pub fn incarnation(&self) -> u64 {
         self.incarnation
     }
 
     /// Number of contiguous decided slots from the start of the log (including slots
     /// covered by a snapshot): the next slot to be decided in order.
+    #[must_use]
     pub fn commit_index(&self) -> u64 {
         self.committed
     }
 
     /// Counters for observability; see [`Metrics`] and
     /// [`guide::tuning`](crate::guide::tuning) for what they indicate.
+    #[must_use]
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
     }
 
     /// Number of slots this replica currently drives concurrently (`1..=cfg.max_in_flight_slots`).
+    #[must_use]
     pub fn in_flight_slots(&self) -> u32 {
         self.in_flight_slots
     }
@@ -69,12 +74,14 @@ impl Replica {
     ///
     /// Replicas outside the membership (non-voting observers and replicas warming up before
     /// joining) follow the log and serve linearizable reads without voting.
+    #[must_use]
     pub fn is_member(&self) -> bool {
         self.schedule.members(Slot(self.committed)).contains(&self.me)
     }
 
     /// The members of the epoch in force at the committed prefix, in leader order (the
     /// leader first), with what this replica knows of each.
+    #[must_use]
     pub fn members(&self) -> Vec<MemberView> {
         self.schedule
             .members(Slot(self.committed))
@@ -306,6 +313,7 @@ impl Replica {
 
     /// When [`Replica::handle_timeout`] next needs to run; `None` if no timer is needed
     /// until the next call (and always after fencing). Re-read it after every call.
+    #[must_use]
     pub fn next_deadline(&self) -> Option<Timestamp> {
         if self.phase.fenced() { None } else { self.earliest_timer() }
     }

@@ -47,12 +47,14 @@ impl Epochs {
     }
 
     /// Whether `seen` holds a majority of `slot`'s members.
+    #[must_use]
     pub fn majority(&self, slot: u64, seen: &BTreeSet<usize>) -> bool {
         let members = self.members(slot);
         2 * members.iter().filter(|m| seen.contains(m)).count() > members.len()
     }
 
     /// Whether `seen_mask` (`1u64 << replica`) holds a majority of `slot`'s members.
+    #[must_use]
     pub fn majority_mask(&self, slot: u64, seen_mask: u64) -> bool {
         let members = self.members(slot);
         2 * members.iter().filter(|&&m| m < 64 && (seen_mask & (1u64 << m)) != 0).count() > members.len()
@@ -133,6 +135,7 @@ fn check_g3_register(
 
 impl History {
     /// Every decided slot and its agreed value `(origin, incarnation, seq, digest)`.
+    #[must_use]
     pub fn decided(&self) -> &BTreeMap<u64, (u32, u64, u64, u64)> {
         &self.decided
     }

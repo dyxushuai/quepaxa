@@ -199,6 +199,28 @@ pub struct Replica {
     decided_steps: BTreeMap<Slot, (Proposal, u32)>,
 }
 
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Replica>();
+};
+
+impl core::fmt::Debug for Replica {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Replica")
+            .field("id", &self.me)
+            .field("incarnation", &self.incarnation)
+            .field("phase", &self.phase)
+            .field("committed", &self.committed)
+            .field("held", &self.held)
+            .field("emitted", &self.emitted)
+            .field("in_flight_slots", &self.in_flight_slots)
+            .field("proposers", &self.proposers.len())
+            .field("registers", &self.registers.len())
+            .field("log", &self.log.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl Replica {
     /// Starts a replica from the durable records of its previous incarnations, in the
     /// order they were persisted (empty for a fresh replica).

@@ -32,7 +32,7 @@ const MESSAGE_OVERHEAD: u64 = 1024;
 /// cfg.hedge_max = 3_000 * MILLI;
 /// cfg.leader_order = vec![NodeId(1), NodeId(0), NodeId(2)];
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[cfg_attr(feature = "model", derive(Hash))]
 #[non_exhaustive]
 pub struct Config {
@@ -125,11 +125,38 @@ pub struct Config {
     pub follow_interval: u64,
 }
 
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("cluster_id", &self.cluster_id)
+            .field("id", &self.id)
+            .field("members", &self.members)
+            .field("seed", &"[redacted]")
+            .field("max_batch_bytes", &self.max_batch_bytes)
+            .field("max_message_bytes", &self.max_message_bytes)
+            .field("max_in_flight_slots", &self.max_in_flight_slots)
+            .field("max_outstanding_proposals", &self.max_outstanding_proposals)
+            .field("retransmit_interval", &self.retransmit_interval)
+            .field("hedge_min", &self.hedge_min)
+            .field("hedge_max", &self.hedge_max)
+            .field("leader_order", &self.leader_order)
+            .field("placement", &self.placement)
+            .field("placement_sustain", &self.placement_sustain)
+            .field("placement_hold", &self.placement_hold)
+            .field("inline_batch_bytes", &self.inline_batch_bytes)
+            .field("content_cache_bytes", &self.content_cache_bytes)
+            .field("tune_in_flight_slots", &self.tune_in_flight_slots)
+            .field("follow_interval", &self.follow_interval)
+            .finish()
+    }
+}
+
 impl Config {
     /// A configuration with default limits and timers (see the table in
     /// [`guide::tuning`](crate::guide::tuning)): 1 MiB batches, 16 MiB messages, 8 slots in
     /// flight, 4096 outstanding proposals, 50 ms retransmission, hedging between 20 ms and
     /// 1 s, leaders by id.
+    #[must_use]
     pub fn new(cluster_id: [u8; 16], id: NodeId, members: Vec<NodeId>, seed: [u8; 32]) -> Self {
         Self {
             cluster_id,
@@ -550,5 +577,15 @@ mod tests {
         let mut expected = [7u8; 16];
         expected[8..].copy_from_slice(&[0x61, 0x1e, 0x70, 0x7b, 0x15, 0x0b, 0xf3, 0x99]);
         assert_eq!(cfg.wire_cluster_id(), expected);
+    }
+
+    #[test]
+    fn config_debug_redacts_seed() {
+        let cfg = Config::new([7; 16], NodeId(0), alloc::vec![NodeId(0)], [0xAB; 32]);
+        let formatted = alloc::format!("{cfg:?}");
+        assert!(formatted.contains("[redacted]"), "{formatted}");
+        assert!(formatted.contains("cluster_id"), "{formatted}");
+        assert!(formatted.contains("follow_interval"), "{formatted}");
+        assert!(!formatted.contains("171, 171, 171"), "{formatted}");
     }
 }

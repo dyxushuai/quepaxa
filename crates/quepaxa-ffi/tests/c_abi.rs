@@ -1,4 +1,8 @@
 //! Exercises the C ABI from Rust (also run under Miri to catch undefined behaviour).
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "integration test exercises the raw C ABI directly across valid and invalid arguments"
+)]
 
 use std::ptr;
 

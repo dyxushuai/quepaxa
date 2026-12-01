@@ -116,7 +116,7 @@ pub async fn run(load: &Load) -> (Vec<Sample>, u64) {
                 Ok(()) => Outcome::Ok,
                 Err(err) => {
                     let key = format!("{:?}: {}", err.code(), err.message());
-                    let mut counts = error_counts.lock().unwrap();
+                    let mut counts = error_counts.lock().expect("error counts lock poisoned");
                     if let Some(c) = counts.get_mut(&key) {
                         *c += 1;
                     } else if counts.len() < 16 {
@@ -125,7 +125,7 @@ pub async fn run(load: &Load) -> (Vec<Sample>, u64) {
                     Outcome::Error
                 }
             };
-            samples.lock().unwrap().push(Sample { due_us, done_us, outcome });
+            samples.lock().expect("samples lock poisoned").push(Sample { due_us, done_us, outcome });
         });
         handles.push((due_us, task));
     }
@@ -142,9 +142,9 @@ pub async fn run(load: &Load) -> (Vec<Sample>, u64) {
             unanswered.push(Sample { due_us, done_us: end_us, outcome: Outcome::Unanswered });
         }
     }
-    let mut samples = std::mem::take(&mut *samples.lock().unwrap());
+    let mut samples = std::mem::take(&mut *samples.lock().expect("samples lock poisoned"));
     samples.extend(unanswered);
-    let counts = error_counts.lock().unwrap();
+    let counts = error_counts.lock().expect("error counts lock poisoned");
     if !counts.is_empty() {
         let mut sorted: Vec<(&String, &u64)> = counts.iter().collect();
         sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));

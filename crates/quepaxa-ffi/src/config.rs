@@ -11,6 +11,7 @@ use crate::{QPX_ERR_INVALID_ARGUMENT, QPX_OK, ffi_guard, ids_from, invalid, set_
 /// Replica configuration: create it with `qpx_config_new`, adjust it with `qpx_config_set`
 /// and `qpx_config_set_leader_order`, pass it to `qpx_replica_new` (which copies it), and
 /// release it with `qpx_config_free`.
+#[derive(Debug)]
 pub struct qpx_config {
     pub(crate) config: Config,
 }

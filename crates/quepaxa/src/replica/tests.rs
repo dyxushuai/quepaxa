@@ -1263,3 +1263,15 @@ fn stalled_outside_read_round_triggers_catch_up_fallback() {
         .collect();
     assert!(!targets.is_empty(), "stalled outside read round must trigger fallback CatchUp");
 }
+
+#[test]
+fn replica_debug_is_concise_and_redacts_seed() {
+    let cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0)], [0xAB; 32]);
+    let r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let formatted = alloc::format!("{r:?}");
+    assert!(formatted.contains("Replica"), "{formatted}");
+    assert!(formatted.contains("id: NodeId(0)"), "{formatted}");
+    assert!(formatted.contains("incarnation: 1"), "{formatted}");
+    assert!(formatted.contains("committed: 0"), "{formatted}");
+    assert!(!formatted.contains("171, 171, 171"), "{formatted}");
+}

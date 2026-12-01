@@ -1,6 +1,6 @@
 //! Helpers shared by the replica API tests.
 
-#![allow(dead_code)] // each test binary uses a different part
+#![allow(dead_code, reason = "each test binary uses a different part")]
 
 use bytes::Bytes;
 use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};

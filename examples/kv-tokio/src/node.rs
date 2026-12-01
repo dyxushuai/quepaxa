@@ -146,7 +146,7 @@ struct Written {
 
 impl Written {
     fn lock(&self) -> MutexGuard<'_, (u64, Vec<Report>)> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().expect("written lock poisoned")
     }
 
     /// `bytes` of records are now durable (or will never be written), with `report`.
@@ -160,7 +160,7 @@ impl Written {
     fn wait_for(&self, bytes: u64) {
         let mut state = self.lock();
         while state.0 < bytes {
-            state = self.advanced.wait(state).unwrap_or_else(|e| e.into_inner());
+            state = self.advanced.wait(state).expect("written lock poisoned");
         }
     }
 
@@ -282,7 +282,7 @@ impl Wake for Bell {
 
     fn wake_by_ref(self: &std::sync::Arc<Self>) {
         let waiting = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.lock().expect("bell lock poisoned");
             state.rung = true;
             state.waiting
         };
@@ -296,13 +296,13 @@ impl Wake for Bell {
 impl Bell {
     /// Waits until rung or `until` (for ever if `None`), and unrings.
     fn wait(&self, until: Option<Instant>) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.lock().expect("bell lock poisoned");
         state.waiting = true;
         while !state.rung {
             state = match until.map(|t| t.saturating_duration_since(Instant::now())) {
-                None => self.rung.wait(state).unwrap_or_else(|e| e.into_inner()),
+                None => self.rung.wait(state).expect("bell lock poisoned"),
                 Some(Duration::ZERO) => break,
-                Some(wait) => self.rung.wait_timeout(state, wait).unwrap_or_else(|e| e.into_inner()).0,
+                Some(wait) => self.rung.wait_timeout(state, wait).expect("bell lock poisoned").0,
             };
         }
         *state = BellState::default();

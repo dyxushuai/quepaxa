@@ -263,7 +263,12 @@ impl Replica {
             if let Some(t) = &mut self.tuner {
                 t.note_decided(slot, self.now);
             }
-            self.schedule.observe(slot, d.proposal.key.origin, batch::is_hedge(&d.proposal.value));
+            let batch = if batch::is_hedge(&d.proposal.value) {
+                crate::schedule::BatchKind::Hedged
+            } else {
+                crate::schedule::BatchKind::Normal
+            };
+            self.schedule.observe(slot, d.proposal.key.origin, batch);
             for (_, payload) in batch::changes(&d.proposal.value) {
                 if let Some((base, order)) = crate::schedule::decode_change(&payload) {
                     self.schedule.reconfigure(slot, base, order);
@@ -330,7 +335,12 @@ impl Replica {
                     Vec::new()
                 }
             };
-            self.applied_schedule.observe(slot, key.origin, batch::is_hedge(&d.proposal.value));
+            let batch = if batch::is_hedge(&d.proposal.value) {
+                crate::schedule::BatchKind::Hedged
+            } else {
+                crate::schedule::BatchKind::Normal
+            };
+            self.applied_schedule.observe(slot, key.origin, batch);
             // Local changes every replica ignores, reported as such rather than committed.
             let mut superseded = Vec::new();
             // A batch may carry one change twice (a forward delivered twice); the first copy
