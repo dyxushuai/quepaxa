@@ -8,12 +8,7 @@ use crate::batch::Ref;
 use crate::crc::crc32c;
 
 fn decode_msg(bytes: &Bytes) -> Message {
-    let wire = WireCtx {
-        cluster_id: [3; 16],
-        config_epoch: 0,
-        max_message_bytes: 16 << 20,
-        max_value_bytes: 1 << 20,
-    };
+    let wire = WireCtx { cluster_id: [3; 16], max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 };
     Message::decode(bytes, &wire).unwrap_or_else(|_| {
         let alt = WireCtx { cluster_id: [1; 16], ..wire };
         Message::decode(bytes, &alt).unwrap()
@@ -63,7 +58,7 @@ fn content() -> Bytes {
 fn referencing() -> Proposal {
     let bytes = content();
     let r = Ref { id: data_id(1, 0), len: bytes.len() as u32, crc: crc32c(&bytes) };
-    Proposal { value: batch::push_ref(&batch::encode(&[]), r), ..proposal(5, 1, 0) }
+    Proposal { value: batch::encode_pieces(&[batch::Piece::Ref(r)]), ..proposal(5, 1, 0) }
 }
 
 fn register(p: Proposal) -> Record {
@@ -850,13 +845,7 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     // A Body::Data arriving on the bulk stream advertising commit_index far ahead records the
     // peer's progress for timer-driven recovery without triggering an immediate CatchUp.
     let data_msg = Message {
-        env: Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(0),
-            to: NodeId(2),
-            commit_index: 20,
-        },
+        env: Envelope { cluster_id: [3; 16], from: NodeId(0), to: NodeId(2), commit_index: 20 },
         body: Body::Data { id: data_id(0, 0), bytes: content() },
     };
     rep.handle(Timestamp(1_000_000), Input::Message(data_msg.encode())).unwrap();
@@ -916,13 +905,7 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     assert_eq!(rep.commit_index(), 1);
 
     let within = Message {
-        env: Envelope {
-            cluster_id: [3; 16],
-            config_epoch: 0,
-            from: NodeId(0),
-            to: NodeId(2),
-            commit_index: 9,
-        },
+        env: Envelope { cluster_id: [3; 16], from: NodeId(0), to: NodeId(2), commit_index: 9 },
         body: Body::Decided { slot: Slot(0), priority: p0.priority, key: p0.key },
     };
     rep.handle(Timestamp(20_000_000), Input::Message(within.encode())).unwrap();

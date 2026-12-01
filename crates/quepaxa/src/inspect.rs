@@ -11,9 +11,9 @@ use bytes::Bytes;
 use crate::batch::{self, DataId};
 use crate::crc::crc32c;
 use crate::durable::Record;
-use crate::proposal::{Proposal, ValueKey};
+use crate::proposal::Proposal;
 use crate::recorder::Register;
-use crate::types::{NodeId, Slot};
+use crate::types::NodeId;
 
 /// Word-wise 64-bit FxHash-style hasher for model checking and sim fingerprints.
 #[derive(Clone, Debug)]
@@ -344,68 +344,4 @@ pub fn custody(records: &[Bytes]) -> Result<DiskCustody, String> {
     let mut state = DiskCustody::default();
     state.apply(records)?;
     Ok(state)
-}
-
-/// Encodes a batch value carrying `ENTRY_REF` items for `refs` (each `(id, content)`), for
-/// unit-testing G6 custody checks on hand-built record lists.
-pub fn ref_batch(refs: &[(DataIdView, &[u8])]) -> Bytes {
-    let pieces: Vec<batch::Piece> = refs
-        .iter()
-        .map(|&(id, bytes)| {
-            batch::Piece::Ref(batch::Ref {
-                id: id.into(),
-                len: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-                crc: crc32c(bytes),
-            })
-        })
-        .collect();
-    batch::encode_pieces(&pieces)
-}
-
-/// Encodes a durable `Incarnation` record, for unit-testing G6 custody checks.
-pub fn incarnation_record(incarnation: u64) -> Bytes {
-    Record::Incarnation(incarnation).encode()
-}
-
-/// Encodes a durable `Data` record, for unit-testing G6 custody checks.
-pub fn data_record(id: DataIdView, bytes: Bytes) -> Bytes {
-    Record::Data { id: id.into(), bytes }.encode()
-}
-
-/// Encodes a durable `Recorder` record for `slot` with the given register proposal values,
-/// for unit-testing G6 custody checks.
-pub fn recorder_record(
-    slot: u64,
-    first: Option<Bytes>,
-    agg: Option<Bytes>,
-    prev_agg: Option<Bytes>,
-) -> Bytes {
-    let prop = |value: Bytes| Proposal {
-        priority: 1,
-        key: ValueKey { origin: NodeId(0), incarnation: 1, seq: slot },
-        value,
-    };
-    let reg = Register { step: 4, first: first.map(prop), agg: agg.map(prop), prev_agg: prev_agg.map(prop) };
-    Record::Recorder { slot: Slot(slot), reg }.encode()
-}
-
-/// Encodes a durable `Decided` record for `slot` and `value`, for unit-testing G6 custody
-/// checks.
-pub fn decided_record(slot: u64, value: Bytes) -> Bytes {
-    let proposal =
-        Proposal { priority: 1, key: ValueKey { origin: NodeId(0), incarnation: 1, seq: slot }, value };
-    Record::Decided { slot: Slot(slot), proposal }.encode()
-}
-
-/// Encodes a durable `Compacted` record through `through`, for unit-testing G6 custody
-/// checks.
-pub fn compacted_record(through: u64) -> Bytes {
-    Record::Compacted { through: Slot(through), core_state: Bytes::new() }.encode()
-}
-
-/// Returns [`ProposalView::value`] for the proposal encoded by [`recorder_record`] and
-/// [`decided_record`], for unit-testing G6b against `History::decided`.
-pub fn proposal_value(slot: u64, value: Bytes) -> (u32, u64, u64, u64) {
-    let p = Proposal { priority: 1, key: ValueKey { origin: NodeId(0), incarnation: 1, seq: slot }, value };
-    ProposalView::from(&p).value()
 }

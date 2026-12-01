@@ -12,7 +12,7 @@ use crate::proposal::{Proposal, ValueKey};
 use crate::types::{NodeId, Slot, Step};
 
 pub(crate) const MAGIC: [u8; 2] = *b"QP";
-pub(crate) const WIRE_VERSION: u8 = 2;
+pub(crate) const WIRE_VERSION: u8 = 3;
 
 const KIND_RECORD_REQUEST: u8 = 1;
 const KIND_RECORD_REPLY: u8 = 2;
@@ -29,8 +29,6 @@ const KIND_RTT_REPLY: u8 = 12;
 const KIND_DATA: u8 = 13;
 const KIND_FETCH: u8 = 14;
 
-const VALUE_INLINE: u8 = 0;
-
 const NIL: u8 = 0;
 const PRESENT: u8 = 1;
 const ELIDED: u8 = 2;
@@ -39,7 +37,6 @@ const ELIDED: u8 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Envelope {
     pub cluster_id: [u8; 16],
-    pub config_epoch: u64,
     pub from: NodeId,
     pub to: NodeId,
     pub commit_index: u64,
@@ -216,7 +213,6 @@ pub(crate) fn outbound_class(bytes: &[u8]) -> crate::api::OutboundClass {
 #[cfg_attr(feature = "model", derive(Hash))]
 pub(crate) struct WireCtx {
     pub cluster_id: [u8; 16],
-    pub config_epoch: u64,
     pub max_message_bytes: u32,
     /// Largest proposal value (encoded batch) accepted.
     pub max_value_bytes: u32,
@@ -229,7 +225,6 @@ pub(crate) enum DecodeError {
     BadMagic,
     BadVersion,
     WrongCluster,
-    WrongEpoch,
     UnknownKind,
     BadTag,
     Trailing,
@@ -244,7 +239,7 @@ pub(crate) fn reply_proposal(p: &Proposal, request_key: ValueKey) -> WireProposa
 
 impl Message {
     pub fn encode(&self) -> Bytes {
-        // 44-byte header + body framing: 128 covers RecordRequest, RecordReply and Decided
+        // 36-byte header + body framing: 128 covers RecordRequest, RecordReply and Decided
         // without reallocating.
         let mut out = Vec::with_capacity(128 + self.payload_len());
         out.put_slice(&MAGIC);
@@ -267,7 +262,6 @@ impl Message {
         });
         let e = &self.env;
         out.put_slice(&e.cluster_id);
-        out.put_u64_le(e.config_epoch);
         out.put_u32_le(e.from.0);
         out.put_u32_le(e.to.0);
         out.put_u64_le(e.commit_index);
@@ -391,17 +385,8 @@ impl Message {
         if cluster_id != ctx.cluster_id {
             return Err(DecodeError::WrongCluster);
         }
-        let config_epoch = r.u64()?;
-        if config_epoch != ctx.config_epoch {
-            return Err(DecodeError::WrongEpoch);
-        }
-        let env = Envelope {
-            cluster_id,
-            config_epoch,
-            from: NodeId(r.u32()?),
-            to: NodeId(r.u32()?),
-            commit_index: r.u64()?,
-        };
+        let env =
+            Envelope { cluster_id, from: NodeId(r.u32()?), to: NodeId(r.u32()?), commit_index: r.u64()? };
         let body = match kind {
             KIND_RECORD_REQUEST => {
                 let slot = Slot(r.u64()?);
@@ -502,7 +487,6 @@ pub(crate) fn put_data_id(out: &mut Vec<u8>, id: DataId) {
 }
 
 pub(crate) fn put_value(out: &mut Vec<u8>, value: &Bytes) {
-    out.put_u8(VALUE_INLINE);
     // Lengths beyond u32 are rejected earlier by `max_batch_bytes`.
     out.put_u32_le(value.len() as u32);
     out.put_slice(value);
@@ -604,9 +588,6 @@ impl<'a> Reader<'a> {
 
     /// Zero-copy: the value shares the input buffer.
     pub fn value(&mut self) -> Result<Bytes, DecodeError> {
-        if self.u8()? != VALUE_INLINE {
-            return Err(DecodeError::BadTag);
-        }
         let len = self.u32()? as usize;
         let start = self.pos;
         self.take(len)?;

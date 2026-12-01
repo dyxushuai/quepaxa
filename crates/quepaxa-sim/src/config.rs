@@ -34,8 +34,6 @@ pub struct SimConfig {
     pub retransmit_ms: u64,
     /// Replica `hedge_max`, in milliseconds.
     pub hedge_max_ms: u64,
-    /// Replica `silent_leader_takeover`.
-    pub silent_leader_takeover: bool,
     /// Extra replicas that start outside the cluster and may join it by reconfiguration.
     pub spares: usize,
     /// Permanent non-voting observer replicas: started outside the cluster with `follow_interval`
@@ -147,7 +145,6 @@ impl SimConfig {
             links_ms: None,
             retransmit_ms: 20,
             hedge_max_ms: 400,
-            silent_leader_takeover: true,
             spares: 0,
             observers: 0,
             reconfigure: 0,

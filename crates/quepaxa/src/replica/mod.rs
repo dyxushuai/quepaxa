@@ -314,7 +314,6 @@ impl Replica {
         content.raise_floor(floor);
         let wire = WireCtx {
             cluster_id: cfg.wire_cluster_id(),
-            config_epoch: 0,
             max_message_bytes: cfg.max_message_bytes,
             max_value_bytes: cfg.max_batch_bytes,
         };

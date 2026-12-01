@@ -9,6 +9,27 @@ Hardware-accelerated CRC-32C and core hot-path optimizations, content/proposal/t
 edge-case fixes (Q1–Q3), expanded Verus and Kani formal proofs, faster simulation and
 model checking, and bug-history property tests.
 
+- **Breaking (wire v3, durable v3, pre-1.0 API)**: remove vestigial `Envelope.config_epoch`,
+  `WireCtx.config_epoch`, `DecodeError::WrongEpoch`, and the 1-byte `VALUE_INLINE` value
+  tag (shrinking the wire envelope from 44 to 36 bytes and bumping `WIRE_VERSION` and
+  durable `FORMAT_VERSION` from 2 to 3); add `HAS_REFS` / `HAS_CHANGES` batch header flag
+  bits (bits 30 and 29) for `O(1)` fast-path skips; remove the `Config::silent_leader_takeover`
+  rollout switch so silent-leader takeover is unconditional. Rolling upgrades from 0.9.x
+  are not supported (fresh restart required for v3 wire/durable format).
+- `quepaxa` (#281): preserve `Slot(MAX_SLOT)` for `pending_forwards` in `active_waiter_slot`
+  and `needed_data_slots` so fetch retries and compaction never downgrade staged forwards
+  into spurious `Body::Compacted` / `Action::SnapshotNeeded`, send `in_flight.slot` on
+  `fetch_refs_after` upgrades, exclude bulk-stream `Body::Data` from
+  `PipelineTuner::on_peer_commit`, ignore out-of-order `peer_committed < last_committed`
+  envelopes in `PeerTracker::observe`, and expand property tests, Kani proofs, and
+  simulator invariant checks.
+- `quepaxa` & `quepaxa-sim` (#282): replace `O(P)` forwarded timer scans with `O(log P)`
+  `forwarded_by_time` / `forwarded_unacked` lookups, add `HAS_REFS` / `HAS_CHANGES` batch
+  header flags and zero-alloc `all_content_keys`, cache `Schedule::everyone()` and
+  `read_member_sets()`, replace `SlotProposer` `BTreeMap`s with reused `Vec`s, shrink
+  `own_data` in place, eliminate residual `O(S^2)` walks in `History::observe_replica` and
+  `Custody::check_decided`, and replace unbounded `self.trace` strings with a bounded
+  streaming-FNV-1a `TraceLog`.
 - `quepaxa` (#278): add CPUID-cached SSE4.2 (`x86_64`) and CRC (`aarch64`) hardware
   CRC-32C paths with software fallback, eliminate double CRC passes on content store
   insertion (`insert_with_crc`, `insert_untrimmed_with_crc`), add zero-allocation

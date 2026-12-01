@@ -70,7 +70,7 @@ What the paper leaves open, the crate fixes as follows (the repository's
   four hedge delays (at most `hedge_max`), counted from its last decision; an
   unacknowledged one four hedge delays after the forward. Either way an entry is hedged at
   most four times `hedge_max` after its forward. On a saturated link, hedges made while
-  the leader still decided took a third of its egress. With `silent_leader_takeover` (the default), a
+  the leader still decided took a third of its egress. A
   leader that says nothing at all for about a commit latency after a forward is suspected
   (it acknowledges forwards at once, before any write, so a slow disk does not make
   it silent): the follower hands its entries to the next member of the leader order,

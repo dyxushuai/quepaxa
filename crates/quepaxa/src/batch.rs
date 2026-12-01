@@ -406,23 +406,6 @@ fn parse_ref(id: DataId, payload: &[u8]) -> Option<Ref> {
     Some(Ref { id, len: u32::from_le_bytes(fields[0]), crc: u32::from_le_bytes(fields[1]) })
 }
 
-/// Appends `r` as an `ENTRY_REF` item to `batch`, an encoded batch.
-#[cfg(test)]
-pub(crate) fn push_ref(batch: &Bytes, r: Ref) -> Bytes {
-    let mut out = batch.to_vec();
-    let header = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
-    let updated = (header & HEADER_FLAGS) | HAS_REFS_FLAG | ((header & !HEADER_FLAGS) + 1);
-    out[..4].copy_from_slice(&updated.to_le_bytes());
-    out.put_u32_le(r.id.origin.0);
-    out.put_u64_le(r.id.incarnation);
-    out.put_u64_le(r.id.seq);
-    out.put_u8(ENTRY_REF);
-    out.put_u32_le(REF_PAYLOAD as u32);
-    out.put_u32_le(r.len);
-    out.put_u32_le(r.crc);
-    Bytes::from(out)
-}
-
 /// The pieces (inline items and data-batch references) of an encoded slot value or forward.
 pub(crate) fn decode_pieces(buf: &Bytes) -> Result<Vec<Piece>, DecodeError> {
     let mut r = Reader::new(buf);
@@ -674,6 +657,15 @@ mod tests {
 
     fn reference() -> Ref {
         Ref { id: DataId { origin: NodeId(3), incarnation: 4, seq: 5 }, len: 0x0102, crc: 0xA1B2_C3D4 }
+    }
+
+    fn push_ref(batch: &Bytes, r: Ref) -> Bytes {
+        let mut out = batch.to_vec();
+        let header = u32::from_le_bytes([out[0], out[1], out[2], out[3]]);
+        let updated = (header & HEADER_FLAGS) | HAS_REFS_FLAG | ((header & !HEADER_FLAGS) + 1);
+        out[..4].copy_from_slice(&updated.to_le_bytes());
+        put_ref(&mut out, r);
+        Bytes::from(out)
     }
 
     #[test]

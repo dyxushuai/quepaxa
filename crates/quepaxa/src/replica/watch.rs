@@ -23,9 +23,6 @@
 //! otherwise silence is no earlier a sign than the hedge delay, and the follower behaves as
 //! without it. A slow target still talks and is waited for as before.
 //!
-//! Silence counts only with `Config::silent_leader_takeover`; without it a follower waits
-//! the hedge delay and hedges entry by entry, as before.
-//!
 //! Only who proposes, and when, changes; any replica may propose in any slot, so none of
 //! this affects safety.
 
@@ -109,10 +106,7 @@ impl Replica {
     /// one shared disk): that would only add contention once the disks resume.
     pub(super) fn aside_at(&self) -> Option<Timestamp> {
         // Only the replica others hand their entries to: a follower's slots hold nobody up.
-        if !self.cfg.silent_leader_takeover
-            || self.first_unsuspected() != self.me
-            || self.next_after_me() == self.me
-        {
+        if self.first_unsuspected() != self.me || self.next_after_me() == self.me {
             return None;
         }
         self.watch.disk.alone_at(self.busy_delay())
@@ -282,9 +276,6 @@ impl Replica {
     /// is shorter than δ: silence that cannot be judged before δ adds nothing to it. It
     /// covers twice R, and R plus the wait for a rate-limited acknowledgement (`ack_forward`).
     pub(super) fn silence_wait(&self, node: NodeId) -> Option<u64> {
-        if !self.cfg.silent_leader_takeover {
-            return None;
-        }
         let (latency, reply) = (self.commit_latency?, *self.watch.reply.get(&node)?);
         let answer = reply.saturating_mul(2).max(reply.saturating_add(self.ack_every()));
         let sigma = latency.max(answer).max(self.cfg.hedge_min);

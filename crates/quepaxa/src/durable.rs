@@ -13,8 +13,9 @@ use crate::recorder::Register;
 use crate::types::Slot;
 
 const MAGIC: [u8; 2] = *b"QR";
-/// Version 2 added `KIND_DATA`. A version reads only its own records (no migration before 1.0).
-const FORMAT_VERSION: u8 = 2;
+/// Version 3 dropped the vestigial inline value tag and added batch header flags.
+/// A version reads only its own records (no migration before 1.0).
+const FORMAT_VERSION: u8 = 3;
 
 const KIND_INCARNATION: u8 = 1;
 const KIND_RESERVATION: u8 = 3;
@@ -237,7 +238,7 @@ mod tests {
 
     #[test]
     fn an_earlier_recorder_encoding_is_rejected() {
-        let mut old = b"QR\x02\x02".to_vec();
+        let mut old = b"QR\x03\x02".to_vec();
         old.extend_from_slice(&9u64.to_le_bytes());
         old.extend_from_slice(&6u32.to_le_bytes());
         old.extend_from_slice(&[0, 0, 0]);
@@ -248,7 +249,7 @@ mod tests {
 
     #[test]
     fn a_reference_to_an_absent_field_is_rejected() {
-        let mut bad = b"QR\x02\x06".to_vec();
+        let mut bad = b"QR\x03\x06".to_vec();
         bad.extend_from_slice(&9u64.to_le_bytes());
         bad.extend_from_slice(&6u32.to_le_bytes());
         bad.extend_from_slice(&[0, SAME_AS_FIRST, 0]);
@@ -264,25 +265,26 @@ mod tests {
     }
 
     #[test]
-    fn incarnation_matches_golden_bytes_v2() {
-        let expected = sealed([b"QR\x02\x01".as_slice(), &3u64.to_le_bytes()].concat());
+    fn incarnation_matches_golden_bytes_v3() {
+        let expected = sealed([b"QR\x03\x01".as_slice(), &3u64.to_le_bytes()].concat());
         assert_eq!(Record::Incarnation(3).encode().to_vec(), expected);
     }
 
     #[test]
-    fn data_matches_golden_bytes_v2() {
+    fn data_matches_golden_bytes_v3() {
         let id = [3u32.to_le_bytes().as_slice(), &4u64.to_le_bytes(), &5u64.to_le_bytes()].concat();
-        let value = [[0u8].as_slice(), &2u32.to_le_bytes(), b"hi"].concat();
-        let expected = sealed([b"QR\x02\x07".as_slice(), &id, &value].concat());
+        let value = [2u32.to_le_bytes().as_slice(), b"hi"].concat();
+        let expected = sealed([b"QR\x03\x07".as_slice(), &id, &value].concat());
         let rec = Record::Data { id: data_id(), bytes: Bytes::from_static(b"hi") };
         assert_eq!(rec.encode().to_vec(), expected);
     }
 
     #[test]
     fn a_record_of_the_previous_format_is_refused() {
-        // A valid version-1 record: an incarnation, checksum and all.
-        let old = sealed([b"QR\x01\x01".as_slice(), &3u64.to_le_bytes()].concat());
-        assert_eq!(Record::decode(&Bytes::from(old)), Err(DecodeError::BadVersion));
+        for v in [1u8, 2u8] {
+            let old = sealed([b"QR".as_slice(), &[v, 1], &3u64.to_le_bytes()].concat());
+            assert_eq!(Record::decode(&Bytes::from(old)), Err(DecodeError::BadVersion));
+        }
     }
 
     #[test]

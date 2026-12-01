@@ -5,13 +5,7 @@ use super::*;
 
 impl Replica {
     pub(super) fn encode(&self, to: NodeId, body: Body) -> Outbound {
-        let env = Envelope {
-            cluster_id: self.wire.cluster_id,
-            config_epoch: 0,
-            from: self.me,
-            to,
-            commit_index: self.held,
-        };
+        let env = Envelope { cluster_id: self.wire.cluster_id, from: self.me, to, commit_index: self.held };
         Outbound { to, bytes: Message { env, body }.encode() }
     }
 

@@ -168,11 +168,108 @@ pub fn check_disks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quepaxa::inspect::{
-        compacted_record, data_record, decided_record, incarnation_record, proposal_value, recorder_record,
-        ref_batch,
-    };
+    use bytes::BufMut;
     use std::collections::BTreeSet;
+
+    fn crc32c(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn seal(mut body: Vec<u8>) -> Bytes {
+        body.put_u32_le(crc32c(&body));
+        Bytes::from(body)
+    }
+
+    fn put_value(out: &mut Vec<u8>, value: &[u8]) {
+        out.put_u32_le(value.len() as u32);
+        out.put_slice(value);
+    }
+
+    fn put_proposal(out: &mut Vec<u8>, slot: u64, value: &[u8]) {
+        out.put_u64_le(1); // priority
+        out.put_u32_le(0); // origin
+        out.put_u64_le(1); // incarnation
+        out.put_u64_le(slot); // seq
+        put_value(out, value);
+    }
+
+    fn ref_batch(refs: &[(DataIdView, &[u8])]) -> Bytes {
+        let mut out = Vec::with_capacity(4 + refs.len() * 33);
+        let flag = if refs.is_empty() { 0 } else { 1u32 << 30 };
+        out.put_u32_le((refs.len() as u32) | flag);
+        for &(id, bytes) in refs {
+            out.put_u32_le(id.origin);
+            out.put_u64_le(id.incarnation);
+            out.put_u64_le(id.seq);
+            out.put_u8(3);
+            out.put_u32_le(8);
+            out.put_u32_le(bytes.len() as u32);
+            out.put_u32_le(crc32c(bytes));
+        }
+        Bytes::from(out)
+    }
+
+    fn incarnation_record(incarnation: u64) -> Bytes {
+        let mut out = b"QR\x03\x01".to_vec();
+        out.put_u64_le(incarnation);
+        seal(out)
+    }
+
+    fn data_record(id: DataIdView, bytes: Bytes) -> Bytes {
+        let mut out = b"QR\x03\x07".to_vec();
+        out.put_u32_le(id.origin);
+        out.put_u64_le(id.incarnation);
+        out.put_u64_le(id.seq);
+        put_value(&mut out, &bytes);
+        seal(out)
+    }
+
+    fn recorder_record(
+        slot: u64,
+        first: Option<Bytes>,
+        agg: Option<Bytes>,
+        prev_agg: Option<Bytes>,
+    ) -> Bytes {
+        let mut out = b"QR\x03\x06".to_vec();
+        out.put_u64_le(slot);
+        out.put_u32_le(4);
+        for field in [first, agg, prev_agg] {
+            match field {
+                None => out.put_u8(0),
+                Some(v) => {
+                    out.put_u8(1);
+                    put_proposal(&mut out, slot, &v);
+                }
+            }
+        }
+        seal(out)
+    }
+
+    fn decided_record(slot: u64, value: Bytes) -> Bytes {
+        let mut out = b"QR\x03\x04".to_vec();
+        out.put_u64_le(slot);
+        put_proposal(&mut out, slot, &value);
+        seal(out)
+    }
+
+    fn compacted_record(through: u64) -> Bytes {
+        let mut out = b"QR\x03\x05".to_vec();
+        out.put_u64_le(through);
+        put_value(&mut out, &[]);
+        seal(out)
+    }
+
+    fn proposal_value(slot: u64, value: Bytes) -> (u32, u64, u64, u64) {
+        (0, 1, slot, inspect::fast_hash64(&value))
+    }
 
     fn id(origin: u32, seq: u64) -> DataIdView {
         DataIdView { origin, incarnation: 1, seq }

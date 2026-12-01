@@ -46,17 +46,6 @@ pub(crate) struct Tenure {
     since: Timestamp,
 }
 
-#[cfg(test)]
-impl Tenure {
-    pub(crate) fn leader(&self) -> NodeId {
-        self.leader
-    }
-
-    pub(crate) fn since(&self) -> Timestamp {
-        self.since
-    }
-}
-
 /// What placement is doing about the leader in force: nothing, keeping track of a member
 /// that keeps a gain over it, or waiting for its own order change to resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

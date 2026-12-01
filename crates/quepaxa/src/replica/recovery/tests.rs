@@ -164,27 +164,38 @@ fn a_snapshot_ends_the_request_and_asks_a_peer_still_ahead() {
 #[test]
 fn the_timer_retries_only_while_behind() {
     let mut c = CatchUp::default();
-    assert_eq!(c.deadline(0, false, Timestamp(3), 10), None);
+    let deadline = |c: &CatchUp, committed, outside, now, interval| {
+        c.deadline_with(committed, outside, if outside { 0 } else { 1 }, None, now, interval)
+    };
+    assert_eq!(deadline(&c, 0, false, Timestamp(3), 10), None);
     c.heard(NodeId(1), 100);
-    assert_eq!(c.deadline(98, false, Timestamp(3), 10), Some(Timestamp(3)));
-    assert_eq!(c.deadline(99, false, Timestamp(3), 10), None);
-    assert_eq!(c.deadline(99, true, Timestamp(3), 10), Some(Timestamp(3)));
-    assert_eq!(c.deadline(100, true, Timestamp(3), 10), None);
+    assert_eq!(deadline(&c, 98, false, Timestamp(3), 10), Some(Timestamp(3)));
+    assert_eq!(deadline(&c, 99, false, Timestamp(3), 10), None);
+    assert_eq!(deadline(&c, 99, true, Timestamp(3), 10), Some(Timestamp(3)));
+    assert_eq!(deadline(&c, 100, true, Timestamp(3), 10), None);
     c.requested(NodeId(1), Timestamp(5));
-    assert_eq!(c.deadline(50, false, Timestamp(6), 10), Some(Timestamp(15)));
+    assert_eq!(deadline(&c, 50, false, Timestamp(6), 10), Some(Timestamp(15)));
 }
 
 #[test]
 fn a_retry_prefers_the_most_advanced_peer_and_else_the_read_mark() {
     let mut c = CatchUp::default();
+    let retry = |c: &CatchUp, committed, outside, now, interval, read_from: fn() -> Option<NodeId>| {
+        c.retry_with(committed, outside, if outside { 0 } else { 1 }, None, now, interval, read_from)
+    };
     c.heard(NodeId(1), 100);
     c.requested(NodeId(2), Timestamp(0));
-    let read = || Some(NodeId(3));
-    assert_eq!(c.retry(50, false, Timestamp(5), 10, read), None, "not due");
-    assert_eq!(c.retry(50, false, Timestamp(10), 10, read), Some(NodeId(1)));
-    assert_eq!(c.retry(99, false, Timestamp(10), 10, read), Some(NodeId(3)), "caught up with the peers");
-    assert_eq!(c.retry(99, false, Timestamp(10), 10, || None), None);
-    assert_eq!(c.retry(99, true, Timestamp(10), 10, || None), Some(NodeId(1)), "outside is still behind");
+    fn read() -> Option<NodeId> {
+        Some(NodeId(3))
+    }
+    fn no_read() -> Option<NodeId> {
+        None
+    }
+    assert_eq!(retry(&c, 50, false, Timestamp(5), 10, read), None, "not due");
+    assert_eq!(retry(&c, 50, false, Timestamp(10), 10, read), Some(NodeId(1)));
+    assert_eq!(retry(&c, 99, false, Timestamp(10), 10, read), Some(NodeId(3)), "caught up with the peers");
+    assert_eq!(retry(&c, 99, false, Timestamp(10), 10, no_read), None);
+    assert_eq!(retry(&c, 99, true, Timestamp(10), 10, no_read), Some(NodeId(1)), "outside is still behind");
 }
 
 #[test]
