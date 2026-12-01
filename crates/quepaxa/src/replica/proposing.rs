@@ -651,16 +651,18 @@ impl Replica {
         // The target talks but is slow: entries it left uncommitted too long are proposed here;
         // while stepped aside (this replica's own slots are stuck) handed to the target again,
         // in case the forward was lost or refused.
-        let aside = self.watch.aside;
-        let late: Vec<_> = self
-            .entries
-            .forwarded_since()
-            .filter_map(|(id, at)| self.lateness(id, at).filter(|(t, _)| *t <= now).map(|(_, b)| (id, b)))
-            .collect();
-        if !aside {
-            self.metrics.hedges_at_bound += late.iter().filter(|(_, bound)| *bound).count() as u64;
+        if self.earliest_forwarded_late_at().is_some_and(|t| t <= now) {
+            let aside = self.watch.aside;
+            let late: Vec<_> = self
+                .entries
+                .forwarded_since()
+                .filter_map(|(id, at)| self.lateness(id, at).filter(|(t, _)| *t <= now).map(|(_, b)| (id, b)))
+                .collect();
+            if !aside {
+                self.metrics.hedges_at_bound += late.iter().filter(|(_, bound)| *bound).count() as u64;
+            }
+            self.metrics.hedged += self.entries.late(late.into_iter().map(|(id, _)| id).collect(), aside);
         }
-        self.metrics.hedged += self.entries.late(late.into_iter().map(|(id, _)| id).collect(), aside);
         // Outside the membership, the answers' commit indexes may predate the slots the read
         // marks wait for, and the round's resend timer brings this back here until the read
         // is ready.

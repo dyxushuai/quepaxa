@@ -1,22 +1,22 @@
 diff --git a/crates/quepaxa/src/proposer.rs b/crates/quepaxa/src/proposer.rs
 --- a/crates/quepaxa/src/proposer.rs
 +++ b/crates/quepaxa/src/proposer.rs
-@@ -71,6 +71,11 @@
-         s.prepare(rng);
+@@ -82,6 +82,11 @@ impl SlotProposer {
          s
      }
-+
+ 
 +    pub fn with_quorum(mut self, quorum: usize) -> Self {
 +        self.quorum = quorum;
 +        self
 +    }
- 
-     pub fn step(&self) -> Step {
-         self.step
++
+     fn peer_index(&self, j: NodeId) -> Option<usize> {
+         self.peers.iter().position(|&p| p == j)
+     }
 diff --git a/crates/quepaxa/src/replica/proposing.rs b/crates/quepaxa/src/replica/proposing.rs
 --- a/crates/quepaxa/src/replica/proposing.rs
 +++ b/crates/quepaxa/src/replica/proposing.rs
-@@ -425,7 +425,8 @@
+@@ -531,7 +531,8 @@ impl Replica {
          }
          // The slot's epoch is fixed: it was decided at least `LAG` slots before any slot we drive.
          let recorders = self.schedule.members(slot).to_vec();

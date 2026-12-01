@@ -1,12 +1,12 @@
 diff --git a/crates/quepaxa/src/replica/reads.rs b/crates/quepaxa/src/replica/reads.rs
 --- a/crates/quepaxa/src/replica/reads.rs
 +++ b/crates/quepaxa/src/replica/reads.rs
-@@ -144,7 +144,7 @@ impl Replica {
-             let sets = self.read_member_sets();
-             let short: Vec<&Vec<NodeId>> = sets
-                 .iter()
--                .filter(|set| 2 * set.iter().filter(|m| round.answers.contains_key(m)).count() <= set.len())
-+                .filter(|_| false)
-                 .collect();
-             if !short.is_empty() {
-                 let new: BTreeSet<NodeId> = short
+@@ -159,7 +159,7 @@ impl Replica {
+             let mut is_short = false;
+             let mut new: Vec<NodeId> = Vec::new();
+             for set in sets {
+-                if 2 * set.iter().filter(|m| round.answers.contains_key(m)).count() <= set.len() {
++                if false && !set.is_empty() {
+                     is_short = true;
+                     for &m in set {
+                         if !round.asked.contains(&m) && !new.contains(&m) {

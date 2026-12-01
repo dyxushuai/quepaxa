@@ -298,3 +298,56 @@ fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
     );
     assert_eq!(cold.forward_coalesce(NodeId(0)), cold.ack_every() / 2);
 }
+
+#[test]
+fn earliest_forwarded_hedge_at_matches_scan_beyond_debug_cutoff() {
+    let mut r = with_latency(Some(5));
+    r.cfg.hedge_max = 400 * MS;
+    r.watch.reply.insert(NodeId(0), 2 * MS);
+    let mut out = Vec::new();
+    let mut seqs = Vec::new();
+    for i in 0..100u64 {
+        let ts = Timestamp((i + 1) * MS);
+        r.propose(ts, Bytes::from(alloc::format!("op-{i}"))).unwrap();
+        r.poll_actions(&mut out);
+        seqs.extend(forward_seqs(&out, 0));
+        out.clear();
+    }
+    assert!(r.entries.forwarded().len() > 64);
+
+    // Check across unacked, partial-acked (including oldest acked while middle is unacked),
+    // target progression, silence changes, and shared disk stall.
+    let assert_matches = |r: &Replica, label: &str| {
+        let expected_hedge = hedge_deadline(r);
+        let expected_late =
+            r.entries.forwarded_since().filter_map(|(id, at)| r.lateness(id, at).map(|(t, _)| t)).min();
+        assert_eq!(r.earliest_forwarded_hedge_at(), expected_hedge, "hedge mismatch: {label}");
+        assert_eq!(r.earliest_forwarded_late_at(), expected_late, "late mismatch: {label}");
+        assert_eq!(r.check_entries(), Ok(()), "entries check failed: {label}");
+    };
+    assert_matches(&r, "initial all unacked");
+
+    // Acknowledge the first 40 forwards while leaving the rest unacked.
+    let first_ack: Vec<u64> = seqs.iter().take(40).copied().collect();
+    r.handle(Timestamp(105 * MS), from_peer(0, 1, Body::ForwardAck { seqs: first_ack })).unwrap();
+    r.poll_actions(&mut out);
+    assert_matches(&r, "oldest acked, tail unacked, before progression");
+
+    // Leader decides a slot at 60 ms so `progressed` splits the forwarded entries.
+    leader_decides(&mut r, Timestamp(60 * MS), 0);
+    assert_matches(&r, "progressed splits acked/unacked entries");
+
+    // Leader decides at 120 ms so all entries are `< progressed`, oldest acked, some unacked.
+    leader_decides(&mut r, Timestamp(120 * MS), 1);
+    assert_matches(&r, "all entries below progressed with mixed acks");
+
+    // Leader heard at 50 ms so silence window splits the set.
+    r.watch.heard.insert(NodeId(0), Timestamp(50 * MS));
+    assert_matches(&r, "heard splits silence window");
+
+    // Acknowledge the remaining forwards so all entries are acked.
+    let rest_ack: Vec<u64> = seqs.iter().skip(40).copied().collect();
+    r.handle(Timestamp(125 * MS), from_peer(0, 1, Body::ForwardAck { seqs: rest_ack })).unwrap();
+    r.poll_actions(&mut out);
+    assert_matches(&r, "all acked below progressed");
+}

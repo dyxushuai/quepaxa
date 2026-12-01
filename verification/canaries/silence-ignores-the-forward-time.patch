@@ -1,12 +1,12 @@
 diff --git a/crates/quepaxa/src/replica/watch.rs b/crates/quepaxa/src/replica/watch.rs
 --- a/crates/quepaxa/src/replica/watch.rs
 +++ b/crates/quepaxa/src/replica/watch.rs
-@@ -116,7 +116,7 @@ impl Replica {
- 
-     /// Whether `node` has said nothing since `t`.
-     fn silent_since(&self, node: NodeId, t: Timestamp) -> bool {
--        self.watch.heard.get(&node).is_none_or(|h| *h <= t)
-+        self.watch.heard.get(&node).is_none_or(|h| *h <= t) || t.0 > 0
-     }
- 
-     /// When the target has been silent for σ since `at`, if it has.
+@@ -364,7 +364,7 @@ impl Replica {
+             return None;
+         }
+         let sigma = self.silence_wait(target)?;
+-        let min_at = self.watch.heard.get(&target).copied().filter(|&h| h > since);
++        let min_at: Option<Timestamp> = None;
+         let (_, at) = match min_at {
+             Some(h) => self.entries.earliest_forwarded_since(h)?,
+             None => self.entries.oldest_forwarded()?,

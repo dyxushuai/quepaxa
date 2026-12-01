@@ -1,6 +1,6 @@
 //! Fixed-memory sample windows and follower commit-lag tracking for [`super::PipelineTuner`].
 
-use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
 
 use crate::types::{NodeId, Slot, Timestamp};
 
@@ -100,7 +100,8 @@ pub(super) struct PeerTracker {
     decided_ring: [(u64, Timestamp); DECIDED_RING],
     decided_valid: u64,
     first_recorded: Option<u64>,
-    peers: BTreeMap<NodeId, PeerLag>,
+    /// Sorted by `NodeId` for deterministic `Hash` and fast bounded Kani verification.
+    peers: Vec<(NodeId, PeerLag)>,
 }
 
 impl PeerTracker {
@@ -109,7 +110,7 @@ impl PeerTracker {
             decided_ring: [(0, Timestamp(0)); DECIDED_RING],
             decided_valid: 0,
             first_recorded: None,
-            peers: BTreeMap::new(),
+            peers: Vec::new(),
         }
     }
 
@@ -137,24 +138,26 @@ impl PeerTracker {
     ) -> Option<u8> {
         let PeerReport { peer, committed: peer_committed, local_committed, now, silence_limit_ns } = report;
         let Some(first) = self.first_recorded else {
-            self.peers
-                .entry(peer)
-                .and_modify(|p| {
+            match self.peers.binary_search_by_key(&peer, |(id, _)| *id) {
+                Ok(idx) => {
+                    let p = &mut self.peers[idx].1;
                     p.last_heard = now;
                     p.last_committed = p.last_committed.max(peer_committed);
-                })
-                .or_insert_with(|| PeerLag::new(now, peer_committed));
+                }
+                Err(idx) => self.peers.insert(idx, (peer, PeerLag::new(now, peer_committed))),
+            }
             return None;
         };
-        let (continuous, advanced) = match self.peers.get_mut(&peer) {
-            Some(p) => {
+        let (idx, continuous, advanced) = match self.peers.binary_search_by_key(&peer, |(id, _)| *id) {
+            Ok(idx) => {
+                let p = &mut self.peers[idx].1;
                 let gap = now.0.saturating_sub(p.last_heard.0);
                 if gap > silence_limit_ns {
                     p.last_heard = now;
                     p.last_committed = peer_committed;
                     p.max_stall_ns = 0;
                     p.high_streak = 0;
-                    (false, false)
+                    (idx, false, false)
                 } else if peer_committed < p.last_committed {
                     // Out-of-order envelope (e.g. reordered UDP or bulk stream): ignore
                     // rather than feeding an already-passed commit index into stall detection.
@@ -163,15 +166,15 @@ impl PeerTracker {
                     p.last_heard = now;
                     if peer_committed > p.last_committed {
                         p.last_committed = peer_committed;
-                        (true, true)
+                        (idx, true, true)
                     } else {
-                        (true, false)
+                        (idx, true, false)
                     }
                 }
             }
-            None => {
-                self.peers.insert(peer, PeerLag::new(now, peer_committed));
-                (false, false)
+            Err(idx) => {
+                self.peers.insert(idx, (peer, PeerLag::new(now, peer_committed)));
+                (idx, false, false)
             }
         };
         if !continuous || draining {
@@ -180,13 +183,13 @@ impl PeerTracker {
         let lag_ns = if advanced {
             let slot = peer_committed.saturating_sub(1);
             let sample = self.lookup_slot_age(slot, local_committed, first, now)?;
-            let p = self.peers.get_mut(&peer)?;
+            let p = &mut self.peers[idx].1;
             p.lag.push(sample);
             p.max_stall_ns = 0;
             sample
         } else if peer_committed < local_committed {
             let stall = self.lookup_slot_age(peer_committed, local_committed, first, now)?;
-            let p = self.peers.get_mut(&peer)?;
+            let p = &mut self.peers[idx].1;
             p.max_stall_ns = p.max_stall_ns.max(stall);
             stall
         } else {
@@ -194,7 +197,7 @@ impl PeerTracker {
         };
 
         let limit = abort_limit?;
-        let p = self.peers.get_mut(&peer)?;
+        let p = &mut self.peers[idx].1;
         if lag_ns > limit {
             p.high_streak = p.high_streak.saturating_add(1);
         } else {
@@ -205,7 +208,7 @@ impl PeerTracker {
 
     pub(super) fn max_lag_ns(&mut self) -> u64 {
         let mut worst = 0u64;
-        for p in self.peers.values_mut() {
+        for (_, p) in &mut self.peers {
             if !p.lag.is_empty() || p.max_stall_ns > 0 {
                 worst = worst.max(p.lag.p90().max(p.max_stall_ns));
             }
@@ -214,11 +217,11 @@ impl PeerTracker {
     }
 
     pub(super) fn prune(&mut self, now: Timestamp) {
-        self.peers.retain(|_, p| now.0.saturating_sub(p.last_heard.0) <= PEER_PRUNE_NS);
+        self.peers.retain(|(_, p)| now.0.saturating_sub(p.last_heard.0) <= PEER_PRUNE_NS);
     }
 
     pub(super) fn reset_window(&mut self) {
-        for p in self.peers.values_mut() {
+        for (_, p) in &mut self.peers {
             p.lag.reset();
             p.max_stall_ns = 0;
             p.high_streak = 0;
@@ -227,7 +230,10 @@ impl PeerTracker {
 
     #[cfg(kani)]
     pub(super) fn peer_state(&self, peer: NodeId) -> Option<(u64, u64, u8)> {
-        self.peers.get(&peer).map(|p| (p.last_committed, p.max_stall_ns, p.high_streak))
+        self.peers.binary_search_by_key(&peer, |(id, _)| *id).ok().map(|idx| {
+            let p = &self.peers[idx].1;
+            (p.last_committed, p.max_stall_ns, p.high_streak)
+        })
     }
 
     fn lookup_slot_age(
