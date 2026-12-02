@@ -58,13 +58,15 @@ jobs:
         # Eight shards took 30 to 116 minutes each (the progress-bound scenario alone up to
         # 116, on slower runners), at the 120-minute limit.
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && matrix.shard < 4) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
+        if: runner.environment != 'self-hosted'
         with:
           tool: cargo-nextest
       - name: 100k seeds per simulator scenario (shard ${{ matrix.shard }}/16)
@@ -76,13 +78,15 @@ jobs:
   scenarios:
     # A seed of these runs seconds of WAN or disk-fault traffic; each test loops over its
     # seeds on one core, so the tests run side by side.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai')) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
+        if: runner.environment != 'self-hosted'
         with:
           tool: cargo-nextest
       - name: 100 seeds per leader-loss and disk-fault scenario
@@ -107,13 +111,15 @@ jobs:
             filter: test(a_member_replaced) | test(leader_write_survives) | test(rival)
           - part: rest
             filter: not (test(a_cluster_) | test(a_member_replaced) | test(leader_write_survives) | test(rival))
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && matrix.part == 'resize') && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
+        if: runner.environment != 'self-hosted'
         with:
           tool: cargo-nextest
       - name: Model checking with one more deviation per scenario, exhaustively (${{ matrix.part }})
@@ -261,7 +267,7 @@ jobs:
       matrix:
         # Sharded 8 ways so large minor releases (~800 diff mutants) finish around ~2 h each.
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && matrix.shard < 2) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v5
@@ -269,6 +275,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants,cargo-nextest
@@ -318,12 +325,13 @@ jobs:
       matrix:
         # 2931 mutants split 24 ways keep each shard near ~122 (~2 h, two waves under 6 h).
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && contains(fromJSON('[0,4,8,12,16,20]'), matrix.shard)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants,cargo-nextest
