@@ -288,6 +288,9 @@ impl Replica {
         } else if self.cfg.follow_interval > 0 {
             self.follow.arm_if_idle(self.now, self.cfg.follow_interval);
         }
+        if !self.is_member() && (self.entries.has_relayed() || self.entries.waiting().is_some()) {
+            self.entries.leave_epoch(&self.dedup);
+        }
         if direct && !self.proposes_directly() {
             self.hand_on_unstarted();
         }

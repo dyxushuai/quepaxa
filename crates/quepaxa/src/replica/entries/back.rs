@@ -125,6 +125,24 @@ impl Entries {
         }
     }
 
+    /// Left the current epoch: unstarted batches and relayed pieces go to `pending` so they
+    /// are forwarded to a member of the new epoch (a non-member cannot drive slots here).
+    pub(in crate::replica) fn leave_epoch(&mut self, dedup: &Dedup) {
+        self.lost_lead(dedup);
+        while let Some(p) = self.pop(true) {
+            if let Piece::Entry(e) = &p {
+                let (o, inc, id) = e.key();
+                if dedup.contains(o, inc, id) {
+                    continue;
+                }
+                if self.mine(e) {
+                    self.moved(id, super::At::Relayed, super::At::Pending);
+                }
+            }
+            self.push_pending(p);
+        }
+    }
+
     /// Stepped aside: the pieces of every local batch go to `pending` (a batch already in a
     /// slot stays there too, `handed`), own ones counted as hedged, and so does everything
     /// relayed.

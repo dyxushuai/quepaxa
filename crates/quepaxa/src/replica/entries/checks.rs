@@ -224,6 +224,11 @@ impl Entries {
                 ));
             }
         }
+        for id in self.forwarded.keys() {
+            if !self.own.contains_key(id) {
+                return Err(format!("E1: forwarded entry {id:?} is no longer awaited in own"));
+            }
+        }
         Ok(())
     }
 
@@ -304,10 +309,6 @@ impl Entries {
 
     pub(in crate::replica) fn own(&self) -> &BTreeMap<ProposalId, Own> {
         &self.own
-    }
-
-    pub(in crate::replica) fn queue_pending(&mut self, i: Item) {
-        self.push_pending(Piece::Entry(i));
     }
 
     pub(in crate::replica) fn queue_relayed(&mut self, i: Item) {

@@ -84,7 +84,7 @@ fn a_forward_split_across_batches_counts_each_one() {
     let mut out = Vec::new();
     r.cfg.max_batch_bytes = 128;
     for id in 1..=2 {
-        r.entries.queue_pending(item(1, id, Bytes::from(alloc::vec![0; 80])));
+        r.entries.submit(Timestamp(0), item(1, id, Bytes::from(alloc::vec![0; 80])));
     }
     r.drive();
     r.poll_actions(&mut out);
@@ -370,4 +370,111 @@ fn joiner_does_not_drive_pre_handover_slots_of_prior_epoch() {
         "joiner 3 must not mark pre-handover epoch-0 slots as seen: {:?}",
         rs[3].seen
     );
+}
+
+#[test]
+fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
+    use super::tla_traces::{next_seed, sim_config};
+    use crate::api::Input;
+    let t0 = Timestamp(0);
+    let members = |xs: &[u32]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
+    let mut rs: Vec<Replica> = (0..3)
+        .map(|i| Replica::new(sim_config(i, &[0, 1, 2], next_seed(910 + u64::from(i))), [], t0).unwrap())
+        .collect();
+    let mut q = alloc::collections::VecDeque::new();
+    let mut deliver = |rs: &mut [Replica], now: Timestamp| {
+        loop {
+            for (i, r) in rs.iter_mut().enumerate() {
+                let mut out = Vec::new();
+                r.poll_actions(&mut out);
+                for a in out {
+                    match a {
+                        Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                        Action::Persist { id, then, .. } => {
+                            q.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                            q.push_back((i, Input::Persisted(id)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let Some((to, input)) = q.pop_front() else { break };
+            rs[to].handle(now, input).unwrap();
+        }
+    };
+    deliver(&mut rs, t0);
+    rs[1].propose_reconfiguration(t0, members(&[0, 1]), members(&[0, 1])).unwrap();
+    deliver(&mut rs, t0);
+    // Advance past LAG so [0, 1] is in force and node 2 is no longer a member of the active epoch.
+    for slot in 1..crate::schedule::LAG {
+        rs[0].propose(t0, Bytes::from(alloc::format!("fill-{slot}"))).unwrap();
+        deliver(&mut rs, t0);
+    }
+    assert!(!rs[2].is_member(), "node 2 must be outside the active epoch");
+    assert!(rs[2].outside());
+
+    // Dropping node 0's forward until late triggers suspicion and rotates target to node 1.
+    assert_eq!(rs[2].target(), NodeId(0));
+    let id1 = rs[2].propose(t0, Bytes::from_static(b"rotate-on-late")).unwrap();
+    let mut out = Vec::new();
+    rs[2].poll_actions(&mut out);
+    assert!(out.iter().any(|a| matches!(a, Action::Send(o) if o.to == NodeId(0))));
+    let late_at = rs[2].next_deadline().expect("resend or late deadline armed");
+    let t1 = Timestamp(late_at.0 + rs[2].cfg.hedge_max * 4 + 1);
+    rs[2].handle_timeout(t1).unwrap();
+    assert!(
+        rs[2].watch.suspects.contains_key(&NodeId(0)),
+        "late non-member forward must suspect dead target"
+    );
+    assert_eq!(rs[2].target(), NodeId(1), "non-member must rotate to next member");
+    assert!(!rs[2].entries.has_relayed(), "removed replica must not hold entries in relayed");
+    assert!(rs[2].proposers.is_empty(), "removed replica must not propose in non-member slots");
+    deliver(&mut rs, t1);
+    assert!(rs[2].dedup.contains(NodeId(2), 1, id1));
+
+    // Even if every member of the new epoch was suspected, a non-member still targets a member
+    // rather than trying to propose directly.
+    let after_coalesce = Timestamp(t1.0 + rs[2].cfg.hedge_max + 1);
+    rs[2].watch.suspects.insert(NodeId(0), after_coalesce);
+    rs[2].watch.suspects.insert(NodeId(1), after_coalesce);
+    assert!(!rs[2].proposes_directly());
+    assert!(members(&[0, 1]).contains(&rs[2].target()));
+
+    let id2 = rs[2].propose(after_coalesce, Bytes::from_static(b"after-removal")).unwrap();
+    out.clear();
+    rs[2].poll_actions(&mut out);
+    assert!(out.iter().any(|a| matches!(a, Action::Send(_))));
+    let late_at = rs[2].next_deadline().expect("resend or late deadline armed");
+    let t2 = Timestamp(late_at.0 + rs[2].cfg.hedge_max * 4 + 1);
+    rs[2].handle_timeout(t2).unwrap();
+    assert!(!rs[2].entries.has_relayed(), "removed replica must not hold entries in relayed");
+    assert!(rs[2].proposers.is_empty(), "removed replica must not propose in non-member slots");
+
+    deliver(&mut rs, t2);
+    assert!(
+        rs[2].dedup.contains(NodeId(2), 1, id2),
+        "re-forwarded entry from removed replica must commit via current members"
+    );
+}
+
+#[test]
+fn route_drops_committed_and_resolved_own_entries() {
+    use crate::dedup::Dedup;
+    let mut entries = super::entries::Entries::new(NodeId(0), 1);
+    let mut dedup = Dedup::default();
+
+    let committed = item(0, 1, Bytes::from_static(b"committed"));
+    entries.submit(Timestamp(10), committed.clone());
+    assert!(dedup.first_time(NodeId(0), 1, ProposalId(1)));
+    assert!(entries.resolved(ProposalId(1)).is_some());
+    assert!(entries.received(alloc::vec![Piece::Entry(committed)], true, 16, Timestamp(12)));
+    assert!(entries.route(false, Timestamp(12), &dedup).is_empty());
+    assert!(entries.forwarded_item(ProposalId(1)).is_none());
+
+    let resolved = item(0, 2, Bytes::from_static(b"resolved"));
+    entries.submit(Timestamp(10), resolved.clone());
+    assert!(entries.resolved(ProposalId(2)).is_some());
+    assert!(entries.received(alloc::vec![Piece::Entry(resolved)], true, 16, Timestamp(15)));
+    assert!(entries.route(false, Timestamp(15), &dedup).is_empty());
+    assert!(entries.forwarded_item(ProposalId(2)).is_none());
 }
