@@ -1,7 +1,7 @@
 diff --git a/crates/quepaxa/src/replica/proposing.rs b/crates/quepaxa/src/replica/proposing.rs
 --- a/crates/quepaxa/src/replica/proposing.rs
 +++ b/crates/quepaxa/src/replica/proposing.rs
-@@ -208,7 +208,7 @@ impl Replica {
+@@ -433,7 +433,7 @@
          let mut s = self.next_alloc.max(self.committed).max(self.catch_up.ahead());
          while s < end {
              let slot = Slot(s);
@@ -9,4 +9,4 @@ diff --git a/crates/quepaxa/src/replica/proposing.rs b/crates/quepaxa/src/replic
 +            if false && as_leader && self.schedule.leader(slot) != self.me {
                  return None;
              }
-             if !self.log.contains_key(&slot)
+             if !self.schedule.members(slot).contains(&self.me) {

@@ -1,9 +1,10 @@
+diff --git a/crates/quepaxa/src/replica/watch.rs b/crates/quepaxa/src/replica/watch.rs
 --- a/crates/quepaxa/src/replica/watch.rs
 +++ b/crates/quepaxa/src/replica/watch.rs
-@@ -273,7 +273,7 @@
-         let bound = at.max(resumed).after(self.cfg.hedge_max.saturating_mul(4));
+@@ -330,7 +330,7 @@
          let late = unbounded.min(bound);
          let held = !self.watch.aside
+             && self.is_member()
 -            && matches!(self.watch.disk.health(self.now, d), Health::SharedStall { since } if since <= late);
 +            && matches!(self.watch.disk.health(late, d), Health::SharedStall { since } if since <= late);
          (!held).then_some((late, bound < unbounded))

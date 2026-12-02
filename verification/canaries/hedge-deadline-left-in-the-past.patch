@@ -1,11 +1,12 @@
---- a/crates/quepaxa/src/replica/proposing.rs
-+++ b/crates/quepaxa/src/replica/proposing.rs
-@@ -656,7 +656,7 @@ impl Replica {
-             let late: Vec<_> = self
-                 .entries
-                 .forwarded_since()
--                .filter_map(|(id, at)| self.lateness(id, at).filter(|(t, _)| *t <= now).map(|(_, b)| (id, b)))
-+                .filter_map(|(id, at)| self.lateness(id, at).filter(|(t, _)| *t < now).map(|(_, b)| (id, b)))
-                 .collect();
-             if !aside {
-                 self.metrics.hedges_at_bound += late.iter().filter(|(_, bound)| *bound).count() as u64;
+diff --git a/crates/quepaxa/src/replica/proposing_timers.rs b/crates/quepaxa/src/replica/proposing_timers.rs
+--- a/crates/quepaxa/src/replica/proposing_timers.rs
++++ b/crates/quepaxa/src/replica/proposing_timers.rs
+@@ -196,7 +196,7 @@
+                     .entries
+                     .forwarded_since()
+                     .filter_map(|(id, at)| {
+-                        self.lateness(id, at).filter(|(t, _)| *t <= now).map(|(_, b)| (id, b))
++                        self.lateness(id, at).filter(|(t, _)| *t < now).map(|(_, b)| (id, b))
+                     })
+                     .collect();
+                 if !aside {

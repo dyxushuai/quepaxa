@@ -1,8 +1,7 @@
-diff --git a/crates/quepaxa/src/replica/content.rs b/crates/quepaxa/src/replica/content.rs
-index 1957474..19779d7 100644
---- a/crates/quepaxa/src/replica/content.rs
-+++ b/crates/quepaxa/src/replica/content.rs
-@@ -728,6 +728,11 @@ impl Replica {
+diff --git a/crates/quepaxa/src/replica/content_fetch.rs b/crates/quepaxa/src/replica/content_fetch.rs
+--- a/crates/quepaxa/src/replica/content_fetch.rs
++++ b/crates/quepaxa/src/replica/content_fetch.rs
+@@ -291,6 +291,11 @@
          let mut initial_by_target: BTreeMap<(Slot, NodeId), Vec<DataId>> = BTreeMap::new();
          let mut retry_by_target: BTreeMap<(Slot, NodeId), Vec<DataId>> = BTreeMap::new();
          for (id, slot, first, sent, prev_attempt) in due {
