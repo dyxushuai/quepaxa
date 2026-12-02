@@ -10,6 +10,7 @@
 //! | [`reads`] | serve linearizable reads |
 //! | [`membership`] | choose the leader, add and remove replicas |
 //! | [`tuning`] | set limits and timers, for LANs and wide-area clusters |
+//! | [`operations`] | run clusters in production: terms, LAN/WAN timers, membership, observers, metrics |
 //! | [`protocol`] | understand what the replica is doing (QuePaxa in brief) |
 //!
 //! The code in these chapters runs as tests. Complete programs live in the crate's
@@ -33,6 +34,10 @@ pub mod membership {}
 
 #[doc = include_str!("../docs/tuning.md")]
 pub mod tuning {}
+
+pub mod operations {
+    #![doc = include_str!("../docs/operations.md")]
+}
 
 #[doc = include_str!("../docs/protocol.md")]
 pub mod protocol {}
