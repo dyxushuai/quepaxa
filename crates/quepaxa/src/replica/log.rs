@@ -300,11 +300,13 @@ impl Replica {
             if ahead {
                 self.seen.entry(Slot(self.committed)).or_insert(self.now);
             }
-            // A decided membership change not yet in force needs the slots before it decided even
-            // if nobody writes: they are taken over like stalled slots (the leader first), a
-            // window at a time.
-            let from = self.schedule.epoch().1;
-            for slot in self.committed..from.min(self.committed + self.window()) {
+        }
+        // A decided membership change not yet in force needs the slots before it decided even
+        // if nobody writes: its own epoch's members take them over like stalled slots (leader
+        // first), a window at a time.
+        let from = self.schedule.epoch().1;
+        for slot in self.committed..from.min(self.committed + self.window()) {
+            if self.schedule.members(Slot(slot)).contains(&self.me) {
                 self.seen.entry(Slot(slot)).or_insert(self.now);
             }
         }

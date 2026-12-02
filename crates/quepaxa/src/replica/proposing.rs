@@ -514,6 +514,10 @@ impl Replica {
             if as_leader && self.schedule.leader(slot) != self.me {
                 return None;
             }
+            if !self.schedule.members(slot).contains(&self.me) {
+                s += 1;
+                continue;
+            }
             if !self.log.contains_key(&slot)
                 && !self.proposers.contains_key(&slot)
                 && !self.registers.contains_key(&slot)
@@ -691,7 +695,7 @@ impl Replica {
             interval,
             || {
                 self.read_catch_up_from().or_else(|| {
-                    (outside && self.reads.is_stalled(now, interval))
+                    (outside && (self.reads.is_stalled(now, interval) || self.entries.own_len() > 0))
                         .then(|| self.fallback_catch_up_peer())
                         .flatten()
                 })

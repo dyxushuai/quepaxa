@@ -100,6 +100,12 @@ impl Store {
         (held.bytes.len() == r.len as usize && held.crc == r.crc).then_some(&held.bytes)
     }
 
+    /// Keys of all batches currently held in memory (test trace inspection only).
+    #[cfg(test)]
+    pub fn held_ids(&self) -> impl Iterator<Item = DataId> + '_ {
+        self.batches.keys().copied()
+    }
+
     /// Whether a `Record::Data` for `id` has been written in this incarnation's durable view.
     pub fn is_written(&self, id: &DataId) -> bool {
         self.batches.get(id).is_some_and(|h| h.written)
