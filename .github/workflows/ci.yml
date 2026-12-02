@@ -22,7 +22,7 @@ env:
 
 jobs:
   changes:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     permissions:
       pull-requests: read
     outputs:
@@ -40,31 +40,36 @@ jobs:
               - 'Cargo.lock'
               - 'README.md' # its code blocks are doctests
               - 'deny.toml'
+              - 'scripts/check.sh'
               - 'verification/**'
               - '.github/workflows/ci.yml'
 
   lint:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - run: scripts/check.sh lint
 
   test:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: rui314/setup-mold@v1
+        if: runner.environment != 'self-hosted'
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
+        if: runner.environment != 'self-hosted'
         with:
           tool: cargo-nextest
       - run: scripts/check.sh test
@@ -72,41 +77,47 @@ jobs:
   msrv:
     needs: changes
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - run: cargo build --workspace --all-targets
 
   no-std:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - run: scripts/check.sh no-std
 
   deny:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
+        if: runner.environment != 'self-hosted'
+      - if: runner.environment == 'self-hosted'
+        run: scripts/check.sh deny
 
   ffi:
     needs: changes
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
         with:
           tool: cbindgen@0.29.4
@@ -132,13 +143,14 @@ jobs:
   miri:
     needs: changes
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - run: cargo miri test -p quepaxa-ffi
 
   tier1:
@@ -172,13 +184,14 @@ jobs:
   wasm:
     needs: changes
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - run: cargo build -p quepaxa --target wasm32-unknown-unknown
 
   android:
@@ -254,11 +267,12 @@ jobs:
   semver:
     needs: changes
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
@@ -275,12 +289,14 @@ jobs:
   canaries:
     needs: changes
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
+        if: runner.environment != 'self-hosted'
         with:
           tool: cargo-nextest
       - name: Every seeded bug is still caught (verification/canaries.sh)
@@ -289,25 +305,28 @@ jobs:
   scenarios-smoke:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: rui314/setup-mold@v1
+        if: runner.environment != 'self-hosted'
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
       - uses: taiki-e/install-action@v2
+        if: runner.environment != 'self-hosted'
         with:
           tool: cargo-nextest
       - name: Scenario smoke (3 seeds)
         env:
           QPX_SIM_SEEDS: "3"
-        run: cargo nextest run --release -p quepaxa-sim --test placement --test disk_faults --test leader_loss --no-fail-fast
+        run: cargo nextest run --cargo-profile sim -p quepaxa-sim --test placement --test disk_faults --test leader_loss --no-fail-fast
 
   ci-ok:
     if: always()
     needs: [changes, lint, test, scenarios-smoke, msrv, no-std, deny, ffi, miri, tier1, wasm, android, ios, semver, canaries]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: re-actors/alls-green@release/v1
         with:
