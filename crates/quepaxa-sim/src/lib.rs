@@ -354,7 +354,9 @@ impl Sim {
                 .nodes
                 .iter()
                 .all(|n| n.replica.as_ref().is_none_or(|r| r.emitted_index() == r.commit_index()))
-            && self.kv.no_pending_reads()
+            && self.kv.no_pending_reads_on(
+                self.members.iter().copied().chain(self.cfg.nodes + self.cfg.spares..self.nodes.len()),
+            )
             && (self.cfg.reorder.is_none() || self.report.reorder_in_force_us.is_some())
     }
 

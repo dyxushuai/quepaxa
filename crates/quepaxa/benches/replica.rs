@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::hint::black_box;
 
 use bytes::Bytes;
-use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
 use quepaxa::{Action, Config, Input, NodeId, Replica, Slot, Timestamp};
 
 fn replica(id: u32, n: u32) -> Replica {
@@ -79,11 +79,14 @@ fn bench(c: &mut Criterion) {
     });
 
     // A 64 KiB command forwarded by a follower: the leader encodes it into n−1 requests and
-    // n−1 decisions, the large-command case of issue #172.
+    // n−1 decisions, the large-command case of issue #172. Flat sampling keeps every sample's
+    // working set constant instead of ramping 64 KiB logs past L3 cache and skewing slope.
+    g.sampling_mode(SamplingMode::Flat);
     let big = Bytes::from(vec![0x42; 64 << 10]);
     g.bench_function("three_members_follower_propose_to_commit_64k", |b| {
         b.iter_custom(|iters| run_propose_to_commit(3, 1, &big, iters))
     });
+    g.sampling_mode(SamplingMode::Auto);
 
     // The leader keeps 1,000 of its own entries waiting: each iteration proposes one more and
     // delivers until as many have committed, so every call scans a full backlog.

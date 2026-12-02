@@ -109,7 +109,15 @@ fn a_leader_decision_at_the_instant_a_batch_starts_is_not_progress_since() {
     r.poll_actions(&mut out);
     assert_eq!(r.watch.progressed, Timestamp(1));
     out.clear();
-    r.handle(Timestamp(3), from_peer(0, 1, Body::decided(slot, proposal(1, 0, 0)))).unwrap();
+    r.handle(
+        Timestamp(3),
+        from_peer(
+            0,
+            1,
+            Body::Entries { first: slot, proposals: alloc::vec![proposal(1, 0, 0)], content: Vec::new() },
+        ),
+    )
+    .unwrap();
     r.poll_actions(&mut out);
     assert_eq!(forwards_to(&out, 0), 0, "not handed back to the leader");
     assert!(
@@ -477,4 +485,153 @@ fn route_drops_committed_and_resolved_own_entries() {
     assert!(entries.received(alloc::vec![Piece::Entry(resolved)], true, 16, Timestamp(15)));
     assert!(entries.route(false, Timestamp(15), &dedup).is_empty());
     assert!(entries.forwarded_item(ProposalId(2)).is_none());
+}
+
+#[test]
+fn a_non_target_decision_after_target_progress_still_reproposes_foreign_entry() {
+    let mut r = replica_as(1);
+    let mut out = Vec::new();
+    let entries = [item(2, 7, Bytes::from_static(b"x"))];
+    r.handle(Timestamp(1), from_peer(0, 1, Body::Forward { seq: 0, batch: batch::encode(&entries) }))
+        .unwrap();
+    r.poll_actions(&mut out);
+    let slot = r.entries.batches().values().find_map(|b| b.slot).expect("the entry is proposed here");
+    r.handle(Timestamp(2), from_peer(0, 1, Body::decided(Slot(slot.0 + 1), proposal(1, 0, 1)))).unwrap();
+    r.poll_actions(&mut out);
+    assert_eq!(r.watch.progressed, Timestamp(2));
+    out.clear();
+    r.handle(
+        Timestamp(3),
+        from_peer(
+            2,
+            1,
+            Body::Entries { first: slot, proposals: alloc::vec![proposal(1, 2, 0)], content: Vec::new() },
+        ),
+    )
+    .unwrap();
+    r.poll_actions(&mut out);
+    assert_eq!(forwards_to(&out, 0), 0, "non-target winner does not bounce foreign entry back to target");
+    assert!(
+        r.entries
+            .batches()
+            .values()
+            .any(|b| b.slot.is_some() && b.entries.iter().any(|e| e.2 == ProposalId(7))),
+        "foreign entry is proposed again locally"
+    );
+}
+
+#[test]
+fn outside_replica_with_own_entry_polls_catch_up_on_timeout() {
+    use super::tla_traces::{next_seed, sim_config};
+    use crate::api::Input;
+    use crate::codec::Message;
+    let mut cfg = sim_config(3, &[0, 1, 2], next_seed(920));
+    cfg.follow_interval = 0;
+    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    for a in out.drain(..) {
+        if let Action::Persist { id, .. } = a {
+            r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
+            r.poll_actions(&mut Vec::new());
+        }
+    }
+    let mut t = Timestamp(1);
+    let _id = r.propose(t, Bytes::from_static(b"wait")).unwrap();
+    r.poll_actions(&mut out);
+    out.clear();
+    t = Timestamp(t.0 + r.cfg.retransmit_interval + 1);
+    r.handle_timeout(t).unwrap();
+    r.poll_actions(&mut out);
+    let asked_catch_up = out.iter().any(|a| match a {
+        Action::Send(o) => {
+            Message::decode(&o.bytes, &r.wire).is_ok_and(|m| matches!(m.body, Body::CatchUp { .. }))
+        }
+        _ => false,
+    });
+    assert!(asked_catch_up, "outside replica with an own pending entry must poll CatchUp on timeout");
+}
+
+#[test]
+fn leaving_epoch_hands_relayed_entries_to_new_members() {
+    use super::tla_traces::{next_seed, sim_config};
+    use crate::api::Input;
+    use crate::codec::{Envelope, Message};
+    let t0 = Timestamp(0);
+    let members = |xs: &[u32]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
+    let cfgs: Vec<_> = (0..3).map(|i| sim_config(i, &[0, 1, 2], next_seed(930 + u64::from(i)))).collect();
+    let mut rs: Vec<Replica> = cfgs.into_iter().map(|cfg| Replica::new(cfg, [], t0).unwrap()).collect();
+    let mut q = alloc::collections::VecDeque::new();
+    let mut step = |rs: &mut [Replica], skip_node2: bool| loop {
+        for (i, r) in rs.iter_mut().enumerate() {
+            if skip_node2 && i == 2 {
+                continue;
+            }
+            let mut out = Vec::new();
+            r.poll_actions(&mut out);
+            for a in out {
+                match a {
+                    Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                    Action::Persist { id, then, .. } => {
+                        q.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        q.push_back((i, Input::Persisted(id)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some((to, input)) = q.pop_front() else { break };
+        if skip_node2 && to == 2 {
+            continue;
+        }
+        rs[to].handle(t0, input).unwrap();
+    };
+    step(&mut rs, false);
+    rs[1].propose_reconfiguration(t0, members(&[0, 1]), members(&[0, 1])).unwrap();
+    step(&mut rs, true);
+    for slot in 1..=crate::schedule::LAG {
+        rs[0].propose(t0, Bytes::from(alloc::format!("fill-{slot}"))).unwrap();
+        step(&mut rs, true);
+    }
+    assert!(rs[2].is_member(), "node 2 has not yet caught up past LAG");
+    assert!(rs[2].entries.received(
+        alloc::vec![Piece::Entry(item(1, 99, Bytes::from_static(b"relayed")))],
+        false,
+        16,
+        t0
+    ));
+    assert!(rs[2].entries.has_relayed());
+
+    // Deliver a peer catch-up page so node 2 crosses LAG and leaves epoch 0.
+    let proposals: Vec<_> =
+        (0..rs[0].committed).filter_map(|s| rs[0].log.get(&Slot(s)).map(|d| d.proposal.clone())).collect();
+    let env = Envelope {
+        cluster_id: rs[2].wire.cluster_id,
+        from: NodeId(0),
+        to: NodeId(2),
+        commit_index: rs[0].committed,
+    };
+    let page =
+        Message { env, body: Body::Entries { first: Slot(0), proposals, content: Vec::new() } }.encode();
+    rs[2].handle(t0, Input::Message(page)).unwrap();
+    let mut out = Vec::new();
+    rs[2].poll_actions(&mut out);
+    assert!(!rs[2].is_member());
+    assert!(!rs[2].entries.has_relayed(), "leaving epoch must hand relayed entries back for forwarding");
+    let forwarded = out.iter().any(|a| match a {
+        Action::Send(o) => {
+            members(&[0, 1]).contains(&o.to)
+                && Message::decode(&o.bytes, &rs[2].wire)
+                    .is_ok_and(|m| matches!(m.body, Body::Forward { .. }))
+        }
+        _ => false,
+    });
+    assert!(forwarded, "relayed entry must be forwarded to new epoch members");
+}
+
+#[test]
+fn check_entries_rejects_unplaced_own_entry() {
+    let mut r = replica_as(0);
+    r.entries.insert_own(ProposalId(99), Timestamp(0), Kind::App);
+    assert!(r.check_entries().is_err());
 }

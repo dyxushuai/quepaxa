@@ -107,7 +107,7 @@ fn a_leader_with_a_slow_disk_is_moved_back_at_most_once() {
             propose: 100,
             placement: Some((SUSTAIN_MS, HOLD_MS)),
             disk_slow: Some((vec![US_EAST_REPLICA], 30_000, 90_000)),
-            slow_persist_ms: 3_000,
+            slow_persist_ms: 3_500,
             track_leader: true,
             ..SimConfig::hostile(5, seed)
         };
