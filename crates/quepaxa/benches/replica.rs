@@ -47,103 +47,102 @@ fn deliver(rs: &mut [Replica], queue: &mut VecDeque<(usize, Input)>, acked: usiz
     }
 }
 
+fn run_propose_to_commit(replicas: u32, proposer: usize, payload: &Bytes, iters: u64) -> std::time::Duration {
+    let mut rs: Vec<Replica> = (0..replicas).map(|id| replica(id, replicas)).collect();
+    let mut q = VecDeque::new();
+    settle(&mut rs, &mut q);
+    let start = std::time::Instant::now();
+    for _ in 0..iters {
+        rs[proposer].propose(Timestamp(1), payload.clone()).unwrap();
+        black_box(settle(&mut rs, &mut q));
+    }
+    let elapsed = start.elapsed();
+    drop((rs, q));
+    elapsed
+}
+
 fn bench(c: &mut Criterion) {
     let mut g = c.benchmark_group("replica");
     g.throughput(Throughput::Elements(1));
 
-    let mut single = [replica(0, 1)];
-    let mut q = VecDeque::new();
-    settle(&mut single, &mut q);
+    let small = Bytes::from_static(b"PUT abcdefgh 1");
     g.bench_function("single_member_propose_to_commit", |b| {
-        b.iter(|| {
-            single[0].propose(Timestamp(1), Bytes::from_static(b"PUT abcdefgh 1")).unwrap();
-            black_box(settle(&mut single, &mut q))
-        })
+        b.iter_custom(|iters| run_propose_to_commit(1, 0, &small, iters))
     });
 
-    let mut three = [replica(0, 3), replica(1, 3), replica(2, 3)];
-    settle(&mut three, &mut q);
     g.bench_function("three_members_leader_propose_to_commit", |b| {
-        b.iter(|| {
-            three[0].propose(Timestamp(1), Bytes::from_static(b"PUT abcdefgh 1")).unwrap();
-            black_box(settle(&mut three, &mut q))
-        })
+        b.iter_custom(|iters| run_propose_to_commit(3, 0, &small, iters))
     });
 
-    let mut three = [replica(0, 3), replica(1, 3), replica(2, 3)];
-    settle(&mut three, &mut q);
     g.bench_function("three_members_follower_propose_to_commit", |b| {
-        b.iter(|| {
-            three[1].propose(Timestamp(1), Bytes::from_static(b"PUT abcdefgh 1")).unwrap();
-            black_box(settle(&mut three, &mut q))
-        })
+        b.iter_custom(|iters| run_propose_to_commit(3, 1, &small, iters))
     });
 
     // A 64 KiB command forwarded by a follower: the leader encodes it into n−1 requests and
     // n−1 decisions, the large-command case of issue #172.
     let big = Bytes::from(vec![0x42; 64 << 10]);
-    let mut three = [replica(0, 3), replica(1, 3), replica(2, 3)];
-    settle(&mut three, &mut q);
     g.bench_function("three_members_follower_propose_to_commit_64k", |b| {
-        b.iter(|| {
-            three[1].propose(Timestamp(1), big.clone()).unwrap();
-            black_box(settle(&mut three, &mut q))
-        })
+        b.iter_custom(|iters| run_propose_to_commit(3, 1, &big, iters))
     });
 
     // The leader keeps 1,000 of its own entries waiting: each iteration proposes one more and
     // delivers until as many have committed, so every call scans a full backlog.
     const BACKLOG: usize = 1_000;
-    let mut three = [replica(0, 3), replica(1, 3), replica(2, 3)];
-    settle(&mut three, &mut q);
-    let mut out = Vec::new();
-    for _ in 0..BACKLOG {
-        three[0].propose(Timestamp(1), Bytes::from_static(b"PUT abcdefgh 1")).unwrap();
-        // Held back: the backlog must not commit before the measurement starts.
-        three[0].poll_actions(&mut out);
-    }
-    let mut held = VecDeque::new();
-    for a in out.drain(..) {
-        match a {
-            Action::Send(o) => held.push_back((o.to.0 as usize, Input::Message(o.bytes))),
-            Action::Persist { id, then, .. } => {
-                held.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
-                held.push_back((0, Input::Persisted(id)));
-            }
-            _ => {}
-        }
-    }
     // The backlog is topped up to `BACKLOG` before every delivery, so every call sees a full
     // backlog; a slot commits many entries at once, so the time is divided by the entries
     // committed: the cost per entry.
-    let mut outstanding = BACKLOG;
     g.bench_function("three_members_leader_1000_outstanding_propose_to_commit", |b| {
         b.iter_custom(|iters| {
+            let mut q = VecDeque::new();
+            let mut three = [replica(0, 3), replica(1, 3), replica(2, 3)];
+            settle(&mut three, &mut q);
+            let mut out = Vec::new();
+            for _ in 0..BACKLOG {
+                three[0].propose(Timestamp(1), small.clone()).unwrap();
+                // Held back: the backlog must not commit before the measurement starts.
+                three[0].poll_actions(&mut out);
+            }
+            let mut held = VecDeque::new();
+            for a in out.drain(..) {
+                match a {
+                    Action::Send(o) => held.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                    Action::Persist { id, then, .. } => {
+                        held.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        held.push_back((0, Input::Persisted(id)));
+                    }
+                    _ => {}
+                }
+            }
+            let mut outstanding = BACKLOG;
             let start = std::time::Instant::now();
             let mut done = 0u64;
             while done < iters {
                 while outstanding <= BACKLOG {
-                    three[0].propose(Timestamp(1), Bytes::from_static(b"PUT abcdefgh 1")).unwrap();
+                    three[0].propose(Timestamp(1), small.clone()).unwrap();
                     outstanding += 1;
                 }
                 let (_, acked) = black_box(deliver(&mut three, &mut held, 1));
                 outstanding -= acked;
                 done += acked as u64;
             }
-            start.elapsed()
+            let elapsed = start.elapsed();
+            drop((three, held, q, out));
+            elapsed
         })
     });
 
-    let mut lone = replica(0, 3);
-    let mut out = Vec::new();
-    lone.poll_actions(&mut out);
-    let junk = Bytes::from(vec![0x51; 128]);
-    g.bench_function("reject_malformed_message", |b| {
-        b.iter(|| {
-            lone.handle(Timestamp(1), Input::Message(junk.clone())).unwrap();
-            lone.poll_actions(&mut out);
-        })
-    });
+    {
+        let mut lone = replica(0, 3);
+        let mut out = Vec::new();
+        lone.poll_actions(&mut out);
+        let junk = Bytes::from(vec![0x51; 128]);
+        g.bench_function("reject_malformed_message", |b| {
+            b.iter(|| {
+                lone.handle(Timestamp(1), Input::Message(junk.clone())).unwrap();
+                lone.poll_actions(&mut out);
+            })
+        });
+    }
     g.finish();
 
     // Compaction after a snapshot interval of 10,000 decided slots (kv-tokio's default).
@@ -163,6 +162,7 @@ fn bench(c: &mut Criterion) {
                 (r.emitted_index(), r.core_state(), r)
             },
             |(next, state, mut r)| {
+                let mut out = Vec::new();
                 r.compact(Timestamp(2), Slot(next - 1), state).unwrap();
                 r.poll_actions(&mut out);
                 out.clear();
