@@ -128,7 +128,10 @@ pub const QPX_ABI_VERSION_MAJOR: u32 = 0;
 /// `QPX_METRIC_PARKED_REQUESTS`.
 /// 0.12: online pipeline tuner: `QPX_CONFIG_TUNE_IN_FLIGHT_SLOTS`,
 /// `QPX_METRIC_IN_FLIGHT_SLOTS`, `QPX_METRIC_PIPELINE_ADJUSTMENTS`.
-pub const QPX_ABI_VERSION_MINOR: u32 = 12;
+/// 0.13: `QPX_CONFIG_CONTENT_CACHE_BYTES`, `QPX_OUTBOUND_*`, `qpx_action_then_class`,
+/// `qpx_set_in_flight_slots`, `QPX_METRIC_HEDGES_AT_BOUND`, `QPX_METRIC_FORWARD_RESENDS`,
+/// `QPX_METRIC_FORWARD_RESENT_BYTES`.
+pub const QPX_ABI_VERSION_MINOR: u32 = 13;
 
 /// Success.
 pub const QPX_OK: i32 = 0;
@@ -169,7 +172,7 @@ pub const QPX_ERR_POISONED: i32 = -101;
 /// call `qpx_persisted(id)`. If `QPX_PERSIST_REPLACE` is set in `flags`, atomically
 /// replace all earlier records instead of appending.
 pub const QPX_ACTION_PERSIST: u32 = 1;
-/// Send `bytes` to `peer`.
+/// Send `bytes` to `peer` (`flags` = `QPX_OUTBOUND_*`).
 pub const QPX_ACTION_SEND: u32 = 2;
 /// Apply the `count` entries of `slot` (read them with `qpx_action_entry`).
 pub const QPX_ACTION_COMMIT: u32 = 3;
@@ -200,6 +203,16 @@ pub const QPX_DROP_SUPERSEDED: u32 = 2;
 /// `flags` of `QPX_ACTION_DROPPED`: a membership change was decided, but an installed
 /// snapshot hid whether it was applied; check the members in force (ABI 0.9).
 pub const QPX_DROP_UNRESOLVED: u32 = 3;
+
+/// `flags` of `QPX_ACTION_SEND` (and `qpx_action_then_class`): latency-sensitive consensus
+/// control message (ABI 0.13).
+pub const QPX_OUTBOUND_CONTROL: u32 = 1;
+/// `flags` of `QPX_ACTION_SEND` (and `qpx_action_then_class`): ordinary consensus payload
+/// message (ABI 0.13).
+pub const QPX_OUTBOUND_CONSENSUS: u32 = 2;
+/// `flags` of `QPX_ACTION_SEND` (and `qpx_action_then_class`): large bulk data/catch-up
+/// message (ABI 0.13).
+pub const QPX_OUTBOUND_BULK: u32 = 3;
 
 /// A borrowed byte range. `ptr` may be null when `len` is 0.
 #[repr(C)]
@@ -297,7 +310,7 @@ impl qpx_replica {
     }
 }
 
-fn code(e: Error) -> i32 {
+pub(crate) fn code(e: Error) -> i32 {
     set_last_error(&e.to_string());
     match e {
         Error::InvalidConfig(_) => QPX_ERR_INVALID_CONFIG,

@@ -3,6 +3,7 @@ qpx_action_entry
 qpx_action_member
 qpx_action_record
 qpx_action_then
+qpx_action_then_class
 qpx_commit_index
 qpx_compact
 qpx_config_free
@@ -23,5 +24,6 @@ qpx_propose_reconfiguration
 qpx_read_barrier
 qpx_replica_free
 qpx_replica_new
+qpx_set_in_flight_slots
 qpx_status_str
 qpx_storage_failed
