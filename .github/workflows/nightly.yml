@@ -325,7 +325,7 @@ jobs:
       matrix:
         # 2931 mutants split 24 ways keep each shard near ~122 (~2 h, two waves under 6 h).
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
-    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && (matrix.shard % 4 == 0)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && contains(fromJSON('[0,4,8,12,16,20]'), matrix.shard)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@v5
