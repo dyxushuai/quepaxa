@@ -1,14 +1,17 @@
-# Unsafe Code and C ABI Review (#161)
+# Unsafe Code and Verification Surface Review (#161, #297)
 
-Date: 2026-11-28  
+Date: 2026-12-02  
 Scope: Entire workspace (`crates/quepaxa`, `crates/quepaxa-sim`, `examples/kv-tokio`, `crates/quepaxa-ffi`).
 
 ## Unsafe surface inventory
 
-- `crates/quepaxa/src`: **0** `unsafe` blocks or functions.
+- `crates/quepaxa/src`: All `unsafe` in the core crate is isolated to hardware CRC-32C acceleration in `crc.rs` (#278):
+  - `has_sse42()` queries CPUID leaf 0 and leaf 1 (`__cpuid`, checking leaf 0 `eax >= 1` and leaf 1 `ecx` bit 20 SSE4.2) and caches the result in a `Relaxed` `AtomicU8` (`#![no_std]`-compatible, idempotent initialization).
+  - `crc32c_sse42` (`#[target_feature(enable = "sse4.2")]`) and `crc32c_aarch64` (`#[target_feature(enable = "crc")]`) only touch `&[u8]` slices via `as_chunks::<8>()`; callers guard every call behind either static `target_feature` cfg gates or `has_sse42()`.
+  - Under `miri` (or targets without static `crc` on aarch64 / SSE4.2 on x86_64), `crc32c` falls back cleanly to safe slicing-by-8 software (`sw::crc32c_sw`).
 - `crates/quepaxa-sim/src`: **0** `unsafe` blocks or functions.
 - `examples/kv-tokio/src`: **0** `unsafe` blocks or functions.
-- `crates/quepaxa-ffi/src`: All `unsafe` in the repository lives in `lib.rs`, `config.rs`, and `actions.rs` (27 exported `extern "C"` symbols listed in `symbols.txt`).
+- `crates/quepaxa-ffi/src`: All FFI `unsafe` lives in `lib.rs`, `config.rs`, `actions.rs`, and `ops.rs` (**29** exported `extern "C"` symbols listed in `symbols.txt`, ABI `0.13`, adding `qpx_action_then_class` and `qpx_set_in_flight_slots` validated via `valid_mut`/`with`).
 
 Workspace lints enforce `unsafe_op_in_unsafe_fn = "deny"` and `quepaxa-ffi` denies `clippy::unwrap_used`, `clippy::expect_used`, and `clippy::panic` outside tests.
 
@@ -31,7 +34,8 @@ Workspace lints enforce `unsafe_op_in_unsafe_fn = "deny"` and `quepaxa-ffi` deni
 - **Borrowed pointer lifetime**: `qpx_poll` and `qpx_action_*` borrow from `h.current` (`Option<Action>`). `h.current` is cleared on the next `qpx_poll` or any `mutate()` call, matching the documented "valid until the next call on that handle" rule.
 - **Thread safety**: `qpx_replica` is single-owner, not `Sync`, and `LAST_ERROR` is thread-local (`try_with` guards against TLS destructor teardown). `c_abi.rs` verifies cross-thread move, concurrent independent handles, and per-thread `LAST_ERROR` isolation under Miri.
 - **Static status strings**: `qpx_status_str` returns pointers to `'static` NUL-terminated byte literals for every status code including unknown values.
-- **Exported symbol surface**: All 27 symbols match `crates/quepaxa-ffi/symbols.txt` with no unintended exports.
+- **Exported symbol surface**: All 29 symbols match `crates/quepaxa-ffi/symbols.txt` (ABI `0.13`) with no unintended exports.
+- **Core CRC-32C safety & equivalence**: `crc::tests` verifies RFC 3720 test vectors (`123456789`, `[0; 32]`, `[0xFF; 32]`, `0..32`, `31..=0`), boundary lengths `0..=33` across unaligned offsets `0..=7`, and randomized multi-KiB hardware-vs-software equivalence (`hw_matches_software_for_unaligned_and_multi_kib`).
 
 ## Verification
 

@@ -10,7 +10,6 @@ crates/quepaxa/src/proposer.rs: replace < with > in SlotProposer::on_reply
 crates/quepaxa/src/recorder.rs: replace > with >= in Register::record
 crates/quepaxa/src/rng.rs: replace >> with << in ChaCha20::next_u32
 crates/quepaxa/src/rng.rs: replace | with ^ in ChaCha20::next_u64
-crates/quepaxa/src/replica/messages.rs: replace > with >= in Replica::on_message
 crates/quepaxa/src/batch.rs: replace | with ^
 crates/quepaxa/src/batch.rs: replace | with ^
 crates/quepaxa/src/batch.rs: replace | with ^ in encode
@@ -20,9 +19,7 @@ crates/quepaxa/src/replica/watch.rs: replace < with <= in Replica::earliest_forw
 crates/quepaxa/src/replica/watch.rs: replace <= with > in Replica::earliest_forwarded_hedge_at
 
 # Equivalent: emit_commits always follows advance_committed (and snapshots set both), so
-# reads are checked with emitted == committed and wait_for is only reached below K.
-crates/quepaxa/src/replica/reads.rs: replace < with > in Replica::check_reads
-crates/quepaxa/src/replica/reads.rs: replace < with > in Replica::check_reads
+# wait_for is only reached below K.
 crates/quepaxa/src/replica/reads.rs: replace < with <= in Replica::wait_for
 
 # Equivalent: equal means make the second test 0 > 9·(variance), which never holds.
@@ -32,47 +29,31 @@ crates/quepaxa/src/placement_policy.rs: replace > with >= in Led::worse_than
 crates/quepaxa/src/rng.rs: replace && with || in ChaCha20::priority
 
 # Liveness and performance tuning only (when to drive, hedge, retry or catch up, how much
-# to send per page); safety never depends on them and simulations converge either way.
-crates/quepaxa/src/replica/log.rs: replace || with && in Replica::advance_committed
-crates/quepaxa/src/replica/log.rs: replace != with == in Replica::on_request
-crates/quepaxa/src/replica/log.rs: replace || with && in Replica::on_request
-crates/quepaxa/src/replica/log.rs: delete ! in Replica::on_request
+# to send per page, follow/last_committed_at/tuner heuristic boundary thresholds); safety
+# never depends on them and simulations converge either way.
 crates/quepaxa/src/replica/log.rs: replace > with >= in Replica::on_catch_up
-crates/quepaxa/src/replica/log.rs: replace Replica::observe_latency with ()
-crates/quepaxa/src/replica/log.rs: replace / with % in Replica::observe_latency
-crates/quepaxa/src/replica/messages.rs: replace > with >= in Replica::on_message
-crates/quepaxa/src/replica/messages.rs: replace + with * in Replica::on_message
-crates/quepaxa/src/replica/messages.rs: replace > with >= in Replica::pump
-crates/quepaxa/src/replica/messages.rs: replace + with * in Replica::pump
-crates/quepaxa/src/replica/proposing.rs: replace / with * in Replica::hedge_delay
-crates/quepaxa/src/replica/proposing.rs: replace < with <= in Replica::drive
-crates/quepaxa/src/replica/proposing.rs: replace && with || in Replica::forward_pending
-crates/quepaxa/src/replica/proposing.rs: replace < with <= in Replica::alloc_slot
-crates/quepaxa/src/replica/proposing.rs: replace + with * in Replica::alloc_slot
+crates/quepaxa/src/replica/proposing.rs: replace + with * in Replica::drive
 crates/quepaxa/src/replica/proposing.rs: replace && with || in Replica::start
-crates/quepaxa/src/replica/proposing.rs: replace > with >= in Replica::start
-crates/quepaxa/src/replica/proposing.rs: replace + with * in Replica::start
-crates/quepaxa/src/replica/proposing.rs: replace * with + in Replica::start
-crates/quepaxa/src/replica/proposing.rs: replace * with / in Replica::start
-crates/quepaxa/src/replica/proposing.rs: replace > with >= in Replica::fire_timers
-crates/quepaxa/src/replica/proposing.rs: replace + with * in Replica::fire_timers
 crates/quepaxa/src/replica/snapshot.rs: replace > with < in Replica::install_snapshot
 crates/quepaxa/src/replica/snapshot.rs: replace > with == in Replica::install_snapshot
 crates/quepaxa/src/replica/snapshot.rs: replace > with >= in Replica::install_snapshot
+crates/quepaxa/src/replica/snapshot.rs: replace > with >= in Replica::install_snapshot
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_slot_committed
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_slot_committed
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish_window
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish_window
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish_window
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish_window
+crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish_window
 
 # Leader-side flow control: bounds memory under a flood of forwards; a larger or smaller
 # cap changes only when followers hedge instead.
-crates/quepaxa/src/replica/proposing.rs: replace || with && in Replica::on_forward
 crates/quepaxa/src/replica/content_wake.rs: replace * with + in Replica::wake_pending_forwards
 crates/quepaxa/src/replica/content_wake.rs: replace * with / in Replica::wake_pending_forwards
 
 # Equivalent: drive forwards every pending entry before it cuts a batch unless it proposes
-# directly, so a follower finds `pending` empty (the early break and cut_batch's own-entries
-# test); a started slot stays in `proposers` until decided, so free_slot skips it whether
-# next_alloc points at it or past it.
+# directly, so a follower finds `pending` empty.
 crates/quepaxa/src/replica/proposing.rs: replace && with || in Replica::drive
-crates/quepaxa/src/replica/proposing.rs: replace + with * in Replica::drive
-crates/quepaxa/src/replica/proposing.rs: replace && with || in Replica::cut_batch
 
 # Equivalent: a sample equal to R decays to R itself (R - R/8 + R/8 = R).
 crates/quepaxa/src/replica/watch.rs: replace < with <= in Replica::heard_from
