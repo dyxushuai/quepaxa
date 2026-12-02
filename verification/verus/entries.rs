@@ -7,18 +7,21 @@
 // A ghost copy of the dedup state of the last call ties the calls together.
 //
 // Proved, for every sequence of calls (own ids fresh, at most 2^32 entries held at a call):
-// E1 every own entry is in the place its `at` names (forwarded with that time); unless it is
-//    marked `copied`, that place holds exactly one copy and no other place but a batch in a
-//    slot holds one;
+// E1 every own entry is in the place its `at` names (forwarded with that time), and every
+//    forwarded entry belongs to an awaited own record (`forwarded ⊆ own`); unless marked
+//    `copied`, that place holds exactly one copy and no other place but a batch in a slot
+//    holds one;
 // E2 own records leave only through `resolved`, `installed_snapshot` and `fence`, which
 //    return them, and none is awaited once committed (`settled`);
-// E3 every entry held stays held, is committed (in dedup), or is handed out (`route`);
+// E3 every entry held stays held, is committed (in dedup), is handed out (`route`), or was
+//    an own entry no longer in `own`;
 // E4 the counters (`unslotted`, `foreign`, `changes`) match, and a batch out of a slot with
 //    nothing left to commit is due to be pruned;
 // E5 after `route` nothing is pending unless the replica proposes directly;
 // `proposable` is true exactly when a batch waits for a slot or `cut` has entries to take;
 // a lost slot hands back only entries not in dedup, and, for a batch handed on when stepping
 // aside, no other member's entry (#187 D2); losing the lead keeps every batch in a slot;
+// leaving an epoch hands back unstarted batches and un-committed relayed entries to pending;
 // stepping aside leaves nothing relayed, no batch waiting for a slot, and every batch handed.
 //
 // Departures from the original's code, forced by what vstd specifies, are marked DEV;
@@ -437,6 +440,95 @@ pub open spec fn e1(v: V, me: u64, inc: u64) -> bool {
     forall|k: int| 0 <= k < v.own.len() ==> fine(v, me, inc, #[trigger] v.own[k])
 }
 
+pub open spec fn has_own_id(own: Seq<Own>, id: u64) -> bool {
+    exists|k: int| 0 <= k < own.len() && (#[trigger] own[k]).id == id
+}
+
+/// E1 (converse): every forwarded entry belongs to an awaited own record (`forwarded ⊆ own`).
+/// Opaque so its existential does not trigger a matching loop with `fine` in methods that
+/// do not touch `forwarded` or `own`.
+#[verifier::opaque]
+pub open spec fn fwd_owned(fwd: Seq<(Item, u64)>, own: Seq<Own>) -> bool {
+    forall|j: int| 0 <= j < fwd.len() ==> has_own_id(own, (#[trigger] fwd[j]).0.id)
+}
+
+pub proof fn lemma_fwd_owned_empty(fwd: Seq<(Item, u64)>, own: Seq<Own>)
+    requires fwd.len() == 0,
+    ensures fwd_owned(fwd, own),
+{
+    reveal(fwd_owned);
+}
+
+pub proof fn lemma_fwd_owned_same_ids(fwd: Seq<(Item, u64)>, own0: Seq<Own>, own1: Seq<Own>)
+    requires
+        fwd_owned(fwd, own0),
+        own1.len() >= own0.len(),
+        forall|k: int| 0 <= k < own0.len() ==> (#[trigger] own1[k]).id == own0[k].id,
+    ensures fwd_owned(fwd, own1),
+{
+    reveal(fwd_owned);
+    assert forall|j: int| 0 <= j < fwd.len() implies has_own_id(own1, (#[trigger] fwd[j]).0.id) by {
+        assert(has_own_id(own0, fwd[j].0.id));
+        let k = choose|k: int| 0 <= k < own0.len() && own0[k].id == fwd[j].0.id;
+        assert(own1[k].id == fwd[j].0.id);
+    }
+}
+
+pub proof fn lemma_fwd_owned_insert(fwd0: Seq<(Item, u64)>, fwd1: Seq<(Item, u64)>, own: Seq<Own>, id: u64)
+    requires
+        fwd_owned(fwd0, own),
+        exists|k: int| 0 <= k < own.len() && own[k].id == id,
+        forall|j: int| 0 <= j < fwd1.len() ==> (exists|a: int| 0 <= a < fwd0.len() && fwd0[a].0.id == (#[trigger] fwd1[j]).0.id) || fwd1[j].0.id == id,
+    ensures fwd_owned(fwd1, own),
+{
+    reveal(fwd_owned);
+    assert forall|j: int| 0 <= j < fwd1.len() implies has_own_id(own, (#[trigger] fwd1[j]).0.id) by {
+        if fwd1[j].0.id == id {
+            let k = choose|k: int| 0 <= k < own.len() && own[k].id == id;
+            assert(own[k].id == fwd1[j].0.id);
+        } else {
+            let a = choose|a: int| 0 <= a < fwd0.len() && fwd0[a].0.id == fwd1[j].0.id;
+            assert(has_own_id(own, fwd0[a].0.id));
+            let k = choose|k: int| 0 <= k < own.len() && own[k].id == fwd0[a].0.id;
+            assert(own[k].id == fwd1[j].0.id);
+        }
+    }
+}
+
+pub proof fn lemma_fwd_owned_subset(fwd0: Seq<(Item, u64)>, fwd1: Seq<(Item, u64)>, own: Seq<Own>)
+    requires
+        fwd_owned(fwd0, own),
+        forall|j: int| 0 <= j < fwd1.len() ==> exists|a: int| 0 <= a < fwd0.len() && fwd0[a].0.id == (#[trigger] fwd1[j]).0.id,
+    ensures fwd_owned(fwd1, own),
+{
+    reveal(fwd_owned);
+    assert forall|j: int| 0 <= j < fwd1.len() implies has_own_id(own, (#[trigger] fwd1[j]).0.id) by {
+        let a = choose|a: int| 0 <= a < fwd0.len() && fwd0[a].0.id == fwd1[j].0.id;
+        assert(has_own_id(own, fwd0[a].0.id));
+        let k = choose|k: int| 0 <= k < own.len() && own[k].id == fwd0[a].0.id;
+        assert(own[k].id == fwd1[j].0.id);
+    }
+}
+
+pub proof fn lemma_fwd_owned_remove_own(fwd: Seq<(Item, u64)>, own: Seq<Own>, k: int)
+    requires
+        fwd_owned(fwd, own),
+        unique_own(own),
+        0 <= k < own.len(),
+        forall|j: int| 0 <= j < fwd.len() ==> (#[trigger] fwd[j]).0.id != own[k].id,
+    ensures fwd_owned(fwd, own.remove(k)),
+{
+    reveal(fwd_owned);
+    let w = own.remove(k);
+    assert forall|j: int| 0 <= j < fwd.len() implies has_own_id(w, (#[trigger] fwd[j]).0.id) by {
+        assert(has_own_id(own, fwd[j].0.id));
+        let a = choose|a: int| 0 <= a < own.len() && own[a].id == fwd[j].0.id;
+        assert(a != k);
+        let a2 = if a < k { a } else { a - 1 };
+        assert(w[a2].id == own[a].id);
+    }
+}
+
 pub open spec fn unique_own(os: Seq<Own>) -> bool {
     forall|i: int, j: int| 0 <= i < j < os.len() ==> os[i].id != os[j].id
 }
@@ -793,6 +885,7 @@ impl Entries {
     pub open spec fn inv_but(self, skip: int) -> bool {
         &&& shape(self.v(), self.me, self.inc)
         &&& e1(self.v(), self.me, self.inc)
+        &&& fwd_owned(self.forwarded@, self.own@)
         &&& self.counted()
         &&& self.due(skip)
         &&& forall|j: int| 0 <= j < self.batches@.len() ==> (#[trigger] self.batches@[j]).seq < self.next_batch
@@ -1987,6 +2080,7 @@ impl Entries {
                     assert(w.pending[i] == v.pending[i]);
                 }
             }
+            lemma_fwd_owned_same_ids(self.forwarded@, prev.own@, self.own@);
         }
     }
 
@@ -1999,6 +2093,7 @@ impl Entries {
             unique_ids(final(self).forwarded@), fmap(final(self).forwarded@) == fmap(old(self).forwarded@).insert(e.id, now),
             forall|j: int| 0 <= j < final(self).forwarded@.len() ==> (#[trigger] final(self).forwarded@[j]).0.origin == final(self).me && final(self).forwarded@[j].0.inc == final(self).inc,
             forall|j: int| 0 <= j < old(self).forwarded@.len() ==> fwd_has(final(self).forwarded@, key((#[trigger] old(self).forwarded@[j]).0)),
+            forall|j: int| 0 <= j < final(self).forwarded@.len() ==> (exists|a: int| 0 <= a < old(self).forwarded@.len() && old(self).forwarded@[a].0.id == (#[trigger] final(self).forwarded@[j]).0.id) || final(self).forwarded@[j].0.id == e.id,
             fwd_has(final(self).forwarded@, key(e)),
             final(self).forwarded@.len() <= old(self).forwarded@.len() + 1,
             final(self).frame(*old(self)), final(self).pending == old(self).pending, final(self).relayed == old(self).relayed,
@@ -2026,18 +2121,23 @@ impl Entries {
         }
     }
 
-    /// Hands everything pending to the target unless this replica proposes it `direct`ly:
-    /// own entries are tracked from `now`. Returns the entries to send.
-    pub fn route(&mut self, direct: bool, now: u64) -> (out: Vec<Item>)
-        requires old(self).calm(),
+    /// Hands everything pending to the target unless this replica proposes it `direct`ly,
+    /// skipping entries already in `dedup` and own entries no longer awaited: own entries are
+    /// tracked from `now`. Returns the entries to send.
+    pub fn route(&mut self, direct: bool, now: u64, dedup: &Dedup) -> (out: Vec<Item>)
+        requires old(self).ready(*dedup),
         ensures
-            final(self).inv(), final(self).settled(), final(self).frame(*old(self)),
-            final(self).same_ids(*old(self)), final(self).kept(*old(self), Set::empty(), out@),
+            final(self).ready(*dedup), final(self).frame(*old(self)), final(self).same_ids(*old(self)),
             // E5: nothing pending unless proposed directly.
             !direct ==> final(self).pending@.len() == 0,
-            // E3: handed to the target only, each once.
-            out@ == if direct { Seq::empty() } else { old(self).pending@ },
-            direct ==> final(self).pending == old(self).pending,
+            direct ==> final(self).pending == old(self).pending && out@.len() == 0,
+            forall|j: int| 0 <= j < out@.len() ==> !dedup.has(key(#[trigger] out@[j])),
+            // E3: held entries stay held, are in dedup, are in out, or were own entries no longer in own.
+            forall|k: (u64, u64, u64)| holds(old(self).v(), k) ==>
+                holds(final(self).v(), k)
+                    || final(self).dedup@.contains(k)
+                    || (exists|j: int| 0 <= j < out@.len() && key(#[trigger] out@[j]) == k)
+                    || (k.0 == old(self).me && k.1 == old(self).inc && !has_own(old(self).v(), k.2)),
             held(final(self).v()) <= held(old(self).v()),
     {
         if direct || self.pending.len() == 0 {
@@ -2046,7 +2146,7 @@ impl Entries {
         }
         let ghost prev = *self;
         let (me, inc) = (self.me, self.inc);
-        // DEV: a swap for `drain(..).collect()`.
+        // DEV: a swap + filtered vector for `drain(..).collect()` + `retain(..)`.
         let mut entries = Vec::new();
         std::mem::swap(&mut self.pending, &mut entries);
         let n = Self::changes_in(&entries);
@@ -2058,36 +2158,55 @@ impl Entries {
             assert(entries@.subrange(0, entries@.len() as int) =~= entries@);
             assert(V { pending: entries@.subrange(0, entries@.len() as int), ..self.v() } == prev.v());
         }
+        let mut out: Vec<Item> = Vec::new();
         let mut i = 0;
         while i < entries.len()
             invariant
                 i <= entries@.len(), entries@ == prev.pending@, self.me == me, self.inc == inc,
                 self.frame(prev), self.pending@.len() == 0, self.counted(),
                 self.relayed == prev.relayed, self.batches == prev.batches, self.unslotted == prev.unslotted,
+                unresolved(self.own@, self.dedup@, me, inc),
+                forall|k| dedup.has(k) <==> self.dedup@.contains(k),
                 shape(V { pending: entries@.subrange(i as int, entries@.len() as int), ..self.v() }, me, inc),
                 e1(V { pending: entries@.subrange(i as int, entries@.len() as int), ..self.v() }, me, inc),
+                fwd_owned(self.forwarded@, self.own@),
                 self.own@.len() == prev.own@.len(),
                 forall|k: int| 0 <= k < self.own@.len() ==> (#[trigger] self.own@[k]).id == prev.own@[k].id,
                 forall|j: int| 0 <= j < prev.forwarded@.len() ==> fwd_has(self.forwarded@, key((#[trigger] prev.forwarded@[j]).0)),
                 self.forwarded@.len() <= prev.forwarded@.len() + i,
+                forall|j: int| 0 <= j < out@.len() ==> !dedup.has(key(#[trigger] out@[j])),
+                forall|a: int| 0 <= a < i ==>
+                    holds(self.v(), key(#[trigger] entries@[a]))
+                    || self.dedup@.contains(key(entries@[a]))
+                    || (exists|j: int| 0 <= j < out@.len() && key(#[trigger] out@[j]) == key(entries@[a]))
+                    || (entries@[a].origin == me && entries@[a].inc == inc && !has_own(prev.v(), entries@[a].id)),
             decreases entries.len() - i,
         {
             let e = entries[i];
             let ghost v0 = V { pending: entries@.subrange(i as int, entries@.len() as int), ..self.v() };
+            let ghost before = *self;
             proof {
                 lemma_count_pop(v0.pending);
                 assert(v0.pending.subrange(1, v0.pending.len() as int) =~= entries@.subrange(i + 1, entries@.len() as int));
             }
-            if e.origin == self.me && e.inc == self.inc {
-                let ghost flen = self.forwarded@.len();
-                self.fwd_insert(e, now);
-                proof { lemma_fmap(self.forwarded@); lemma_fmap(v0.fwd); }
-                let ghost v1 = V { pending: entries@.subrange(i + 1, entries@.len() as int), ..self.v() };
+            if dedup.contains(e.origin, e.inc, e.id) {
                 proof {
-                    assert forall|id: u64| id != e.id implies #[trigger] census(v1, me, inc, id) == census(v0, me, inc, id) by {}
+                    let v1 = V { pending: entries@.subrange(i + 1, entries@.len() as int), ..self.v() };
+                    assert forall|id: u64| has_own(v1, id) implies #[trigger] census(v1, me, inc, id) == census(v0, me, inc, id) by {
+                        let kk = choose|kk: int| 0 <= kk < v1.own.len() && v1.own[kk].id == id;
+                        assert(!self.dedup@.contains((me, inc, id)));
+                        assert(!this(me, inc, id)(e));
+                    }
+                    assert forall|k: int| 0 <= k < v1.own.len() implies fine(v1, me, inc, #[trigger] v1.own[k]) by {
+                        assert(fine(v0, me, inc, v0.own[k]));
+                    }
                 }
+            } else if e.origin == self.me && e.inc == self.inc {
                 match self.find_own(e.id) {
                     Some(k) => {
+                        let ghost flen = self.forwarded@.len();
+                        self.fwd_insert(e, now);
+                        proof { lemma_fmap(self.forwarded@); lemma_fmap(v0.fwd); }
                         let mut o = self.own[k];
                         let ghost o0 = o;
                         match o.at {
@@ -2099,6 +2218,8 @@ impl Entries {
                             _ => o.copied = true,
                         }
                         self.set_own(k, o);
+                        let ghost out0 = out@;
+                        out.push(e);
                         proof {
                             let v2 = V { pending: entries@.subrange(i + 1, entries@.len() as int), ..self.v() };
                             assert(fine(v0, me, inc, o0));
@@ -2107,21 +2228,65 @@ impl Entries {
                             assert forall|j: int| 0 <= j < v0.own.len() && (#[trigger] v0.own[j]).id == e.id implies v2.own[j].id == e.id && fine(v2, me, inc, v2.own[j]) by {
                                 if j != k { assert(v0.own[j].id != v0.own[k as int].id); }
                             }
+                            assert(has_own(v2, e.id)) by { assert(v2.own[k as int].id == e.id); }
                             lemma_e1_step(v0, v2, me, inc, e.id);
+                            lemma_fwd_owned_insert(before.forwarded@, self.forwarded@, before.own@, e.id);
+                            lemma_fwd_owned_same_ids(self.forwarded@, before.own@, self.own@);
+                            assert forall|a: int| 0 <= a < i implies
+                                holds(self.v(), key(#[trigger] entries@[a]))
+                                || self.dedup@.contains(key(entries@[a]))
+                                || (exists|j: int| 0 <= j < out@.len() && key(#[trigger] out@[j]) == key(entries@[a]))
+                                || (entries@[a].origin == me && entries@[a].inc == inc && !has_own(prev.v(), entries@[a].id)) by {
+                                if exists|j: int| 0 <= j < out0.len() && key(#[trigger] out0[j]) == key(entries@[a]) {
+                                    let j = choose|j: int| 0 <= j < out0.len() && key(#[trigger] out0[j]) == key(entries@[a]);
+                                    assert(out@[j] == out0[j]);
+                                } else if holds(before.v(), key(entries@[a])) {
+                                    if exists|b: int| 0 <= b < before.forwarded@.len() && key((#[trigger] before.forwarded@[b]).0) == key(entries@[a]) {
+                                        let b = choose|b: int| 0 <= b < before.forwarded@.len() && key((#[trigger] before.forwarded@[b]).0) == key(entries@[a]);
+                                        assert(fwd_has(self.forwarded@, key(before.forwarded@[b].0)));
+                                        let c = choose|c: int| 0 <= c < self.forwarded@.len() && key((#[trigger] self.forwarded@[c]).0) == key(before.forwarded@[b].0);
+                                        assert(key(self.v().fwd[c].0) == key(entries@[a]));
+                                    } else {
+                                        lemma_holds_frame(V { fwd: self.forwarded@, ..before.v() }, self.v(), key(entries@[a]));
+                                    }
+                                }
+                            }
+                            assert(key(out@[out0.len() as int]) == key(e));
                         }
                     },
                     None => {
                         proof {
+                            let v1 = V { pending: entries@.subrange(i + 1, entries@.len() as int), ..self.v() };
+                            assert forall|id: u64| id != e.id implies #[trigger] census(v1, me, inc, id) == census(v0, me, inc, id) by {}
                             assert forall|j: int| 0 <= j < v0.own.len() && (#[trigger] v0.own[j]).id == e.id implies v1.own[j].id == e.id && fine(v1, me, inc, v1.own[j]) by {}
                             lemma_e1_step(v0, v1, me, inc, e.id);
+                            assert(!has_own(prev.v(), e.id)) by {
+                                if has_own(prev.v(), e.id) {
+                                    let k = choose|k: int| 0 <= k < prev.own@.len() && prev.own@[k].id == e.id;
+                                    assert(self.own@[k].id == e.id);
+                                }
+                            }
                         }
                     },
                 }
             } else {
+                let ghost out0 = out@;
+                out.push(e);
                 proof {
                     let v1 = V { pending: entries@.subrange(i + 1, entries@.len() as int), ..self.v() };
                     assert forall|id: u64| #[trigger] census(v1, me, inc, id) == census(v0, me, inc, id) by {}
                     lemma_e1_step(v0, v1, me, inc, e.id);
+                    assert forall|a: int| 0 <= a < i implies
+                        holds(self.v(), key(#[trigger] entries@[a]))
+                        || self.dedup@.contains(key(entries@[a]))
+                        || (exists|j: int| 0 <= j < out@.len() && key(#[trigger] out@[j]) == key(entries@[a]))
+                        || (entries@[a].origin == me && entries@[a].inc == inc && !has_own(prev.v(), entries@[a].id)) by {
+                        if exists|j: int| 0 <= j < out0.len() && key(#[trigger] out0[j]) == key(entries@[a]) {
+                            let j = choose|j: int| 0 <= j < out0.len() && key(#[trigger] out0[j]) == key(entries@[a]);
+                            assert(out@[j] == out0[j]);
+                        }
+                    }
+                    assert(key(out@[out0.len() as int]) == key(e));
                 }
             }
             i += 1;
@@ -2131,15 +2296,24 @@ impl Entries {
             assert(self.pending@ =~= Seq::<Item>::empty());
             assert(entries@.subrange(entries@.len() as int, entries@.len() as int) =~= Seq::<Item>::empty());
             assert(w == V { pending: entries@.subrange(i as int, entries@.len() as int), ..w });
-            assert forall|k: (u64, u64, u64)| holds(prev.v(), k) implies holds(w, k) || self.dedup@.contains(k) || exists|i: int| 0 <= i < entries@.len() && key(#[trigger] entries@[i]) == k by {
+            assert forall|k: (u64, u64, u64)| holds(prev.v(), k) implies
+                holds(w, k)
+                || self.dedup@.contains(k)
+                || (exists|j: int| 0 <= j < out@.len() && key(#[trigger] out@[j]) == k)
+                || (k.0 == me && k.1 == inc && !has_own(prev.v(), k.2)) by {
                 let v = prev.v();
-                if exists|a: int| 0 <= a < v.fwd.len() && key((#[trigger] v.fwd[a]).0) == k {
+                if exists|a: int| 0 <= a < v.pending.len() && key(#[trigger] v.pending[a]) == k {
+                    let a = choose|a: int| 0 <= a < v.pending.len() && key(#[trigger] v.pending[a]) == k;
+                    assert(key(entries@[a]) == k);
+                } else if exists|a: int| 0 <= a < v.relayed.len() && key(#[trigger] v.relayed[a]) == k {
+                    let a = choose|a: int| 0 <= a < v.relayed.len() && key(#[trigger] v.relayed[a]) == k;
+                    assert(key(w.relayed[a]) == k);
+                } else if exists|a: int| 0 <= a < v.fwd.len() && key((#[trigger] v.fwd[a]).0) == k {
                     let a = choose|a: int| 0 <= a < v.fwd.len() && key((#[trigger] v.fwd[a]).0) == k;
                     assert(fwd_has(self.forwarded@, key(prev.forwarded@[a].0)));
                     let b = choose|b: int| 0 <= b < self.forwarded@.len() && key((#[trigger] self.forwarded@[b]).0) == key(prev.forwarded@[a].0);
                     assert(key(w.fwd[b].0) == k);
-                }
-                if exists|j: int, a: int| 0 <= j < v.batches.len() && 0 <= a < v.batches[j].entries.len() && key(#[trigger] v.batches[j].entries[a]) == k {
+                } else {
                     let (j, a) = choose|j: int, a: int| 0 <= j < v.batches.len() && 0 <= a < v.batches[j].entries.len() && key(#[trigger] v.batches[j].entries[a]) == k;
                     assert(w.batches[j].entries[a] == v.batches[j].entries[a]);
                 }
@@ -2156,7 +2330,7 @@ impl Entries {
                 assert(prev.own@[k].id == self.own@[k].id);
             }
         }
-        entries
+        out
     }
 
     /// A follower handed entries to this replica: into `pending` (to hand on, or as the
@@ -2285,6 +2459,7 @@ impl Entries {
                 assert(prev.own@[k].id == self.own@[k].id);
             }
             lemma_ocount_same(prev.own@, self.own@);
+            lemma_fwd_owned_same_ids(self.forwarded@, prev.own@, self.own@);
         }
         true
     }
@@ -2296,6 +2471,9 @@ impl Entries {
             shape(final(self).v(), final(self).me, final(self).inc),
             fmap(final(self).forwarded@) == fmap(old(self).forwarded@).remove(id),
             final(self).forwarded@.len() <= old(self).forwarded@.len(),
+            forall|a: int| 0 <= a < final(self).forwarded@.len() ==>
+                (#[trigger] final(self).forwarded@[a]).0.id != id
+                && exists|b: int| 0 <= b < old(self).forwarded@.len() && final(self).forwarded@[a] == old(self).forwarded@[b],
             forall|k: (u64, u64, u64)| holds(old(self).v(), k) ==> holds(final(self).v(), k) || k == (old(self).me, old(self).inc, id),
             final(self).frame(*old(self)), final(self).pending == old(self).pending, final(self).relayed == old(self).relayed,
             final(self).batches == old(self).batches, final(self).own == old(self).own, final(self).unslotted == old(self).unslotted,
@@ -2317,11 +2495,25 @@ impl Entries {
                     let a2 = if a < j { a } else { a + 1 };
                     assert(self.forwarded@[a] == prev.forwarded@[a2]);
                 }
+                assert forall|a: int| 0 <= a < self.forwarded@.len() implies
+                    (#[trigger] self.forwarded@[a]).0.id != id
+                    && exists|b: int| 0 <= b < prev.forwarded@.len() && self.forwarded@[a] == prev.forwarded@[b] by {
+                    let a2 = if a < j { a } else { a + 1 };
+                    assert(self.forwarded@[a] == prev.forwarded@[a2]);
+                    if a2 < j { assert(prev.forwarded@[a2].0.id != prev.forwarded@[j as int].0.id); }
+                    if a2 > j { assert(prev.forwarded@[j as int].0.id != prev.forwarded@[a2].0.id); }
+                }
             }
         } else {
             proof {
                 lemma_fmap(prev.forwarded@);
                 assert(fmap(prev.forwarded@).remove(id) =~= fmap(prev.forwarded@));
+                assert forall|a: int| 0 <= a < self.forwarded@.len() implies
+                    (#[trigger] self.forwarded@[a]).0.id != id
+                    && exists|b: int| 0 <= b < prev.forwarded@.len() && self.forwarded@[a] == prev.forwarded@[b] by {
+                    assert(fmap(prev.forwarded@).contains_key(prev.forwarded@[a].0.id));
+                    assert(self.forwarded@[a] == prev.forwarded@[a]);
+                }
                 assert forall|k| holds(prev.v(), k) implies holds(self.v(), k) by {}
             }
         }
@@ -2348,7 +2540,10 @@ impl Entries {
         let (me, inc) = (self.me, self.inc);
         self.fwd_drop(id);
         let ghost mid = *self;
-        proof { lemma_others_fine(prev.v(), mid.v(), me, inc, id); }
+        proof {
+            lemma_others_fine(prev.v(), mid.v(), me, inc, id);
+            lemma_fwd_owned_subset(prev.forwarded@, mid.forwarded@, mid.own@);
+        }
         match self.find_own(id) {
             Some(k) => {
                 proof {
@@ -2362,6 +2557,7 @@ impl Entries {
                 proof {
                     let (v, m, w) = (prev.v(), mid.v(), self.v());
                     assert(w == V { own: m.own.remove(k as int), ..m });
+                    lemma_fwd_owned_remove_own(mid.forwarded@, mid.own@, k as int);
                     assert forall|k2: (u64, u64, u64)| holds(m, k2) implies holds(w, k2) by {
                         lemma_holds_frame(m, w, k2);
                     }
@@ -2792,6 +2988,7 @@ impl Entries {
                     let k = choose|k: int| 0 <= k < prev.own@.len() && prev.own@[k].id == id;
                     assert(self.own@[k].id == id);
                 }
+                lemma_fwd_owned_same_ids(self.forwarded@, prev.own@, self.own@);
             }
             return None;
         }
@@ -2801,6 +2998,7 @@ impl Entries {
             lemma_count_le_any(taken@, every());
             assert(every() == |x: Item| true);
             assert(held(pre.vnew(taken@)) == held(pre.v()) + taken@.len());
+            lemma_fwd_owned_same_ids(self.forwarded@, prev.own@, self.own@);
         }
         let s = self.new_batch(taken);
         proof {
@@ -3007,6 +3205,7 @@ impl Entries {
                     assert(prev.own@[k].id == self.own@[k].id);
                 }
             }
+            lemma_fwd_owned_same_ids(self.forwarded@, prev.own@, self.own@);
         }
     }
 
@@ -3363,6 +3562,7 @@ impl Entries {
                 let k = choose|k: int| 0 <= k < prev.own@.len() && prev.own@[k].id == id;
                 assert(self.own@[k].id == id);
             }
+            lemma_fwd_owned_same_ids(self.forwarded@, prev.own@, self.own@);
         }
     }
 
@@ -3385,6 +3585,9 @@ impl Entries {
             forall|k| holds(old(self).v(), k) ==> holds(final(self).v(), k) || final(self).dedup@.contains(k),
             final(self).batches@ == old(self).batches@.remove(j as int),
             views(final(self).batches@) == views(old(self).batches@).remove(j as int),
+            final(self).pending@.len() >= old(self).pending@.len(),
+            final(self).pending@.subrange(0, old(self).pending@.len() as int) == old(self).pending@,
+            forall|a: int| old(self).pending@.len() <= a < final(self).pending@.len() ==> !dedup.has(key(#[trigger] final(self).pending@[a])),
     {
         let ghost prev = *self;
         let (me, inc) = (self.me, self.inc);
@@ -3414,6 +3617,7 @@ impl Entries {
                     assert(b.entries@[a] == prev.v().batches[j as int].entries[a]);
                 }
             }
+            lemma_fwd_owned_same_ids(self.forwarded@, prev.own@, self.own@);
         }
     }
 
@@ -3427,6 +3631,11 @@ impl Entries {
             final(self).ready(*dedup), final(self).same_ids(*old(self)),
             final(self).kept(*old(self), Set::empty(), Seq::empty()), final(self).next_batch == old(self).next_batch,
             final(self).forwarded == old(self).forwarded, final(self).relayed == old(self).relayed,
+            final(self).own@.len() == old(self).own@.len(),
+            forall|k: int| 0 <= k < final(self).own@.len() ==> (#[trigger] final(self).own@[k]).id == old(self).own@[k].id,
+            final(self).pending@.len() >= old(self).pending@.len(),
+            final(self).pending@.subrange(0, old(self).pending@.len() as int) == old(self).pending@,
+            forall|a: int| old(self).pending@.len() <= a < final(self).pending@.len() ==> !dedup.has(key(#[trigger] final(self).pending@[a])),
             // Losing the lead keeps every batch in a slot, and only those.
             forall|b: int| 0 <= b < old(self).batches@.len() && (#[trigger] old(self).batches@[b]).slot is Some ==>
                 exists|c: int| 0 <= c < final(self).batches@.len() && bv(#[trigger] final(self).batches@[c]) == bv(old(self).batches@[b]),
@@ -3440,6 +3649,9 @@ impl Entries {
                 j <= self.batches@.len(), self.me == me, self.inc == inc, self.dedup == prev.dedup,
                 self.next_batch == prev.next_batch, self.prune_due == prev.prune_due,
                 self.inv(), self.forwarded == prev.forwarded, self.relayed == prev.relayed,
+                self.pending@.len() >= prev.pending@.len(),
+                self.pending@.subrange(0, prev.pending@.len() as int) == prev.pending@,
+                forall|a: int| prev.pending@.len() <= a < self.pending@.len() ==> !dedup.has(key(#[trigger] self.pending@[a])),
                 unresolved(self.own@, self.dedup@, me, inc),
                 forall|k| dedup.has(k) <==> self.dedup@.contains(k),
                 held(self.v()) <= held(prev.v()), held(prev.v()) <= held_max(),
@@ -3455,6 +3667,15 @@ impl Entries {
                 let ghost before = *self;
                 self.hand_back_unstarted(j, false, dedup);
                 proof {
+                    assert(self.pending@.subrange(0, prev.pending@.len() as int) =~= prev.pending@) by {
+                        assert forall|a: int| 0 <= a < prev.pending@.len() implies self.pending@[a] == prev.pending@[a] by {
+                            assert(self.pending@.subrange(0, before.pending@.len() as int)[a] == before.pending@[a]);
+                            assert(before.pending@.subrange(0, prev.pending@.len() as int)[a] == prev.pending@[a]);
+                        }
+                    }
+                    assert forall|a: int| prev.pending@.len() <= a < self.pending@.len() implies !dedup.has(key(#[trigger] self.pending@[a])) by {
+                        if a < before.pending@.len() { assert(self.pending@[a] == before.pending@[a]); }
+                    }
                     assert forall|b: int| 0 <= b < prev.batches@.len() && (#[trigger] prev.batches@[b]).slot is Some implies
                         exists|c: int| 0 <= c < self.batches@.len() && bv(#[trigger] self.batches@[c]) == bv(prev.batches@[b]) by {
                         let c = choose|c: int| 0 <= c < before.batches@.len() && bv(#[trigger] before.batches@[c]) == bv(prev.batches@[b]);
@@ -3475,6 +3696,145 @@ impl Entries {
         }
         proof {
             assert forall|k: int| 0 <= k < self.own@.len() implies !self.dedup@.contains((me, inc, (#[trigger] self.own@[k]).id)) by {}
+            assert forall|id: u64| has_own(self.v(), id) implies has_own(prev.v(), id) by {
+                let k = choose|k: int| 0 <= k < self.own@.len() && self.own@[k].id == id;
+                assert(prev.own@[k].id == id);
+            }
+            assert forall|id: u64| has_own(prev.v(), id) implies has_own(self.v(), id) by {
+                let k = choose|k: int| 0 <= k < prev.own@.len() && prev.own@[k].id == id;
+                assert(self.own@[k].id == id);
+            }
+        }
+    }
+
+    /// Left the current epoch: unstarted batches and relayed entries not in `dedup` go to
+    /// `pending` so they are forwarded to a member of the new epoch.
+    #[verifier::rlimit(300)]
+    pub fn leave_epoch(&mut self, dedup: &Dedup)
+        requires old(self).ready(*dedup),
+        ensures
+            final(self).ready(*dedup), final(self).same_ids(*old(self)),
+            final(self).kept(*old(self), Set::empty(), Seq::empty()), final(self).next_batch == old(self).next_batch,
+            final(self).forwarded == old(self).forwarded, final(self).relayed@.len() == 0,
+            final(self).pending@.len() >= old(self).pending@.len(),
+            final(self).pending@.subrange(0, old(self).pending@.len() as int) == old(self).pending@,
+            forall|a: int| old(self).pending@.len() <= a < final(self).pending@.len() ==> !dedup.has(key(#[trigger] final(self).pending@[a])),
+            forall|b: int| 0 <= b < old(self).batches@.len() && (#[trigger] old(self).batches@[b]).slot is Some ==>
+                exists|c: int| 0 <= c < final(self).batches@.len() && bv(#[trigger] final(self).batches@[c]) == bv(old(self).batches@[b]),
+            forall|c: int| 0 <= c < final(self).batches@.len() ==> (#[trigger] final(self).batches@[c]).slot is Some,
+    {
+        let ghost prev = *self;
+        let (me, inc) = (self.me, self.inc);
+        self.lost_lead(dedup);
+        let ghost mid = *self;
+        while self.relayed.len() > 0
+            invariant
+                self.me == me, self.inc == inc, self.dedup == prev.dedup, self.inv(),
+                self.next_batch == prev.next_batch, self.forwarded == prev.forwarded, self.batches == mid.batches,
+                self.pending@.len() >= prev.pending@.len(),
+                self.pending@.subrange(0, prev.pending@.len() as int) == prev.pending@,
+                forall|a: int| prev.pending@.len() <= a < self.pending@.len() ==> !dedup.has(key(#[trigger] self.pending@[a])),
+                unresolved(self.own@, self.dedup@, me, inc),
+                forall|k| dedup.has(k) <==> self.dedup@.contains(k),
+                held(self.v()) <= held(mid.v()), held(mid.v()) <= held_max(),
+                self.own@.len() == prev.own@.len(),
+                forall|k: int| 0 <= k < self.own@.len() ==> (#[trigger] self.own@[k]).id == prev.own@[k].id,
+                forall|k| holds(prev.v(), k) ==> holds(self.v(), k) || self.dedup@.contains(k),
+            decreases self.relayed@.len(),
+        {
+            let ghost before = *self;
+            proof { self.lemma_bounded(); }
+            let e = match self.pop(true) {
+                Some(e) => e,
+                None => {
+                    proof { assert(false); }
+                    return;
+                },
+            };
+            let ghost popped = *self;
+            if dedup.contains(e.origin, e.inc, e.id) {
+                proof {
+                    let (v0, v1) = (before.v(), self.v());
+                    lemma_count_pop(before.relayed@);
+                    assert(v1.relayed == v0.relayed.subrange(1, v0.relayed.len() as int));
+                    assert forall|k: int| 0 <= k < v1.own.len() implies fine(v1, me, inc, #[trigger] v1.own[k]) by {
+                        let o0 = v0.own[k];
+                        assert(fine(v0, me, inc, o0));
+                        assert(!self.dedup@.contains((me, inc, o0.id)));
+                        assert(!this(me, inc, o0.id)(e));
+                        assert(census(v1, me, inc, o0.id) == census(v0, me, inc, o0.id));
+                    }
+                    assert forall|k| holds(prev.v(), k) implies holds(v1, k) || self.dedup@.contains(k) by {
+                        if holds(v0, k) {
+                            lemma_holds_pop(v0, v1, true, k);
+                        }
+                    }
+                }
+                continue;
+            }
+            if e.origin == self.me && e.inc == self.inc {
+                self.moved(e.id, At::Relayed, At::Pending);
+            }
+            let ghost mv = *self;
+            proof {
+                self.lemma_bounded();
+                assert(held(self.v()) < held(before.v()));
+            }
+            self.push_pending(e);
+            proof {
+                let (v0, v1) = (before.v(), self.v());
+                lemma_count_pop(before.relayed@);
+                lemma_count_push(mv.pending@, e);
+                assert(v1.relayed == v0.relayed.subrange(1, v0.relayed.len() as int));
+                assert forall|k: int| 0 <= k < v1.own.len() implies fine(v1, me, inc, #[trigger] v1.own[k]) by {
+                    let o0 = v0.own[k];
+                    assert(fine(v0, me, inc, o0));
+                    let (c0, c1) = (census(v0, me, inc, o0.id), census(v1, me, inc, o0.id));
+                    if e.origin == me && e.inc == inc && o0.id == e.id {
+                        assert(this(me, inc, o0.id)(e));
+                        assert(c1.p == c0.p + 1 && c1.r + 1 == c0.r && c1.f == c0.f && c1.b == c0.b);
+                    } else {
+                        assert(v1.own[k] == o0);
+                        assert(!this(me, inc, o0.id)(e));
+                        assert(c1 == c0);
+                    }
+                }
+                assert(unique_own(v1.own)) by {
+                    assert forall|a: int, b: int| 0 <= a < b < v1.own.len() implies v1.own[a].id != v1.own[b].id by {
+                        assert(v0.own[a].id != v0.own[b].id);
+                    }
+                }
+                lemma_ocount_same(v0.own, v1.own);
+                lemma_fwd_owned_same_ids(self.forwarded@, before.own@, self.own@);
+                assert forall|k: int| 0 <= k < self.own@.len() implies (#[trigger] self.own@[k]).id == prev.own@[k].id by {
+                    assert(before.own@[k].id == prev.own@[k].id);
+                }
+                assert forall|k: int| 0 <= k < self.own@.len() implies !self.dedup@.contains((me, inc, (#[trigger] self.own@[k]).id)) by {
+                    assert(before.own@[k].id == self.own@[k].id);
+                }
+                assert(v1.pending.subrange(0, popped.pending@.len() as int) =~= popped.pending@);
+                assert(v1.pending.subrange(0, prev.pending@.len() as int) =~= prev.pending@) by {
+                    assert forall|a: int| 0 <= a < prev.pending@.len() implies v1.pending[a] == prev.pending@[a] by {
+                        assert(before.pending@.subrange(0, prev.pending@.len() as int)[a] == prev.pending@[a]);
+                    }
+                }
+                assert forall|a: int| prev.pending@.len() <= a < self.pending@.len() implies !dedup.has(key(#[trigger] self.pending@[a])) by {
+                    if a < popped.pending@.len() { assert(self.pending@[a] == before.pending@[a]); }
+                }
+                assert forall|k| holds(prev.v(), k) implies holds(v1, k) || self.dedup@.contains(k) by {
+                    if holds(v0, k) {
+                        lemma_holds_pop(v0, popped.v(), true, k);
+                        assert(v1.relayed.subrange(0, popped.relayed@.len() as int) =~= popped.relayed@);
+                        if k == key(e) {
+                            assert(key(v1.pending[v1.pending.len() - 1]) == k);
+                        } else {
+                            lemma_holds_extend(popped.v(), v1, k);
+                        }
+                    }
+                }
+            }
+        }
+        proof {
             assert forall|id: u64| has_own(self.v(), id) implies has_own(prev.v(), id) by {
                 let k = choose|k: int| 0 <= k < self.own@.len() && self.own@[k].id == id;
                 assert(prev.own@[k].id == id);
@@ -3571,6 +3931,7 @@ impl Entries {
                 self.take_back(seq, items, false, false, true, false, dedup);
                 self.set_handed(j);
                 proof {
+                    lemma_fwd_owned_same_ids(self.forwarded@, before.own@, self.own@);
                     assert forall|c: int| 0 <= c < j + 1 implies (#[trigger] self.batches@[c]).slot is Some by {
                         if c != j { assert(self.batches@[c] == before.batches@[c]); }
                     }
@@ -3643,6 +4004,7 @@ impl Entries {
                     }
                 }
                 lemma_ocount_same(v0.own, v1.own);
+                lemma_fwd_owned_same_ids(self.forwarded@, before.own@, self.own@);
                 assert forall|k: int| 0 <= k < self.own@.len() implies (#[trigger] self.own@[k]).id == prev.own@[k].id by {
                     assert(before.own@[k].id == prev.own@[k].id);
                 }
@@ -3797,6 +4159,7 @@ impl Entries {
             assert(f@ =~= Seq::<(Item, u64)>::empty());
             assert(self.forwarded@ =~= f@);
             assert(V { fwd: f@, ..self.v() } == self.v());
+            lemma_fwd_owned_empty(self.forwarded@, self.own@);
             assert forall|id: u64| has_own(self.v(), id) implies has_own(prev.v(), id) by {
                 let k = choose|k: int| 0 <= k < self.own@.len() && self.own@[k].id == id;
                 assert(prev.own@[k].id == id);
@@ -3894,6 +4257,8 @@ impl Entries {
                         }
                     }
                     lemma_ocount_same(v0.own, v1.own);
+                    lemma_fwd_owned_subset(before.forwarded@, self.forwarded@, before.own@);
+                    lemma_fwd_owned_same_ids(self.forwarded@, before.own@, self.own@);
                     assert forall|k: int| 0 <= k < self.own@.len() implies (#[trigger] self.own@[k]).id == prev.own@[k].id by {
                         assert(before.own@[k].id == prev.own@[k].id);
                     }
@@ -4095,6 +4460,7 @@ impl Entries {
             assert(bsum(views(self.batches@), change()) == 0);
             assert(bsum(views(self.batches@), foreign(self.me)) == 0);
             assert(ocount(self.own@) == 0);
+            lemma_fwd_owned_empty(self.forwarded@, self.own@);
             assert forall|s: u64| self.unslotted@.contains(s) <==> waits(self.batches@, s) by {}
         }
         own

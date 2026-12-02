@@ -345,9 +345,13 @@ and `entries/back.rs`) whole but the probes and `batch_count`. Entries are small
 (origin, incarnation, id) with a change flag, a batch's value is its entries, and the dedup
 state is an input set of keys (`dedup.rs` is proved apart), with a ghost copy of the last
 call's. E1 is stated through a per-id census of where the copies are, so a step that moves
-one entry leaves every other entry's census alone. Departures, marked `DEV`: vectors with
+one entry leaves every other entry's census alone, plus an opaque `fwd_owned` invariant
+keeping every forwarded entry tied to an awaited own record (`route` drops entries already
+committed or absent from `own`, and `leave_epoch` moves unstarted batches and un-committed
+relayed entries back to `pending`). Departures, marked `DEV`: vectors with
 scans for the `VecDeque`s, `BTreeMap`s and `BTreeSet`, `remove(0)` and `insert(0, ..)` for
-`pop_front` and `push_front`; a swap for `drain(..)` and `mem::take`; popping from the back
+`pop_front` and `push_front`; a swap and filtered vector for `drain(..)` and `retain(..)`
+(and `mem::take`); popping from the back
 for `into_iter().rev()`; index loops for `filter().count()` and `any`; `get_mut` as out and
 back in; at most `max` entries for `cut`'s byte budget, and its own entries moved as each
 is taken (the code moves them after the cut, in one ordered walk of `own`: nothing reads
