@@ -167,6 +167,28 @@ mod tests {
         assert_eq!(crc32c(&[0u8; 32]), 0x8A91_36AA);
     }
 
+    #[test]
+    fn matches_rfc3720_additional_vectors() {
+        assert_eq!(crc32c(&[0xFFu8; 32]), 0x62A8_AB43);
+        let inc: [u8; 32] = core::array::from_fn(|i| i as u8);
+        assert_eq!(crc32c(&inc), 0x46DD_794E);
+        let dec: [u8; 32] = core::array::from_fn(|i| (31 - i) as u8);
+        assert_eq!(crc32c(&dec), 0x113F_DB5C);
+    }
+
+    #[test]
+    fn matches_software_and_bytewise_across_chunk_boundaries() {
+        let data: [u8; 48] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(11));
+        for len in 0..=33 {
+            for offset in 0..=7 {
+                let slice = &data[offset..offset + len];
+                let expected = bytewise(slice);
+                assert_eq!(sw::crc32c_sw(slice), expected, "sw len={len} offset={offset}");
+                assert_eq!(crc32c(slice), expected, "hw/sw len={len} offset={offset}");
+            }
+        }
+    }
+
     fn bytewise(data: &[u8]) -> u32 {
         !data.iter().fold(!0u32, |c, &b| sw::TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
     }
