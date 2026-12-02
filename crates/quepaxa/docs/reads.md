@@ -78,8 +78,9 @@ majority has.
 
 The rule is modelled in `verification/tla/Reads.tla` (checked exhaustively with fixed
 membership and with a permanent non-voting observer in `ReadsObserver.cfg`, and simulated
-across membership changes with an observer in `Reads.cfg`) and proved for fixed membership
-(both voting members and non-voting observers) in `ReadsProof.tla`. Reads count against
+across membership changes with an observer in `Reads.cfg`) and proved across membership
+changes, leader rotations, compaction, and retirements (for both voting members and
+non-voting observers) in `ReadsLemmas.tla` and `ReadsProof.tla`. Reads count against
 [`Config::max_outstanding_proposals`](crate::Config::max_outstanding_proposals) together
 with proposals, and are reported [`Dropped`](crate::Action::Dropped) when the replica
 fences.
