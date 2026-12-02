@@ -330,3 +330,44 @@ fn pin_mismatch_releases_local_batch_and_keeps_e6() {
     assert!(!r.proposers.contains_key(&slot), "mismatched proposer must be removed");
     assert_eq!(r.check_entries(), Ok(()), "entries invariant E6 must remain intact");
 }
+
+#[test]
+fn joiner_does_not_drive_pre_handover_slots_of_prior_epoch() {
+    use super::tla_traces::{next_seed, sim_config};
+    use crate::api::Input;
+    let t0 = Timestamp(0);
+    let members = |xs: &[u32]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
+    let mut rs: Vec<Replica> = (0..4)
+        .map(|i| Replica::new(sim_config(i, &[0, 1, 2], next_seed(900 + u64::from(i))), [], t0).unwrap())
+        .collect();
+    let mut q = alloc::collections::VecDeque::new();
+    let mut step = |rs: &mut [Replica]| {
+        loop {
+            for (i, r) in rs.iter_mut().enumerate() {
+                let mut out = Vec::new();
+                r.poll_actions(&mut out);
+                for a in out {
+                    match a {
+                        Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                        Action::Persist { id, then, .. } => {
+                            q.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                            q.push_back((i, Input::Persisted(id)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let Some((to, input)) = q.pop_front() else { break };
+            rs[to].handle(t0, input).unwrap();
+        }
+    };
+    step(&mut rs);
+    rs[0].propose_reconfiguration(t0, members(&[0, 1, 2, 3]), members(&[0, 1, 2, 3])).unwrap();
+    step(&mut rs);
+    assert_eq!(rs[3].schedule.epoch(), (1, crate::schedule::LAG));
+    assert!(
+        rs[3].seen.is_empty(),
+        "joiner 3 must not mark pre-handover epoch-0 slots as seen: {:?}",
+        rs[3].seen
+    );
+}
