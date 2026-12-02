@@ -92,8 +92,8 @@ impl Kv {
         self.pending_reads[node].insert(id, (key, at));
     }
 
-    pub fn no_pending_reads(&self) -> bool {
-        self.pending_reads.iter().all(HashMap::is_empty)
+    pub fn no_pending_reads_on(&self, nodes: impl IntoIterator<Item = usize>) -> bool {
+        nodes.into_iter().all(|i| self.pending_reads[i].is_empty())
     }
 
     /// The node applied every commit up to the barrier's slot: read its state now.
