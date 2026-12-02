@@ -59,8 +59,8 @@
 //! The [`guide`] explains each part of an embedding in its own chapter:
 //! [driving the replica](guide::driving), [durability and restart](guide::durability),
 //! [snapshots](guide::snapshots), [linearizable reads](guide::reads),
-//! [membership and leaders](guide::membership), [tuning](guide::tuning) and
-//! [how the protocol works](guide::protocol). Runnable programs are in the crate's
+//! [membership and leaders](guide::membership), [tuning](guide::tuning),
+//! [operations](guide::operations) and [how the protocol works](guide::protocol). Runnable programs are in the crate's
 //! `examples/` directory; `examples/kv-tokio` in the repository is a complete networked,
 //! `fsync`ed key-value store with a load generator.
 //!
