@@ -5,11 +5,16 @@
 #   -> MembershipTrace.tla / Membership.tla (+ planted-deviation canaries)
 # - Replica content simulations (crates/quepaxa/src/replica/tla_traces/content_scenarios.rs)
 #   -> ContentTrace.tla / Content.tla (+ planted-deviation canaries)
+# - Replica reads simulations (crates/quepaxa/src/replica/tla_traces/reads_scenarios.rs)
+#   -> ReadsTrace.tla / Reads.tla (+ planted-deviation canaries)
+# - Replica entries simulations (crates/quepaxa/src/replica/tla_traces/entries_scenarios.rs)
+#   -> EntriesTrace.tla / Entries.tla (+ planted-deviation canaries)
 #
 # Prints REJECTED and fails if any valid trace is not a behaviour of its spec, or
 # MISSED/ERROR if any planted-deviation canary is not rejected cleanly.
 # Needs Java 11+ (or Docker) and cargo. Usage: verification/tla/traces.sh
-# Counts: QPX_TLA_TRACES (default 30), QPX_TLA_MEMBERSHIP_TRACES (6), QPX_TLA_CONTENT_TRACES (6).
+# Counts: QPX_TLA_TRACES (default 30), QPX_TLA_MEMBERSHIP_TRACES (6), QPX_TLA_CONTENT_TRACES (6),
+#   QPX_TLA_READS_TRACES (6), QPX_TLA_ENTRIES_TRACES (6).
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -25,20 +30,27 @@ mkdir "$work/traces" "$work/spec"
   export QPX_TLA_TRACES="${QPX_TLA_TRACES:-30}"
   export QPX_TLA_MEMBERSHIP_TRACES="${QPX_TLA_MEMBERSHIP_TRACES:-6}"
   export QPX_TLA_CONTENT_TRACES="${QPX_TLA_CONTENT_TRACES:-6}"
+  export QPX_TLA_READS_TRACES="${QPX_TLA_READS_TRACES:-6}"
+  export QPX_TLA_ENTRIES_TRACES="${QPX_TLA_ENTRIES_TRACES:-6}"
   cargo test -q -p quepaxa --lib export_tla_traces -- --ignored &&
     cargo test -q -p quepaxa --lib export_tla_membership_traces -- --ignored &&
-    cargo test -q -p quepaxa --lib export_tla_content_traces -- --ignored
+    cargo test -q -p quepaxa --lib export_tla_content_traces -- --ignored &&
+    cargo test -q -p quepaxa --lib export_tla_reads_traces -- --ignored &&
+    cargo test -q -p quepaxa --lib export_tla_entries_traces -- --ignored
 ) > "$work/export.log" 2>&1 || { echo "FAIL    exporting traces:"; tail -30 "$work/export.log"; exit 1; }
 
 failed=0
 
 run_family() {
   local label=$1 spec=$2 trace_spec=$3 glob_pat=$4 timeout_s=$5
-  shift 5
-  local canary_pat=${1:-}
+  local canary_pat=${6:-}
+  local extra_spec=${7:-}
   rm -rf "${work:?}/spec"
   mkdir "$work/spec"
   cp "$here/$spec.tla" "$here/$trace_spec.tla" "$here/$trace_spec.cfg" "$work/spec/"
+  if [[ -n $extra_spec ]]; then
+    cp "$here/$extra_spec.tla" "$work/spec/"
+  fi
 
   local accepted=0 rejected=0
   for trace in "$work"/traces/$glob_pat; do
@@ -88,4 +100,6 @@ run_family() {
 run_family "slot_sim" QuePaxa QuePaxaTrace "trace-*.tla" 600
 run_family "Replica membership" Membership MembershipTrace "membership-*.tla" 600 "canary-membership-*.tla"
 run_family "Replica content" Content ContentTrace "content-*.tla" 600 "canary-content-*.tla"
+run_family "Replica reads" Reads ReadsTrace "reads-*.tla" 600 "canary-reads-*.tla" Membership
+run_family "Replica entries" Entries EntriesTrace "entries-*.tla" 600 "canary-entries-*.tla"
 exit $failed
