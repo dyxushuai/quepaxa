@@ -1,5 +1,5 @@
-//! Linearizable reads without a log slot (`verification/tla/Reads.tla`, proved for fixed
-//! membership in `ReadsProof.tla`).
+//! Linearizable reads without a log slot (`verification/tla/Reads.tla`, proved in
+//! `ReadsLemmas.tla` and `ReadsProof.tla`).
 //!
 //! A write completes only once its slot is decided, and a slot is decided only on record
 //! replies from a majority of its members, each sent after the reply's register was

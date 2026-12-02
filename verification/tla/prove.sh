@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Checks the TLAPS proofs: QuePaxa.tla is safe (QuePaxaSafety.tla, QuePaxaRecordStep.tla,
 # QuePaxaInductive.tla), and so are Membership.tla's window rule and retirement
-# (MembershipProof.tla, MembershipRecover.tla), Reads.tla's reads with fixed membership
-# (ReadsProof.tla) and Content.tla's decided content durable at a majority (ContentProof.tla).
+# (MembershipProof.tla, MembershipRecover.tla), Reads.tla's reads (ReadsLemmas.tla,
+# ReadsProof.tla) and Content.tla's decided content durable at a majority (ContentProof.tla).
 # Uses tlapm 1.6, fetched (pinned, checksum
 # verified) into target/tlapm-<digest>. On Linux x86_64 it runs directly; elsewhere, in a
 # linux/amd64 ubuntu:24.04 container (needs Docker). Arguments go to tlapm, e.g. --cleanfp
@@ -39,7 +39,7 @@ fi
 
 mkdir -p "$work"
 modules=(QuePaxaSafety.tla QuePaxaRecordStep.tla QuePaxaInductive.tla MembershipProof.tla
-  MembershipRecover.tla ReadsProof.tla ContentProof.tla)
+  MembershipRecover.tla ReadsLemmas.tla ReadsProof.tla ContentProof.tla)
 # A module that states a theorem and is not listed here would never be checked.
 for f in "$here"/*.tla; do
   if grep -Eq '^[[:space:]]*(THEOREM|LEMMA|PROPOSITION|COROLLARY)\b' "$f" && [[ " ${modules[*]} " != *" $(basename "$f") "* ]]; then
