@@ -6,8 +6,8 @@ use std::slice;
 use quepaxa::{NodeId, PersistId, Slot, Timestamp};
 
 use crate::{
-    QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_IGNORED, QPX_OK, bytes_from, invalid,
-    max_slice_len, mutate, mutate_with, qpx_replica, set_last_error, valid_const, valid_mut, with,
+    QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_IGNORED, QPX_OK, bytes_from, code,
+    invalid, max_slice_len, mutate, mutate_with, qpx_replica, set_last_error, valid_const, valid_mut, with,
 };
 
 /// Network messages rejected (malformed, foreign or from non-members).
@@ -54,6 +54,12 @@ pub const QPX_METRIC_PARKED_REQUESTS: u32 = 20;
 pub const QPX_METRIC_IN_FLIGHT_SLOTS: u32 = 21;
 /// Times the online pipeline tuner adjusted `in_flight_slots` (ABI 0.12).
 pub const QPX_METRIC_PIPELINE_ADJUSTMENTS: u32 = 22;
+/// Hedges emitted only because 4 · `hedge_max` elapsed since the forward (ABI 0.13).
+pub const QPX_METRIC_HEDGES_AT_BOUND: u32 = 23;
+/// Forwards sent again because the target had not acknowledged them (ABI 0.13).
+pub const QPX_METRIC_FORWARD_RESENDS: u32 = 24;
+/// Bytes of entries carried by resent forwards (ABI 0.13).
+pub const QPX_METRIC_FORWARD_RESENT_BYTES: u32 = 25;
 
 /// Queues a write; its id is written to `out_id`.
 ///
@@ -303,6 +309,19 @@ pub unsafe extern "C" fn qpx_install_snapshot(
     if rc == QPX_OK && !adopted { QPX_IGNORED } else { rc }
 }
 
+/// Sets how many slots this replica drives concurrently, within `1..=max_in_flight_slots`
+/// (ABI 0.13).
+///
+/// # Safety
+/// `h` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_set_in_flight_slots(h: *mut qpx_replica, slots: u32) -> i32 {
+    with(h, |h| match h.replica.set_in_flight_slots(slots) {
+        Ok(()) => QPX_OK,
+        Err(e) => code(e),
+    })
+}
+
 /// Reads counter or gauge `metric` (`QPX_METRIC_*`, see the Rust `Metrics`) into `out`; an
 /// unknown metric is `QPX_ERR_INVALID_ARGUMENT`.
 ///
@@ -338,6 +357,9 @@ pub unsafe extern "C" fn qpx_metric(h: *mut qpx_replica, metric: u32, out: *mut 
             QPX_METRIC_PARKED_REQUESTS => m.parked_requests,
             QPX_METRIC_IN_FLIGHT_SLOTS => m.in_flight_slots,
             QPX_METRIC_PIPELINE_ADJUSTMENTS => m.pipeline_adjustments,
+            QPX_METRIC_HEDGES_AT_BOUND => m.hedges_at_bound,
+            QPX_METRIC_FORWARD_RESENDS => m.forward_resends,
+            QPX_METRIC_FORWARD_RESENT_BYTES => m.forward_resent_bytes,
             _ => {
                 set_last_error(&format!("unknown metric {metric}"));
                 return QPX_ERR_INVALID_ARGUMENT;

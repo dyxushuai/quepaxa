@@ -42,7 +42,10 @@
 // `QPX_METRIC_PARKED_REQUESTS`.
 // 0.12: online pipeline tuner: `QPX_CONFIG_TUNE_IN_FLIGHT_SLOTS`,
 // `QPX_METRIC_IN_FLIGHT_SLOTS`, `QPX_METRIC_PIPELINE_ADJUSTMENTS`.
-#define QPX_ABI_VERSION_MINOR 12
+// 0.13: `QPX_CONFIG_CONTENT_CACHE_BYTES`, `QPX_OUTBOUND_*`, `qpx_action_then_class`,
+// `qpx_set_in_flight_slots`, `QPX_METRIC_HEDGES_AT_BOUND`, `QPX_METRIC_FORWARD_RESENDS`,
+// `QPX_METRIC_FORWARD_RESENT_BYTES`.
+#define QPX_ABI_VERSION_MINOR 13
 
 // Success.
 #define QPX_OK 0
@@ -100,7 +103,7 @@
 // replace all earlier records instead of appending.
 #define QPX_ACTION_PERSIST 1
 
-// Send `bytes` to `peer`.
+// Send `bytes` to `peer` (`flags` = `QPX_OUTBOUND_*`).
 #define QPX_ACTION_SEND 2
 
 // Apply the `count` entries of `slot` (read them with `qpx_action_entry`).
@@ -142,6 +145,18 @@
 // snapshot hid whether it was applied; check the members in force (ABI 0.9).
 #define QPX_DROP_UNRESOLVED 3
 
+// `flags` of `QPX_ACTION_SEND` (and `qpx_action_then_class`): latency-sensitive consensus
+// control message (ABI 0.13).
+#define QPX_OUTBOUND_CONTROL 1
+
+// `flags` of `QPX_ACTION_SEND` (and `qpx_action_then_class`): ordinary consensus payload
+// message (ABI 0.13).
+#define QPX_OUTBOUND_CONSENSUS 2
+
+// `flags` of `QPX_ACTION_SEND` (and `qpx_action_then_class`): large bulk data/catch-up
+// message (ABI 0.13).
+#define QPX_OUTBOUND_BULK 3
+
 // Largest batch of entries per slot, bytes (`u32`).
 #define QPX_CONFIG_MAX_BATCH_BYTES 1
 
@@ -181,6 +196,11 @@
 
 // Online `in_flight_slots` tuning while leading: 1 on, 0 off (the default) (ABI 0.12).
 #define QPX_CONFIG_TUNE_IN_FLIGHT_SLOTS 12
+
+// Per-origin byte budget for unpinned data batches in the content store (`u32`, at least
+// `max_batch_bytes`; `0` resets to the default `2 * max_batch_bytes * max_in_flight_slots`)
+// (ABI 0.13).
+#define QPX_CONFIG_CONTENT_CACHE_BYTES 13
 
 // Network messages rejected (malformed, foreign or from non-members).
 #define QPX_METRIC_MESSAGES_REJECTED 1
@@ -248,6 +268,15 @@
 // Times the online pipeline tuner adjusted `in_flight_slots` (ABI 0.12).
 #define QPX_METRIC_PIPELINE_ADJUSTMENTS 22
 
+// Hedges emitted only because 4 · `hedge_max` elapsed since the forward (ABI 0.13).
+#define QPX_METRIC_HEDGES_AT_BOUND 23
+
+// Forwards sent again because the target had not acknowledged them (ABI 0.13).
+#define QPX_METRIC_FORWARD_RESENDS 24
+
+// Bytes of entries carried by resent forwards (ABI 0.13).
+#define QPX_METRIC_FORWARD_RESENT_BYTES 25
+
 // Replica configuration: create it with `qpx_config_new`, adjust it with `qpx_config_set`
 // and `qpx_config_set_leader_order`, pass it to `qpx_replica_new` (which copies it), and
 // release it with `qpx_config_free`.
@@ -268,7 +297,7 @@ typedef struct {
 typedef struct {
   // `QPX_ACTION_*`.
   uint32_t kind;
-  // `QPX_PERSIST_REPLACE` or `QPX_DROP_*`.
+  // `QPX_PERSIST_REPLACE`, `QPX_DROP_*`, or `QPX_OUTBOUND_*`.
   uint32_t flags;
   // Persist id or proposal id.
   uint64_t id;
@@ -350,6 +379,13 @@ int32_t qpx_action_record(qpx_replica *h, size_t i, qpx_bytes *out);
 // # Safety
 // `h` must be a live handle; `to` and `out` writable.
 int32_t qpx_action_then(qpx_replica *h, size_t i, uint32_t *to, qpx_bytes *out);
+
+// Outbound priority class (`QPX_OUTBOUND_*`) of message `i` gated on the current persist
+// action (ABI 0.13).
+//
+// # Safety
+// `h` must be a live handle; `out_class` writable.
+int32_t qpx_action_then_class(qpx_replica *h, size_t i, uint32_t *out_class);
 
 // Member `i` of the current `QPX_ACTION_RECONFIGURED` action (preferred leaders first).
 //
@@ -502,6 +538,13 @@ int32_t qpx_install_snapshot(qpx_replica *h,
                              uint64_t through,
                              const uint8_t *state,
                              size_t len);
+
+// Sets how many slots this replica drives concurrently, within `1..=max_in_flight_slots`
+// (ABI 0.13).
+//
+// # Safety
+// `h` must be a live handle.
+int32_t qpx_set_in_flight_slots(qpx_replica *h, uint32_t slots);
 
 // Reads counter or gauge `metric` (`QPX_METRIC_*`, see the Rust `Metrics`) into `out`; an
 // unknown metric is `QPX_ERR_INVALID_ARGUMENT`.

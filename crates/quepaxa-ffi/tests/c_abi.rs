@@ -276,6 +276,7 @@ fn options_take_effect_and_a_rejected_value_changes_nothing() {
         QPX_CONFIG_PLACEMENT_SUSTAIN_NS,
         QPX_CONFIG_PLACEMENT_HOLD_NS,
         QPX_CONFIG_INLINE_BATCH_BYTES,
+        QPX_CONFIG_CONTENT_CACHE_BYTES,
     ] {
         assert_eq!(unsafe { qpx_config_set(cfg, option, u64::from(u32::MAX)) }, QPX_OK, "option {option}");
     }
@@ -313,7 +314,7 @@ fn metrics_are_readable_over_the_abi() {
     assert_eq!(unsafe { qpx_metric(h, QPX_METRIC_MESSAGES_REJECTED, &mut v) }, QPX_OK);
     assert_eq!(v, 1);
     assert_eq!(unsafe { qpx_metric(h, QPX_METRIC_LIVE_REGISTERS, &mut v) }, QPX_OK);
-    for metric in 1..=QPX_METRIC_PIPELINE_ADJUSTMENTS {
+    for metric in 1..=QPX_METRIC_FORWARD_RESENT_BYTES {
         assert_eq!(unsafe { qpx_metric(h, metric, &mut v) }, QPX_OK, "metric {metric}");
     }
     // Replica 0 leads the configured members (epoch 0).
@@ -323,6 +324,9 @@ fn metrics_are_readable_over_the_abi() {
         (QPX_METRIC_PLACEMENT_MOVES, 0),
         (QPX_METRIC_IN_FLIGHT_SLOTS, 8),
         (QPX_METRIC_PIPELINE_ADJUSTMENTS, 0),
+        (QPX_METRIC_HEDGES_AT_BOUND, 0),
+        (QPX_METRIC_FORWARD_RESENDS, 0),
+        (QPX_METRIC_FORWARD_RESENT_BYTES, 0),
     ] {
         assert_eq!(unsafe { qpx_metric(h, metric, &mut v) }, QPX_OK);
         assert_eq!(v, want, "metric {metric}");
@@ -670,8 +674,122 @@ fn misaligned_pointers_and_overflowing_lengths_are_rejected_without_ub() {
 }
 
 #[test]
-fn abi_version_reflects_v0_12_additions() {
+fn abi_version_reflects_v0_13_additions() {
     assert_eq!(QPX_ABI_VERSION_MAJOR, 0);
-    assert_eq!(QPX_ABI_VERSION_MINOR, 12);
-    assert_eq!(qpx_abi_version(), 12);
+    assert_eq!(QPX_ABI_VERSION_MINOR, 13);
+    assert_eq!(qpx_abi_version(), 13);
+}
+
+#[test]
+fn content_cache_bytes_and_in_flight_slots_take_effect_over_abi() {
+    let cfg = config(0, &[0]);
+    assert_eq!(
+        unsafe { qpx_config_set(cfg, QPX_CONFIG_CONTENT_CACHE_BYTES, u64::from(u32::MAX) + 1) },
+        QPX_ERR_INVALID_ARGUMENT
+    );
+    // Explicit budget below max_batch_bytes (default 1 MiB) is rejected at replica creation.
+    assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_CONTENT_CACHE_BYTES, 64) }, QPX_OK);
+    assert_eq!(replica_from(cfg, &[]).0, QPX_ERR_INVALID_CONFIG);
+
+    // 0 resets to the default derived budget, and valid u32 values succeed.
+    let cfg = config(0, &[0]);
+    assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_CONTENT_CACHE_BYTES, 64) }, QPX_OK);
+    assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_CONTENT_CACHE_BYTES, 0) }, QPX_OK);
+    let (rc, h) = replica_from(cfg, &[]);
+    assert_eq!(rc, QPX_OK);
+
+    let mut slots = 0;
+    assert_eq!(unsafe { qpx_metric(h, QPX_METRIC_IN_FLIGHT_SLOTS, &mut slots) }, QPX_OK);
+    assert_eq!(slots, 8);
+    assert_eq!(unsafe { qpx_set_in_flight_slots(h, 4) }, QPX_OK);
+    assert_eq!(unsafe { qpx_metric(h, QPX_METRIC_IN_FLIGHT_SLOTS, &mut slots) }, QPX_OK);
+    assert_eq!(slots, 4);
+    assert_eq!(unsafe { qpx_set_in_flight_slots(h, 0) }, QPX_ERR_INVALID_CONFIG);
+    assert_eq!(unsafe { qpx_set_in_flight_slots(h, 9) }, QPX_ERR_INVALID_CONFIG);
+    assert_eq!(unsafe { qpx_set_in_flight_slots(ptr::null_mut(), 4) }, QPX_ERR_INVALID_ARGUMENT);
+    unsafe { qpx_replica_free(h) };
+}
+
+#[test]
+fn outbound_classes_are_reported_on_send_and_then() {
+    let members = [0, 1, 2];
+    let r: Vec<_> = (0..N as u32).map(|i| unsafe { new_replica(i, &members) }).collect();
+    let valid_classes = [QPX_OUTBOUND_CONTROL, QPX_OUTBOUND_CONSENSUS, QPX_OUTBOUND_BULK];
+
+    unsafe fn drain_checking(
+        h: *mut qpx_replica,
+        valid_classes: &[u32; 3],
+        net: &mut Vec<(u32, Vec<u8>)>,
+        saw_send: &mut bool,
+        saw_then: &mut bool,
+    ) {
+        let mut last_persist = None;
+        loop {
+            let mut act = empty_action();
+            let rc = unsafe { qpx_poll(h, &mut act) };
+            if rc == QPX_EMPTY {
+                break;
+            }
+            assert_eq!(rc, QPX_OK);
+            let mut cls = 0;
+            if act.kind != QPX_ACTION_PERSIST {
+                assert_eq!(unsafe { qpx_action_then_class(h, 0, &mut cls) }, QPX_ERR_INVALID_ARGUMENT);
+            }
+            match act.kind {
+                QPX_ACTION_SEND => {
+                    assert!(valid_classes.contains(&act.flags), "unexpected send flags {}", act.flags);
+                    *saw_send = true;
+                    net.push((act.peer, copy(act.bytes)));
+                }
+                QPX_ACTION_PERSIST => {
+                    for k in 0..act.then_count {
+                        let (mut to, mut b) = (0, empty_bytes());
+                        assert_eq!(unsafe { qpx_action_then(h, k, &mut to, &mut b) }, QPX_OK);
+                        assert_eq!(unsafe { qpx_action_then_class(h, k, &mut cls) }, QPX_OK);
+                        assert!(valid_classes.contains(&cls), "unexpected then class {cls}");
+                        *saw_then = true;
+                        net.push((to, copy(b)));
+                    }
+                    assert_eq!(
+                        unsafe { qpx_action_then_class(h, act.then_count, &mut cls) },
+                        QPX_ERR_INVALID_ARGUMENT
+                    );
+                    last_persist = Some(act.id);
+                }
+                _ => {}
+            }
+        }
+        if let Some(pid) = last_persist {
+            assert_eq!(unsafe { qpx_persisted(h, 0, pid) }, QPX_OK);
+            unsafe { drain_checking(h, valid_classes, net, saw_send, saw_then) };
+        }
+    }
+
+    let mut net = Vec::new();
+    let mut saw_send_class = false;
+    let mut saw_then_class = false;
+    for &h in &r {
+        unsafe { drain_checking(h, &valid_classes, &mut net, &mut saw_send_class, &mut saw_then_class) };
+    }
+    let mut id = 0;
+    assert_eq!(unsafe { qpx_propose(r[2], 0, b"hello".as_ptr(), 5, &mut id) }, QPX_OK);
+    unsafe { drain_checking(r[2], &valid_classes, &mut net, &mut saw_send_class, &mut saw_then_class) };
+    while !net.is_empty() {
+        let (to, msg) = net.remove(0);
+        assert_eq!(unsafe { qpx_handle_message(r[to as usize], 0, msg.as_ptr(), msg.len()) }, QPX_OK);
+        unsafe {
+            drain_checking(
+                r[to as usize],
+                &valid_classes,
+                &mut net,
+                &mut saw_send_class,
+                &mut saw_then_class,
+            );
+        }
+    }
+    assert!(saw_send_class && saw_then_class, "send={saw_send_class} then={saw_then_class}");
+    assert_eq!(unsafe { qpx_action_then_class(r[0], 0, ptr::null_mut()) }, QPX_ERR_INVALID_ARGUMENT);
+    for h in r {
+        unsafe { qpx_replica_free(h) };
+    }
 }

@@ -44,6 +44,10 @@ pub const QPX_CONFIG_PLACEMENT_HOLD_NS: u32 = 10;
 pub const QPX_CONFIG_INLINE_BATCH_BYTES: u32 = 11;
 /// Online `in_flight_slots` tuning while leading: 1 on, 0 off (the default) (ABI 0.12).
 pub const QPX_CONFIG_TUNE_IN_FLIGHT_SLOTS: u32 = 12;
+/// Per-origin byte budget for unpinned data batches in the content store (`u32`, at least
+/// `max_batch_bytes`; `0` resets to the default `2 * max_batch_bytes * max_in_flight_slots`)
+/// (ABI 0.13).
+pub const QPX_CONFIG_CONTENT_CACHE_BYTES: u32 = 13;
 
 /// Creates a configuration with default settings: `cluster_id` (16 bytes; messages from
 /// other clusters are dropped), this replica's `id`, the `members_len` configured members at
@@ -137,6 +141,17 @@ pub unsafe extern "C" fn qpx_config_set(cfg: *mut qpx_config, option: u32, value
                 true
             }
             QPX_CONFIG_TUNE_IN_FLIGHT_SLOTS => false,
+            QPX_CONFIG_CONTENT_CACHE_BYTES if value == 0 => {
+                c.content_cache_bytes = None;
+                true
+            }
+            QPX_CONFIG_CONTENT_CACHE_BYTES => match u32::try_from(value) {
+                Ok(v) => {
+                    c.content_cache_bytes = Some(v);
+                    true
+                }
+                Err(_) => false,
+            },
             _ => {
                 set_last_error(&format!("unknown config option {option}"));
                 return QPX_ERR_INVALID_ARGUMENT;

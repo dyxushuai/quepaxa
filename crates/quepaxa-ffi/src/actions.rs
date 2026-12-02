@@ -1,12 +1,13 @@
 //! Reading actions: `qpx_poll` and the accessors for the current action's parts.
 
-use quepaxa::{Action, DropReason};
+use quepaxa::{Action, DropReason, OutboundClass};
 
 use crate::{
     QPX_ACTION_COMMIT, QPX_ACTION_COMMITTED, QPX_ACTION_DROPPED, QPX_ACTION_PERSIST, QPX_ACTION_READ_READY,
     QPX_ACTION_RECONFIGURED, QPX_ACTION_RETIRED, QPX_ACTION_SEND, QPX_ACTION_SNAPSHOT_NEEDED,
     QPX_DROP_FENCED, QPX_DROP_SUPERSEDED, QPX_DROP_UNRESOLVED, QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_OK,
-    QPX_PERSIST_REPLACE, invalid, qpx_bytes, qpx_replica, valid_mut, with,
+    QPX_OUTBOUND_BULK, QPX_OUTBOUND_CONSENSUS, QPX_OUTBOUND_CONTROL, QPX_PERSIST_REPLACE, invalid, qpx_bytes,
+    qpx_replica, valid_mut, with,
 };
 
 /// One action. Borrowed fields stay valid until the next call on the handle.
@@ -15,7 +16,7 @@ use crate::{
 pub struct qpx_action {
     /// `QPX_ACTION_*`.
     pub kind: u32,
-    /// `QPX_PERSIST_REPLACE` or `QPX_DROP_*`.
+    /// `QPX_PERSIST_REPLACE`, `QPX_DROP_*`, or `QPX_OUTBOUND_*`.
     pub flags: u32,
     /// Persist id or proposal id.
     pub id: u64,
@@ -43,6 +44,15 @@ pub struct qpx_entry {
     pub id: u64,
     /// Application bytes.
     pub payload: qpx_bytes,
+}
+
+fn outbound_class(c: OutboundClass) -> u32 {
+    match c {
+        OutboundClass::Control => QPX_OUTBOUND_CONTROL,
+        OutboundClass::Consensus => QPX_OUTBOUND_CONSENSUS,
+        OutboundClass::Bulk => QPX_OUTBOUND_BULK,
+        _ => QPX_OUTBOUND_CONSENSUS,
+    }
 }
 
 /// Takes the next action into `out`, or returns `QPX_EMPTY`.
@@ -80,6 +90,7 @@ pub unsafe extern "C" fn qpx_poll(h: *mut qpx_replica, out: *mut qpx_action) -> 
             }
             Action::Send(o) => {
                 v.kind = QPX_ACTION_SEND;
+                v.flags = outbound_class(o.class());
                 v.peer = o.to.0;
                 v.bytes = qpx_bytes::of(&o.bytes);
             }
@@ -171,6 +182,26 @@ pub unsafe extern "C" fn qpx_action_then(
                 to.write(then[i].to.0);
                 out.write(qpx_bytes::of(&then[i].bytes));
             }
+            QPX_OK
+        }
+        _ => QPX_ERR_INVALID_ARGUMENT,
+    })
+}
+
+/// Outbound priority class (`QPX_OUTBOUND_*`) of message `i` gated on the current persist
+/// action (ABI 0.13).
+///
+/// # Safety
+/// `h` must be a live handle; `out_class` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_action_then_class(h: *mut qpx_replica, i: usize, out_class: *mut u32) -> i32 {
+    if !valid_mut(out_class) {
+        return invalid();
+    }
+    with(h, |h| match &h.current {
+        Some(Action::Persist { then, .. }) if i < then.len() => {
+            // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
+            unsafe { out_class.write(outbound_class(then[i].class())) };
             QPX_OK
         }
         _ => QPX_ERR_INVALID_ARGUMENT,
