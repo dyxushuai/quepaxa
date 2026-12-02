@@ -75,14 +75,13 @@ impl Replica {
     }
 
     /// The first member of the leader order this replica does not suspect (itself when it
-    /// comes first).
+    /// comes first, or the earliest-suspected member if none is unsuspected and this replica is
+    /// not in `order`).
     fn first_unsuspected(&self) -> NodeId {
         let order = self.schedule.routing_order(Slot(self.committed));
-        order
-            .iter()
-            .copied()
-            .find(|n| *n == self.me || !self.watch.suspects.contains_key(n))
-            .unwrap_or(self.me)
+        order.iter().copied().find(|n| *n == self.me || !self.watch.suspects.contains_key(n)).unwrap_or_else(
+            || order.iter().copied().min_by_key(|n| self.watch.suspects.get(n).copied()).unwrap_or(self.me),
+        )
     }
 
     /// The first unsuspected member after this one in the leader order (itself if none).
@@ -330,6 +329,7 @@ impl Replica {
         let bound = at.max(resumed).after(self.cfg.hedge_max.saturating_mul(4));
         let late = unbounded.min(bound);
         let held = !self.watch.aside
+            && self.is_member()
             && matches!(self.watch.disk.health(self.now, d), Health::SharedStall { since } if since <= late);
         (!held).then_some((late, bound < unbounded))
     }

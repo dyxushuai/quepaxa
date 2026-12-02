@@ -231,7 +231,7 @@ impl Replica {
             .committed
             .get(&from)
             .is_some_and(|&c| self.schedule.routing_order(Slot(c))[0] == self.me);
-        let to_pending = self.proposes_directly() || self.watch.aside || lagging;
+        let to_pending = self.proposes_directly() || self.watch.aside || lagging || !self.is_member();
         if !missing.is_empty() {
             // Do not let a forward referencing missing data enter `entries` (if its origin
             // crashed before anyone received `Data`, it could otherwise poison a local batch
@@ -332,7 +332,7 @@ impl Replica {
         {
             return;
         }
-        let pieces = self.entries.route(direct, self.now);
+        let pieces = self.entries.route(direct, self.now, &self.dedup);
         if pieces.is_empty() {
             return;
         }
@@ -491,7 +491,7 @@ impl Replica {
             }
             return;
         }
-        let deciding = winner == self.target() && self.watch.progressed > started;
+        let deciding = (winner == self.target() && self.watch.progressed > started) || !self.is_member();
         let refs = self.entries.lost_slot(seq, deciding, &self.dedup);
         for r in refs {
             self.maybe_release_content(r.id);
@@ -661,20 +661,26 @@ impl Replica {
         if self.earliest_silent_at().is_some_and(|t| t <= now) {
             self.suspect_target();
         }
-        // The target talks but is slow: entries it left uncommitted too long are proposed here;
-        // while stepped aside (this replica's own slots are stuck) handed to the target again,
-        // in case the forward was lost or refused.
+        // The target talks but is slow: entries it left uncommitted too long are proposed here
+        // while a member (or handed to the target again if stepped aside); a non-member cannot
+        // propose in current slots, so suspect the target and rotate to the next member.
         if self.earliest_forwarded_late_at().is_some_and(|t| t <= now) {
-            let aside = self.watch.aside;
-            let late: Vec<_> = self
-                .entries
-                .forwarded_since()
-                .filter_map(|(id, at)| self.lateness(id, at).filter(|(t, _)| *t <= now).map(|(_, b)| (id, b)))
-                .collect();
-            if !aside {
-                self.metrics.hedges_at_bound += late.iter().filter(|(_, bound)| *bound).count() as u64;
+            if !self.is_member() {
+                self.suspect_target();
+            } else {
+                let aside = self.watch.aside;
+                let late: Vec<_> = self
+                    .entries
+                    .forwarded_since()
+                    .filter_map(|(id, at)| {
+                        self.lateness(id, at).filter(|(t, _)| *t <= now).map(|(_, b)| (id, b))
+                    })
+                    .collect();
+                if !aside {
+                    self.metrics.hedges_at_bound += late.iter().filter(|(_, bound)| *bound).count() as u64;
+                }
+                self.metrics.hedged += self.entries.late(late.into_iter().map(|(id, _)| id).collect(), aside);
             }
-            self.metrics.hedged += self.entries.late(late.into_iter().map(|(id, _)| id).collect(), aside);
         }
         // Outside the membership, the answers' commit indexes may predate the slots the read
         // marks wait for, and the round's resend timer brings this back here until the read

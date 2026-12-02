@@ -219,6 +219,10 @@ jobs:
             exit 0
           fi
           git worktree add -q ../previous "$prev"
+          cp crates/quepaxa/benches/replica.rs ../previous/crates/quepaxa/benches/replica.rs
+          if ! (cd ../previous && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo check -p quepaxa --bench replica); then
+            git -C ../previous checkout -- crates/quepaxa/benches/replica.rs
+          fi
           (cd ../previous && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo bench -p quepaxa --bench replica -- propose_to_commit --save-baseline previous)
           # Only the commit paths that existed in the previous release gate: a ~30 ns
           # benchmark (reject_malformed_message) swings 10-40% between runners from code

@@ -456,20 +456,32 @@ impl Entries {
     /// Hands everything pending to the target unless this replica proposes it `direct`ly:
     /// own entries are tracked from `now`. Returns the pieces to send. Afterwards nothing is
     /// pending unless `direct` (or the caller deferred routing under forward coalescing; E5).
-    pub(super) fn route(&mut self, direct: bool, now: Timestamp) -> Vec<Piece> {
+    pub(super) fn route(&mut self, direct: bool, now: Timestamp, dedup: &Dedup) -> Vec<Piece> {
         if direct || self.pending.is_empty() {
             return Vec::new();
         }
-        let pieces: Vec<Piece> = self.pending.drain(..).collect();
+        let mut pieces: Vec<Piece> = self.pending.drain(..).collect();
         self.oldest_pending = None;
         self.changes -= pieces.iter().filter(|p| piece_is_change(p)).count();
         let (me, inc) = (self.me, self.incarnation);
-        for p in &pieces {
-            let Piece::Entry(i) = p else { continue };
-            if i.entry.origin != me || i.entry.incarnation != inc {
-                continue;
+        pieces.retain(|p| {
+            let Piece::Entry(i) = p else { return true };
+            let (origin, incarnation, id) = i.key();
+            if dedup.contains(origin, incarnation, id) {
+                return false;
             }
-            let id = i.entry.id;
+            if origin != me || incarnation != inc {
+                return true;
+            }
+            let Some(o) = self.own.get_mut(&id) else {
+                return false;
+            };
+            // A copy forwarded over the entry restarts its clock (D2, D3).
+            match o.at {
+                At::Pending => o.at = At::Forwarded { since: now },
+                At::Forwarded { .. } => (o.at, o.copied) = (At::Forwarded { since: now }, true),
+                _ => o.copied = true,
+            }
             let earlier = self.forwarded.insert(id, (i.clone(), now));
             if let Some((_, old_at)) = earlier {
                 self.forwarded_by_time.remove(&(old_at, id));
@@ -481,15 +493,8 @@ impl Entries {
             }
             self.forwarded_by_time.insert((now, id));
             self.forwarded_unacked.insert((now, id));
-            if let Some(o) = self.own.get_mut(&id) {
-                // A copy forwarded over the entry restarts its clock (D2, D3).
-                match o.at {
-                    At::Pending => o.at = At::Forwarded { since: now },
-                    At::Forwarded { .. } => (o.at, o.copied) = (At::Forwarded { since: now }, true),
-                    _ => o.copied = true,
-                }
-            }
-        }
+            true
+        });
         pieces
     }
 
@@ -721,22 +726,23 @@ mod route_model_tests {
             },
             kind: Kind::App,
         };
+        let dedup = Dedup::default();
         entries.submit(Timestamp(10), item.clone());
-        entries.route(false, Timestamp(10));
+        entries.route(false, Timestamp(10), &dedup);
         assert_eq!(entries.probes.d2_restarts, 0);
 
         // Re-routing the same own entry at identical timestamp keeps `old_at < now` false.
         assert!(entries.received(alloc::vec![Piece::Entry(item.clone())], true, 16, Timestamp(10)));
-        entries.route(false, Timestamp(10));
+        entries.route(false, Timestamp(10), &dedup);
         assert_eq!(entries.probes.d2_restarts, 0);
 
         // Strictly later re-forwards accumulate `d2_restarts` additively (1 -> 2, not *= 1).
         assert!(entries.received(alloc::vec![Piece::Entry(item.clone())], true, 16, Timestamp(20)));
-        entries.route(false, Timestamp(20));
+        entries.route(false, Timestamp(20), &dedup);
         assert_eq!(entries.probes.d2_restarts, 1);
 
         assert!(entries.received(alloc::vec![Piece::Entry(item)], true, 16, Timestamp(30)));
-        entries.route(false, Timestamp(30));
+        entries.route(false, Timestamp(30), &dedup);
         assert_eq!(entries.probes.d2_restarts, 2);
     }
 }
