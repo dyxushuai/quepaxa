@@ -1,7 +1,7 @@
 diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.rs
 --- a/crates/quepaxa/src/replica/log.rs
 +++ b/crates/quepaxa/src/replica/log.rs
-@@ -382,10 +382,10 @@ impl Replica {
+@@ -382,9 +382,9 @@ impl Replica {
                      }
                  }
              }
@@ -12,4 +12,4 @@ diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.
                  let (custody, dedup, entries) = (&mut self.custody, &self.dedup, &self.entries);
                  custody.release_committed_own(dedup, |id| entries.contains_ref(id));
              }
-             self.count_writes(&items);
+             if self.cfg.placement {

@@ -1,7 +1,7 @@
-diff --git a/crates/quepaxa/src/placement_policy.rs b/crates/quepaxa/src/placement_policy.rs
+diff --git a/crates/quepaxa/src/replica/placement/policy.rs b/crates/quepaxa/src/replica/placement/policy.rs
 index d84ad1a..5c42526 100644
---- a/crates/quepaxa/src/placement_policy.rs
-+++ b/crates/quepaxa/src/placement_policy.rs
+--- a/crates/quepaxa/src/replica/placement/policy.rs
++++ b/crates/quepaxa/src/replica/placement/policy.rs
 @@ -367,7 +367,7 @@ impl Policy {
          // measurement too, and its tenure's samples from before whatever slowed it no longer
          // describe it.

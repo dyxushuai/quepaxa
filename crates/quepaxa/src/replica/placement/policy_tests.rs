@@ -3,16 +3,6 @@
 
 use super::*;
 
-impl Tenure {
-    pub(crate) fn leader(&self) -> NodeId {
-        self.leader
-    }
-
-    pub(crate) fn since(&self) -> Timestamp {
-        self.since
-    }
-}
-
 const PI: u64 = PROBE_INTERVAL;
 const SUSTAIN: u64 = 180 * PI;
 const HOLD: u64 = 600 * PI;

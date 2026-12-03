@@ -2,7 +2,8 @@
 
 use alloc::vec::Vec;
 
-use crate::replica::Replica;
+use crate::batch::Kind;
+use crate::replica::{Replica, placement};
 use crate::types::{Slot, Timestamp};
 
 impl Replica {
@@ -140,7 +141,9 @@ impl Replica {
         if !self.watch.aside {
             consider(self.aside_at());
         }
-        consider(self.placement.next_probe);
+        if self.cfg.placement {
+            consider(self.placement.next_probe_at());
+        }
         if !self.unresolved.is_empty() {
             consider(self.earliest_unresolved());
         }
@@ -160,7 +163,9 @@ impl Replica {
         if self.phase.probe_at().is_some_and(|t| t <= now) {
             self.probe_peers();
         }
-        self.fire_probe();
+        if self.cfg.placement {
+            self.tick_placement();
+        }
         self.retry_unresolved();
         self.retry_fetches();
         let due: Vec<Slot> = self
@@ -239,6 +244,36 @@ impl Replica {
         for slot in stalled {
             let seq = self.entries.new_batch(&[]);
             self.start(slot, seq);
+        }
+    }
+
+    /// Runs one placement probe/evaluation tick and dispatches any emitted probes or move.
+    fn tick_placement(&mut self) {
+        let may_move = self.leads_now()
+            && !self.stepped_aside()
+            && self.schedule.settled(Slot(self.committed))
+            && !self.entries.any_change();
+        let out = self.placement.tick(placement::TickInput {
+            now: self.now,
+            me: self.me,
+            incarnation: self.incarnation,
+            periods: placement::Periods {
+                sustain: self.cfg.placement_sustain,
+                hold: self.cfg.placement_hold,
+            },
+            applied_members: self.applied_schedule.members(Slot(self.emitted)),
+            committed_order: self.schedule.members(Slot(self.committed)),
+            may_move,
+        });
+        for (to, body) in out.probes {
+            self.send(to, body);
+        }
+        if let Some(new_order) = out.move_order {
+            let change = crate::schedule::encode_change(self.schedule.generation(), &new_order);
+            if let Ok(id) = self.submit(change, Kind::Reconfigure) {
+                self.metrics.placement_moves += 1;
+                self.placement.on_submitted(id);
+            }
         }
     }
 }

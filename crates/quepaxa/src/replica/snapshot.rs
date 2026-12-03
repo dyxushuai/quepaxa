@@ -120,7 +120,7 @@ impl Replica {
         self.committed = state.next;
         self.held = state.next;
         if self.cfg.placement {
-            self.restart_hold();
+            self.restart_placement_hold();
         }
         // Local work the snapshot already contains is resolved from its dedup state. Local
         // batches in covered slots, still proposed or already decided there but not yet
@@ -132,7 +132,7 @@ impl Replica {
             if self.retirement.committed(id) {
                 continue;
             }
-            if self.placement.policy.on_resolved(id) {
+            if self.placement.on_resolved(id) {
                 continue;
             }
             // A decided change enters dedup whether it was applied or ignored.

@@ -217,7 +217,7 @@ impl Replica {
         }
         r.emit_commits();
         if r.cfg.placement {
-            r.restart_hold();
+            r.restart_placement_hold();
         }
         // After a restart, ask every known replica where the log is: one that was away, even
         // through its own removal, learns what it missed without waiting for someone to write.
