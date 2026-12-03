@@ -15,8 +15,8 @@ crates/quepaxa/src/batch.rs: replace | with ^
 crates/quepaxa/src/batch/wire.rs: replace | with ^ in encode
 crates/quepaxa/src/batch/wire.rs: replace < with <= in changes
 crates/quepaxa/src/batch/wire.rs: replace < with <= in refs
-crates/quepaxa/src/replica/watch.rs: replace < with <= in Replica::earliest_forwarded_late_at
-crates/quepaxa/src/replica/watch.rs: replace <= with > in Replica::earliest_forwarded_hedge_at
+crates/quepaxa/src/replica/watch/replica.rs: replace < with <= in Replica::earliest_forwarded_late_at
+crates/quepaxa/src/replica/watch/replica.rs: replace <= with > in Replica::earliest_forwarded_hedge_at
 
 # Equivalent: emit_commits always follows advance_committed (and snapshots set both), so
 # wait_for is only reached below K.
@@ -56,12 +56,12 @@ crates/quepaxa/src/replica/proposing.rs: replace * with / in Replica::forward_ca
 crates/quepaxa/src/replica/proposing.rs: replace && with || in Replica::drive
 
 # Equivalent: a sample equal to R decays to R itself (R - R/8 + R/8 = R).
-crates/quepaxa/src/replica/watch.rs: replace < with <= in Replica::heard_from
+crates/quepaxa/src/replica/watch.rs: replace < with <= in Watch::heard_from
 
 # Equivalent: the guard decides only when silence_wait(self.me) is Some, which needs an R for
 # this replica; heard_from learns R only from on_message, which drops a replica's own
 # messages (its sends to itself go straight to the inbox).
-crates/quepaxa/src/replica/watch.rs: replace match guard leader != self.me with true in Replica::takeover_at
+crates/quepaxa/src/replica/watch/replica.rs: replace match guard leader != self.me with true in Replica::takeover_at
 
 # Equivalent: start_probe rejects candidate == self.current and every other mutation of
 # self.current exits Probe, so self.current == origin is unreachable in Mode::Probe.

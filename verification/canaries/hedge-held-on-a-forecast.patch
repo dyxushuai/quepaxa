@@ -1,9 +1,9 @@
-diff --git a/crates/quepaxa/src/replica/watch.rs b/crates/quepaxa/src/replica/watch.rs
---- a/crates/quepaxa/src/replica/watch.rs
-+++ b/crates/quepaxa/src/replica/watch.rs
-@@ -330,7 +330,7 @@
+diff --git a/crates/quepaxa/src/replica/watch/replica.rs b/crates/quepaxa/src/replica/watch/replica.rs
+--- a/crates/quepaxa/src/replica/watch/replica.rs
++++ b/crates/quepaxa/src/replica/watch/replica.rs
+@@ -243,7 +243,7 @@ impl Replica {
          let late = unbounded.min(bound);
-         let held = !self.watch.aside
+         let held = !self.watch.is_aside()
              && self.is_member()
 -            && matches!(self.watch.disk.health(self.now, d), Health::SharedStall { since } if since <= late);
 +            && matches!(self.watch.disk.health(late, d), Health::SharedStall { since } if since <= late);

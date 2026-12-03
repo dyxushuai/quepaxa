@@ -107,7 +107,7 @@ fn a_leader_decision_at_the_instant_a_batch_starts_is_not_progress_since() {
     let own = Body::decided(Slot(slot.0 + 1), proposal(1, 0, 1));
     r.handle(Timestamp(1), from_peer(0, 1, own)).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.progressed, Timestamp(1));
+    assert_eq!(r.watch.last_progressed(), Some(Timestamp(1)));
     out.clear();
     r.handle(
         Timestamp(3),
@@ -139,7 +139,7 @@ fn aside_with_slots_in_flight() -> (Replica, ProposalId, Timestamp) {
     let mut r = replica_as(0);
     let mut out = Vec::new();
     r.commit_latency = Some(5 * MS);
-    r.watch.disk.assume_usual(MS);
+    r.watch.assume_usual_disk(MS);
     let theirs = [item(2, 7, Bytes::from_static(b"theirs"))];
     r.handle(Timestamp(MS), from_peer(2, 0, Body::Forward { seq: 0, batch: batch::encode(&theirs) }))
         .unwrap();
@@ -430,10 +430,7 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
     let late_at = rs[2].next_deadline().expect("resend or late deadline armed");
     let t1 = Timestamp(late_at.0 + rs[2].cfg.hedge_max * 4 + 1);
     rs[2].handle_timeout(t1).unwrap();
-    assert!(
-        rs[2].watch.suspects.contains_key(&NodeId(0)),
-        "late non-member forward must suspect dead target"
-    );
+    assert!(rs[2].watch.is_suspected(NodeId(0)), "late non-member forward must suspect dead target");
     assert_eq!(rs[2].target(), NodeId(1), "non-member must rotate to next member");
     assert!(!rs[2].entries.has_relayed(), "removed replica must not hold entries in relayed");
     assert!(rs[2].proposers.is_empty(), "removed replica must not propose in non-member slots");
@@ -443,8 +440,8 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
     // Even if every member of the new epoch was suspected, a non-member still targets a member
     // rather than trying to propose directly.
     let after_coalesce = Timestamp(t1.0 + rs[2].cfg.hedge_max + 1);
-    rs[2].watch.suspects.insert(NodeId(0), after_coalesce);
-    rs[2].watch.suspects.insert(NodeId(1), after_coalesce);
+    rs[2].watch.seed_suspect(NodeId(0), after_coalesce);
+    rs[2].watch.seed_suspect(NodeId(1), after_coalesce);
     assert!(!rs[2].proposes_directly());
     assert!(members(&[0, 1]).contains(&rs[2].target()));
 
@@ -498,7 +495,7 @@ fn a_non_target_decision_after_target_progress_still_reproposes_foreign_entry() 
     let slot = r.entries.batches().values().find_map(|b| b.slot).expect("the entry is proposed here");
     r.handle(Timestamp(2), from_peer(0, 1, Body::decided(Slot(slot.0 + 1), proposal(1, 0, 1)))).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.progressed, Timestamp(2));
+    assert_eq!(r.watch.last_progressed(), Some(Timestamp(2)));
     out.clear();
     r.handle(
         Timestamp(3),
@@ -674,9 +671,9 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
 
     // 1. !proposes_directly()
     let mut r = paced_replica();
-    r.watch.disk.assume_usual(1_000);
-    r.watch.disk.issued(99, Timestamp(0));
-    r.watch.disk.decided_elsewhere(Timestamp(1_000_001));
+    r.watch.assume_usual_disk(1_000);
+    r.watch.disk_issued(99, Timestamp(0));
+    r.watch.disk_decided_elsewhere(Timestamp(1_000_001));
     r.now = Timestamp(1_000_000 + r.cfg.hedge_max + 10);
     r.last_slot_started = Some(r.now);
     assert!(r.leads_now() && !r.proposes_directly());

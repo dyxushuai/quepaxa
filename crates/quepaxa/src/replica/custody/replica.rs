@@ -49,16 +49,11 @@ impl Replica {
     }
 
     pub(in crate::replica) fn fetch_grace(&self, from: NodeId) -> u64 {
-        if self.watch.reply.contains_key(&from)
-            || self.watch.fwd.ack_delay(from).is_some()
-            || self.commit_latency.is_some()
-        {
+        let reply = self.watch.reply_delay(from);
+        let ack = self.watch.ack_delay(from);
+        if reply.is_some() || ack.is_some() || self.commit_latency.is_some() {
             let floor = self.cfg.retransmit_interval;
-            let lat = self
-                .commit_latency
-                .unwrap_or(0)
-                .max(self.watch.reply.get(&from).copied().unwrap_or(0))
-                .max(self.watch.fwd.ack_delay(from).unwrap_or(0));
+            let lat = self.commit_latency.unwrap_or(0).max(reply.unwrap_or(0)).max(ack.unwrap_or(0));
             floor.max(lat.saturating_mul(2)).min(self.cfg.hedge_max.max(floor))
         } else {
             0
@@ -188,8 +183,7 @@ impl Replica {
                 for live_id in rf.live_refs {
                     self.custody.keep_entry_ref(live_id);
                 }
-                self.watch.fwd.took(rf.from, rf.seq);
-                self.ack_forward(rf.from);
+                self.took_forward(rf.from, rf.seq);
             }
         }
         for (data_id, data_bytes) in wakeups.unwritten_data {

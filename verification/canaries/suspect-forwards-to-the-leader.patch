@@ -1,12 +1,12 @@
 diff --git a/crates/quepaxa/src/replica/watch.rs b/crates/quepaxa/src/replica/watch.rs
 --- a/crates/quepaxa/src/replica/watch.rs
 +++ b/crates/quepaxa/src/replica/watch.rs
-@@ -79,7 +79,7 @@
-     /// not in `order`).
-     fn first_unsuspected(&self) -> NodeId {
-         let order = self.schedule.routing_order(Slot(self.committed));
--        order.iter().copied().find(|n| *n == self.me || !self.watch.suspects.contains_key(n)).unwrap_or_else(
-+        order.iter().copied().find(|n| *n == self.me || !self.watch.suspects.contains_key(n) || true).unwrap_or_else(
-             || order.iter().copied().min_by_key(|n| self.watch.suspects.get(n).copied()).unwrap_or(self.me),
-         )
+@@ -116,7 +116,7 @@ impl Watch {
+         order
+             .iter()
+             .copied()
+-            .find(|n| *n == me || !self.is_suspected(*n))
++            .find(|n| *n == me || !self.is_suspected(*n) || true)
+             .unwrap_or_else(|| order.iter().copied().min_by_key(|n| self.suspected_since(*n)).unwrap_or(me))
      }
+ 

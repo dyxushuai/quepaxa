@@ -1,10 +1,13 @@
---- a/crates/quepaxa/src/replica/watch.rs
-+++ b/crates/quepaxa/src/replica/watch.rs
-@@ -186,7 +186,6 @@
-     /// acknowledgements coalesce until the cooldown ends; σ covers that wait.
-     pub(super) fn ack_forward(&mut self, from: NodeId) {
-         if self.stepped_aside() {
--            self.watch.ack_due.remove(&from);
-             let _dropped = self.watch.fwd.take_acks(from);
-             return;
+--- a/crates/quepaxa/src/replica/watch/forwards.rs
++++ b/crates/quepaxa/src/replica/watch/forwards.rs
+@@ -220,10 +220,6 @@ impl Forwards {
+         aside: StepAside,
+     ) -> Option<Vec<u64>> {
+         if aside.is_aside() {
+-            if let Some(PeerAck::Coalescing { last_acked, .. }) = self.peer_acks.get(&from) {
+-                let last_acked = *last_acked;
+-                self.peer_acks.insert(from, PeerAck::Idle { last_acked });
+-            }
+             return None;
          }
+         match self.peer_acks.get_mut(&from) {

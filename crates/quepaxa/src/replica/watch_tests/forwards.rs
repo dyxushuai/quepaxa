@@ -10,7 +10,7 @@ fn forwarded() -> (Replica, ProposalId, (u64, Vec<batch::Item>)) {
     let mut r = with_latency(Some(5));
     let mut out = Vec::new();
     r.cfg.hedge_max = 400 * MS;
-    r.watch.fwd.ack_delay.insert(NodeId(0), 5 * MS);
+    r.watch.seed_ack_delay(NodeId(0), 5 * MS);
     let id = r.propose(Timestamp(MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     let mut sent = forwards_sent(&out, 0);
@@ -33,14 +33,18 @@ fn busy_until(r: &mut Replica, at: Timestamp, slot: u64) -> Vec<(u64, Vec<batch:
 fn a_forward_lost_on_the_wire_is_sent_again_and_commits_without_a_hedge() {
     let (mut r, id, (seq, items)) = forwarded();
     // The forward never arrives; after the floor it is sent again, same number and entry.
-    assert_eq!(r.watch.fwd.due(), Some(Timestamp(11 * MS)), "the resend floor after the forward");
+    assert_eq!(
+        r.watch.next_forward_resend_at(),
+        Some(Timestamp(11 * MS)),
+        "the resend floor after the forward"
+    );
     let again = busy_until(&mut r, Timestamp(11 * MS), 1);
     assert_eq!(again, [(seq, items.clone())]);
     assert_eq!(r.metrics().forward_resends, 1);
     // This copy arrives and is acknowledged.
     r.handle(Timestamp(12 * MS), from_peer(0, 1, Body::ForwardAck { seqs: alloc::vec![seq] })).unwrap();
     r.poll_actions(&mut Vec::new());
-    assert_eq!(r.watch.fwd.due(), None, "nothing left to send again");
+    assert_eq!(r.watch.next_forward_resend_at(), None, "nothing left to send again");
     // The leader keeps deciding other slots past 4δ from the forward: no hedge.
     for slot in 2..10 {
         let at = Timestamp(slot * 100 * MS);
@@ -148,10 +152,10 @@ fn the_forward_resend_floor_follows_the_acknowledgement_delay() {
     // Acknowledged 30 ms after it was sent, behind a busy link.
     r.handle(Timestamp(31 * MS), from_peer(0, 1, Body::ForwardAck { seqs: alloc::vec![seq] })).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.fwd.ack_delay(NodeId(0)), Some(30 * MS));
+    assert_eq!(r.watch.ack_delay(NodeId(0)), Some(30 * MS));
     assert_eq!(r.forward_wait(NodeId(0), None), 60 * MS, "twice the acknowledgement delay");
     assert_eq!(r.forward_wait(NodeId(0), Some(1)), 240 * MS, "backed off from there");
-    r.watch.fwd.ack_delay.insert(NodeId(0), MS);
+    r.watch.seed_ack_delay(NodeId(0), MS);
     assert_eq!(r.forward_wait(NodeId(0), None), 10 * MS, "never below retransmit_interval");
 }
 
@@ -163,7 +167,7 @@ fn an_acknowledgement_of_a_resent_forward_only_raises_the_delay() {
     busy_until(&mut r, Timestamp(11 * MS), 1);
     r.handle(Timestamp(13 * MS), from_peer(0, 1, Body::ForwardAck { seqs: alloc::vec![seq] })).unwrap();
     r.poll_actions(&mut Vec::new());
-    assert_eq!(r.watch.fwd.ack_delay(NodeId(0)), Some(5 * MS), "a resent forward's ack is no sample");
+    assert_eq!(r.watch.ack_delay(NodeId(0)), Some(5 * MS), "a resent forward's ack is no sample");
     // Another forward, resent at its floor, acknowledged 40 ms after the copy: raised at once.
     let mut out = Vec::new();
     r.propose(Timestamp(20 * MS), Bytes::from_static(b"y")).unwrap();
@@ -172,7 +176,7 @@ fn an_acknowledgement_of_a_resent_forward_only_raises_the_delay() {
     busy_until(&mut r, Timestamp(30 * MS), 2);
     r.handle(Timestamp(70 * MS), from_peer(0, 1, Body::ForwardAck { seqs: alloc::vec![next] })).unwrap();
     r.poll_actions(&mut Vec::new());
-    assert_eq!(r.watch.fwd.ack_delay(NodeId(0)), Some(40 * MS), "a slower link is followed at once");
+    assert_eq!(r.watch.ack_delay(NodeId(0)), Some(40 * MS), "a slower link is followed at once");
 }
 
 #[test]
@@ -258,7 +262,7 @@ fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
     let seq = forward_seqs(&out, 0)[0];
     r.handle(Timestamp(131 * MS), from_peer(0, 1, Body::ForwardAck { seqs: alloc::vec![seq] })).unwrap();
     r.poll_actions(&mut out);
-    r.watch.reply.insert(NodeId(0), MS);
+    r.watch.seed_reply_delay(NodeId(0), MS);
     assert_eq!(r.forward_coalesce(NodeId(0)), 10 * MS, "coalesce stays anchored to ack_delay");
 
     // LAN case: an ack delay inside `ack_every` (6 ms vs 6.25 ms cooldown) must not inflate
@@ -270,7 +274,7 @@ fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
     let lan_seq = forward_seqs(&out, 0)[0];
     lan.handle(Timestamp(7 * MS), from_peer(0, 1, Body::ForwardAck { seqs: alloc::vec![lan_seq] })).unwrap();
     lan.poll_actions(&mut out);
-    lan.watch.reply.insert(NodeId(0), MS);
+    lan.watch.seed_reply_delay(NodeId(0), MS);
     assert_eq!(lan.forward_coalesce(NodeId(0)), MS / 8, "LAN ack cooldown must not inflate coalesce");
 
     // Cold-start coalescing: with no reply/ack samples yet, once >=2 forwards are unacked and
@@ -303,7 +307,7 @@ fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
 fn earliest_forwarded_hedge_at_matches_scan_beyond_debug_cutoff() {
     let mut r = with_latency(Some(5));
     r.cfg.hedge_max = 400 * MS;
-    r.watch.reply.insert(NodeId(0), 2 * MS);
+    r.watch.seed_reply_delay(NodeId(0), 2 * MS);
     let mut out = Vec::new();
     let mut seqs = Vec::new();
     for i in 0..100u64 {
@@ -342,7 +346,7 @@ fn earliest_forwarded_hedge_at_matches_scan_beyond_debug_cutoff() {
     assert_matches(&r, "all entries below progressed with mixed acks");
 
     // Leader heard at 50 ms so silence window splits the set.
-    r.watch.heard.insert(NodeId(0), Timestamp(50 * MS));
+    r.watch.seed_heard(NodeId(0), Timestamp(50 * MS));
     assert_matches(&r, "heard splits silence window");
 
     // Acknowledge the remaining forwards so all entries are acked.
@@ -360,8 +364,8 @@ fn earliest_silent_at_ignores_heard_equal_to_forward_window_start() {
     r.propose(Timestamp(10 * MS), Bytes::from_static(b"a")).unwrap();
     r.poll_actions(&mut out);
     let since = Timestamp(20 * MS);
-    r.watch.forwarded_to = Some((NodeId(0), since));
-    r.watch.heard.insert(NodeId(0), since);
+    r.watch.seed_forwarded_since(NodeId(0), since);
+    r.watch.seed_heard(NodeId(0), since);
     assert_eq!(r.earliest_silent_at(), Some(since.after(sigma)));
     assert_eq!(r.earliest_silent_at(), r.silent_at(Timestamp(10 * MS)));
 }

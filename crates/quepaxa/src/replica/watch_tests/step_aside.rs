@@ -47,7 +47,7 @@ fn a_leader_whose_disk_is_stuck_hands_its_entries_on_while_others_decide() {
     assert_eq!(forwards_to(&out, 1), 1, "forwarded to the deputy again");
     assert!(r.entries.relayed().is_empty(), "not hedged here");
     // Its disk catches up: it leads again.
-    let last = r.watch.disk.in_flight().next_back().expect("writes in flight");
+    let last = *r.watch.disk_in_flight_ids().last().expect("writes in flight");
     r.handle(r.now, Input::Persisted(PersistId(last))).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(r.target(), NodeId(0));
@@ -69,11 +69,11 @@ fn a_follower_whose_disk_is_stuck_does_not_step_aside() {
     // Its slots hold nobody up, and stepping aside would stop it hedging around a slow leader.
     let mut r = with_latency(Some(5));
     let mut out = Vec::new();
-    r.watch.disk.assume_usual(MS);
+    r.watch.assume_usual_disk(MS);
     r.propose(Timestamp(MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     out.extend(announce(&mut r, Timestamp(10 * MS), 0, Slot(9), proposal(1, 0, 0)));
-    assert!(r.watch.disk.in_flight().len() > 0, "a write is stuck");
+    assert!(!r.watch.disk_in_flight_ids().is_empty(), "a write is stuck");
     assert_eq!(r.aside_at(), None);
     r.handle_timeout(Timestamp(MS + 200 * MS)).unwrap();
     r.poll_actions(&mut out);
@@ -96,7 +96,7 @@ fn a_follower_does_not_hedge_while_every_disk_seems_stuck() {
     assert!(r.entries.forwarded().contains_key(&id), "not hedged past δ");
     assert_eq!(r.metrics.hedged, 0);
     // The disk catches up: δ counts from then.
-    let last = r.watch.disk.in_flight().next_back().expect("writes in flight");
+    let last = *r.watch.disk_in_flight_ids().last().expect("writes in flight");
     r.handle(Timestamp(150 * MS), Input::Persisted(PersistId(last))).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(r.late_at(Timestamp(2 * MS), false), Some(Timestamp(230 * MS)));
@@ -112,21 +112,21 @@ fn a_disk_that_keeps_completing_writes_is_slow_not_stuck() {
     // hedges there only fired them later, still around the slow leader.
     let mut r = with_latency(None);
     let mut out = Vec::new();
-    r.watch.disk.assume_usual(MS);
+    r.watch.assume_usual_disk(MS);
     for (slot, at) in [(0, 2), (1, 3)] {
         let request = Body::RecordRequest { slot: Slot(slot), step: 4, proposal: proposal(1, 0, slot) };
         r.handle(Timestamp(at * MS / 2), from_peer(0, 1, request)).unwrap();
         r.poll_actions(&mut out);
     }
-    assert_eq!(r.watch.disk.in_flight().len(), 2, "two writes in flight");
+    assert_eq!(r.watch.disk_in_flight_ids().len(), 2, "two writes in flight");
     let id = r.propose(Timestamp(2 * MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(forwards_to(&out, 0), 1);
     // The first write completes, late; the second is still in flight past δ.
-    let first = r.watch.disk.in_flight().next().expect("writes in flight");
+    let first = r.watch.disk_in_flight_ids()[0];
     r.handle(Timestamp(40 * MS), Input::Persisted(PersistId(first))).unwrap();
     r.poll_actions(&mut out);
-    assert!(r.watch.disk.in_flight().len() > 0, "the second write is still in flight");
+    assert!(!r.watch.disk_in_flight_ids().is_empty(), "the second write is still in flight");
     assert_eq!(r.late_at(Timestamp(2 * MS), false), Some(Timestamp(82 * MS)), "not held, δ not restarted");
     r.handle_timeout(Timestamp(82 * MS)).unwrap();
     r.poll_actions(&mut out);
@@ -142,8 +142,8 @@ fn a_hedge_stays_scheduled_until_the_disk_is_actually_stuck() {
     let (mut r, id) = follower_with_a_stuck_disk();
     let mut out = Vec::new();
     let d = r.hedge_delay();
-    assert_eq!(r.watch.disk.health(Timestamp(81 * MS - 1), d), Health::Writing);
-    assert_eq!(r.watch.disk.health(Timestamp(81 * MS), d), Health::SharedStall { since: Timestamp(81 * MS) });
+    assert!(r.watch.is_disk_writing(Timestamp(81 * MS - 1), d));
+    assert_eq!(r.watch.disk_shared_stall_since(Timestamp(81 * MS), d), Some(Timestamp(81 * MS)));
     assert_eq!(r.late_at(Timestamp(2 * MS), false), Some(Timestamp(82 * MS)), "the hedge is scheduled");
     assert!(r.next_deadline().is_some_and(|t| t <= Timestamp(82 * MS)));
     // Still nothing written by then: stuck, and held.
@@ -179,15 +179,15 @@ fn a_repeat_of_a_slot_already_applied_is_not_progress_elsewhere() {
     let decided = Body::decided(Slot(5), proposal(1, 1, 0));
     r.handle(Timestamp(10 * MS), from_peer(1, 0, decided)).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.disk.last_decided_elsewhere(), Timestamp(0));
+    assert_eq!(r.watch.disk_last_decided_elsewhere(), Timestamp(0));
 }
 
 #[test]
 fn an_unknown_persist_id_leaves_the_writes_in_flight_alone() {
     let (mut r, _) = leader_with_a_stuck_disk();
-    let before: Vec<u64> = r.watch.disk.in_flight().collect();
+    let before: Vec<u64> = r.watch.disk_in_flight_ids();
     assert!(r.handle(Timestamp(2 * MS), Input::Persisted(PersistId(1 << 40))).is_err());
-    assert_eq!(r.watch.disk.in_flight().collect::<Vec<_>>(), before);
+    assert_eq!(r.watch.disk_in_flight_ids(), before);
 }
 
 #[test]
@@ -196,8 +196,8 @@ fn a_stepped_aside_deputy_hands_on_what_it_is_handed() {
     let mut r = replica_as(1);
     let mut out = Vec::new();
     r.commit_latency = Some(5 * MS);
-    r.watch.disk.assume_usual(MS);
-    r.watch.suspects.insert(NodeId(0), Timestamp(0));
+    r.watch.assume_usual_disk(MS);
+    r.watch.seed_suspect(NodeId(0), Timestamp(0));
     r.propose(Timestamp(MS), Bytes::from_static(b"own")).unwrap();
     r.poll_actions(&mut out);
     let decided = Body::decided(Slot(9), proposal(1, 2, 0));
@@ -227,7 +227,7 @@ fn a_stepped_aside_deputy_hands_on_what_it_is_handed() {
 fn the_usual_persist_latency_moves_by_an_eighth_of_each_sample() {
     let mut r = replica_as(0);
     let mut out = Vec::new();
-    r.watch.disk.assume_usual(16 * MS);
+    r.watch.assume_usual_disk(16 * MS);
     r.propose(Timestamp(MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     let last = out
@@ -239,7 +239,7 @@ fn the_usual_persist_latency_moves_by_an_eighth_of_each_sample() {
         .max()
         .expect("the write is persisted");
     r.handle(Timestamp(9 * MS), Input::Persisted(last)).unwrap();
-    assert_eq!(r.watch.disk.usual(), Some(16 * MS - 2 * MS + MS), "an 8 ms write");
+    assert_eq!(r.watch.disk_usual(), Some(16 * MS - 2 * MS + MS), "an 8 ms write");
 }
 
 #[test]
@@ -267,7 +267,7 @@ fn a_coalesced_forward_ack_is_cleared_while_stepped_aside() {
     r.poll_actions(&mut out);
     r.handle(Timestamp(MS + 79 * MS), fwd(1, 11)).unwrap();
     r.poll_actions(&mut out);
-    let due = *r.watch.ack_due.get(&NodeId(2)).expect("coalesced ack scheduled");
+    let due = r.watch.ack_due_for(NodeId(2)).expect("coalesced ack scheduled");
     assert!(due > Timestamp(MS + 80 * MS));
 
     // Step aside at 4δ, then let the coalesced ack deadline fire: no ForwardAck and no stuck timer.
@@ -286,6 +286,6 @@ fn a_coalesced_forward_ack_is_cleared_while_stepped_aside() {
         ))
     });
     assert!(!acked, "no ForwardAck sent while stepped aside");
-    assert!(!r.watch.ack_due.contains_key(&NodeId(2)), "ack_due cleared while stepped aside");
+    assert!(r.watch.ack_due_for(NodeId(2)).is_none(), "ack_due cleared while stepped aside");
     assert!(r.next_deadline().is_none_or(|d| d > due), "no past deadline left behind");
 }

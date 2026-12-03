@@ -37,14 +37,14 @@ impl EntriesTracker {
 
     fn sync_hear_and_forward_delivery(&mut self, node: usize, r: &Replica, cur_batches: &CurBatches) {
         if node == ORIGIN {
-            let cur_susp: BTreeSet<usize> = r.watch.suspects.keys().map(|n| n.0 as usize).collect();
+            let cur_susp: BTreeSet<usize> = r.watch.suspected_ids().map(|n| n.0 as usize).collect();
             let heard: Vec<usize> = self.susp.difference(&cur_susp).copied().collect();
             for n in heard {
                 self.susp.remove(&n);
                 self.push(EntriesEvent::Hear { n });
             }
         } else {
-            assert!(r.watch.suspects.is_empty(), "non-origin node {node} must not suspect");
+            assert!(r.watch.suspected_ids().next().is_none(), "non-origin node {node} must not suspect");
         }
         if let Some((to, ents)) = self.pending_forward.take() {
             assert_eq!(to, node);
@@ -193,8 +193,8 @@ impl EntriesTracker {
             self.push(EntriesEvent::Handover);
         }
 
-        if r.watch.aside != self.aside[node] {
-            if r.watch.aside {
+        if r.watch.is_aside() != self.aside[node] {
+            if r.watch.is_aside() {
                 self.aside[node] = true;
                 self.left_aside += 1;
                 let mut back = core::mem::take(&mut self.relayed[node]);
@@ -247,7 +247,7 @@ impl EntriesTracker {
         }
 
         if node == ORIGIN {
-            let cur_susp: BTreeSet<usize> = r.watch.suspects.keys().map(|n| n.0 as usize).collect();
+            let cur_susp: BTreeSet<usize> = r.watch.suspected_ids().map(|n| n.0 as usize).collect();
             if cur_susp != self.susp {
                 assert!(self.susp.is_subset(&cur_susp));
                 let target = self.target(ORIGIN);
@@ -404,7 +404,7 @@ impl EntriesTracker {
             );
             assert_eq!(self.fwd, cur_fwd, "fwd mismatch on origin");
         }
-        assert_eq!(self.aside[node], r.watch.aside, "aside mismatch on n{node}");
+        assert_eq!(self.aside[node], r.watch.is_aside(), "aside mismatch on n{node}");
         let mut expected = BTreeSet::new();
         for (_k, sl, handed, es) in cur_batches.values() {
             let tla_sl = sl.map(|s| self.rust_to_tla[&s]);

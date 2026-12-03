@@ -130,15 +130,11 @@ impl Replica {
         consider(self.retirement.probe_at());
         consider(self.reads.resend_at());
         consider(self.phase.probe_at());
-        if !self.watch.ack_due.is_empty() {
-            for &at in self.watch.ack_due.values() {
-                consider(Some(at));
-            }
-        }
+        consider(self.watch.next_ack_due());
         consider(self.forward_flush_at());
         consider(self.slot_pace_at());
-        consider(self.watch.fwd.due());
-        if !self.watch.aside {
+        consider(self.watch.next_forward_resend_at());
+        if !self.watch.is_aside() {
             consider(self.aside_at());
         }
         if self.cfg.placement {
@@ -155,11 +151,7 @@ impl Replica {
         self.resend_reads();
         self.check_aside();
         let now = self.now;
-        let ack_due: Vec<_> =
-            self.watch.ack_due.iter().filter(|(_, at)| **at <= now).map(|(node, _)| *node).collect();
-        for node in ack_due {
-            self.ack_forward(node);
-        }
+        self.flush_due_forward_acks();
         if self.phase.probe_at().is_some_and(|t| t <= now) {
             self.probe_peers();
         }
@@ -194,7 +186,7 @@ impl Replica {
             if !self.is_member() {
                 self.suspect_target();
             } else {
-                let aside = self.watch.aside;
+                let aside = self.watch.step_aside();
                 let late: Vec<_> = self
                     .entries
                     .forwarded_since()
@@ -202,10 +194,12 @@ impl Replica {
                         self.lateness(id, at).filter(|(t, _)| *t <= now).map(|(_, b)| (id, b))
                     })
                     .collect();
-                if !aside {
+                if !aside.is_aside() {
                     self.metrics.hedges_at_bound += late.iter().filter(|(_, bound)| *bound).count() as u64;
                 }
-                self.metrics.hedged += self.entries.late(late.into_iter().map(|(id, _)| id).collect(), aside);
+                let late_ids: Vec<_> = late.into_iter().map(|(id, _)| id).collect();
+                self.watch.forget_entries(&late_ids);
+                self.metrics.hedged += self.entries.late(late_ids, aside);
             }
         }
         // Outside the membership, the answers' commit indexes may predate the slots the read

@@ -1,6 +1,5 @@
 //! A follower's watch on its leader: suspecting a silent one and proposing directly.
 
-use super::disk::Health;
 use super::tests::{announce, from_peer, proposal, r_wire, replica_as};
 use super::*;
 
@@ -29,7 +28,7 @@ fn forwards_sent(out: &[Action], to: u32) -> Vec<(u64, Vec<batch::Item>)> {
 /// Leader 0 announces `slot` decided with a value of its own at `at`; the record is written.
 pub(super) fn leader_decides(r: &mut Replica, at: Timestamp, slot: u64) {
     let mut out = announce(r, at, 0, Slot(slot), proposal(1, 0, slot));
-    let last = r.watch.disk.in_flight().next_back();
+    let last = r.watch.disk_in_flight_ids().pop();
     if let Some(last) = last {
         r.handle(at, Input::Persisted(PersistId(last))).unwrap();
         r.poll_actions(&mut out);
@@ -68,7 +67,7 @@ fn suspecting() -> (Replica, ProposalId) {
     let mut r = replica_as(1);
     let mut out = Vec::new();
     r.commit_latency = Some(20 * MS);
-    r.watch.reply.insert(NodeId(0), 5 * MS);
+    r.watch.seed_reply_delay(NodeId(0), 5 * MS);
     r.cfg.hedge_max = 80 * MS;
     let id = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
@@ -88,7 +87,9 @@ fn with_latency(reply_ms: Option<u64>) -> Replica {
     r.cfg.retransmit_interval = 10 * MS;
     r.cfg.hedge_max = 80 * MS;
     r.commit_latency = Some(20 * MS);
-    r.watch.reply.extend(reply_ms.map(|ms| (NodeId(0), ms * MS)));
+    if let Some(ms) = reply_ms {
+        r.watch.seed_reply_delay(NodeId(0), ms * MS);
+    }
     r
 }
 
@@ -98,7 +99,7 @@ pub(super) fn leader_with_a_stuck_disk() -> (Replica, ProposalId) {
     let mut r = replica_as(0);
     let mut out = Vec::new();
     r.commit_latency = Some(5 * MS);
-    r.watch.disk.assume_usual(MS);
+    r.watch.assume_usual_disk(MS);
     let id = r.propose(Timestamp(MS), Bytes::from_static(b"own")).unwrap();
     r.poll_actions(&mut out);
     assert!(out.iter().any(|a| matches!(a, Action::Persist { .. })), "a write is in flight");
@@ -110,11 +111,11 @@ pub(super) fn leader_with_a_stuck_disk() -> (Replica, ProposalId) {
 fn follower_with_a_stuck_disk() -> (Replica, ProposalId) {
     let mut r = with_latency(None);
     let mut out = Vec::new();
-    r.watch.disk.assume_usual(MS);
+    r.watch.assume_usual_disk(MS);
     let request = Body::RecordRequest { slot: Slot(0), step: 4, proposal: proposal(1, 0, 0) };
     r.handle(Timestamp(MS), from_peer(0, 1, request)).unwrap();
     r.poll_actions(&mut out);
-    assert!(r.watch.disk.in_flight().len() > 0, "a write is in flight");
+    assert!(!r.watch.disk_in_flight_ids().is_empty(), "a write is in flight");
     let id = r.propose(Timestamp(2 * MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(forwards_to(&out, 0), 1);
