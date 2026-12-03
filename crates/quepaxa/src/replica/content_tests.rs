@@ -1294,3 +1294,107 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     assert!(sent(&out).is_empty(), "idle proposer must not re-send on unsolicited Data");
     let _ = id_b;
 }
+
+#[test]
+fn stage_forward_dedups_only_on_matching_sender_and_seq() {
+    let bytes_m = content();
+    let ref_m = Ref { id: data_id(2, 50), len: bytes_m.len() as u32, crc: crc32c(&bytes_m) };
+    let mk_item = |origin: u32, id: u64| Item {
+        entry: Entry {
+            origin: NodeId(origin),
+            incarnation: 1,
+            id: ProposalId(id),
+            payload: Bytes::from_static(b"m"),
+        },
+        kind: Kind::App,
+    };
+    let item_a = mk_item(1, 1);
+    let item_dup = mk_item(1, 2);
+    let item_b = mk_item(1, 3);
+    let item_c = mk_item(2, 4);
+
+    let mut r = replica_as(0);
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    r.now = Timestamp(10);
+    r.stage_forward(
+        NodeId(1),
+        1,
+        true,
+        alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_a.clone())],
+        &[ref_m],
+    );
+    out.clear();
+    r.poll_actions(&mut out);
+    let ttl = r
+        .cfg
+        .retransmit_interval
+        .saturating_mul(4)
+        .min(r.cfg.hedge_max.max(r.cfg.retransmit_interval.saturating_mul(2)));
+    r.now = Timestamp(20);
+    r.stage_forward(NodeId(1), 1, true, alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_dup)], &[ref_m]);
+    out.clear();
+    r.poll_actions(&mut out);
+    r.handle_timeout(Timestamp(10 + ttl + 1)).unwrap();
+    out.clear();
+    r.poll_actions(&mut out);
+    r.handle(Timestamp(10 + ttl + 1), from_peer(2, 0, Body::Data { id: ref_m.id, bytes: bytes_m.clone() }))
+        .unwrap();
+    let keys: Vec<_> =
+        r.entries.pending_keys().chain(r.entries.batch_views().into_iter().flat_map(|b| b.entries)).collect();
+    assert_eq!(keys, alloc::vec![item_a.key()]);
+
+    let mut r2 = replica_as(0);
+    r2.poll_actions(&mut out);
+    r2.now = Timestamp(10);
+    r2.stage_forward(
+        NodeId(1),
+        1,
+        true,
+        alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_a.clone())],
+        &[ref_m],
+    );
+    r2.stage_forward(
+        NodeId(1),
+        2,
+        true,
+        alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_b.clone())],
+        &[ref_m],
+    );
+    r2.stage_forward(
+        NodeId(2),
+        1,
+        true,
+        alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_c.clone())],
+        &[ref_m],
+    );
+    out.clear();
+    r2.poll_actions(&mut out);
+    r2.handle(Timestamp(10), from_peer(2, 0, Body::Data { id: ref_m.id, bytes: bytes_m })).unwrap();
+    let keys2: Vec<_> = r2
+        .entries
+        .pending_keys()
+        .chain(r2.entries.batch_views().into_iter().flat_map(|b| b.entries))
+        .collect();
+    assert_eq!(keys2, alloc::vec![item_a.key(), item_b.key(), item_c.key()]);
+}
+
+#[test]
+fn on_fetch_validates_slot_bounds_nonempty_ids_and_metrics() {
+    let mut r = replica_as(0);
+    let id = data_id(1, 0);
+    r.content.insert(id, content());
+
+    r.on_fetch(NodeId(1), Slot(MAX_SLOT), alloc::vec![id]);
+    r.on_fetch(NodeId(1), Slot(MAX_SLOT), alloc::vec![id]);
+    assert_eq!(r.metrics().fetches_served, 2);
+    assert_eq!(r.metrics().messages_rejected, 0);
+
+    r.on_fetch(NodeId(1), Slot(0), Vec::new());
+    assert_eq!(r.metrics().messages_rejected, 1);
+
+    r.on_fetch(NodeId(1), Slot(MAX_SLOT + 1), alloc::vec![id]);
+    r.on_fetch(NodeId(1), Slot(MAX_SLOT + 1), alloc::vec![id]);
+    assert_eq!(r.metrics().messages_rejected, 3);
+    assert_eq!(r.metrics().fetches_served, 2);
+}

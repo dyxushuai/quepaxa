@@ -70,6 +70,8 @@ fn drive_reads_until(
     mut done: impl FnMut(&Cluster) -> bool,
 ) {
     let mut seq = 0u64;
+    let mut reads_issued = 0usize;
+    const MAX_READS: usize = 4;
     for step in 0..20_000 {
         if done(c) {
             return;
@@ -87,13 +89,14 @@ fn drive_reads_until(
                 seq += 1;
             }
         }
-        if step % 23 == 7 && !run.readers.is_empty() {
+        if step % 23 == 7 && !run.readers.is_empty() && reads_issued < MAX_READS {
             let r_node = run.readers[(step / 23) % run.readers.len()];
             if !c.retiring[r_node]
                 && !c.retired.contains(&r_node)
                 && c.replicas[r_node].as_ref().is_some_and(|r| r.reads.len() == 0)
+                && c.read_barrier(r_node, hook).is_ok()
             {
-                let _ = c.read_barrier(r_node, hook);
+                reads_issued += 1;
             }
         }
         step_reads(c, hook, run.active, run.allow_crashes);
@@ -127,32 +130,40 @@ fn settle_reads(c: &mut Cluster, hook: &mut ReadsTracker, active: &[usize], tick
     }
 }
 
-fn compact_aligned(
-    c: &mut Cluster,
-    hook: &mut ReadsTracker,
-    nodes: &[usize],
-    proposers: &[usize],
-    readers: &[usize],
-) {
-    let lead = nodes[0];
-    drive_reads_until(
-        c,
-        hook,
-        ReadRun { proposers, readers, active: nodes, allow_crashes: false, tag: "rcatch" },
-        |c| {
-            let target = c.replicas[lead].as_ref().map_or(0, |r| r.emitted_index());
-            target > 0
-                && nodes.iter().all(|&i| {
-                    c.pending[i].is_empty()
-                        && c.replicas[i].as_ref().is_some_and(|r| r.emitted_index() == target)
-                })
-        },
-    );
-    let emitted = c.replicas[lead].as_ref().expect("live").emitted_index();
-    for &i in nodes {
-        c.compact_to(i, emitted - 1, hook);
+fn compact_aligned(c: &mut Cluster, hook: &mut ReadsTracker, nodes: &[usize]) {
+    settle_reads(c, hook, nodes, 6);
+    for step in 0..20_000 {
+        let target = nodes
+            .iter()
+            .filter_map(|&i| c.replicas[i].as_ref().map(|r| r.emitted_index()))
+            .max()
+            .unwrap_or(0);
+        if target > 0
+            && nodes.iter().all(|&i| {
+                c.pending[i].is_empty() && c.replicas[i].as_ref().is_some_and(|r| r.emitted_index() == target)
+            })
+        {
+            for &i in nodes {
+                c.compact_to(i, target - 1, hook);
+            }
+            settle_reads(c, hook, nodes, 4);
+            return;
+        }
+        if step % 23 == 7 {
+            for &i in nodes {
+                if !c.retiring[i]
+                    && !c.retired.contains(&i)
+                    && c.replicas[i]
+                        .as_ref()
+                        .is_some_and(|r| r.emitted_index() < target && r.reads.len() == 0)
+                {
+                    let _ = c.read_barrier(i, hook);
+                }
+            }
+        }
+        step_reads(c, hook, nodes, false);
     }
-    settle_reads(c, hook, nodes, 4);
+    panic!("rcatch: did not align emitted_index within budget");
 }
 
 /// Scenario 0: `{0,1,2} -> {1,2,3}` + permanent observer `4`, reads across change, retire `0` and compact.
@@ -195,7 +206,7 @@ fn run_reads_replace_and_retire(seed: u64) -> ReadsTracker {
         },
         |c| c.retired.contains(&0) && c.replicas[4].as_ref().is_some_and(|r| r.reads.len() == 0),
     );
-    compact_aligned(&mut c, &mut hook, &[1, 2, 3, 4], &[1, 2, 3], &[4]);
+    compact_aligned(&mut c, &mut hook, &[1, 2, 3, 4]);
     let _ = c.read_barrier(4, &mut hook);
     drive_reads_until(
         &mut c,
@@ -275,7 +286,7 @@ fn run_reads_rotate_and_compact(seed: u64) -> ReadsTracker {
         |c| c.replicas[1].as_ref().is_some_and(|r| r.commit_index() >= 10 && r.schedule.generation() >= 1),
     );
     settle_reads(&mut c, &mut hook, &[0, 1, 2, 3], 14);
-    compact_aligned(&mut c, &mut hook, &[0, 1, 2, 3], &[0, 1, 2], &[3]);
+    compact_aligned(&mut c, &mut hook, &[0, 1, 2, 3]);
     let _ = c.read_barrier(3, &mut hook);
     drive_reads_until(
         &mut c,

@@ -157,6 +157,8 @@ fn hedged_batches_round_trip_with_zero_overhead_and_flag_checks_framing() {
     assert_eq!(hedged.len(), plain.len(), "hedge flag adds no bytes");
     assert!(!is_hedge(&plain));
     assert!(is_hedge(&hedged));
+    assert!(is_hedge(&encode_hedged_pieces(&[])));
+    assert!(!is_hedge(&encode(&[])));
     assert_eq!(decode_pieces(&hedged), Ok(pieces));
     assert_eq!(refs(&hedged), vec![reference()]);
     assert_eq!(changes(&hedged).len(), 1);
