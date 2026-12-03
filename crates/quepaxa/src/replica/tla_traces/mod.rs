@@ -1,5 +1,5 @@
 //! Deterministic `Replica` cluster simulator and TLA+ trace exporters for
-//! `Membership.tla` and `Content.tla` (`verification/tla/traces.sh`).
+//! `Membership.tla`, `Content.tla` and `Reads.tla` (`verification/tla/traces.sh`).
 
 extern crate std;
 
@@ -14,12 +14,18 @@ use crate::codec::{Body, Message, WireCtx};
 use crate::durable::Record;
 use crate::replica::Replica;
 use crate::rng::ChaCha20;
-use crate::types::{NodeId, PersistId, Slot, Timestamp};
+use crate::types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
 
 mod canaries;
 mod content;
 mod content_scenarios;
+mod entries;
+mod entries_render;
+mod entries_scenarios;
+mod entries_sync;
 mod membership;
+mod reads;
+mod reads_scenarios;
 
 pub(super) const MS: u64 = 1_000_000;
 
@@ -58,51 +64,31 @@ pub(super) struct SnapInfo {
 pub(super) trait TraceHook {
     fn on_init(&mut self, _replicas: &[Option<Replica>], _disks: &[Vec<Bytes>]) {}
     fn on_pre_deliver(&mut self, _from: usize, _to: usize, _body: &Body, _replicas: &[Option<Replica>]) {}
-    fn on_post_replica(
-        &mut self,
-        _node: usize,
-        _actions: &[Action],
-        _replicas: &[Option<Replica>],
-        _disks: &[Vec<Bytes>],
-    ) {
-    }
+    fn on_drop_net(&mut self, _from: usize, _to: usize, _body: &Body) {}
+    fn on_read_requested(&mut self, _node: usize, _id: ProposalId, _replicas: &[Option<Replica>]) {}
+    fn on_post_replica(&mut self, _n: usize, _a: &[Action], _r: &[Option<Replica>], _d: &[Vec<Bytes>]) {}
     fn on_pre_persist(
         &mut self,
-        _node: usize,
-        _records: &[Bytes],
-        _replace: bool,
-        _disk: &[Bytes],
-        _replicas: &[Option<Replica>],
+        _n: usize,
+        _rec: &[Bytes],
+        _rep: bool,
+        _dk: &[Bytes],
+        _r: &[Option<Replica>],
     ) {
     }
-    fn on_post_persist(
-        &mut self,
-        _node: usize,
-        _actions: &[Action],
-        _replicas: &[Option<Replica>],
-        _disks: &[Vec<Bytes>],
-    ) {
-    }
+    fn on_post_persist(&mut self, _n: usize, _a: &[Action], _r: &[Option<Replica>], _d: &[Vec<Bytes>]) {}
     fn on_crash(&mut self, _node: usize, _torn: bool, _disk: &[Bytes], _replicas: &[Option<Replica>]) {}
     fn on_restart(&mut self, _node: usize, _replicas: &[Option<Replica>], _disks: &[Vec<Bytes>]) {}
     fn on_retire(&mut self, _node: usize, _replicas: &[Option<Replica>]) {}
-    fn on_compact(
-        &mut self,
-        _node: usize,
-        _k: u64,
-        _actions: &[Action],
-        _replicas: &[Option<Replica>],
-        _disks: &[Vec<Bytes>],
-    ) {
-    }
+    fn on_compact(&mut self, _n: usize, _k: u64, _a: &[Action], _r: &[Option<Replica>], _d: &[Vec<Bytes>]) {}
     fn on_compacted(
         &mut self,
-        _node: usize,
-        _from: usize,
-        _through: u64,
-        _actions: &[Action],
-        _replicas: &[Option<Replica>],
-        _disks: &[Vec<Bytes>],
+        _n: usize,
+        _f: usize,
+        _t: u64,
+        _a: &[Action],
+        _r: &[Option<Replica>],
+        _d: &[Vec<Bytes>],
     ) {
     }
 }
@@ -131,7 +117,7 @@ impl Cluster {
     pub fn new(cfgs: Vec<Config>, start_live: &[bool], seed: [u8; 32], faults: NetFaults) -> Self {
         let n = cfgs.len();
         let wire = WireCtx {
-            cluster_id: cfgs[0].cluster_id,
+            cluster_id: cfgs[0].wire_cluster_id(),
             max_message_bytes: cfgs[0].max_message_bytes,
             max_value_bytes: cfgs[0].max_batch_bytes,
         };
@@ -283,6 +269,33 @@ impl Cluster {
         }
     }
 
+    pub fn read_barrier(&mut self, i: usize, hook: &mut dyn TraceHook) -> Result<ProposalId, crate::Error> {
+        let Some(r) = self.replicas[i].as_mut() else {
+            return Err(crate::Error::Fenced);
+        };
+        let id = r.read_barrier(Timestamp(self.now))?;
+        hook.on_read_requested(i, id, &self.replicas);
+        self.drain(i, hook);
+        Ok(id)
+    }
+
+    pub fn compact_to(&mut self, i: usize, through: u64, hook: &mut dyn TraceHook) {
+        if !self.pending[i].is_empty() {
+            return;
+        }
+        let Some(r) = self.replicas[i].as_ref() else { return };
+        let next = through + 1;
+        if through < r.floor || next != r.emitted_index() {
+            return;
+        }
+        let core_state = r.core_state();
+        self.snapshots[i] = Some(SnapInfo { through, core_state: core_state.clone() });
+        let r_mut = self.replicas[i].as_mut().expect("checked");
+        r_mut.compact(Timestamp(self.now), Slot(through), core_state).expect("valid compact");
+        let actions = self.collect_actions(i);
+        hook.on_compact(i, next, &actions, &self.replicas, &self.disks);
+    }
+
     pub fn propose(
         &mut self,
         i: usize,
@@ -318,6 +331,11 @@ impl Cluster {
         r.propose_leader_order(Timestamp(self.now), order)?;
         self.drain(i, hook);
         Ok(())
+    }
+
+    pub fn drop_net_msg(&mut self, idx: usize, hook: &mut dyn TraceHook) {
+        let msg = self.net.swap_remove(idx);
+        hook.on_drop_net(msg.from, msg.to, &msg.body);
     }
 
     pub fn deliver_one(&mut self, idx: usize, hook: &mut dyn TraceHook) {

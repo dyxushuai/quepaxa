@@ -99,13 +99,17 @@ impl MembershipTracker {
         }
     }
 
-    fn classify_slots(&self, n_slots: u64) -> (BTreeMap<u64, SlotVal>, BTreeSet<BTreeSet<usize>>) {
-        let init: Vec<NodeId> = self.init_members.iter().copied().map(|i| NodeId(i as u32)).collect();
+    pub(super) fn classify_slots(
+        init_members: &[usize],
+        decided: &BTreeMap<u64, DecidedRaw>,
+        n_slots: u64,
+    ) -> (BTreeMap<u64, SlotVal>, BTreeSet<BTreeSet<usize>>) {
+        let init: Vec<NodeId> = init_members.iter().copied().map(|i| NodeId(i as u32)).collect();
         let mut sched = Schedule::with_order(init);
         let mut vals = BTreeMap::new();
         let mut changes = BTreeSet::new();
         for s in 0..n_slots {
-            let Some(raw) = self.decided.get(&s) else { continue };
+            let Some(raw) = decided.get(&s) else { continue };
             let before_gen = sched.generation();
             let kind = if raw.hedged { BatchKind::Hedged } else { BatchKind::Normal };
             sched.observe(Slot(s), raw.origin, kind);
@@ -123,7 +127,7 @@ impl MembershipTracker {
 
     pub(super) fn render(&self) -> String {
         let n_slots = self.decided.keys().copied().max().unwrap_or(0) + 1;
-        let (slot_vals, changes) = self.classify_slots(n_slots);
+        let (slot_vals, changes) = Self::classify_slots(&self.init_members, &self.decided, n_slots);
         let init_set: BTreeSet<usize> = self.init_members.iter().copied().collect();
         let changes_txt: Vec<String> = changes.iter().map(|s| Cluster::set_text(s, true)).collect();
         let lines: Vec<String> = self.entries.iter().map(|entry| render_entry(entry, &slot_vals)).collect();
@@ -153,13 +157,13 @@ impl MembershipTracker {
 }
 
 #[derive(Clone)]
-enum SlotVal {
+pub(super) enum SlotVal {
     Write,
     Miss,
     Change { base: u64, members: BTreeSet<usize> },
 }
 
-fn raw_from_proposal(p: &Proposal) -> DecidedRaw {
+pub(super) fn raw_from_proposal(p: &Proposal) -> DecidedRaw {
     let hedged = batch::is_hedge(&p.value);
     let changes = batch::changes(&p.value)
         .into_iter()
@@ -186,7 +190,7 @@ fn pick_change(
     picked.or_else(|| changes.first().map(|(base, order)| (*base, order.iter().copied().collect())))
 }
 
-fn render_val(v: &SlotVal) -> String {
+pub(super) fn render_val(v: &SlotVal) -> String {
     match v {
         SlotVal::Write => String::from("VWrite"),
         SlotVal::Miss => String::from("VMiss"),

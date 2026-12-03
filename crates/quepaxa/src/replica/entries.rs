@@ -34,6 +34,15 @@ use crate::proposal::ValueKey;
 use crate::schedule::BatchKind;
 use crate::types::{NodeId, ProposalId, Slot, Timestamp};
 
+#[cfg(test)]
+pub(super) struct BatchView {
+    pub(super) seq: u64,
+    pub(super) key: ValueKey,
+    pub(super) slot: Option<u64>,
+    pub(super) handed: bool,
+    pub(super) entries: Vec<(NodeId, u64, ProposalId)>,
+}
+
 /// A batch this replica proposes, in at most one slot at a time until it is decided.
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
 pub(super) struct LocalBatch {
@@ -389,6 +398,36 @@ impl Entries {
     #[cfg(feature = "model")]
     pub(super) fn batch_count(&self) -> usize {
         self.batches.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_keys(&self) -> impl Iterator<Item = (NodeId, u64, ProposalId)> + '_ {
+        self.pending.iter().filter_map(|p| match p {
+            Piece::Entry(i) => Some(i.key()),
+            Piece::Ref(_) => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn relayed_keys(&self) -> impl Iterator<Item = (NodeId, u64, ProposalId)> + '_ {
+        self.relayed.iter().filter_map(|p| match p {
+            Piece::Entry(i) => Some(i.key()),
+            Piece::Ref(_) => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn batch_views(&self) -> Vec<BatchView> {
+        self.batches
+            .iter()
+            .map(|(&seq, b)| BatchView {
+                seq,
+                key: b.key,
+                slot: b.slot.map(|s| s.0),
+                handed: b.handed,
+                entries: b.entries.clone(),
+            })
+            .collect()
     }
 
     // ---- transitions ----

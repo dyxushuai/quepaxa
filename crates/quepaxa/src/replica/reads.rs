@@ -75,6 +75,11 @@ impl Reads {
                 || r.started_at.after(interval.saturating_mul(4)) <= now
         })
     }
+
+    #[cfg(test)]
+    pub(super) fn round_info(&self) -> Option<(u64, &BTreeMap<NodeId, u64>)> {
+        self.round.as_ref().map(|r| (r.number, &r.answers))
+    }
 }
 
 impl Replica {
