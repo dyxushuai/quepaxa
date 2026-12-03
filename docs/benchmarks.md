@@ -1340,6 +1340,77 @@ puts/s for 240 s, `--placement-periods 10000,10000`, leader sampled every 1 s
   heterogeneous convergence cleanly on this host, the initial leader's quota must actually
   be bottlenecked by the offered rate while the stronger replicas are not.
 
+## Post-v0.10.0 refresh (2026-12-03, #300)
+
+Single-host synthetic and loopback measurements after hardware CRC-32C, `#282` O(P)/O(S^2)
+hot-path optimizations, and `#288`/`#294` benchmark cleanups; these are reproducible host
+baselines rather than production claims.
+
+### Environment
+
+- 16 vCPU (`Genuine Intel(R) 0000`, 16 cores, 1 thread/core), 78 GiB RAM, kernel `7.0.14-30-pve`, ext4 root volume (`/dev/mapper/pve-vm--102--disk--0`).
+- `rustc 1.102.0-nightly (852931e6d 2026-12-01)`.
+- Run serially under `./scripts/heavy`.
+
+### Core hot paths (`./scripts/heavy cargo bench -p quepaxa --bench replica`)
+
+CPU only: messages delivered and persists acknowledged in memory, no disk or network I/O.
+
+| Benchmark | Mean | 95% CI | Throughput | 2026-10-13 baseline |
+|---|---|---|---|---|
+| `replica/single_member_propose_to_commit` | 1.51 µs | 1.509–1.518 µs | 660.9 Kelem/s | 2.07 µs |
+| `replica/three_members_leader_propose_to_commit` | 4.42 µs | 4.399–4.435 µs | 226.5 Kelem/s | 5.63 µs |
+| `replica/three_members_follower_propose_to_commit` | 4.63 µs | 4.616–4.641 µs | 216.0 Kelem/s | – |
+| `replica/three_members_follower_propose_to_commit_64k` | 64.34 µs | 64.25–64.44 µs | 15.54 Kelem/s | – |
+| `replica/three_members_leader_1000_outstanding_propose_to_commit` | 292.6 ns | 290.2–295.4 ns | 3.42 Melem/s | – |
+| `replica/reject_malformed_message` | 48.0 ns | 47.51–48.51 ns | 20.83 Melem/s | – |
+| `compaction/compact_10k_slots` | 222.5 µs | 220.6–224.1 µs | – | – |
+
+### Loopback `kv-tokio` sweep (`examples/kv-tokio/run-local.sh`)
+
+Three `kv-tokio` replicas pinned to CPUs `0-1`, `2-3`, `4-5` (`KV_CPUS="0-1 2-3 4-5"`),
+`kv-bench` on CPUs `8-15` (`KV_BENCH_CPUS=8-15`), 24 pipelined connections, 50% `PUT` / 50%
+linearizable `GET`, 17-byte commands, 5 s per point:
+
+#### On tmpfs (`KV_DATA_ROOT=/dev/shm/...`, fsync is free)
+
+| Offered rate | Achieved | Errors / unanswered | p50 | p90 | p99 | max | Hedged / suspicions |
+|---|---|---|---|---|---|---|---|
+| 50,000/s | 49,954/s | 0 / 0 | 0.34 ms | 0.55 ms | 1.85 ms | 7.17 ms | 0 / 0 |
+| 100,000/s | 99,846/s | 0 / 0 | 0.38 ms | 0.61 ms | 1.76 ms | 4.97 ms | 0 / 0 |
+| 150,000/s | 149,848/s | 0 / 0 | 0.49 ms | 0.85 ms | 3.23 ms | 17.81 ms | 0 / 0 |
+| 200,000/s | 199,920/s | 0 / 0 | 0.57 ms | 1.18 ms | 4.29 ms | 12.22 ms | 0 / 0 |
+| 250,000/s | 250,030/s | 0 / 0 | 0.60 ms | 1.20 ms | 6.70 ms | 19.34 ms | 0 / 0 |
+| 350,000/s | 350,091/s | 0 / 0 | 0.79 ms | 3.42 ms | 17.47 ms | 40.10 ms | 0 / 0 |
+
+#### On ext4 disk (`target/kv-data`, with `fsync`)
+
+| Offered rate | Achieved | Errors / unanswered | p50 | p90 | p99 | max | Hedged / suspicions |
+|---|---|---|---|---|---|---|---|
+| 5,000/s | 4,974/s | 0 / 0 | 6.09 ms | 9.74 ms | 65.28 ms | 111.35 ms | 0 / 0 |
+| 50,000/s | 49,955/s | 0 / 0 | 7.13 ms | 10.80 ms | 13.40 ms | 18.76 ms | 0 / 0 |
+| 200,000/s | 199,921/s | 0 / 0 | 8.32 ms | 13.01 ms | 132.04 ms | 174.28 ms | 0 / 0 |
+
+At 200,000/s–250,000/s on tmpfs, tail latency dropped roughly 3–6× compared to 2026-11-14
+(e.g. 250k/s p99 `6.70 ms` with `0` hedges vs `39–42 ms` and up to `3,283` hedges), and
+350,000/s sustained 100% offered throughput with `0` errors and `0` leader suspicions.
+
+### Leader CPU profile at 250,000/s (`perf record -F 999 -e cpu-clock -g --call-graph fp`)
+
+Measured on the leader `kv-tokio` process built with `RUSTFLAGS="-C force-frame-pointers=yes"`
+and `--profile profiling`, 6 s capture during a 250,000/s tmpfs run (6,751 samples, 0 lost):
+
+| Share of leader process samples | Component | Notes |
+|---|---|---|
+| 40.08% | `tokio-rt-worker` | TCP socket framing, epoll, loopback kernel path |
+| 23.46% | `Applier::run` | Off-loop state machine (`ops::run` 15.67%, `Kv::put` / `Kv::range`) |
+| 20.38% | `Node::run` (event loop) | `Replica::pump` 9.01%, `Replica::handle` 8.56%, `flush` 7.20% |
+| 11.88% | `Applier::snapshot` | Background shard snapshot encoding & thread handoff |
+
+Inside the core event-loop thread, `Replica::pump` and `Replica::handle` each account for
+under a tenth of process samples, leaving Tokio network I/O and KV `BTreeMap` apply/memcmp
+as the primary consumers at high throughput.
+
 ## Not measured
 
 - No comparison against the Go reference implementation: running the Go code was out of
