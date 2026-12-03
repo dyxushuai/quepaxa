@@ -1,11 +1,10 @@
---- a/crates/quepaxa/src/replica/disk.rs
-+++ b/crates/quepaxa/src/replica/disk.rs
-@@ -100,7 +100,7 @@
-     pub(super) fn alone_at(&self, wait: u64) -> Option<Timestamp> {
-         let usual = self.usual?;
+--- a/crates/quepaxa/src/replica/watch/disk.rs
++++ b/crates/quepaxa/src/replica/watch/disk.rs
+@@ -127,6 +127,6 @@ impl Disk {
+         let UsualLatency::Smoothed { ns: usual } = self.usual else { return None };
          let &(_, oldest) = self.writes.front()?;
--        (self.decided_elsewhere > oldest).then(|| oldest.after(wait.max(usual.saturating_mul(4))))
-+        (self.decided_elsewhere > oldest && oldest.0 == u64::MAX).then(|| oldest.after(wait.max(usual.saturating_mul(4))))
+         let dec = self.decided_elsewhere?;
+-        (dec > oldest).then(|| oldest.after(wait.max(usual.saturating_mul(4))))
++        (dec > oldest && oldest.0 == u64::MAX).then(|| oldest.after(wait.max(usual.saturating_mul(4))))
      }
- }
  

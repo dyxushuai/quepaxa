@@ -1,7 +1,7 @@
 diff --git a/crates/quepaxa/src/replica/proposing_timers.rs b/crates/quepaxa/src/replica/proposing_timers.rs
 --- a/crates/quepaxa/src/replica/proposing_timers.rs
 +++ b/crates/quepaxa/src/replica/proposing_timers.rs
-@@ -196,7 +196,7 @@
+@@ -186,7 +186,7 @@ impl Replica {
                      .entries
                      .forwarded_since()
                      .filter_map(|(id, at)| {
@@ -9,4 +9,4 @@ diff --git a/crates/quepaxa/src/replica/proposing_timers.rs b/crates/quepaxa/src
 +                        self.lateness(id, at).filter(|(t, _)| *t < now).map(|(_, b)| (id, b))
                      })
                      .collect();
-                 if !aside {
+                 if !aside.is_aside() {

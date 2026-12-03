@@ -570,6 +570,7 @@ fn ref_forwards_track_ack_resend_compactly_and_ack_after_staging_wakes() {
     let mut fc = Config::new([3; 16], NodeId(1), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     fc.inline_batch_bytes = 64;
     let mut follower = Replica::new(fc, [], Timestamp(0)).unwrap();
+    follower.watch.seed_ack_delay(NodeId(0), 5_000_000);
     let mut leader = Replica::new(cfg(), [], Timestamp(0)).unwrap();
     let mut out = Vec::new();
     follower.poll_actions(&mut out);
@@ -596,10 +597,10 @@ fn ref_forwards_track_ack_resend_compactly_and_ack_after_staging_wakes() {
             _ => None,
         })
         .expect("Forward to leader");
-    assert!(!follower.watch.fwd.is_acked(id), "not acked before leader responds");
+    assert!(!follower.watch.is_forward_acked(id), "not acked before leader responds");
 
-    // Unacknowledged past hedge_max: resend_forwards resends compact Ref (not inline 128 bytes).
-    let due = follower.watch.fwd.due().expect("ref forward scheduled for resend");
+    // Unacknowledged past forward_wait (< δ): resend_forwards resends compact Ref (not inline 128 bytes).
+    let due = follower.watch.next_forward_resend_at().expect("ref forward scheduled for resend");
     follower.handle_timeout(due).unwrap();
     out.clear();
     follower.poll_actions(&mut out);
@@ -642,7 +643,7 @@ fn ref_forwards_track_ack_resend_compactly_and_ack_after_staging_wakes() {
     follower.handle(Timestamp(5), from_peer(0, 1, Body::ForwardAck { seqs: acks })).unwrap();
     out.clear();
     follower.poll_actions(&mut out);
-    assert!(follower.watch.fwd.is_acked(id), "ref-forwarded own entry marked acked");
+    assert!(follower.watch.is_forward_acked(id), "ref-forwarded own entry marked acked");
 }
 
 #[test]
@@ -747,7 +748,7 @@ fn rule_r_parking_waits_for_arrival_grace_before_fetching() {
     let mut out = Vec::new();
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(0));
-    rep.watch.reply.insert(NodeId(0), 100_000_000);
+    rep.watch.seed_reply_delay(NodeId(0), 100_000_000);
 
     // Park a RecordRequest from the leader referencing missing Data from peer 1.
     let req = Body::RecordRequest { slot: Slot(0), step: 1, proposal: referencing() };
@@ -940,7 +941,7 @@ fn learn_respects_scaled_fetch_grace_for_missing_refs() {
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(0));
     rep.commit_latency = Some(300_000_000);
-    rep.watch.reply.insert(NodeId(0), 250_000_000);
+    rep.watch.seed_reply_delay(NodeId(0), 250_000_000);
 
     // Live Body::Decided referencing missing Data defers Fetch by max(retransmit, 2 * lat) = 600 ms.
     let p = referencing();
@@ -972,7 +973,7 @@ fn learn_respects_scaled_fetch_grace_for_missing_refs() {
     rec.poll_actions(&mut out);
     drain_persists(&mut rec, &mut out, Timestamp(0));
     rec.commit_latency = Some(300_000_000);
-    rec.watch.reply.insert(NodeId(0), 250_000_000);
+    rec.watch.seed_reply_delay(NodeId(0), 250_000_000);
     let entries = Body::Entries { first: Slot(0), proposals: alloc::vec![p], content: Vec::new() };
     rec.handle(Timestamp(1_000_000), from_peer(0, 2, entries)).unwrap();
     out.clear();
@@ -993,7 +994,7 @@ fn evicted_batch_fetches_immediately_without_grace() {
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(0));
     rep.commit_latency = Some(300_000_000);
-    rep.watch.reply.insert(NodeId(0), 250_000_000);
+    rep.watch.seed_reply_delay(NodeId(0), 250_000_000);
 
     // Receive `Data` seq 0 from origin 0, then push newer unpinned data past the 4 KiB cap so seq 0
     // is evicted from the local content store.
@@ -1222,7 +1223,7 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     out.clear();
     r.poll_actions(&mut out);
     drain_persists(&mut r, &mut out, Timestamp(1));
-    r.watch.reply.insert(NodeId(2), 50); // ensure fetch_grace > 0 so parked fetches start sent=false
+    r.watch.seed_reply_delay(NodeId(2), 50); // ensure fetch_grace > 0 so parked fetches start sent=false
     r.handle(
         Timestamp(2),
         from_peer(2, 0, Body::RecordRequest { slot: Slot(1), step: 4, proposal: two_prop.clone() }),

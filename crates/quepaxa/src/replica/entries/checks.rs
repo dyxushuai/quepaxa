@@ -48,18 +48,9 @@ impl Replica {
             || (self.forward_flush_at().is_some()
                 && !self.entries.pending_urgent(self.cfg.max_batch_bytes as usize));
         self.entries.check(may_hold_pending, &self.dedup).map_err(|e| format!("n{}: {e}", self.me.0))?;
-        let expected_unacked: BTreeSet<(crate::types::Timestamp, ProposalId)> = self
-            .entries
-            .forwarded_since()
-            .filter(|(id, _)| !self.watch.fwd.is_acked(*id))
-            .map(|(id, at)| (at, id))
-            .collect();
-        if self.entries.forwarded_unacked != expected_unacked {
-            return Err(format!(
-                "n{}: E4: forwarded_unacked {:?} disagrees with unacked forwarded entries {:?}",
-                self.me.0, self.entries.forwarded_unacked, expected_unacked
-            ));
-        }
+        self.watch
+            .check_invariants(self.entries.forwarded_since())
+            .map_err(|e| format!("n{}: {e}", self.me.0))?;
         Ok(())
     }
 

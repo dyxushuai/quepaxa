@@ -132,7 +132,6 @@ pub(super) struct Entries {
     oldest_relayed: Option<Timestamp>,
     forwarded: BTreeMap<ProposalId, (Item, Timestamp)>,
     forwarded_by_time: BTreeSet<(Timestamp, ProposalId)>,
-    forwarded_unacked: BTreeSet<(Timestamp, ProposalId)>,
     batches: BTreeMap<u64, LocalBatch>,
     own: BTreeMap<ProposalId, Own>,
     next_batch: u64,
@@ -188,7 +187,6 @@ impl Entries {
             oldest_relayed: None,
             forwarded: BTreeMap::new(),
             forwarded_by_time: BTreeSet::new(),
-            forwarded_unacked: BTreeSet::new(),
             batches: BTreeMap::new(),
             own: BTreeMap::new(),
             next_batch: 0,
@@ -342,16 +340,6 @@ impl Entries {
         self.forwarded_by_time.range((min_at, ProposalId(0))..).next().map(|&(t, id)| (id, t))
     }
 
-    pub(super) fn oldest_forwarded_unacked(&self) -> Option<(ProposalId, Timestamp)> {
-        self.forwarded_unacked.first().map(|&(t, id)| (id, t))
-    }
-
-    pub(super) fn mark_forwarded_acked(&mut self, id: ProposalId) {
-        if let Some((_, at)) = self.forwarded.get(&id) {
-            self.forwarded_unacked.remove(&(*at, id));
-        }
-    }
-
     /// Own entry `id`, if it waits on the target.
     pub(super) fn forwarded_item(&self, id: ProposalId) -> Option<&Item> {
         self.forwarded.get(&id).map(|(i, _)| i)
@@ -451,14 +439,12 @@ impl Entries {
             let earlier = self.forwarded.insert(id, (i.clone(), now));
             if let Some((_, old_at)) = earlier {
                 self.forwarded_by_time.remove(&(old_at, id));
-                self.forwarded_unacked.remove(&(old_at, id));
                 #[cfg(feature = "model")]
                 if old_at < now {
                     self.probes.d2_restarts += 1;
                 }
             }
             self.forwarded_by_time.insert((now, id));
-            self.forwarded_unacked.insert((now, id));
             true
         });
         pieces
@@ -469,7 +455,6 @@ impl Entries {
     pub(super) fn resolved(&mut self, id: ProposalId) -> Option<Left> {
         if let Some((_, at)) = self.forwarded.remove(&id) {
             self.forwarded_by_time.remove(&(at, id));
-            self.forwarded_unacked.remove(&(at, id));
         }
         self.leave(id)
     }

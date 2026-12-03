@@ -1,11 +1,11 @@
-diff --git a/crates/quepaxa/src/replica/watch.rs b/crates/quepaxa/src/replica/watch.rs
---- a/crates/quepaxa/src/replica/watch.rs
-+++ b/crates/quepaxa/src/replica/watch.rs
-@@ -364,7 +364,7 @@ impl Replica {
-             return None;
-         }
+diff --git a/crates/quepaxa/src/replica/watch/replica.rs b/crates/quepaxa/src/replica/watch/replica.rs
+--- a/crates/quepaxa/src/replica/watch/replica.rs
++++ b/crates/quepaxa/src/replica/watch/replica.rs
+@@ -267,7 +267,7 @@ impl Replica {
+         let target = self.target();
+         let since = self.watch.forwarded_since(target)?;
          let sigma = self.silence_wait(target)?;
--        let min_at = self.watch.heard.get(&target).copied().filter(|&h| h > since);
+-        let min_at = self.watch.last_heard(target).filter(|&h| h > since);
 +        let min_at: Option<Timestamp> = None;
          let (_, at) = match min_at {
              Some(h) => self.entries.earliest_forwarded_since(h)?,

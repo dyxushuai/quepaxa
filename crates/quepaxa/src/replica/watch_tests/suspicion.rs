@@ -21,7 +21,7 @@ fn suspecting_hedges_every_entry_already_forwarded() {
     let mut r = replica_as(1);
     let mut out = Vec::new();
     r.commit_latency = Some(20 * MS);
-    r.watch.reply.insert(NodeId(0), 5 * MS);
+    r.watch.seed_reply_delay(NodeId(0), 5 * MS);
     r.cfg.hedge_max = 80 * MS;
     let first = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
@@ -101,7 +101,7 @@ fn a_follower_behind_the_deputy_hands_its_entries_to_the_deputy() {
     let mut r = replica_as(2);
     let mut out = Vec::new();
     r.commit_latency = Some(20 * MS);
-    r.watch.reply.insert(NodeId(0), 5 * MS);
+    r.watch.seed_reply_delay(NodeId(0), 5 * MS);
     r.cfg.hedge_max = 80 * MS;
     let id = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
@@ -124,14 +124,14 @@ fn a_deputy_not_yet_heard_from_is_waited_for_the_hedge_delay() {
     let mut r = replica_as(2);
     let mut out = Vec::new();
     r.commit_latency = Some(20 * MS);
-    r.watch.reply.insert(NodeId(0), 5 * MS);
+    r.watch.seed_reply_delay(NodeId(0), 5 * MS);
     r.cfg.hedge_max = 80 * MS;
     r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     let at = hedge_deadline(&r).expect("the hedge is scheduled");
     r.handle_timeout(at).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.asked.map(|(to, _)| to), Some(NodeId(1)), "silence now counts for the deputy");
+    assert_eq!(r.watch.asked_target(), Some(NodeId(1)), "silence now counts for the deputy");
     assert_eq!(hedge_deadline(&r), Some(at.after(80 * MS)), "δ, not the leader's σ");
 }
 
@@ -227,7 +227,7 @@ fn entries_handed_to_a_leader_this_replica_now_is_are_not_left_waiting() {
     r.commit_latency = Some(20 * MS);
     let id = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
-    r.watch.suspects.insert(NodeId(0), Timestamp(1));
+    r.watch.seed_suspect(NodeId(0), Timestamp(1));
     let at = hedge_deadline(&r).expect("the hedge is scheduled");
     r.handle_timeout(at).unwrap();
     r.poll_actions(&mut out);
@@ -241,8 +241,8 @@ fn changing_target_does_not_reuse_an_old_forwards_silence_deadline() {
     let mut out = Vec::new();
     r.commit_latency = Some(20 * MS);
     r.cfg.hedge_max = 80 * MS;
-    r.watch.reply.insert(NodeId(0), 5 * MS);
-    r.watch.reply.insert(NodeId(1), 5 * MS);
+    r.watch.seed_reply_delay(NodeId(0), 5 * MS);
+    r.watch.seed_reply_delay(NodeId(1), 5 * MS);
     let old_at = Timestamp(MS);
     r.propose(old_at, Bytes::from_static(b"old target")).unwrap();
     r.poll_actions(&mut out);
@@ -288,7 +288,7 @@ fn a_late_reply_from_a_suspected_leader_raises_its_reply_delay() {
     let mut r = replica_as(1);
     let mut out = Vec::new();
     r.commit_latency = Some(20 * MS);
-    r.watch.reply.insert(NodeId(0), 5 * MS);
+    r.watch.seed_reply_delay(NodeId(0), 5 * MS);
     r.cfg.hedge_max = 1_000 * MS;
     r.propose(Timestamp(10 * MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
@@ -300,6 +300,6 @@ fn a_late_reply_from_a_suspected_leader_raises_its_reply_delay() {
     // The leader's delayed message arrives 150 ms after the forward (capped at hedge_max).
     r.handle(Timestamp(160 * MS), from_peer(0, 1, Body::ForwardAck { seqs: alloc::vec![0] })).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.reply.get(&NodeId(0)), Some(&(150 * MS)));
+    assert_eq!(r.watch.reply_delay(NodeId(0)), Some(150 * MS));
     assert!(r.silence_wait(NodeId(0)).is_none(), "2R >= δ: no early suspicion on the stale σ");
 }

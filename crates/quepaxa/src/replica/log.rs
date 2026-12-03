@@ -125,12 +125,12 @@ impl Replica {
             return;
         }
         // A majority made a value durable without this replica (`aside_at`).
-        self.watch.disk.decided_elsewhere(self.now);
+        self.watch.disk_decided_elsewhere(self.now);
         // The target announced a slot it decided itself: it is busy, not stuck (`late_at`).
         // Not its answer to a request of ours (it may only have cached someone else's
         // decision).
         if from == self.target() && !self.proposers.contains_key(&slot) {
-            self.watch.progressed = self.now;
+            self.watch.target_progressed(self.now);
         }
         if let Some(value) = self.resolve_decided(slot, key) {
             self.learn(slot, Proposal { priority, key, value }, false, Some(from), true);
@@ -400,7 +400,7 @@ impl Replica {
             self.actions.push(Action::Commit { slot, entries });
             for id in mine {
                 let own = self.entries.resolved(id).map(|l| l.own);
-                self.watch.fwd.forget(id);
+                self.watch.forget_entry(id);
                 if self.retirement.committed(id) {
                     continue;
                 }
@@ -422,10 +422,7 @@ impl Replica {
                     // this replica's own disk is stalled (`Stuck` / `SharedStall`) waited out that
                     // stall: learning from either would stretch `δ` and `4δ` (`aside_at`) faster
                     // than time passes.
-                    let disk_stalled = matches!(
-                        self.watch.disk.health(self.now, self.hedge_delay()),
-                        super::disk::Health::Stuck { .. } | super::disk::Health::SharedStall { .. }
-                    );
+                    let disk_stalled = self.watch.is_disk_stalled(self.now, self.hedge_delay());
                     if !hedged && !disk_stalled {
                         self.observe_latency(self.now.0.saturating_sub(since.0));
                     }

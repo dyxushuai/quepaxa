@@ -1,9 +1,12 @@
 //! The disk's health, one transition at a time.
 
 use super::disk::{Disk, Health};
-use super::tests::{from_peer, proposal};
-use super::watch_tests::leader_with_a_stuck_disk;
-use super::*;
+use crate::api::Input;
+use crate::codec::Body;
+use crate::replica::tests::{from_peer, proposal};
+use crate::replica::watch_tests::leader_with_a_stuck_disk;
+use crate::types::{PersistId, Slot, Timestamp};
+use alloc::vec::Vec;
 
 const MS: u64 = 1_000_000;
 /// The hedge delay δ in these tests.
@@ -140,13 +143,13 @@ fn stepping_aside_and_back_alternate_once_per_stall() {
     for at in [81, 90, 100] {
         r.handle_timeout(t(at)).unwrap();
         r.poll_actions(&mut out);
-        assert!(r.watch.aside);
+        assert!(r.watch.is_aside());
         assert_eq!(r.metrics.stepped_aside, 1, "one step aside at {at} ms");
     }
-    let last = r.watch.disk.in_flight().next_back().expect("writes in flight");
+    let last = *r.watch.disk_in_flight_ids().last().expect("writes in flight");
     r.handle(t(101), Input::Persisted(PersistId(last))).unwrap();
     r.poll_actions(&mut out);
-    assert!(!r.watch.aside, "back once the disk catches up");
+    assert!(!r.watch.is_aside(), "back once the disk catches up");
     assert_eq!(r.metrics.stepped_aside, 1);
 }
 
@@ -162,7 +165,7 @@ fn commits_emitted_during_disk_stall_do_not_stretch_delta() {
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     r.now = t(100);
-    assert!(matches!(r.watch.disk.health(r.now, delta), Health::Stuck { .. }));
+    assert!(r.watch.is_disk_stuck(r.now, delta));
 
     // Resolve slot 0 with our own value emitted at t = 100 ms (~100 ms stall latency):
     // `commit_latency` / `delta` must stay pinned at the healthy baseline.

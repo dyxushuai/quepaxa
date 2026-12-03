@@ -89,12 +89,8 @@ impl Replica {
             .map(|&id| MemberView {
                 id,
                 round_trip: self.cfg.placement.then(|| self.placement.fresh_rtt(self.now, id)).flatten(),
-                committed: if id == self.me {
-                    Some(self.committed)
-                } else {
-                    self.watch.committed.get(&id).copied()
-                },
-                last_heard: self.watch.heard.get(&id).copied(),
+                committed: if id == self.me { Some(self.committed) } else { self.watch.peer_committed(id) },
+                last_heard: self.watch.last_heard(id),
             })
             .collect()
     }

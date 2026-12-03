@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use super::{At, Entries, Left};
 use crate::batch::{self, Piece, Ref};
 use crate::dedup::Dedup;
+use crate::replica::watch::StepAside;
 use crate::types::ProposalId;
 
 impl Entries {
@@ -187,7 +188,6 @@ impl Entries {
     pub(in crate::replica) fn suspect(&mut self) -> u64 {
         let mut hedged = 0;
         self.forwarded_by_time.clear();
-        self.forwarded_unacked.clear();
         for (id, (e, _)) in core::mem::take(&mut self.forwarded).into_iter().rev() {
             if let Some(o) = self.own.get_mut(&id) {
                 o.hedged = true;
@@ -203,15 +203,14 @@ impl Entries {
     }
 
     /// The target left the entries `late` uncommitted too long: proposed here (counted as
-    /// hedged), or, `aside`, handed to the target again. Returns how many were hedged.
-    pub(in crate::replica) fn late(&mut self, late: Vec<ProposalId>, aside: bool) -> u64 {
+    /// hedged), or, when stepped aside, handed to the target again. Returns how many were hedged.
+    pub(in crate::replica) fn late(&mut self, late: Vec<ProposalId>, aside: StepAside) -> u64 {
         let mut hedged = 0;
         for id in late {
             if let Some((e, since)) = self.forwarded.remove(&id) {
                 self.forwarded_by_time.remove(&(since, id));
-                self.forwarded_unacked.remove(&(since, id));
                 let from = At::Forwarded { since };
-                if aside {
+                if aside.is_aside() {
                     self.moved(id, from, At::Pending);
                     self.push_pending(Piece::Entry(e));
                     continue;
@@ -256,7 +255,6 @@ impl Entries {
         self.relayed.clear();
         self.forwarded.clear();
         self.forwarded_by_time.clear();
-        self.forwarded_unacked.clear();
         self.batches.clear();
         self.unslotted.clear();
         self.foreign = 0;

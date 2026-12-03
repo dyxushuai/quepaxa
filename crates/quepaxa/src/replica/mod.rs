@@ -9,10 +9,8 @@
 
 mod api;
 mod custody;
-mod disk;
 mod entries;
 mod follow;
-mod forwards;
 mod gate;
 mod init;
 mod log;
@@ -293,14 +291,14 @@ impl Replica {
         let before = self.gate.issued();
         self.gate.flush(&mut self.actions);
         if self.gate.issued() > before {
-            self.watch.disk.issued(before, self.now);
+            self.watch.disk_issued(before, self.now);
         }
     }
 
     fn on_persisted(&mut self, id: PersistId) -> Result<(), Error> {
         let effects = self.gate.persisted(id, &mut self.actions)?;
         let d = self.hedge_delay();
-        self.watch.disk.completed(id.0, self.now, d);
+        self.watch.disk_completed(id.0, self.now, d);
         for e in effects {
             self.apply(e);
         }
@@ -328,7 +326,7 @@ impl Replica {
         self.phase.fence();
         let moving = self.placement.fence();
         let internal = [self.retirement.fence(), moving];
-        self.watch.fwd.clear();
+        self.watch.fence();
         for id in self.entries.fence().into_iter().map(|l| l.id).filter(|id| !internal.contains(&Some(*id))) {
             self.actions.push(Action::Dropped { id, reason: DropReason::Fenced });
         }
@@ -409,8 +407,6 @@ mod bug_props;
 mod content_tests;
 #[cfg(test)]
 mod decided_tests;
-#[cfg(test)]
-mod disk_tests;
 #[cfg(test)]
 mod egress_tests;
 #[cfg(test)]

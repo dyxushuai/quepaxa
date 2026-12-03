@@ -196,10 +196,9 @@ impl Replica {
         // leader, not to a deputy.
         let lagging = self
             .watch
-            .committed
-            .get(&from)
-            .is_some_and(|&c| self.schedule.routing_order(Slot(c))[0] == self.me);
-        let to_pending = self.proposes_directly() || self.watch.aside || lagging || !self.is_member();
+            .peer_committed(from)
+            .is_some_and(|c| self.schedule.routing_order(Slot(c))[0] == self.me);
+        let to_pending = self.proposes_directly() || self.watch.is_aside() || lagging || !self.is_member();
         if !missing.is_empty() {
             // Do not let a forward referencing missing data enter `entries` (if its origin
             // crashed before anyone received `Data`, it could otherwise poison a local batch
@@ -213,8 +212,7 @@ impl Replica {
             for id in refs {
                 self.custody.keep_entry_ref(id);
             }
-            self.watch.fwd.took(from, seq);
-            self.ack_forward(from);
+            self.took_forward(from, seq);
         }
     }
 
@@ -317,8 +315,7 @@ impl Replica {
             })
             .collect();
         let leader = self.target();
-        self.watch.last_forward = Some((leader, self.now));
-        self.forwarded_now();
+        self.watch.note_forwarded(leader, self.now);
         let (me, inc, max) = (self.me, self.incarnation, self.cfg.max_batch_bytes as usize);
         let own_ids = |ps: &[Piece]| -> Vec<_> {
             ps.iter()
@@ -421,7 +418,7 @@ impl Replica {
             }
             return;
         }
-        let deciding = (winner == self.target() && self.watch.progressed > started) || !self.is_member();
+        let deciding = (winner == self.target() && self.watch.progressed_after(started)) || !self.is_member();
         let refs = self.entries.lost_slot(seq, deciding, &self.dedup);
         let (custody, entries) = (&mut self.custody, &self.entries);
         custody.release_entry_refs(refs.into_iter().map(|r| r.id), |id| entries.contains_ref(id));

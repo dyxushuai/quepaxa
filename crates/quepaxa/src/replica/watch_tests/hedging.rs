@@ -27,7 +27,7 @@ fn a_leader_that_speaks_after_the_forward_is_waited_for_the_hedge_delay() {
     r.poll_actions(&mut out);
     assert_eq!(hedge_deadline(&r), Some(Timestamp(MS + 80 * MS)));
     // The 3 ms from the forward to the leader's message is learned as R.
-    assert_eq!(r.watch.reply.get(&NodeId(0)), Some(&(5 * MS - 5 * MS / 8 + 3 * MS / 8)));
+    assert_eq!(r.watch.reply_delay(NodeId(0)), Some(5 * MS - 5 * MS / 8 + 3 * MS / 8));
 }
 
 #[test]
@@ -53,7 +53,7 @@ fn sigma_counts_only_below_the_hedge_delay_and_covers_twice_r() {
     r.cfg.hedge_max = 400 * MS;
     r.commit_latency = Some(40 * MS);
     assert_eq!(r.silence_wait(NodeId(0)), Some(120 * MS), "a leader slow to answer (R = 60 ms) is given 2R");
-    r.watch.reply.insert(NodeId(0), MS);
+    r.watch.seed_reply_delay(NodeId(0), MS);
     r.cfg.retransmit_interval = 400 * MS;
     assert_eq!(
         r.silence_wait(NodeId(0)),
@@ -63,13 +63,13 @@ fn sigma_counts_only_below_the_hedge_delay_and_covers_twice_r() {
     r.cfg.hedge_min = MS;
     r.cfg.retransmit_interval = 10 * MS;
     r.commit_latency = Some(5 * MS);
-    r.watch.reply.insert(NodeId(0), MS / 100);
+    r.watch.seed_reply_delay(NodeId(0), MS / 100);
     assert_eq!(r.silence_wait(NodeId(0)), Some(5 * MS), "a quick reply leaves the commit latency");
     r.cfg.hedge_max = 2 * MS;
     r.cfg.retransmit_interval = MS / 100;
     r.commit_latency = Some(MS);
     assert_eq!(r.silence_wait(NodeId(0)), Some(r.cfg.hedge_min), "nor below hedge_min");
-    r.watch.reply.clear();
+    r.watch.clear_reply_delays();
     assert_eq!(r.silence_wait(NodeId(0)), None);
 }
 
@@ -136,14 +136,14 @@ fn only_a_new_decision_the_target_announces_counts_as_its_progress() {
     announce(&mut r, Timestamp(MS), 2, Slot(0), proposal(1, 2, 0));
     r.handle(Timestamp(2 * MS), from_peer(0, 1, decided(0))).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.progressed, Timestamp(0), "a repeat");
+    assert_eq!(r.watch.last_progressed(), None, "a repeat");
     // Another replica's decision: not the leader deciding.
     r.handle(Timestamp(3 * MS), from_peer(2, 1, decided(1))).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.progressed, Timestamp(0));
+    assert_eq!(r.watch.last_progressed(), None);
     r.handle(Timestamp(4 * MS), from_peer(0, 1, decided(2))).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.watch.progressed, Timestamp(4 * MS), "a slot the leader decided");
+    assert_eq!(r.watch.last_progressed(), Some(Timestamp(4 * MS)), "a slot the leader decided");
 }
 
 #[test]
@@ -202,8 +202,8 @@ fn r_rises_at_once_to_a_slower_answer() {
     r.poll_actions(&mut out);
     r.handle(Timestamp(MS + 30 * MS), from_peer(0, 1, Body::ReadQuery { incarnation: 1, round: 0 })).unwrap();
     assert_eq!(
-        r.watch.reply.get(&NodeId(0)),
-        Some(&(30 * MS)),
+        r.watch.reply_delay(NodeId(0)),
+        Some(30 * MS),
         "a leader whose disk slowed: σ covers it at once"
     );
 }
@@ -218,7 +218,7 @@ fn r_counts_from_the_first_forward_the_target_has_not_answered() {
     r.poll_actions(&mut out);
     assert_eq!(forwards_to(&out, 0), 2);
     r.handle(Timestamp(10 * MS), from_peer(0, 1, Body::ReadQuery { incarnation: 1, round: 0 })).unwrap();
-    assert_eq!(r.watch.reply.get(&NodeId(0)), Some(&(9 * MS)), "from 1 ms, not the later forward");
+    assert_eq!(r.watch.reply_delay(NodeId(0)), Some(9 * MS), "from 1 ms, not the later forward");
 }
 
 #[test]
@@ -235,14 +235,14 @@ fn progress_announced_at_the_forward_itself_is_not_a_backlog() {
     // δ = 80 ms; 4δ stays under hedge_max.
     r.cfg.hedge_max = 400 * MS;
     let at = Timestamp(10 * MS);
-    r.watch.progressed = at;
+    r.watch.seed_progressed(at);
     assert_eq!(r.late_at(at, true), Some(at.after(80 * MS)), "nothing decided after the forward: δ");
-    r.watch.progressed = at.after(1);
+    r.watch.seed_progressed(at.after(1));
     assert_eq!(r.late_at(at, true), Some(at.after(1 + 4 * 80 * MS)), "4δ from the progress");
-    r.watch.progressed = at.after(500 * MS);
+    r.watch.seed_progressed(at.after(500 * MS));
     assert_eq!(r.late_at(at, true), Some(at.after(500 * MS + 4 * 80 * MS)), "not from the forward");
     assert_eq!(r.late_at(at, false), Some(at.after(4 * 80 * MS)), "unacknowledged: from the forward");
-    r.watch.progressed = at.after(2_000 * MS);
+    r.watch.seed_progressed(at.after(2_000 * MS));
     assert_eq!(r.late(at, true), Some((at.after(4 * 400 * MS), true)), "at most 4 · hedge_max");
 }
 
