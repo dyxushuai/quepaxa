@@ -3,6 +3,30 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0 any minor version may be breaking.
 
+## 0.10.1 — 2026-12-03
+
+Non-member forward rotation, additive C ABI 0.13 parity, core module splits, expanded
+formal verification (`Reads.tla` / `Entries.tla` trace validation, Verus `entries` sync,
+CRC unsafe audit, and canary refresh), and refreshed post-v0.10 benchmarks.
+
+- `quepaxa` (#293): rotate non-member forwards and filter routed dedup entries.
+- `quepaxa` (#299, #305): split 7 oversized core source files (`batch`, `codec`,
+  `schedule`, `replica/{mod,content,proposing,entries}`) below ~500 LOC with no API
+  changes, and refresh all stale canary patches.
+- `quepaxa-ffi` (#298, #301): bump C ABI to 0.13 (additive), exposing
+  `QPX_CONFIG_CONTENT_CACHE_BYTES`, `QPX_OUTBOUND_*`, `qpx_action_then_class`,
+  `qpx_set_in_flight_slots`, and `QPX_METRIC_{HEDGES_AT_BOUND,FORWARD_RESENDS,FORWARD_RESENT_BYTES}`.
+- `verification` (#289, #290, #294, #295, #296, #297): prove `Reads.tla` safe under
+  dynamic membership and leader rotation, add TLA+ trace validation for `Membership.tla`,
+  `Content.tla`, `Reads.tla`, and `Entries.tla`, sync the Verus `entries` proof with
+  `leave_epoch` and routed dedup, audit `crc.rs` unsafe code, prune accepted mutants,
+  and kill diff mutants.
+- `docs` & `bench` (#288, #291, #292, #300): add operator guide and Tokio adapter ADR,
+  stabilize 64 KiB benchmark RSS/sampling, and refresh `docs/benchmarks.md` with
+  post-v0.10 microbenchmarks, loopback sweeps, and leader CPU profile.
+- `deps` (#305): update yanked transitive `pin-project-lite` (`0.2.17 -> 0.2.19`) in
+  `Cargo.lock`.
+
 ## 0.10.0 — 2026-11-30
 
 Hardware-accelerated CRC-32C and core hot-path optimizations, content/proposal/tuner
