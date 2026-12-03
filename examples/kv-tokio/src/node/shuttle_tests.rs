@@ -1,9 +1,6 @@
-//! The writer and apply handoffs and snapshot saves under shuttle's schedulers: DFS explores
-//! every interleaving of each handoff alone and of snapshot saves; PCT samples a whole
-//! node's, whose replica adds too many steps for DFS to finish. A failure prints a schedule
-//! that `shuttle::replay` reproduces.
-
-use std::io;
+//! Whole-node write, snapshot-save, and apply handoff tests under shuttle's schedulers:
+//! PCT samples a whole node's interleavings, and DFS explores snapshot saves and apply
+//! handoffs exhaustively.
 
 use quepaxa::{Config, NodeId};
 use tokio::sync::oneshot;
@@ -12,48 +9,15 @@ use super::*;
 use crate::client::{Cmd, Reply};
 use crate::kv::Kv;
 use crate::ops::{Applied, Request, Response};
-
-/// Runs `f` under every interleaving.
-fn dfs(f: impl Fn() + Send + Sync + 'static) {
-    runner(shuttle::scheduler::DfsScheduler::new(None, false)).run(f);
-}
+use crate::persist::MAX_UNWRITTEN;
+use crate::persist::shuttle_tests::{MemLog, dfs};
 
 /// Runs `f` under `iterations` PCT schedules from a fixed seed.
 fn pct(iterations: usize, f: impl Fn() + Send + Sync + 'static) {
-    runner(shuttle::scheduler::PctScheduler::new_from_seed(7, 3, iterations)).run(f);
-}
-
-fn runner<S: shuttle::scheduler::Scheduler + 'static>(scheduler: S) -> shuttle::Runner<S> {
     let mut config = shuttle::Config::new();
     // The replica's calls need more than the default 60 KiB of stack.
     config.stack_size = 1 << 20;
-    shuttle::Runner::new(scheduler, config)
-}
-
-/// A record log in memory that fails its `fail_at`-th append (1-based).
-#[derive(Clone, Default)]
-struct MemLog {
-    /// The records, and how many appends were attempted. A std lock: the log's own locking
-    /// is no part of the handoff, and every shuttle lock would multiply the schedules.
-    state: Arc<std::sync::Mutex<(Vec<Bytes>, usize)>>,
-    fail_at: Option<usize>,
-}
-
-impl Log for MemLog {
-    fn append(&mut self, records: &[Bytes]) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
-        state.1 += 1;
-        if self.fail_at == Some(state.1) {
-            return Err(io::Error::other("the disk failed"));
-        }
-        state.0.extend_from_slice(records);
-        Ok(())
-    }
-
-    fn replace(&mut self, records: &[Bytes]) -> io::Result<()> {
-        self.state.lock().unwrap().0 = records.to_vec();
-        Ok(())
-    }
+    shuttle::Runner::new(shuttle::scheduler::PctScheduler::new_from_seed(7, 3, iterations), config).run(f);
 }
 
 /// What a run of `writes` produced.
@@ -72,13 +36,9 @@ struct Outcome {
 fn settle(n: &mut Node, inbox: &mut Inbox) {
     loop {
         n.on_written();
-        n.flush();
+        n.persist.flush();
         n.hand_off();
-        let done = || {
-            let written = n.written.lock();
-            n.persists.is_empty() && written.0 >= n.handed && written.1.is_empty()
-        };
-        if n.jobs.is_none() || done() {
+        if n.persist.is_settled() {
             return;
         }
         // Parks until the writer reports or the queued event is taken; a lost wake-up
@@ -100,12 +60,13 @@ fn writes(count: usize, max_unwritten: u64, log: MemLog) -> Outcome {
     events.try_send(Ev::Written).unwrap();
     let mut inbox = Inbox::new(rx);
     let snapshots = SnapshotWriter::new(&std::env::temp_dir());
-    let mut n = Node::with(replica, None, snapshots, HashMap::new(), u64::MAX, events);
-    n.max_unwritten = max_unwritten;
+    let mut n = Node::with_detached_disk(replica, snapshots, Peers::default(), u64::MAX, events.clone());
     n.drain();
     let state = log.state.clone();
-    n.start_writer(log);
-    let (applier, jobs) = n.applier.take().unwrap();
+    n.persist.start(log, events, max_unwritten);
+    let ApplyState::Manual(applier, jobs) = std::mem::replace(&mut n.applier, ApplyState::Running) else {
+        panic!("expected manual applier");
+    };
     let apply = thread::spawn(move || applier.run(&jobs));
     let mut answers = Vec::new();
     for i in 0..count {
@@ -113,16 +74,16 @@ fn writes(count: usize, max_unwritten: u64, log: MemLog) -> Outcome {
         let put = Request::Put { key: format!("k{i}").into_bytes(), value: b"v".to_vec(), prev_kv: false };
         n.on_client(n.now(), Cmd::Write(put), reply);
         n.drain();
-        n.flush();
+        n.persist.flush();
         n.hand_off();
         answers.push(answer);
     }
     settle(&mut n, &mut inbox);
-    let fenced = n.jobs.is_none();
+    let fenced = n.persist.is_fenced();
     let (reply, mut read) = oneshot::channel();
     n.on_client(n.now(), Cmd::Read { range: RangeReq::key(b"k0"), linearizable: true }, reply);
     n.drain();
-    n.flush();
+    n.persist.flush();
     settle(&mut n, &mut inbox);
     // Closes the apply queue: the apply thread stops once it has taken every job.
     drop(n);
@@ -130,77 +91,6 @@ fn writes(count: usize, max_unwritten: u64, log: MemLog) -> Outcome {
     let replies = answers.iter_mut().map(|a| a.try_recv().ok()).collect();
     let appends = state.lock().unwrap().1;
     Outcome { replies, read: read.try_recv().ok(), appends, fenced }
-}
-
-/// The handoff alone: the event loop flushes `persists` persists of 10 bytes each, waiting
-/// as `flush` does whenever more than `max_unwritten` bytes are unwritten, and takes reports
-/// until the last (or a failure) is reported. Returns the reports in the order taken and
-/// the appends attempted. No replica runs, so DFS can explore every interleaving.
-fn handoff(persists: u64, max_unwritten: u64, log: MemLog) -> (Vec<(u64, bool)>, usize) {
-    let cfg = Config::new([1; 16], NodeId(0), vec![NodeId(0)], [2; 32]);
-    let replica = Replica::new(cfg, [], Timestamp(0)).unwrap();
-    let (events, rx) = tmpsc::channel(1);
-    events.try_send(Ev::Written).unwrap();
-    let mut inbox = Inbox::new(rx);
-    let snapshots = SnapshotWriter::new(&std::env::temp_dir());
-    let mut n = Node::with(replica, None, snapshots, HashMap::new(), u64::MAX, events);
-    n.max_unwritten = max_unwritten;
-    let state = log.state.clone();
-    n.start_writer(log);
-    for id in 0..persists {
-        n.persists.push(PendingPersist {
-            id: PersistId(id),
-            records: vec![Bytes::from_static(&[0; 10])],
-            then: Vec::new(),
-            replace: false,
-        });
-        n.pending = 10;
-        n.flush();
-    }
-    let mut reports: Vec<(u64, bool)> = Vec::new();
-    while !reports.iter().any(|&(id, ok)| id + 1 == persists || !ok) {
-        // A lost wake-up leaves this thread parked for good: shuttle reports a deadlock.
-        let _ = inbox.recv(None, &mut Vec::new());
-        reports.extend(n.written.reports().into_iter().map(|r| (r.id.0, r.ok)));
-    }
-    let appends = state.lock().unwrap().1;
-    (reports, appends)
-}
-
-/// `QPX_SHUTTLE_PERSISTS`, or 1: two take 3 minutes to explore, so only nightly runs them.
-fn persists() -> u64 {
-    std::env::var("QPX_SHUTTLE_PERSISTS").ok().and_then(|s| s.parse().ok()).unwrap_or(1)
-}
-
-#[test]
-fn the_handoff_reports_every_persist_in_order_under_every_schedule() {
-    let count = persists();
-    // One byte: each flush waits for the writer to finish the one before.
-    dfs(move || {
-        let (reports, appends) = handoff(count, 1, MemLog::default());
-        let ids: Vec<u64> =
-            reports.iter().map(|&(id, ok)| if ok { id } else { panic!("{reports:?}") }).collect();
-        assert_eq!(ids, (0..count).collect::<Vec<_>>(), "each persist reported once, in order");
-        assert_eq!(appends as u64, count);
-    });
-}
-
-#[test]
-fn the_writer_wakes_the_event_loop_under_every_schedule() {
-    // No flush waits: only the writer's wake-up, sent while the queued event is still
-    // there (the queue is full) or after it was taken, ends the event loop's waits. One
-    // persist: two take longer than the nightly budget to explore.
-    dfs(|| assert_eq!(handoff(1, u64::MAX, MemLog::default()), (vec![(0, true)], 1)));
-}
-
-#[test]
-fn a_failed_append_stops_the_writer_and_releases_a_waiting_flush() {
-    dfs(|| {
-        let (reports, appends) =
-            handoff(persists().max(2), 1, MemLog { fail_at: Some(1), ..MemLog::default() });
-        assert_eq!(reports, [(0, false)], "the failure is reported and nothing after it");
-        assert_eq!(appends, 1, "the writer stopped at the failure");
-    });
 }
 
 /// Every write is answered, in order, a read after them sees them, and no event-loop wait

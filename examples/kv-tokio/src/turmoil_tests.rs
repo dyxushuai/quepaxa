@@ -18,9 +18,11 @@ use tokio::sync::mpsc as tmpsc;
 use tokio::time::{Instant, Sleep};
 use turmoil::net::{TcpListener, TcpStream};
 
-use super::{CHUNK, FramePacing, MAX_BACKOFF, MAX_PIPELINE, STALL, client, inbound, outbound, peer_link};
-use crate::client::{Cmd, Reply};
-use crate::node::{Ev, PeerFrame, PeerLink};
+use crate::client::{self, Cmd, MAX_PIPELINE, Reply};
+use crate::node::Ev;
+use crate::peer_io::{
+    CHUNK, FramePacing, MAX_BACKOFF, PeerFrame, PeerLink, STALL, outbound, peer_link, spawn_turmoil_inbound,
+};
 
 const PORT: u16 = 7100;
 
@@ -128,11 +130,7 @@ fn frames_flow_again_soon_after_a_partition_heals() -> turmoil::Result {
         async move {
             let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
             let (events, mut rx) = tmpsc::channel(65_536);
-            tokio::spawn(async move {
-                while let Ok((s, _)) = listener.accept().await {
-                    tokio::spawn(inbound(s, events.clone()));
-                }
-            });
+            spawn_turmoil_inbound(listener, events);
             loop {
                 while let Ok(ev) = rx.try_recv() {
                     if let Ev::Peer { frame: PeerFrame::Msg(m), .. } = ev
@@ -209,7 +207,7 @@ fn a_client_that_stops_reading_is_bounded_and_answered_in_order() -> turmoil::Re
         let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
         let (events, mut rx) = tmpsc::channel(4 * MAX_PIPELINE);
         let (r, w) = listener.accept().await?.0.into_split();
-        tokio::spawn(client(r, w, events));
+        tokio::spawn(client::serve_line(r, w, events));
         // The node answers nothing until the connection has backed up.
         tokio::time::sleep(Duration::from_secs(3)).await;
         let mut held: Vec<Ev> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
@@ -309,11 +307,7 @@ fn replica_host(sim: &mut turmoil::Sim<'_>, id: u32, seen: Arc<Mutex<Seen>>) {
         async move {
             let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
             let (events, mut rx) = tmpsc::channel(65_536);
-            tokio::spawn(async move {
-                while let Ok((s, _)) = listener.accept().await {
-                    tokio::spawn(inbound(s, events.clone()));
-                }
-            });
+            spawn_turmoil_inbound(listener, events);
             let peers: HashMap<u32, PeerLink> = (0..3)
                 .filter(|p| *p != id)
                 .map(|p| {

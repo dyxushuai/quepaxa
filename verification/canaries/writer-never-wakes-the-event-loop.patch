@@ -1,8 +1,8 @@
-diff --git a/examples/kv-tokio/src/node.rs b/examples/kv-tokio/src/node.rs
-index 213a9e4..107f50e 100644
---- a/examples/kv-tokio/src/node.rs
-+++ b/examples/kv-tokio/src/node.rs
-@@ -674,7 +674,8 @@ fn write_persists(
+diff --git a/examples/kv-tokio/src/persist.rs b/examples/kv-tokio/src/persist.rs
+index 0000000..0000000 100644
+--- a/examples/kv-tokio/src/persist.rs
++++ b/examples/kv-tokio/src/persist.rs
+@@ -282,7 +282,8 @@ fn write_persists(
          written.advance(total, Some(Report { id, then, ok }));
          // A full queue needs no wake-up: the event loop has events to handle and takes
          // the reports with them.

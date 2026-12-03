@@ -12,8 +12,9 @@ use tokio::sync::oneshot;
 
 use crate::client::{Pending, Reply};
 use crate::kv::Kv;
-use crate::node::{Ev, MAX_FRAME};
+use crate::node::Ev;
 use crate::ops::{self, RangeReq, Request};
+use crate::peer_io::MAX_FRAME;
 use crate::storage::{SnapshotWriter, encode_snapshot};
 use crate::sync::mpsc::Receiver;
 use crate::sync::thread;

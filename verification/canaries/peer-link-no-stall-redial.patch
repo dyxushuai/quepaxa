@@ -1,8 +1,8 @@
-diff --git a/examples/kv-tokio/src/main.rs b/examples/kv-tokio/src/main.rs
-index 96b09d4..0e22bc9 100644
---- a/examples/kv-tokio/src/main.rs
-+++ b/examples/kv-tokio/src/main.rs
-@@ -228,7 +228,7 @@ const CHUNK: usize = 64 << 10;
+diff --git a/examples/kv-tokio/src/peer_io.rs b/examples/kv-tokio/src/peer_io.rs
+index 0000000..0000000 100644
+--- a/examples/kv-tokio/src/peer_io.rs
++++ b/examples/kv-tokio/src/peer_io.rs
+@@ -198,7 +198,7 @@ pub async fn read_frame(s: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Byt
  
  /// Whether `io` finished, successfully, within `STALL`.
  async fn within_stall(io: impl Future<Output = std::io::Result<()>>) -> bool {
@@ -10,4 +10,4 @@ index 96b09d4..0e22bc9 100644
 +    io.await.is_ok()
  }
  
- /// A bulk frame (a snapshot) is written in chunks of this size, each flushed within `STALL`
+ /// Writes one length-prefixed frame, giving up if the socket stops taking bytes for `STALL`.

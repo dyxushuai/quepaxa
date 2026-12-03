@@ -1,8 +1,8 @@
-diff --git a/examples/kv-tokio/src/node.rs b/examples/kv-tokio/src/node.rs
-index c840908..f8ff9b7 100644
---- a/examples/kv-tokio/src/node.rs
-+++ b/examples/kv-tokio/src/node.rs
-@@ -232,9 +232,7 @@ impl Wake for Bell {
+diff --git a/examples/kv-tokio/src/node/inbox.rs b/examples/kv-tokio/src/node/inbox.rs
+index 0000000..0000000 100644
+--- a/examples/kv-tokio/src/node/inbox.rs
++++ b/examples/kv-tokio/src/node/inbox.rs
+@@ -56,9 +56,7 @@ impl Wake for Bell {
              state.waiting
          };
          // After unlocking: the woken loop would otherwise block on the lock at once.

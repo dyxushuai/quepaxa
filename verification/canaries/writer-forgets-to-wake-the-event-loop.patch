@@ -1,8 +1,8 @@
-diff --git a/examples/kv-tokio/src/node.rs b/examples/kv-tokio/src/node.rs
-index 1c6f827..7e3dd57 100644
---- a/examples/kv-tokio/src/node.rs
-+++ b/examples/kv-tokio/src/node.rs
-@@ -96,7 +96,6 @@ impl Written {
+diff --git a/examples/kv-tokio/src/persist.rs b/examples/kv-tokio/src/persist.rs
+index 0000000..0000000 100644
+--- a/examples/kv-tokio/src/persist.rs
++++ b/examples/kv-tokio/src/persist.rs
+@@ -54,7 +54,6 @@ impl Written {
          let mut state = self.lock();
          state.0 = bytes;
          state.1.extend(report);

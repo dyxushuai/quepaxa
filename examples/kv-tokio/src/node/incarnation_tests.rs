@@ -1,25 +1,16 @@
 use super::*;
 use crate::ops::{Cmp, Compare, Request, Response, Target};
+use crate::peer_io::PeerLink;
 use quepaxa::{Config, NodeId};
 
 /// Executes the real node's persists and applies synchronously, leaving its peer frames
 /// queued.
 fn persist(node: &mut Node) {
-    while !node.persists.is_empty() {
-        let mut last = None;
-        let mut then = Vec::new();
-        for p in std::mem::take(&mut node.persists) {
-            let disk = node.disk.as_mut().unwrap();
-            if p.replace {
-                disk.replace(&p.records).unwrap();
-            } else {
-                disk.append(&p.records).unwrap();
-            }
-            last = Some(p.id);
-            then.extend(p.then);
+    loop {
+        let DiskState::Local(disk) = &mut node.disk else { panic!("expected local disk") };
+        if !node.persist.flush_manual_to(disk) {
+            break;
         }
-        node.pending = 0;
-        node.written.advance(0, Some(Report { id: last.unwrap(), then, ok: true }));
         node.on_written();
     }
     node.apply_now();
@@ -53,16 +44,13 @@ fn restarted_request_gets_its_own_result_when_incarnations_share_a_slot() {
         let mut cfg = Config::new([1; 16], NodeId(id), (0..3).map(NodeId).collect(), seed);
         cfg.max_in_flight_slots = 1;
         let replica = Replica::new(cfg, records, Timestamp(0)).unwrap();
-        let peers = senders
-            .iter()
-            .enumerate()
-            .map(|(id, tx)| {
-                (
-                    id as u32,
-                    PeerLink::new(tx.clone(), tx.clone(), tx.clone(), tokio::sync::mpsc::channel(1).0),
-                )
-            })
-            .collect();
+        let mut peers = Peers::default();
+        for (id, tx) in senders.iter().enumerate() {
+            peers.insert(
+                id as u32,
+                PeerLink::new(tx.clone(), tx.clone(), tx.clone(), tokio::sync::mpsc::channel(1).0),
+            );
+        }
         let (events, _) = tokio::sync::mpsc::channel(16);
         let mut node = Node::new(replica, disk, peers, u64::MAX, events);
         node.drain();
