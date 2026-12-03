@@ -635,3 +635,125 @@ fn check_entries_rejects_unplaced_own_entry() {
     r.entries.insert_own(ProposalId(99), Timestamp(0), Kind::App);
     assert!(r.check_entries().is_err());
 }
+
+#[test]
+fn note_request_rtt_requires_strictly_more_than_half_retransmit_when_resent() {
+    let run = |add_one: bool| {
+        let (mut r, slot, own) = leading();
+        let half = r.cfg.retransmit_interval / 2;
+        assert_eq!(half * 2, r.cfg.retransmit_interval);
+        assert_eq!(resend_gaps(&mut r, slot, 1), [100]);
+        let delay = if add_one { half + 1 } else { half };
+        let at = r.now.after(delay);
+        decide_at_the_first_step(&mut r, at, slot, &own);
+        r.request_rtt
+    };
+    assert_eq!(run(false), None);
+    assert_eq!(run(true), Some(25 * MS + 1));
+}
+
+#[test]
+fn slot_pace_at_bypasses_for_each_isolated_guard() {
+    let paced_replica = || {
+        let mut c = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]);
+        c.tune_in_flight_slots = true;
+        c.max_in_flight_slots = 8;
+        c.max_batch_bytes = 256;
+        let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+        let mut out = Vec::new();
+        r.poll_actions(&mut out);
+        r.set_in_flight_slots(4).unwrap();
+        r.request_rtt = Some(80_000_000);
+        r.propose(Timestamp(1_000_000), Bytes::from_static(b"first")).unwrap();
+        r.poll_actions(&mut out);
+        r.propose(Timestamp(1_000_000), Bytes::from_static(b"second")).unwrap();
+        r.poll_actions(&mut out);
+        assert!(r.slot_pace_at().is_some());
+        r
+    };
+
+    // 1. !proposes_directly()
+    let mut r = paced_replica();
+    r.watch.disk.assume_usual(1_000);
+    r.watch.disk.issued(99, Timestamp(0));
+    r.watch.disk.decided_elsewhere(Timestamp(1_000_001));
+    r.now = Timestamp(1_000_000 + r.cfg.hedge_max + 10);
+    r.last_slot_started = Some(r.now);
+    assert!(r.leads_now() && !r.proposes_directly());
+    assert_eq!(r.slot_pace_at(), None);
+
+    // 2. members.len() <= 1
+    let mut c1 = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0)], [1; 32]);
+    c1.tune_in_flight_slots = true;
+    c1.max_in_flight_slots = 8;
+    c1.max_batch_bytes = 256;
+    let mut r1 = Replica::new(c1, [], Timestamp(0)).unwrap();
+    let mut out = Vec::new();
+    r1.poll_actions(&mut out);
+    r1.set_in_flight_slots(4).unwrap();
+    r1.request_rtt = Some(80_000_000);
+    r1.propose(Timestamp(1_000_000), Bytes::from_static(b"first")).unwrap();
+    r1.poll_actions(&mut out);
+    r1.entries.submit(Timestamp(1_000_000), item(0, 99, Bytes::from_static(b"second")));
+    assert_eq!(r1.proposers.len(), 1);
+    assert!(r1.entries.proposable(true));
+    assert!(r1.last_slot_started.is_some());
+    assert_eq!(r1.slot_pace_at(), None);
+
+    // 3. proposers.is_empty()
+    let mut c3 = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]);
+    c3.tune_in_flight_slots = true;
+    c3.max_in_flight_slots = 8;
+    c3.max_batch_bytes = 256;
+    let mut r3 = Replica::new(c3, [], Timestamp(0)).unwrap();
+    r3.set_in_flight_slots(4).unwrap();
+    r3.request_rtt = Some(80_000_000);
+    r3.now = Timestamp(1_000_000);
+    r3.last_slot_started = Some(Timestamp(1_000_000));
+    r3.entries.submit(Timestamp(1_000_000), item(0, 1, Bytes::from_static(b"a")));
+    assert!(r3.proposers.is_empty());
+    assert_eq!(r3.slot_pace_at(), None);
+
+    // 4. proposers.len() >= cap with cap = 2 > 1
+    let mut r4 = paced_replica();
+    r4.set_in_flight_slots(2).unwrap();
+    r4.handle_timeout(Timestamp(41_000_000)).unwrap();
+    out.clear();
+    r4.poll_actions(&mut out);
+    r4.entries.submit(r4.now, item(0, 99, Bytes::from_static(b"c")));
+    r4.last_slot_started = Some(r4.now);
+    assert_eq!(r4.active_window(), 2);
+    assert_eq!(r4.proposers.len(), 2);
+    assert_eq!(r4.slot_pace_at(), None);
+
+    // 5. waiting().is_some()
+    let mut r5 = paced_replica();
+    let _ = r5.entries.new_batch(&[Piece::Entry(item(0, 99, Bytes::from_static(b"w")))]);
+    assert!(r5.entries.waiting().is_some());
+    assert_eq!(r5.slot_pace_at(), None);
+
+    // 6. has_relayed()
+    let mut r6 = paced_replica();
+    assert!(r6.entries.received(
+        alloc::vec![Piece::Entry(item(1, 77, Bytes::from_static(b"rel")))],
+        false,
+        64,
+        r6.now
+    ));
+    assert!(!r6.entries.pending_exceeds(128));
+    assert_eq!(r6.slot_pace_at(), None);
+
+    // 7. pending_urgent(max)
+    let mut r7 = paced_replica();
+    let mut urgent = item(0, 99, Bytes::new());
+    urgent.kind = Kind::Barrier;
+    r7.entries.submit(r7.now, urgent);
+    assert!(r7.entries.pending_urgent(256) && !r7.entries.pending_exceeds(128));
+    assert_eq!(r7.slot_pace_at(), None);
+
+    // 8. pending_exceeds(max / 2) & max / 2 -> max * 2
+    let mut r8 = paced_replica();
+    r8.entries.submit(r8.now, item(0, 99, Bytes::from(alloc::vec![b'a'; 140])));
+    assert!(!r8.entries.pending_urgent(256) && r8.entries.pending_exceeds(128));
+    assert_eq!(r8.slot_pace_at(), None);
+}

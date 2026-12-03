@@ -1,5 +1,7 @@
 use bytes::Bytes;
 
+use crate::codec::Reader;
+
 use super::*;
 
 fn static_piece(tag: u8) -> Piece {

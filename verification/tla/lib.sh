@@ -21,16 +21,17 @@ tlc() {
   local meta
   meta=$(mktemp -d)
   local workers=${TLA_WORKERS:-auto}
+  local xmx=${TLA_XMX:-6g}
   local args=(-cp tla2tools.jar tlc2.TLC "${@:4}" -workers "$workers" -deadlock -metadir "$meta" "$3.tla")
   cp "$jar" "$1/tla2tools.jar"
   local status
   if command -v java >/dev/null; then
-    (cd "$1" && timeout "$2" java -Xss8m -XX:+UseParallelGC "${args[@]}")
+    (cd "$1" && timeout -k 10 "$2" java "-Xmx$xmx" -Xss8m -XX:+UseParallelGC "${args[@]}")
     status=$?
   else
-    args=(-Xss8m -cp tla2tools.jar tlc2.TLC "${@:4}" -workers "$workers" -deadlock -metadir /tmp/tlc "$3.tla")
+    args=("-Xmx$xmx" -Xss8m -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC "${@:4}" -workers "$workers" -deadlock -metadir /tmp/tlc "$3.tla")
     # The time limit runs inside the container: killing the client would leave it running.
-    docker run --rm -v "$1:/spec" -w /spec eclipse-temurin:21.0.4_7-jre timeout "$2" java "${args[@]}"
+    docker run --rm -v "$1:/spec" -w /spec eclipse-temurin:21.0.4_7-jre timeout -k 10 "$2" java "${args[@]}"
     status=$?
   fi
   rm -f "$1/tla2tools.jar"

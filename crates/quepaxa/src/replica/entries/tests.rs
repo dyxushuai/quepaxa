@@ -75,4 +75,77 @@ mod route_model_tests {
         entries.route(false, Timestamp(30), &dedup);
         assert_eq!(entries.probes.d2_restarts, 2);
     }
+
+    #[test]
+    fn batch_count_tracks_live_batches() {
+        let mut entries = Entries::new(NodeId(0), 1);
+        assert_eq!(entries.batch_count(), 0);
+        entries.new_batch(&[]);
+        assert_eq!(entries.batch_count(), 1);
+        entries.new_batch(&[]);
+        assert_eq!(entries.batch_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod batch_unit_tests {
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::batch::{DataId, Entry, Item, Kind, Ref};
+    use crate::dedup::Dedup;
+    use crate::schedule::BatchKind;
+    use crate::types::Timestamp;
+
+    fn own_item(id: u64) -> Item {
+        Item {
+            entry: Entry {
+                origin: NodeId(0),
+                incarnation: 1,
+                id: ProposalId(id),
+                payload: Bytes::from_static(b"x"),
+            },
+            kind: Kind::App,
+        }
+    }
+
+    #[test]
+    fn batch_tracking_contains_ref_cut_and_duplicate_batched() {
+        let dedup = Dedup::default();
+        let r1 = Ref { id: DataId { origin: NodeId(2), incarnation: 1, seq: 7 }, len: 4, crc: 1 };
+        let other_id = DataId { origin: NodeId(2), incarnation: 1, seq: 8 };
+
+        let mut e = Entries::new(NodeId(0), 1);
+        let _ = e.new_batch(&[]);
+        assert_eq!(e.waiting(), None);
+        let s1 = e.new_batch(&[Piece::Entry(own_item(1))]);
+        assert_eq!(e.waiting(), Some(s1));
+
+        let mut e2 = Entries::new(NodeId(0), 1);
+        let s2 = e2.new_batch(&[Piece::Ref(r1)]);
+        assert_eq!(e2.waiting(), Some(s2));
+        assert!(e2.contains_ref(r1.id));
+        assert!(!e2.contains_ref(other_id));
+        let key = e2.batch_key(s2).unwrap();
+        assert!(e2.batch_value(key).is_some());
+
+        let mut e3 = Entries::new(NodeId(0), 1);
+        e3.submit(Timestamp(1), own_item(1));
+        assert_eq!(
+            e3.cut(false, BatchKind::Normal, 1024, Timestamp(1), &dedup, |_| false),
+            (None, false, Vec::new())
+        );
+        assert_eq!(e3.pending_keys().count(), 1);
+
+        let mut e4 = Entries::new(NodeId(0), 1);
+        let it = own_item(1);
+        e4.submit(Timestamp(1), it.clone());
+        assert!(e4.received(alloc::vec![Piece::Entry(it)], false, 16, Timestamp(1)));
+        let (Some(seq), _, _) = e4.cut(true, BatchKind::Normal, 1024, Timestamp(1), &dedup, |_| false) else {
+            panic!("cut must produce batch");
+        };
+        assert_eq!(e4.own[&ProposalId(1)].at, super::super::At::Batched { seq });
+        assert!(e4.own[&ProposalId(1)].copied);
+        assert!(e4.check(true, &dedup).is_ok());
+    }
 }
