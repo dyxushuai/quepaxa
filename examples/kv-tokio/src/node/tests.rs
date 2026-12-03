@@ -9,7 +9,7 @@ fn node(name: &str) -> Node {
     let cfg = quepaxa::Config::new([1; 16], quepaxa::NodeId(0), vec![quepaxa::NodeId(0)], [2; 32]);
     let replica = Replica::new(cfg, records, Timestamp(0)).unwrap();
     let (events, _) = tmpsc::channel(16);
-    let mut n = Node::new(replica, disk, HashMap::new(), u64::MAX, events);
+    let mut n = Node::new(replica, disk, Peers::default(), u64::MAX, events);
     n.drain();
     n
 }
@@ -24,12 +24,12 @@ fn every_report_reaches_the_replica_even_when_several_arrive_together() {
         reply,
     );
     n.drain();
-    let id = n.persists.last().expect("the proposal persists").id;
+    let id = n.persist.last_pending_id().expect("the proposal persists");
     // Two reports taken in one turn: the first produces actions, the second is a failure.
-    let report = |ok| Report { id, then: Vec::new(), ok };
-    n.written.advance(0, Some(report(true)));
-    n.written.advance(0, Some(report(false)));
+    n.persist.push_test_report(id, true);
+    n.persist.push_test_report(id, false);
     n.on_written();
+    assert!(n.persist.is_fenced());
     assert_eq!(
         n.replica.propose(n.now(), Bytes::from_static(b"x")),
         Err(quepaxa::Error::Fenced),
@@ -39,10 +39,7 @@ fn every_report_reaches_the_replica_even_when_several_arrive_together() {
 
 /// Acknowledges every persist issued so far, as the writer thread would.
 fn settle(n: &mut Node) {
-    while let Some(id) = n.persists.last().map(|p| p.id) {
-        n.persists.clear();
-        n.pending = 0;
-        n.written.advance(0, Some(Report { id, then: Vec::new(), ok: true }));
+    while n.persist.settle_manual_next() {
         n.on_written();
     }
 }
@@ -111,9 +108,9 @@ fn a_linearizable_read_sees_every_write_decided_before_it() {
 fn a_snapshot_is_taken_at_the_slot_the_event_loop_names() {
     let mut n = node("snapshot-cut");
     let (events, mut saved) = tmpsc::channel(4);
-    n.applier.as_mut().unwrap().0 =
-        Applier::new(n.replica.id(), n.replica.incarnation(), n.snapshots.clone(), events);
-    n.snapshot_every = 1;
+    let ApplyState::Manual(applier, _) = &mut n.applier else { panic!("manual applier") };
+    *applier = Applier::new(n.replica.id(), n.replica.incarnation(), n.snapshots.writer().clone(), events);
+    n.snapshots.set_every(1);
     let put = |v: &[u8]| Cmd::Write(Request::Put { key: b"k".to_vec(), value: v.to_vec(), prev_kv: false });
     let _first = ask(&mut n, put(b"1"));
     settle(&mut n);
@@ -129,76 +126,11 @@ fn a_snapshot_is_taken_at_the_slot_the_event_loop_names() {
     assert_eq!(t, through);
     let snap = decode_snapshot(&bytes).unwrap();
     assert_eq!((snap.through, &*snap.kv.get(b"k").unwrap().value), (through, &b"1"[..]));
-    assert_eq!(n.applier.as_ref().unwrap().0.kv().get(b"k").unwrap().value[..], b"2"[..]);
+    let ApplyState::Manual(applier, _) = &n.applier else { panic!("manual applier") };
+    assert_eq!(applier.kv().get(b"k").unwrap().value[..], b"2"[..]);
     // The log is compacted through the snapshot only once it is saved.
     n.on_event(Ev::SnapshotSaved { through: t, core, bytes, saved: Ok(true) });
-    assert_eq!(n.own_snapshot.as_ref().map(|(t, _)| *t), Some(through));
-}
-
-#[test]
-fn a_full_peer_queue_drops_frames_instead_of_blocking() {
-    let mut n = node("full-peer");
-    // Nothing drains these queues, like a peer that is unreachable.
-    let (msgs, mut rx) = tokio::sync::mpsc::channel(1);
-    let (bulk, _bulk) = tokio::sync::mpsc::channel(1);
-    n.peers.insert(1, PeerLink::new(msgs.clone(), msgs.clone(), msgs, bulk));
-    n.send(1, PeerFrame::Msg(Bytes::from_static(b"first")));
-    n.send(1, PeerFrame::Msg(Bytes::from_static(b"second")));
-    assert_eq!(rx.try_recv().unwrap(), PeerFrame::Msg(Bytes::from_static(b"first")).encode());
-    assert!(rx.try_recv().is_err(), "the frame that did not fit was dropped");
-}
-
-#[test]
-fn snapshots_take_the_bulk_queue_and_nothing_else_does() {
-    let mut n = node("bulk-peer");
-    let (ctrl, mut ctrl_rx) = tokio::sync::mpsc::channel(8);
-    let (msgs, mut msgs_rx) = tokio::sync::mpsc::channel(8);
-    let (data, mut data_rx) = tokio::sync::mpsc::channel(8);
-    let (bulk, mut bulk_rx) = tokio::sync::mpsc::channel(1);
-    n.peers.insert(1, PeerLink::new(ctrl, msgs, data, bulk));
-    let snapshot = || PeerFrame::Snapshot(Bytes::from_static(b"state"));
-    n.send(1, snapshot());
-    n.send(1, snapshot());
-    // The full bulk queue does not hold messages back.
-    n.send(1, PeerFrame::SnapshotRequest);
-    n.send(1, PeerFrame::Msg(Bytes::from_static(b"m")));
-    // OutboundClass routes Control (kind 10 = ForwardAck), Consensus (kind 1), Bulk (kind 13 = Data).
-    let wire = |kind: u8| {
-        let mut b = vec![b'Q', b'P', 3, kind];
-        b.extend_from_slice(&[0; 8]);
-        quepaxa::Outbound { to: quepaxa::NodeId(1), bytes: Bytes::from(b) }
-    };
-    n.send_outbound(wire(10));
-    n.send_outbound(wire(1));
-    n.send_outbound(wire(13));
-    assert_eq!(bulk_rx.try_recv().unwrap(), snapshot().encode());
-    assert!(bulk_rx.try_recv().is_err(), "the snapshot that did not fit was dropped");
-    assert_eq!(ctrl_rx.try_recv().unwrap(), PeerFrame::Msg(wire(10).bytes).encode());
-    assert!(ctrl_rx.try_recv().is_err());
-    assert_eq!(data_rx.try_recv().unwrap(), PeerFrame::Msg(wire(13).bytes).encode());
-    assert!(data_rx.try_recv().is_err());
-    assert_eq!(msgs_rx.try_recv().unwrap(), PeerFrame::SnapshotRequest.encode());
-    assert_eq!(msgs_rx.try_recv().unwrap(), PeerFrame::Msg(Bytes::from_static(b"m")).encode());
-    assert_eq!(msgs_rx.try_recv().unwrap(), PeerFrame::Msg(wire(1).bytes).encode());
-    assert!(msgs_rx.try_recv().is_err());
-}
-
-#[test]
-fn waiting_for_the_disk_ends_once_the_writer_catches_up() {
-    let written = Arc::new(Written::default());
-    let writer = written.clone();
-    let t = std::thread::spawn(move || {
-        for bytes in [10, 20, 30] {
-            std::thread::sleep(Duration::from_millis(5));
-            writer.advance(bytes, None);
-        }
-    });
-    written.wait_for(0);
-    written.wait_for(25);
-    assert!(written.lock().0 >= 25);
-    t.join().unwrap();
-    written.advance(u64::MAX, None);
-    written.wait_for(u64::MAX - 1);
+    assert_eq!(n.snapshots.own_through(), Some(through));
 }
 
 #[test]
@@ -244,7 +176,7 @@ fn lowering_in_flight_slots_at_runtime_does_not_shed_admitted_writes() {
     assert_eq!(admit, 16 * 1024);
     let replica = Replica::new(cfg, records, Timestamp(0)).unwrap();
     let (events, _) = tmpsc::channel(16);
-    let mut n = Node::new(replica, disk, HashMap::new(), u64::MAX, events);
+    let mut n = Node::new(replica, disk, Peers::default(), u64::MAX, events);
     n.admit_up_to(admit);
     n.drain();
 

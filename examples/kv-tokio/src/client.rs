@@ -2,10 +2,14 @@
 //! result finds the client waiting for it. Both front ends (lines and etcd gRPC) use these.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use quepaxa::{DropReason, NodeId, ProposalId};
-use tokio::sync::oneshot;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::sync::oneshot::error::TryRecvError;
+use tokio::sync::{mpsc as tmpsc, oneshot};
 
+use crate::node::Ev;
 use crate::ops::{Applied, RangeReq, Request, Response};
 
 #[derive(Debug)]
@@ -118,6 +122,99 @@ impl Pending {
     }
 }
 
+/// Longest request line; a longer one is answered with an error and closes the connection.
+pub const MAX_LINE: usize = 1 << 20;
+/// Requests one connection may have queued for replies (plus the one being written and the
+/// one being read); past that, its requests are no longer read (TCP pushes back on the
+/// client) until replies drain.
+pub const MAX_PIPELINE: usize = 1024;
+
+pub fn parse_cmd(line: &str) -> Option<Cmd> {
+    let ids = |s: &str| s.split(',').map(|i| i.parse().map(NodeId)).collect::<Result<Vec<_>, _>>().ok();
+    let words: Vec<&str> = line.split_whitespace().collect();
+    match words[..] {
+        ["PUT", k, v] => Some(Cmd::Write(Request::Put { key: k.into(), value: v.into(), prev_kv: false })),
+        ["GET", k] => Some(Cmd::Read { range: RangeReq::key(k.as_bytes()), linearizable: true }),
+        ["STALE", k] => Some(Cmd::Read { range: RangeReq::key(k.as_bytes()), linearizable: false }),
+        ["STATS"] => Some(Cmd::Stats),
+        ["RECONFIGURE", members] => Some(Cmd::Reconfigure(ids(members)?, Vec::new())),
+        ["RECONFIGURE", members, "LEADERS", order] => Some(Cmd::Reconfigure(ids(members)?, ids(order)?)),
+        ["LEADERS", order] => Some(Cmd::LeaderOrder(ids(order)?)),
+        _ => None,
+    }
+}
+
+/// Pipelined client connection: requests go to the node as they arrive, replies are
+/// written in request order.
+pub async fn serve_line(
+    r: impl AsyncRead + Unpin,
+    w: impl AsyncWrite + Unpin + Send + 'static,
+    events: tmpsc::Sender<Ev>,
+) {
+    let (tx, mut replies) = tmpsc::channel::<oneshot::Receiver<Reply>>(MAX_PIPELINE);
+    let writer = tokio::spawn(async move {
+        // Replies already available are written together; the buffer is flushed before
+        // waiting on one that is not.
+        let mut w = BufWriter::new(w);
+        while let Some(mut rx) = replies.recv().await {
+            let reply_line = match rx.try_recv() {
+                Ok(reply) => line(reply),
+                Err(TryRecvError::Empty) => {
+                    if w.flush().await.is_err() {
+                        return;
+                    }
+                    rx.await.map_or_else(|_| "ERR node stopped".to_owned(), line)
+                }
+                Err(TryRecvError::Closed) => "ERR node stopped".to_owned(),
+            };
+            let written = w.write_all(reply_line.as_bytes()).await.and(w.write_all(b"\n").await);
+            if written.is_err() || (replies.is_empty() && w.flush().await.is_err()) {
+                return;
+            }
+        }
+    });
+    let mut r = BufReader::new(r);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if !matches!((&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).await, Ok(1..)) {
+            break;
+        }
+        let (reply, rx) = oneshot::channel();
+        if buf.len() > MAX_LINE && buf.last() != Some(&b'\n') {
+            let _ = reply.send(Reply::Text(format!("ERR line longer than {MAX_LINE} bytes")));
+            let _ = tx.send(rx).await;
+            drop(tx);
+            // The writer closes its side once the error is out; the rest of the input is
+            // read and dropped meanwhile, as closing with unread input would reset the
+            // connection (macOS, Windows) and could discard the error.
+            let mut sink = tokio::io::sink();
+            let drain = tokio::io::copy(&mut r, &mut sink);
+            let _ = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(writer, drain) }).await;
+            return;
+        }
+        let text = buf.strip_suffix(b"\n").map_or(&buf[..], |l| l.strip_suffix(b"\r").unwrap_or(l));
+        match std::str::from_utf8(text).ok().and_then(parse_cmd) {
+            Some(cmd) => {
+                if events.send(Ev::Client { cmd, reply }).await.is_err() {
+                    break;
+                }
+            }
+            None => {
+                let _ = reply.send(Reply::Text(
+                    "ERR expected PUT <k> <v> | GET <k> | STALE <k> | STATS | RECONFIGURE <ids> [LEADERS <ids>] | LEADERS <ids>"
+                        .to_owned(),
+                ));
+            }
+        }
+        if tx.send(rx).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    let _ = writer.await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +299,64 @@ mod tests {
             line(Reply::Failed(Failure::Refused(quepaxa::Error::Busy))),
             format!("ERR {}", quepaxa::Error::Busy)
         );
+    }
+
+    #[test]
+    fn leader_orders_parse_alone_and_with_members() {
+        let order = [NodeId(2), NodeId(0), NodeId(1)];
+        assert!(matches!(parse_cmd("LEADERS 2,0,1"), Some(Cmd::LeaderOrder(o)) if o == order));
+        assert!(matches!(
+            parse_cmd("RECONFIGURE 0,1,2 LEADERS 2,0,1"),
+            Some(Cmd::Reconfigure(m, o)) if m == [NodeId(0), NodeId(1), NodeId(2)] && o == order
+        ));
+        assert!(parse_cmd("LEADERS 2,x").is_none());
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod line_tests {
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    /// A client connection served by `serve_line`, with the node side of its events.
+    async fn connect() -> (TcpStream, tmpsc::Receiver<Ev>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events, rx) = tmpsc::channel(4 * MAX_PIPELINE);
+        tokio::spawn(async move {
+            let (r, w) = listener.accept().await.unwrap().0.into_split();
+            serve_line(r, w, events).await
+        });
+        (TcpStream::connect(addr).await.unwrap(), rx)
+    }
+
+    #[tokio::test]
+    async fn an_overlong_line_is_refused() {
+        let (s, _events) = connect().await;
+        let (r, mut w) = s.into_split();
+        // More than the server reads before giving up: it must not reset the connection.
+        tokio::spawn(async move { w.write_all(&vec![b'x'; 2 * MAX_LINE]).await });
+        let mut reply = String::new();
+        BufReader::new(r).read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, format!("ERR line longer than {MAX_LINE} bytes\n"), "then the connection closes");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_reads_cannot_queue_unbounded_requests() {
+        let (s, mut events) = connect().await;
+        let (_r, mut w) = s.into_split();
+        // The node never answers: every request stays outstanding.
+        tokio::spawn(async move {
+            for _ in 0..3 * MAX_PIPELINE {
+                if w.write_all(b"GET k\n").await.is_err() {
+                    return;
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let held: Vec<Ev> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(held.len() <= MAX_PIPELINE + 2, "{} requests taken in", held.len());
+        assert!(held.len() >= MAX_PIPELINE, "{} requests taken in", held.len());
     }
 }

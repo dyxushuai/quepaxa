@@ -48,31 +48,26 @@ mod kv;
 mod node;
 mod ops;
 mod pb;
+mod peer_io;
+mod persist;
 mod storage;
 mod sync;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod turmoil_tests;
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
 
-use bytes::Bytes;
 use quepaxa::{Config, NodeId, Replica, Timestamp};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot::error::TryRecvError;
-use tokio::sync::{mpsc as tmpsc, oneshot};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc as tmpsc;
 
 /// The event loop and the snapshot thread allocate and free heavily at once; with the system
 /// allocator, cross-thread frees made compaction take 2-8 ms instead of under 2 ms.
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use client::{Cmd, Reply};
-use node::{Ev, MAX_FRAME, Node, PeerFrame, PeerLink};
-use ops::{RangeReq, Request};
+use node::Node;
 use storage::Disk;
 
 struct Args {
@@ -243,300 +238,6 @@ fn config(args: &Args) -> Config {
     cfg
 }
 
-/// Reads one length-prefixed frame; the buffer grows with the bytes actually received, so
-/// an advertised length alone cannot reserve memory.
-async fn read_frame(s: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Bytes> {
-    let len = s.read_u32_le().await? as usize;
-    if len > MAX_FRAME {
-        return Err(std::io::Error::other("frame too large"));
-    }
-    // Grows with the bytes that arrive, not with the advertised length.
-    let mut buf = Vec::new();
-    s.take(len as u64).read_to_end(&mut buf).await?;
-    if buf.len() != len {
-        return Err(std::io::ErrorKind::UnexpectedEof.into());
-    }
-    Ok(Bytes::from(buf))
-}
-
-/// Most time one chunk of a peer frame may take to be accepted by the socket.
-const STALL: Duration = Duration::from_secs(2);
-/// A frame is written in chunks of this size, each within `STALL`: a large snapshot on a
-/// slow but draining link is not cut off, a link that drains nothing is.
-const CHUNK: usize = 64 << 10;
-
-/// Whether `io` finished, successfully, within `STALL`.
-async fn within_stall(io: impl Future<Output = std::io::Result<()>>) -> bool {
-    matches!(tokio::time::timeout(STALL, io).await, Ok(Ok(())))
-}
-
-/// A bulk frame (a snapshot) is written in chunks of this size, each flushed within `STALL`
-/// and followed by a pause as long as it took. On a link whose bottleneck is one FIFO
-/// queue, the consensus connection's frames then wait behind at most one chunk and get at
-/// least half the link. Over 3 MiB/s with 1 ms latency, 64 KiB chunks (21 ms each) still
-/// outlast the commit latency and the followers suspect the leader; much smaller ones
-/// lose time to the timer's 1 ms granularity on every pause.
-const BULK_CHUNK: usize = 32 << 10;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FramePacing {
-    Unpaced,
-    Paced,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DialMode {
-    #[cfg(all(test, not(feature = "shuttle")))]
-    Eager,
-    Lazy,
-}
-
-/// Writes one length-prefixed frame, giving up if the socket stops taking bytes for `STALL`.
-/// A `Paced` frame yields between chunks (see `BULK_CHUNK`).
-async fn send_frame(w: &mut (impl AsyncWrite + Unpin), frame: &[u8], pacing: FramePacing) -> bool {
-    if !within_stall(w.write_u32_le(frame.len() as u32)).await {
-        return false;
-    }
-    if pacing == FramePacing::Unpaced {
-        for chunk in frame.chunks(CHUNK) {
-            if !within_stall(w.write_all(chunk)).await {
-                return false;
-            }
-        }
-        return true;
-    }
-    for chunk in frame.chunks(BULK_CHUNK) {
-        let started = tokio::time::Instant::now();
-        if !within_stall(async {
-            w.write_all(chunk).await?;
-            w.flush().await
-        })
-        .await
-        {
-            return false;
-        }
-        tokio::time::sleep(started.elapsed()).await;
-    }
-    true
-}
-
-/// `outbound`'s redial backoff.
-const MIN_BACKOFF: Duration = Duration::from_millis(100);
-const MAX_BACKOFF: Duration = Duration::from_secs(1);
-
-/// Keeps a connection to `peer`, reconnecting forever with exponential backoff (reset once
-/// a connection carries a frame); lost frames are retransmitted by the protocol. A connect
-/// that takes longer than `STALL`, or a socket that takes no bytes for that long, gives the
-/// connection up: on a link that silently drops packets (a partition), TCP would otherwise
-/// keep retrying with its own backoff and resume seconds after the link heals. A `Paced`
-/// connection paces its frames (see `BULK_CHUNK`).
-#[cfg(all(test, not(feature = "shuttle")))]
-async fn outbound<S, C>(me: u32, connect: impl Fn() -> C, rx: tmpsc::Receiver<Vec<u8>>, pacing: FramePacing)
-where
-    S: AsyncWrite + Unpin,
-    C: Future<Output = std::io::Result<S>>,
-{
-    outbound_with(me, connect, rx, pacing, DialMode::Eager).await;
-}
-
-/// Keeps a connection to `peer`, optionally waiting until the first queued frame before
-/// dialing (`DialMode::Lazy`) so idle bulk/data channels open no sockets and TCP starts with
-/// the link's live RTT rather than an empty startup handshake.
-async fn outbound_with<S, C>(
-    me: u32,
-    connect: impl Fn() -> C,
-    mut rx: tmpsc::Receiver<Vec<u8>>,
-    pacing: FramePacing,
-    dial: DialMode,
-) where
-    S: AsyncWrite + Unpin,
-    C: Future<Output = std::io::Result<S>>,
-{
-    let mut backoff = MIN_BACKOFF;
-    let mut pending: Option<Vec<u8>> = None;
-    loop {
-        if dial == DialMode::Lazy && pending.is_none() {
-            let Some(frame) = rx.recv().await else { return };
-            pending = Some(frame);
-        }
-        if let Ok(Ok(s)) = tokio::time::timeout(STALL, connect()).await {
-            // Frames queued while the previous batch was written go out in one syscall.
-            let mut w = BufWriter::with_capacity(CHUNK, s);
-            let mut ok = send_frame(&mut w, &me.to_le_bytes(), FramePacing::Unpaced).await;
-            if ok && let Some(frame) = pending.take() {
-                ok = send_frame(&mut w, &frame, pacing).await;
-                while ok && let Ok(frame) = rx.try_recv() {
-                    ok = send_frame(&mut w, &frame, pacing).await;
-                }
-                ok = ok && within_stall(w.flush()).await;
-                if ok {
-                    backoff = MIN_BACKOFF;
-                }
-            } else {
-                ok = ok && within_stall(w.flush()).await;
-            }
-            while ok {
-                let Some(frame) = rx.recv().await else { return };
-                ok = send_frame(&mut w, &frame, pacing).await;
-                while ok && let Ok(frame) = rx.try_recv() {
-                    ok = send_frame(&mut w, &frame, pacing).await;
-                }
-                if !ok || !within_stall(w.flush()).await {
-                    break;
-                }
-                backoff = MIN_BACKOFF;
-            }
-        }
-        if rx.is_closed() {
-            return;
-        }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
-    }
-}
-
-/// Frames queued for one peer's consensus connection.
-const MSG_QUEUE: usize = 4096;
-/// Snapshots queued for one peer's bulk connection besides the one being sent: each may be
-/// up to `MAX_FRAME`, and a peer that asks again meanwhile can wait for the next.
-const BULK_QUEUE: usize = 1;
-
-/// Starts four connections to a peer: liveness/probes on `ctrl`, consensus messages on `msgs`,
-/// bulk data (`Data`, `Entries`) unpaced on `data`, and snapshots paced on `bulk`, so liveness
-/// never waits behind proposal payloads and consensus never waits behind bulk data or
-/// snapshots. Connections dial lazily on their first queued frame; the peer tells them apart
-/// by frame kind.
-fn peer_link<S, C>(me: u32, connect: impl Fn() -> C + Clone + Send + 'static) -> PeerLink
-where
-    S: AsyncWrite + Unpin + Send + 'static,
-    C: Future<Output = std::io::Result<S>> + Send + 'static,
-{
-    let (ctrl, rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
-    let (msgs, rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
-    let (data, rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
-    let (bulk, rx) = tmpsc::channel(BULK_QUEUE);
-    tokio::spawn(outbound_with(me, connect, rx, FramePacing::Paced, DialMode::Lazy));
-    PeerLink::new(ctrl, msgs, data, bulk)
-}
-
-/// Connects to a peer for `outbound`.
-async fn dial(addr: SocketAddr) -> std::io::Result<TcpStream> {
-    let s = TcpStream::connect(addr).await?;
-    let _ = s.set_nodelay(true);
-    Ok(s)
-}
-
-async fn inbound(s: impl AsyncRead + Unpin, events: tmpsc::Sender<Ev>) {
-    let mut s = BufReader::with_capacity(64 << 10, s);
-    let Ok(Ok(hello)) = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut s)).await else {
-        return;
-    };
-    let Ok(from) = <[u8; 4]>::try_from(&hello[..]).map(u32::from_le_bytes) else { return };
-    while let Ok(frame) = read_frame(&mut s).await {
-        if let Some(frame) = PeerFrame::decode(frame)
-            && events.send(Ev::Peer { from, frame }).await.is_err()
-        {
-            return;
-        }
-    }
-}
-
-fn parse_cmd(line: &str) -> Option<Cmd> {
-    let ids = |s: &str| s.split(',').map(|i| i.parse().map(NodeId)).collect::<Result<Vec<_>, _>>().ok();
-    let words: Vec<&str> = line.split_whitespace().collect();
-    match words[..] {
-        ["PUT", k, v] => Some(Cmd::Write(Request::Put { key: k.into(), value: v.into(), prev_kv: false })),
-        ["GET", k] => Some(Cmd::Read { range: RangeReq::key(k.as_bytes()), linearizable: true }),
-        ["STALE", k] => Some(Cmd::Read { range: RangeReq::key(k.as_bytes()), linearizable: false }),
-        ["STATS"] => Some(Cmd::Stats),
-        ["RECONFIGURE", members] => Some(Cmd::Reconfigure(ids(members)?, Vec::new())),
-        ["RECONFIGURE", members, "LEADERS", order] => Some(Cmd::Reconfigure(ids(members)?, ids(order)?)),
-        ["LEADERS", order] => Some(Cmd::LeaderOrder(ids(order)?)),
-        _ => None,
-    }
-}
-
-/// Longest request line; a longer one is answered with an error and closes the connection.
-const MAX_LINE: usize = 1 << 20;
-/// Requests one connection may have queued for replies (plus the one being written and the
-/// one being read); past that, its requests are no longer read (TCP pushes back on the
-/// client) until replies drain.
-const MAX_PIPELINE: usize = 1024;
-
-/// Pipelined client connection: requests go to the node as they arrive, replies are
-/// written in request order.
-async fn client(
-    r: impl AsyncRead + Unpin,
-    w: impl AsyncWrite + Unpin + Send + 'static,
-    events: tmpsc::Sender<Ev>,
-) {
-    let (tx, mut replies) = tmpsc::channel::<oneshot::Receiver<Reply>>(MAX_PIPELINE);
-    let writer = tokio::spawn(async move {
-        // Replies already available are written together; the buffer is flushed before
-        // waiting on one that is not.
-        let mut w = BufWriter::new(w);
-        while let Some(mut rx) = replies.recv().await {
-            let line = match rx.try_recv() {
-                Ok(reply) => client::line(reply),
-                Err(TryRecvError::Empty) => {
-                    if w.flush().await.is_err() {
-                        return;
-                    }
-                    rx.await.map_or_else(|_| "ERR node stopped".to_owned(), client::line)
-                }
-                Err(TryRecvError::Closed) => "ERR node stopped".to_owned(),
-            };
-            let written = w.write_all(line.as_bytes()).await.and(w.write_all(b"\n").await);
-            if written.is_err() || (replies.is_empty() && w.flush().await.is_err()) {
-                return;
-            }
-        }
-    });
-    let mut r = BufReader::new(r);
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        if !matches!((&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut line).await, Ok(1..)) {
-            break;
-        }
-        let (reply, rx) = oneshot::channel();
-        if line.len() > MAX_LINE && line.last() != Some(&b'\n') {
-            let _ = reply.send(Reply::Text(format!("ERR line longer than {MAX_LINE} bytes")));
-            let _ = tx.send(rx).await;
-            drop(tx);
-            // The writer closes its side once the error is out; the rest of the input is
-            // read and dropped meanwhile, as closing with unread input would reset the
-            // connection (macOS, Windows) and could discard the error.
-            let mut sink = tokio::io::sink();
-            let drain = tokio::io::copy(&mut r, &mut sink);
-            let _ = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(writer, drain) }).await;
-            return;
-        }
-        let text = line.strip_suffix(b"\n").map_or(&line[..], |l| l.strip_suffix(b"\r").unwrap_or(l));
-        match std::str::from_utf8(text).ok().and_then(parse_cmd) {
-            Some(cmd) => {
-                if events.send(Ev::Client { cmd, reply }).await.is_err() {
-                    break;
-                }
-            }
-            None => {
-                let _ = reply.send(Reply::Text(
-                    "ERR expected PUT <k> <v> | GET <k> | STALE <k> | STATS | RECONFIGURE <ids> [LEADERS <ids>] | LEADERS <ids>"
-                        .to_owned(),
-                ));
-            }
-        }
-        if tx.send(rx).await.is_err() {
-            break;
-        }
-    }
-    drop(tx);
-    let _ = writer.await;
-}
-
 fn seed() -> [u8; 32] {
     let mut s = [0u8; 32];
     getrandom::fill(&mut s).expect("OS randomness");
@@ -564,16 +265,7 @@ async fn main() {
     let (disk, records) = Disk::open(&args.data).expect("open data directory");
     let replica = Replica::new(cfg, records, Timestamp(0)).expect("recover replica");
 
-    let mut peers = HashMap::new();
-    let mut listen = None;
-    for (i, addr) in args.members.iter().chain(&args.peers) {
-        if *i == args.id {
-            listen = Some(*addr);
-            continue;
-        }
-        let addr = *addr;
-        peers.insert(*i, peer_link(args.id, move || dial(addr)));
-    }
+    let (peers, listen) = peer_io::tcp_peers(args.id, args.members.iter().chain(&args.peers).copied());
     let listen = listen.expect("--members or --peers must include --id");
     // Bounded: a busy replica thread holds peers and clients back; their tasks await room.
     let (events, rx) = tmpsc::channel(65_536);
@@ -605,17 +297,11 @@ async fn main() {
             }
         });
     }
-    let peer_events = events.clone();
-    tokio::spawn(async move {
-        while let Ok((s, _)) = peer_listener.accept().await {
-            let _ = s.set_nodelay(true);
-            tokio::spawn(inbound(s, peer_events.clone()));
-        }
-    });
+    peer_io::spawn_tcp_inbound(peer_listener, events.clone());
     while let Ok((s, _)) = client_listener.accept().await {
         let _ = s.set_nodelay(true);
         let (r, w) = s.into_split();
-        tokio::spawn(client(r, w, events.clone()));
+        tokio::spawn(client::serve_line(r, w, events.clone()));
     }
 }
 
@@ -635,17 +321,6 @@ mod tests {
         let twice = args(&format!("{base} --peers 1=127.0.0.1:4")).err().unwrap();
         assert!(twice.contains("replica 1 is listed twice"), "{twice}");
         assert!(args("--id 0 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2,0=127.0.0.1:3").is_err());
-    }
-
-    #[test]
-    fn leader_orders_parse_alone_and_with_members() {
-        let order = [NodeId(2), NodeId(0), NodeId(1)];
-        assert!(matches!(parse_cmd("LEADERS 2,0,1"), Some(Cmd::LeaderOrder(o)) if o == order));
-        assert!(matches!(
-            parse_cmd("RECONFIGURE 0,1,2 LEADERS 2,0,1"),
-            Some(Cmd::Reconfigure(m, o)) if m == [NodeId(0), NodeId(1), NodeId(2)] && o == order
-        ));
-        assert!(parse_cmd("LEADERS 2,x").is_none());
     }
 
     #[test]
@@ -694,125 +369,5 @@ mod tests {
         assert!(Replica::new(zero, [], Timestamp(0)).is_err(), "the replica's own validation refuses it");
         let bad = args(&format!("{base} --retransmit-ms soon")).err().unwrap();
         assert!(bad.starts_with("--retransmit-ms"), "{bad}");
-    }
-
-    /// A client connection served by `client`, with the node side of its events.
-    async fn connect() -> (TcpStream, tmpsc::Receiver<Ev>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (events, rx) = tmpsc::channel(4 * MAX_PIPELINE);
-        tokio::spawn(async move {
-            let (r, w) = listener.accept().await.unwrap().0.into_split();
-            client(r, w, events).await
-        });
-        (TcpStream::connect(addr).await.unwrap(), rx)
-    }
-
-    #[tokio::test]
-    async fn an_overlong_line_is_refused() {
-        let (s, _events) = connect().await;
-        let (r, mut w) = s.into_split();
-        // More than the server reads before giving up: it must not reset the connection.
-        tokio::spawn(async move { w.write_all(&vec![b'x'; 2 * MAX_LINE]).await });
-        let mut reply = String::new();
-        BufReader::new(r).read_to_string(&mut reply).await.unwrap();
-        assert_eq!(reply, format!("ERR line longer than {MAX_LINE} bytes\n"), "then the connection closes");
-    }
-
-    #[tokio::test]
-    async fn a_client_that_never_reads_cannot_queue_unbounded_requests() {
-        let (s, mut events) = connect().await;
-        let (_r, mut w) = s.into_split();
-        // The node never answers: every request stays outstanding.
-        tokio::spawn(async move {
-            for _ in 0..3 * MAX_PIPELINE {
-                if w.write_all(b"GET k\n").await.is_err() {
-                    return;
-                }
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let held: Vec<Ev> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(held.len() <= MAX_PIPELINE + 2, "{} requests taken in", held.len());
-        assert!(held.len() >= MAX_PIPELINE, "{} requests taken in", held.len());
-    }
-
-    #[tokio::test]
-    async fn a_peer_connection_that_stops_draining_is_redialed() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (tx, rx) = tmpsc::channel(4096);
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(outbound(0, move || dial(addr), rx, FramePacing::Unpaced));
-        // The first connection is accepted and never read, like a link that drops packets.
-        let (_stuck, _) = listener.accept().await.unwrap();
-        tokio::spawn(async move { while tx.send(vec![0; 64 << 10]).await.is_ok() {} });
-        let redial = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await;
-        assert!(redial.is_ok(), "the sender kept waiting on a connection that drains nothing");
-    }
-
-    #[tokio::test]
-    async fn a_large_frame_to_a_slow_but_draining_peer_is_not_cut_off() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (tx, rx) = tmpsc::channel(4);
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(outbound(0, move || dial(addr), rx, FramePacing::Paced));
-        let (s, _) = listener.accept().await.unwrap();
-        const LEN: usize = 16 << 20; // a large snapshot
-        tx.send(vec![7; LEN]).await.unwrap();
-        // About 3 MiB/s: the frame takes far longer than `STALL`, but bytes keep moving.
-        let mut s = BufReader::new(s);
-        let mut got = 0;
-        let mut buf = vec![0; CHUNK];
-        let started = std::time::Instant::now();
-        while got < 4 + 4 + LEN {
-            let n = s.read(&mut buf).await.unwrap();
-            assert!(n > 0, "the connection was given up after {got} bytes");
-            got += n;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(started.elapsed() > STALL, "the link was not slow enough to test anything");
-    }
-
-    #[tokio::test]
-    async fn peer_link_dials_lazily_on_first_frame() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let link = peer_link(7, move || dial(addr));
-
-        // No frame queued yet: peer_link must not connect eagerly.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err(),
-            "peer_link dialed before any frame was queued"
-        );
-
-        // Sending a frame triggers a lazy dial and delivers the hello + frame.
-        link.send(node::PeerFrame::SnapshotRequest);
-        let (mut s, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
-            .await
-            .expect("peer_link did not connect after queueing a frame")
-            .unwrap();
-        let hello = read_frame(&mut s).await.unwrap();
-        assert_eq!(hello.as_ref(), &7u32.to_le_bytes());
-        let frame = read_frame(&mut s).await.unwrap();
-        assert!(!frame.is_empty());
-
-        // Dropping the channel while a lazy frame is pending against an unreachable peer exits cleanly.
-        let (tx, rx) = tmpsc::channel(4);
-        tx.send(vec![1, 2, 3]).await.unwrap();
-        let task = tokio::spawn(outbound_with(
-            7,
-            || async {
-                Err::<tokio::io::DuplexStream, _>(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
-            },
-            rx,
-            FramePacing::Unpaced,
-            DialMode::Lazy,
-        ));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        drop(tx);
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .expect("outbound_with leaked after receiver closed")
-            .unwrap();
     }
 }

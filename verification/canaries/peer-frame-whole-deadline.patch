@@ -1,8 +1,8 @@
-diff --git a/examples/kv-tokio/src/main.rs b/examples/kv-tokio/src/main.rs
-index 96b09d4..a637c9f 100644
---- a/examples/kv-tokio/src/main.rs
-+++ b/examples/kv-tokio/src/main.rs
-@@ -253,7 +253,7 @@ async fn send_frame(w: &mut (impl AsyncWrite + Unpin), frame: &[u8], bulk: bool)
+diff --git a/examples/kv-tokio/src/peer_io.rs b/examples/kv-tokio/src/peer_io.rs
+index 0000000..0000000 100644
+--- a/examples/kv-tokio/src/peer_io.rs
++++ b/examples/kv-tokio/src/peer_io.rs
+@@ -215,7 +215,7 @@ async fn send_frame(w: &mut (impl AsyncWrite + Unpin), frame: &[u8], pacing: Fra
          }
          return true;
      }
