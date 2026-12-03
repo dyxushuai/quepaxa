@@ -12,9 +12,9 @@ crates/quepaxa/src/rng.rs: replace >> with << in ChaCha20::next_u32
 crates/quepaxa/src/rng.rs: replace | with ^ in ChaCha20::next_u64
 crates/quepaxa/src/batch.rs: replace | with ^
 crates/quepaxa/src/batch.rs: replace | with ^
-crates/quepaxa/src/batch.rs: replace | with ^ in encode
-crates/quepaxa/src/batch.rs: replace < with <= in changes
-crates/quepaxa/src/batch.rs: replace < with <= in refs
+crates/quepaxa/src/batch/wire.rs: replace | with ^ in encode
+crates/quepaxa/src/batch/wire.rs: replace < with <= in changes
+crates/quepaxa/src/batch/wire.rs: replace < with <= in refs
 crates/quepaxa/src/replica/watch.rs: replace < with <= in Replica::earliest_forwarded_late_at
 crates/quepaxa/src/replica/watch.rs: replace <= with > in Replica::earliest_forwarded_hedge_at
 

@@ -1,7 +1,7 @@
-diff --git a/crates/quepaxa/src/replica/mod.rs b/crates/quepaxa/src/replica/mod.rs
---- a/crates/quepaxa/src/replica/mod.rs
-+++ b/crates/quepaxa/src/replica/mod.rs
-@@ -206,7 +206,7 @@ impl Replica {
+diff --git a/crates/quepaxa/src/replica/init.rs b/crates/quepaxa/src/replica/init.rs
+--- a/crates/quepaxa/src/replica/init.rs
++++ b/crates/quepaxa/src/replica/init.rs
+@@ -112,7 +112,7 @@
                  "leader_order differs from the one this replica's durable state was built with",
              ));
          }
