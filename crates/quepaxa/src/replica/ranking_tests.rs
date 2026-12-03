@@ -4,13 +4,13 @@ mod exploration;
 mod membership;
 mod moves;
 
-use super::placement::PROBE_INTERVAL;
+use super::placement::{Exclusion, Led, PROBE_INTERVAL, Periods, Placement, Target, TickInput, WRITE_FLOOR};
 use super::*;
-use crate::placement_policy::{Exclusion, Led, Periods, Target, WRITE_FLOOR};
 
 const MS: u64 = 1_000_000;
 const SUSTAIN: u64 = 180 * PROBE_INTERVAL;
 const HOLD: u64 = 600 * PROBE_INTERVAL;
+const PERIODS: Periods = Periods { sustain: SUSTAIN, hold: HOLD };
 /// A round trip a member does not report.
 const UNKNOWN: u64 = u64::MAX;
 
@@ -22,6 +22,94 @@ const WAN: [[u64; 5]; 5] = [
     [180, 110, 230, 0, 300],
     [120, 170, 190, 300, 0],
 ];
+
+/// Standalone `Placement` unit-test harness (`me` leading with `order`).
+struct Unit {
+    me: NodeId,
+    order: Vec<NodeId>,
+    placement: Placement,
+    last_move: Option<Vec<u32>>,
+    next_id: u64,
+}
+
+impl Unit {
+    fn new(me: u32, order: &[u32]) -> Self {
+        let members: Vec<NodeId> = order.iter().copied().map(NodeId).collect();
+        Self {
+            me: NodeId(me),
+            order: members,
+            placement: Placement::new(Timestamp(0), NodeId(order[0])),
+            last_move: None,
+            next_id: 0,
+        }
+    }
+
+    fn round(&mut self, t: u64, rtt: &[&[u64]], writes: &[(u32, u64)]) -> Option<Vec<u32>> {
+        let now = Timestamp(t);
+        seed_rtts(&mut self.placement, self.me, now, rtt);
+        self.placement.seed_writes(now, writes.iter().map(|&(o, n)| (NodeId(o), n)));
+        let out = self.placement.tick(TickInput {
+            now,
+            me: self.me,
+            incarnation: 1,
+            periods: PERIODS,
+            applied_members: &self.order,
+            committed_order: &self.order,
+            may_move: self.order[0] == self.me,
+        });
+        if let Some(order) = out.move_order {
+            let id = ProposalId(self.next_id);
+            self.next_id += 1;
+            self.placement.on_submitted(id);
+            let moved: Vec<u32> = order.into_iter().map(|n| n.0).collect();
+            self.last_move = Some(moved.clone());
+            Some(moved)
+        } else {
+            None
+        }
+    }
+
+    fn rounds(&mut self, from: u64, secs: u64, rtt: &[&[u64]], writes: &[(u32, u64)]) -> u64 {
+        let mut t = from;
+        for _ in 0..secs {
+            self.round(t, rtt, writes);
+            t += PROBE_INTERVAL;
+        }
+        t
+    }
+
+    fn moved(&self) -> Option<&[u32]> {
+        self.last_move.as_deref()
+    }
+
+    fn first(&self) -> Option<u32> {
+        self.last_move.as_ref().map(|o| o[0])
+    }
+
+    fn led(&mut self, member: u32, ms: u64, rounds: u64, at: u64) {
+        self.placement.seed_led(NodeId(member), make_led(ms, rounds, at));
+    }
+}
+
+fn seed_rtts(p: &mut Placement, me: NodeId, now: Timestamp, rtt: &[&[u64]]) {
+    let me_idx = me.0 as usize;
+    for (a, row) in rtt.iter().enumerate() {
+        let table: Vec<(NodeId, u64)> = row
+            .iter()
+            .enumerate()
+            .filter(|(b, ms)| *b != a && **ms != UNKNOWN)
+            .map(|(b, ms)| (NodeId(b as u32), ms * MS))
+            .collect();
+        if a == me_idx {
+            for (n, v) in table {
+                p.seed_rtt(n, v, now);
+            }
+        } else if !table.is_empty() {
+            // A member that reports nothing has sent no table.
+            p.seed_table(NodeId(a as u32), table, now);
+        }
+    }
+}
 
 /// Replica `me` of `members`, leading with `order`, placement on.
 fn leader(me: u32, order: &[u32]) -> Replica {
@@ -37,30 +125,11 @@ fn leader(me: u32, order: &[u32]) -> Replica {
     r
 }
 
-/// One probe round at `t`: every member reports `rtt` (ms, by id) fresh, and `writes`
-/// application entries per origin were applied since the last round.
+/// One probe round at `t` on a full `Replica`.
 fn round(r: &mut Replica, t: u64, rtt: &[&[u64]], writes: &[(u32, u64)]) {
     let now = Timestamp(t);
-    let me = r.me.0 as usize;
-    for (a, row) in rtt.iter().enumerate() {
-        let table: Vec<(NodeId, u64)> = row
-            .iter()
-            .enumerate()
-            .filter(|(b, ms)| *b != a && **ms != UNKNOWN)
-            .map(|(b, ms)| (NodeId(b as u32), ms * MS))
-            .collect();
-        if a == me {
-            for (n, v) in table {
-                r.placement.rtt.insert(n, (v, now));
-            }
-        } else if !table.is_empty() {
-            // A member that reports nothing has sent no table.
-            r.placement.tables.insert(NodeId(a as u32), (table, now));
-        }
-    }
-    r.placement.writes = writes.iter().map(|&(o, n)| (NodeId(o), n)).collect();
-    r.placement.last_write = Some(now);
-    r.placement.next_probe = Some(now);
+    seed_rtts(&mut r.placement, r.me, now, rtt);
+    r.placement.seed_writes(now, writes.iter().map(|&(o, n)| (NodeId(o), n)));
     r.handle_timeout(now).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
@@ -76,9 +145,9 @@ fn rounds(r: &mut Replica, from: u64, secs: u64, rtt: &[&[u64]], writes: &[(u32,
     t
 }
 
-/// The order placement submitted, if any.
+/// The order placement submitted on `r`, if any.
 fn moved(r: &Replica) -> Option<Vec<u32>> {
-    let id = r.placement.policy.moving()?;
+    let id = r.placement.moving()?;
     let item = r
         .entries
         .pending()
@@ -116,30 +185,23 @@ fn rows(m: &[[u64; 3]; 3]) -> Vec<&[u64]> {
 const LAN: [[u64; 3]; 3] = [[0, 2, 2], [2, 0, 2], [2, 2, 0]];
 const ALL: [(u32, u64); 3] = [(0, 10), (1, 10), (2, 10)];
 
-/// `rounds` samples of the writers' tail around `ms` (±1 ms) under `member`, over the
-/// sustained period up to `at`.
-fn led(r: &mut Replica, member: u32, ms: u64, rounds: u64, at: u64) {
+/// `rounds` samples of the writers' tail around `ms` (±1 ms) over the sustained period up to `at`.
+fn make_led(ms: u64, rounds: u64, at: u64) -> Led {
     let mut l = Led::default();
     l.add(ms * 1_000, Timestamp(at.saturating_sub(SUSTAIN)));
     for k in 0..rounds {
         l.add(ms * 1_000 + if k % 2 == 0 { 1_000 } else { 0 }, Timestamp(at));
     }
     l.add(ms * 1_000 - 1_000, Timestamp(at));
-    r.placement.policy.insert_led(NodeId(member), l);
+    l
 }
 
-/// The member a trial or move put first, if any.
-fn first(r: &Replica) -> Option<u32> {
-    moved(r).map(|o| o[0])
-}
-
-/// Replica 0 leading, its tenure measured at `ms`; one probe round after the sustained
-/// period.
-fn explored(ms: u64, others: &[(u32, u64, u64)]) -> Replica {
-    let mut r = leader(0, &[0, 1, 2]);
-    led(&mut r, 0, ms, 20, SUSTAIN);
+/// Replica 0 leading, its tenure measured at `ms`.
+fn explored_unit(ms: u64, others: &[(u32, u64, u64)]) -> Unit {
+    let mut u = Unit::new(0, &[0, 1, 2]);
+    u.led(0, ms, 20, SUSTAIN);
     for &(m, ms, at) in others {
-        led(&mut r, m, ms, 20, at);
+        u.led(m, ms, 20, at);
     }
-    r
+    u
 }

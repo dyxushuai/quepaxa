@@ -19,7 +19,6 @@ mod log;
 mod messages;
 mod placement;
 mod proposing;
-mod ranking;
 mod reads;
 mod recovery;
 mod retire;
@@ -319,12 +318,15 @@ impl Replica {
         }
     }
 
+    pub(super) fn restart_placement_hold(&mut self) {
+        let leader = self.applied_schedule.leader(Slot(self.emitted));
+        let changed = self.applied_schedule.generation() > 0;
+        self.placement.on_restart(self.now, leader, changed);
+    }
+
     fn fence(&mut self) {
         self.phase.fence();
-        let moving = self.placement.policy.moving();
-        if let Some(id) = moving {
-            self.placement.policy.on_resolved(id);
-        }
+        let moving = self.placement.fence();
         let internal = [self.retirement.fence(), moving];
         self.watch.fwd.clear();
         for id in self.entries.fence().into_iter().map(|l| l.id).filter(|id| !internal.contains(&Some(*id))) {

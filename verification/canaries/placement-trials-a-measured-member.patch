@@ -1,7 +1,7 @@
-diff --git a/crates/quepaxa/src/placement_policy.rs b/crates/quepaxa/src/placement_policy.rs
+diff --git a/crates/quepaxa/src/replica/placement/policy.rs b/crates/quepaxa/src/replica/placement/policy.rs
 index d84ad1a..7dbe400 100644
---- a/crates/quepaxa/src/placement_policy.rs
-+++ b/crates/quepaxa/src/placement_policy.rs
+--- a/crates/quepaxa/src/replica/placement/policy.rs
++++ b/crates/quepaxa/src/replica/placement/policy.rs
 @@ -374,7 +374,7 @@ impl Policy {
          // Exploring: the next tied member not measured, best placed first; no hold between
          // steps, each tenure already took a sustained period.

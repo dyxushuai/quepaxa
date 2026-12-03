@@ -109,7 +109,6 @@ pub mod guide;
 #[doc(hidden)]
 pub mod inspect;
 mod pipeline_tuner;
-mod placement_policy;
 mod proposal;
 mod proposer;
 mod recorder;

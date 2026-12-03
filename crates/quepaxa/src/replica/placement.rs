@@ -1,237 +1,476 @@
-//! Leader placement, measurement side: round trips between members and where writes come
-//! from. `ranking.rs` decides from them where the leader goes.
+//! Leader placement: round-trip probing, write-rate and commit-tail measurement, candidate
+//! cost ranking, and the tenure/hysteresis policy (`placement/policy.rs`).
 //!
 //! With `Config::placement`, a member probes every other member of the epoch in force once a
-//! `PROBE_INTERVAL` while writes are being applied: an `RttProbe` carries its clock and its
-//! own smoothed round trips, the receiver echoes the clock in an `RttReply`, and the sender
-//! folds the measured round trip into a per-member average. The receiver also keeps the
-//! table, so the leader holds every member's view. Writes are counted per origin as they
-//! are applied, so no member reports a rate. Members without placement neither probe nor
-//! answer: their round trips stay unknown.
-//!
+//! `PROBE_INTERVAL` while writes are being applied: an `RttProbe` carries its clock, its own
+//! smoothed round trips, and its 90th-percentile commit latency; the receiver echoes the
+//! clock in an `RttReply` and retains the table, so the leader holds every member's view.
 //! Probing stops `ACTIVE_FOR` after the last write is applied, so an idle cluster goes
 //! quiet, and starts again with the next write. Nothing here is persisted: a restarted
 //! replica measures afresh.
 
+mod policy;
+mod ranking;
+
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use super::Replica;
+pub(super) use policy::PROBE_INTERVAL;
+pub(super) use policy::Periods;
+#[cfg(test)]
+pub(super) use policy::{Exclusion, Led, Policy, Target, Tenure, WRITE_FLOOR};
+use ranking::RttView;
+
 use crate::batch::{Entry, Item, Kind};
 use crate::codec::Body;
-pub(super) use crate::placement_policy::PROBE_INTERVAL;
-use crate::placement_policy::Policy;
-use crate::types::{NodeId, Slot, Timestamp};
+use crate::types::{NodeId, ProposalId, Timestamp};
 
 /// A round trip or table older than this is unknown.
 pub(super) const FRESH_FOR: u64 = 4 * PROBE_INTERVAL;
 /// Own commit latencies kept per probe round for its percentile: past this, every other one
 /// is dropped and half as many are kept from then on, so the samples span the whole round.
 const LATENCY_SAMPLES: usize = 1024;
-
 /// Probing stops this long after the last write is applied.
 pub(super) const ACTIVE_FOR: u64 = 4 * PROBE_INTERVAL;
 
+/// Explicit lifecycle for round-trip probing: idle until an application entry is applied,
+/// then probing once per `PROBE_INTERVAL` until `ACTIVE_FOR` elapses after the last write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+enum ProbeSchedule {
+    #[default]
+    Idle,
+    Active {
+        last_write: Timestamp,
+        next_probe: Timestamp,
+    },
+}
+
+impl ProbeSchedule {
+    fn next_probe(self) -> Option<Timestamp> {
+        match self {
+            ProbeSchedule::Idle => None,
+            ProbeSchedule::Active { next_probe, .. } => Some(next_probe),
+        }
+    }
+
+    fn note_write(&mut self, now: Timestamp) {
+        *self = match *self {
+            ProbeSchedule::Idle => ProbeSchedule::Active { last_write: now, next_probe: now },
+            ProbeSchedule::Active { next_probe, .. } => ProbeSchedule::Active { last_write: now, next_probe },
+        };
+    }
+
+    fn advance(&mut self, now: Timestamp) -> bool {
+        let ProbeSchedule::Active { last_write, next_probe } = *self else {
+            return false;
+        };
+        if next_probe > now {
+            return false;
+        }
+        if now.0.saturating_sub(last_write.0) > ACTIVE_FOR {
+            *self = ProbeSchedule::Idle;
+            return false;
+        }
+        *self = ProbeSchedule::Active { last_write, next_probe: now.after(PROBE_INTERVAL) };
+        true
+    }
+}
+
+/// Strided reservoir of own commit latencies (nanoseconds) for one probe round's p90 tail.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "model", derive(Hash))]
+struct LatencySampler {
+    samples: Vec<u64>,
+    seen: u64,
+    stride: u64,
+    last_tail: Option<u64>,
+}
+
+impl LatencySampler {
+    fn new() -> Self {
+        Self { samples: Vec::new(), seen: 0, stride: 1, last_tail: None }
+    }
+
+    fn record(&mut self, ns: u64) {
+        self.seen += 1;
+        if !(self.seen - 1).is_multiple_of(self.stride) {
+            return;
+        }
+        self.samples.push(ns);
+        if self.samples.len() >= LATENCY_SAMPLES {
+            let mut i = 0;
+            self.samples.retain(|_| {
+                i += 1;
+                i % 2 == 1
+            });
+            self.stride *= 2;
+        }
+    }
+
+    fn close_round(&mut self) -> Option<u64> {
+        let mut l = core::mem::take(&mut self.samples);
+        (self.seen, self.stride) = (0, 1);
+        // A round without own commits measures nothing: an older tail would be reported, and
+        // counted under whoever leads now, as if fresh.
+        self.last_tail = (!l.is_empty()).then(|| {
+            l.sort_unstable();
+            l[(l.len() - 1) * 9 / 10]
+        });
+        self.last_tail
+    }
+}
+
+/// Smoothed round trips reported by one peer at a given timestamp.
+pub(super) type PeerTables = BTreeMap<NodeId, (Vec<(NodeId, u64)>, Timestamp)>;
+
+/// Inputs to one probe/evaluation tick of [`Placement`].
+pub(super) struct TickInput<'a> {
+    pub(super) now: Timestamp,
+    pub(super) me: NodeId,
+    pub(super) incarnation: u64,
+    pub(super) periods: Periods,
+    pub(super) applied_members: &'a [NodeId],
+    pub(super) committed_order: &'a [NodeId],
+    pub(super) may_move: bool,
+}
+
+/// Incoming `Body::RttProbe` fields delivered to [`Placement::on_rtt_probe`].
+pub(super) struct RttProbeInput {
+    pub(super) incarnation: u64,
+    pub(super) sent: u64,
+    pub(super) commit: u64,
+    pub(super) table: Vec<(NodeId, u64)>,
+}
+
+/// Outputs emitted by [`Placement::tick`] for `Replica` to dispatch.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct TickOutput {
+    pub(super) probes: Vec<(NodeId, Body)>,
+    pub(super) move_order: Option<Vec<NodeId>>,
+}
+
+/// Standalone leader-placement state: probing, latency/rate tracking, ranking, and policy.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "model", derive(Hash))]
 pub(super) struct Placement {
     /// Smoothed round trip to each member, in nanoseconds, and when it was last sampled.
-    pub(super) rtt: BTreeMap<NodeId, (u64, Timestamp)>,
+    rtt: BTreeMap<NodeId, (u64, Timestamp)>,
     /// Send times of the probes each member has not answered yet, oldest first, as many as
     /// fit in `FRESH_FOR` (a round trip longer than `PROBE_INTERVAL` is still measured).
-    /// Only a reply to one of them counts, and it retires the older ones too: a duplicate,
-    /// a reply to a previous incarnation's probe, or one from a member no longer probed
-    /// would skew the average.
-    pub(super) awaiting: BTreeMap<NodeId, Vec<u64>>,
+    awaiting: BTreeMap<NodeId, Vec<u64>>,
     /// Each member's latest round-trip table, from its probes, and when it arrived.
-    pub(super) tables: BTreeMap<NodeId, (Vec<(NodeId, u64)>, Timestamp)>,
-    /// Commit latencies of this replica's own entries since the last probe round: one in
-    /// `latency_stride` of them, at most `LATENCY_SAMPLES`.
-    pub(super) latencies: Vec<u64>,
-    /// Own commits this round, and how many of them make one sample.
-    pub(super) latency_seen: u64,
-    pub(super) latency_stride: u64,
+    tables: PeerTables,
+    latency: LatencySampler,
     /// Each member's 90th-percentile commit latency of its own entries over its last probe
     /// round, from its probes, and when it arrived.
-    pub(super) observed: BTreeMap<NodeId, (u64, Timestamp)>,
-    /// This replica's 90th-percentile commit latency over the last probe round with writes.
-    pub(super) tail: Option<u64>,
+    observed: BTreeMap<NodeId, (u64, Timestamp)>,
     /// Application entries applied per origin since the last probe round.
-    pub(super) writes: BTreeMap<NodeId, u64>,
+    writes: BTreeMap<NodeId, u64>,
     /// Smoothed writes per probe round, per origin, times eight.
-    pub(super) rates: BTreeMap<NodeId, u64>,
-    /// When an application entry was last applied.
-    pub(super) last_write: Option<Timestamp>,
-    /// When to probe next; none while idle or disabled.
-    pub(super) next_probe: Option<Timestamp>,
-    /// The tenure in force, the move in progress, exclusions and measurements.
-    pub(super) policy: Policy,
-}
-
-impl Placement {
-    /// Nothing measured yet; `leader` leads from `now`.
-    pub(super) fn new(now: Timestamp, leader: NodeId) -> Self {
-        Placement {
-            rtt: BTreeMap::new(),
-            awaiting: BTreeMap::new(),
-            tables: BTreeMap::new(),
-            latencies: Vec::new(),
-            latency_seen: 0,
-            latency_stride: 0,
-            observed: BTreeMap::new(),
-            tail: None,
-            writes: BTreeMap::new(),
-            rates: BTreeMap::new(),
-            last_write: None,
-            next_probe: None,
-            policy: Policy::new(now, leader),
-        }
-    }
+    rates: BTreeMap<NodeId, u64>,
+    probing: ProbeSchedule,
+    policy: policy::Policy,
 }
 
 pub(super) fn fresh(at: Timestamp, now: Timestamp) -> bool {
     now.0.saturating_sub(at.0) <= FRESH_FOR
 }
 
-impl Replica {
-    /// Counts applied application entries by origin and keeps probing while they flow.
-    pub(super) fn count_writes(&mut self, items: &[Item]) {
-        if !self.cfg.placement {
-            return;
+impl Placement {
+    /// Nothing measured yet; `leader` leads from `now`.
+    pub(super) fn new(now: Timestamp, leader: NodeId) -> Self {
+        Self {
+            rtt: BTreeMap::new(),
+            awaiting: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            latency: LatencySampler::new(),
+            observed: BTreeMap::new(),
+            writes: BTreeMap::new(),
+            rates: BTreeMap::new(),
+            probing: ProbeSchedule::Idle,
+            policy: policy::Policy::new(now, leader),
         }
-        let p = &mut self.placement;
+    }
+
+    pub(super) fn next_probe_at(&self) -> Option<Timestamp> {
+        self.probing.next_probe()
+    }
+
+    /// The smoothed round trip to `member`, if sampled recently.
+    pub(super) fn fresh_rtt(&self, now: Timestamp, member: NodeId) -> Option<u64> {
+        self.rtt.get(&member).filter(|(_, at)| fresh(*at, now)).map(|(rtt, _)| *rtt)
+    }
+
+    /// Counts applied application entries by origin and keeps probing while they flow.
+    pub(super) fn record_writes(&mut self, now: Timestamp, items: &[Item]) {
         let mut any = false;
         for Item { entry: Entry { origin, .. }, kind } in items {
             if *kind == Kind::App {
-                *p.writes.entry(*origin).or_default() += 1;
+                *self.writes.entry(*origin).or_default() += 1;
                 any = true;
             }
         }
         if any {
-            p.last_write = Some(self.now);
-            p.next_probe.get_or_insert(self.now);
+            self.probing.note_write(now);
         }
     }
 
     /// Keeps an own entry's commit latency for this round's percentile.
-    pub(super) fn note_commit_latency(&mut self, ns: u64) {
-        if !self.cfg.placement {
-            return;
-        }
-        let p = &mut self.placement;
-        let stride = p.latency_stride.max(1);
-        p.latency_seen += 1;
-        if !(p.latency_seen - 1).is_multiple_of(stride) {
-            return;
-        }
-        p.latencies.push(ns);
-        if p.latencies.len() >= LATENCY_SAMPLES {
-            let mut i = 0;
-            p.latencies.retain(|_| {
-                i += 1;
-                i % 2 == 1
-            });
-            p.latency_stride = stride * 2;
-        }
-    }
-
-    /// The smoothed round trip to `member`, if sampled recently.
-    pub(super) fn fresh_rtt(&self, member: NodeId) -> Option<u64> {
-        self.placement.rtt.get(&member).filter(|(_, at)| fresh(*at, self.now)).map(|(rtt, _)| *rtt)
-    }
-
-    /// Probes the members in force if writes were applied recently; otherwise stops.
-    pub(super) fn fire_probe(&mut self) {
-        let now = self.now;
-        if !self.placement.next_probe.is_some_and(|t| t <= now) {
-            return;
-        }
-        let active = self.placement.last_write.is_some_and(|t| now.0.saturating_sub(t.0) <= ACTIVE_FOR);
-        if !active {
-            self.placement.next_probe = None;
-            return;
-        }
-        self.placement.next_probe = Some(now.after(PROBE_INTERVAL));
-        // The tail, not the average: a leader starved of CPU commits most entries quickly
-        // and stalls the rest for a scheduler period.
-        let mut l = core::mem::take(&mut self.placement.latencies);
-        (self.placement.latency_seen, self.placement.latency_stride) = (0, 1);
-        // A round without own commits measures nothing: an older tail would be reported, and
-        // counted under whoever leads now, as if fresh.
-        self.placement.tail = (!l.is_empty()).then(|| {
-            l.sort_unstable();
-            l[(l.len() - 1) * 9 / 10]
-        });
-        self.close_round();
-        let members = self.schedule.members(Slot(self.committed)).to_vec();
-        // Members of earlier epochs are no longer measured or ranked.
-        self.placement.rtt.retain(|n, _| members.contains(n));
-        self.placement.tables.retain(|n, _| members.contains(n));
-        self.placement.observed.retain(|n, _| members.contains(n));
-        self.placement.awaiting.retain(|n, _| members.contains(n));
-        if !members.contains(&self.me) {
-            return;
-        }
-        let table: Vec<(NodeId, u64)> =
-            members.iter().filter_map(|&m| Some((m, self.fresh_rtt(m)?))).collect();
-        let me = self.me;
-        for &to in members.iter().filter(|&&m| m != me) {
-            let sent = self.placement.awaiting.entry(to).or_default();
-            if sent.len() as u64 >= FRESH_FOR / PROBE_INTERVAL {
-                sent.remove(0);
-            }
-            sent.push(now.0);
-            let (incarnation, commit) = (self.incarnation, self.placement.tail.unwrap_or(0));
-            self.send(to, Body::RttProbe { incarnation, sent: now.0, commit, table: table.clone() });
-        }
-        self.evaluate_placement();
+    pub(super) fn record_commit_latency(&mut self, ns: u64) {
+        self.latency.record(ns);
     }
 
     pub(super) fn on_rtt_probe(
         &mut self,
+        now: Timestamp,
+        from: NodeId,
+        mut probe: RttProbeInput,
+        members: &[NodeId],
+    ) -> Option<Body> {
+        if !members.contains(&from) {
+            return None;
+        }
+        probe.table.retain(|(n, _)| members.contains(n));
+        self.tables.insert(from, (probe.table, now));
+        if probe.commit > 0 {
+            self.observed.insert(from, (probe.commit, now));
+        } else {
+            self.observed.remove(&from);
+        }
+        Some(Body::RttReply { incarnation: probe.incarnation, sent: probe.sent })
+    }
+
+    pub(super) fn on_rtt_reply(
+        &mut self,
+        now: Timestamp,
+        local_incarnation: u64,
         from: NodeId,
         incarnation: u64,
         sent: u64,
-        commit: u64,
-        mut table: Vec<(NodeId, u64)>,
     ) {
-        if !self.cfg.placement {
-            return;
-        }
-        let members = self.schedule.members(Slot(self.committed));
-        if !members.contains(&from) {
-            return;
-        }
-        table.retain(|(n, _)| members.contains(n));
-        self.placement.tables.insert(from, (table, self.now));
-        if commit > 0 {
-            self.placement.observed.insert(from, (commit, self.now));
-        } else {
-            self.placement.observed.remove(&from);
-        }
-        self.send(from, Body::RttReply { incarnation, sent });
-    }
-
-    pub(super) fn on_rtt_reply(&mut self, from: NodeId, incarnation: u64, sent: u64) {
         // A previous incarnation's probe may share a send time with this one's: a host may
         // start its clock over on restart.
-        if !self.cfg.placement || incarnation != self.incarnation || sent > self.now.0 {
+        if incarnation != local_incarnation || sent > now.0 {
             return;
         }
-        let Some(probes) = self.placement.awaiting.get_mut(&from) else { return };
+        let Some(probes) = self.awaiting.get_mut(&from) else { return };
         let Some(i) = probes.iter().position(|&s| s == sent) else { return };
         probes.drain(..=i);
-        let sample = self.now.0 - sent;
-        let now = self.now;
+        let sample = now.0 - sent;
         // An average not sampled for a while says nothing about the path now: start over.
-        match self.placement.rtt.get_mut(&from) {
+        match self.rtt.get_mut(&from) {
             Some((avg, at)) if fresh(*at, now) => {
                 *avg = *avg - *avg / 8 + sample / 8;
                 *at = now;
             }
             _ => {
-                self.placement.rtt.insert(from, (sample, now));
+                self.rtt.insert(from, (sample, now));
             }
         }
+    }
+
+    pub(super) fn on_order_applied(
+        &mut self,
+        now: Timestamp,
+        hold: u64,
+        old: NodeId,
+        new: NodeId,
+        decided: bool,
+    ) {
+        self.policy.on_order_applied(now, hold, old, new, decided);
+    }
+
+    pub(super) fn on_restart(&mut self, now: Timestamp, leader: NodeId, changed: bool) {
+        self.policy.on_restart(now, leader, changed);
+    }
+
+    pub(super) fn on_submitted(&mut self, id: ProposalId) {
+        self.policy.on_submitted(id);
+    }
+
+    pub(super) fn on_resolved(&mut self, id: ProposalId) -> bool {
+        self.policy.on_resolved(id)
+    }
+
+    pub(super) fn fence(&mut self) -> Option<ProposalId> {
+        let moving = self.policy.moving();
+        if let Some(id) = moving {
+            self.policy.on_resolved(id);
+        }
+        moving
+    }
+
+    pub(super) fn placed_order(
+        &self,
+        now: Timestamp,
+        me: NodeId,
+        in_force: &[NodeId],
+        members: &[NodeId],
+    ) -> Vec<NodeId> {
+        self.rtt_view(now, me).placed_order(&self.policy, in_force, members)
+    }
+
+    /// Runs one probe/evaluation round if due; returns probes to send and a proposed leader
+    /// order if the policy decided to move.
+    pub(super) fn tick(&mut self, input: TickInput<'_>) -> TickOutput {
+        if !self.probing.advance(input.now) {
+            return TickOutput::default();
+        }
+        // The tail, not the average: a leader starved of CPU commits most entries quickly
+        // and stalls the rest for a scheduler period.
+        let tail = self.latency.close_round();
+        self.close_round(input.now, input.me, input.periods.hold, input.applied_members);
+        // Members of earlier epochs are no longer measured or ranked.
+        self.rtt.retain(|n, _| input.committed_order.contains(n));
+        self.tables.retain(|n, _| input.committed_order.contains(n));
+        self.observed.retain(|n, _| input.committed_order.contains(n));
+        self.awaiting.retain(|n, _| input.committed_order.contains(n));
+        if !input.committed_order.contains(&input.me) {
+            return TickOutput::default();
+        }
+        let mut probes = Vec::new();
+        let table: Vec<(NodeId, u64)> =
+            input.committed_order.iter().filter_map(|&m| Some((m, self.fresh_rtt(input.now, m)?))).collect();
+        let commit = tail.unwrap_or(0);
+        for &to in input.committed_order.iter().filter(|&&m| m != input.me) {
+            let sent = self.awaiting.entry(to).or_default();
+            if sent.len() as u64 >= FRESH_FOR / PROBE_INTERVAL {
+                sent.remove(0);
+            }
+            sent.push(input.now.0);
+            probes.push((
+                to,
+                Body::RttProbe {
+                    incarnation: input.incarnation,
+                    sent: input.now.0,
+                    commit,
+                    table: table.clone(),
+                },
+            ));
+        }
+        let writes: u64 = self.rates.values().sum();
+        let costs: Vec<Option<u128>> = if input.may_move && self.policy.moving().is_none() {
+            self.rtt_view(input.now, input.me).costs(input.committed_order)
+        } else {
+            Vec::new()
+        };
+        let ranked = (!costs.is_empty()).then_some((input.committed_order, &costs[..]));
+        let move_order = self
+            .policy
+            .decide(input.now, input.periods, writes, ranked)
+            .map(|first| ranking::reorder_with_first(first, input.committed_order, &costs));
+        TickOutput { probes, move_order }
+    }
+
+    fn close_round(&mut self, now: Timestamp, me: NodeId, hold: u64, members: &[NodeId]) {
+        let writes = core::mem::take(&mut self.writes);
+        ranking::fold_rates(&mut self.rates, writes, members);
+        let us = ranking::writers_tail(now, me, &self.rates, self.latency.last_tail, &self.observed, members);
+        self.policy.sample(now, hold, members, us);
+    }
+
+    fn rtt_view(&self, now: Timestamp, me: NodeId) -> RttView<'_> {
+        RttView { now, me, rtt: &self.rtt, tables: &self.tables, rates: &self.rates }
+    }
+}
+
+#[cfg(test)]
+impl Placement {
+    pub(super) fn moving(&self) -> Option<ProposalId> {
+        self.policy.moving()
+    }
+
+    pub(super) fn target(&self) -> Option<Target> {
+        self.policy.target()
+    }
+
+    pub(super) fn tenure(&self) -> Tenure {
+        self.policy.tenure()
+    }
+
+    pub(super) fn changed_at(&self) -> Option<Timestamp> {
+        self.policy.changed_at()
+    }
+
+    pub(super) fn exclusion(&self, member: NodeId) -> Option<Exclusion> {
+        self.policy.exclusion(member)
+    }
+
+    pub(super) fn led(&self, member: NodeId) -> Option<Led> {
+        self.policy.led(member)
+    }
+
+    pub(super) fn rate(&self, origin: NodeId) -> Option<u64> {
+        self.rates.get(&origin).copied()
+    }
+
+    pub(super) fn rates_sum(&self) -> u64 {
+        self.rates.values().sum()
+    }
+
+    pub(super) fn write_counts(&self) -> Vec<(u32, u64)> {
+        self.writes.iter().map(|(n, c)| (n.0, *c)).collect()
+    }
+
+    pub(super) fn has_state(&self) -> bool {
+        !self.rtt.is_empty() || !self.tables.is_empty() || !self.writes.is_empty()
+    }
+
+    pub(super) fn tail(&self) -> Option<u64> {
+        self.latency.last_tail
+    }
+
+    pub(super) fn latency_state(&self) -> (&[u64], u64) {
+        (&self.latency.samples, self.latency.stride)
+    }
+
+    pub(super) fn awaiting(&self, member: NodeId) -> &[u64] {
+        self.awaiting.get(&member).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn table(&self, member: NodeId) -> Option<&(Vec<(NodeId, u64)>, Timestamp)> {
+        self.tables.get(&member)
+    }
+
+    pub(super) fn observed(&self, member: NodeId) -> Option<(u64, Timestamp)> {
+        self.observed.get(&member).copied()
+    }
+
+    pub(super) fn seed_rtt(&mut self, member: NodeId, rtt_ns: u64, at: Timestamp) {
+        self.rtt.insert(member, (rtt_ns, at));
+    }
+
+    pub(super) fn seed_table(&mut self, member: NodeId, table: Vec<(NodeId, u64)>, at: Timestamp) {
+        self.tables.insert(member, (table, at));
+    }
+
+    pub(super) fn seed_observed(&mut self, member: NodeId, commit_ns: u64, at: Timestamp) {
+        self.observed.insert(member, (commit_ns, at));
+    }
+
+    pub(super) fn seed_writes(&mut self, now: Timestamp, writes: impl IntoIterator<Item = (NodeId, u64)>) {
+        self.writes = writes.into_iter().collect();
+        self.probing = ProbeSchedule::Active { last_write: now, next_probe: now };
+    }
+
+    pub(super) fn seed_awaiting(&mut self, member: NodeId, sents: impl IntoIterator<Item = u64>) {
+        self.awaiting.entry(member).or_default().extend(sents);
+    }
+
+    pub(super) fn seed_led(&mut self, member: NodeId, led: Led) {
+        self.policy.insert_led(member, led);
+    }
+
+    pub(super) fn seed_exclusion(&mut self, member: NodeId, exclusion: Exclusion) {
+        self.policy.insert_exclusion(member, exclusion);
+    }
+
+    pub(super) fn force_close_round(&mut self, now: Timestamp, me: NodeId, hold: u64, members: &[NodeId]) {
+        self.close_round(now, me, hold, members);
+    }
+
+    pub(super) fn force_active(&mut self, now: Timestamp) {
+        self.probing = ProbeSchedule::Active { last_write: now, next_probe: now };
     }
 }

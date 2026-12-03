@@ -12,20 +12,20 @@ fn a_change_on_its_way_holds_placement_back() {
         kind: Kind::Reconfigure,
     });
     rounds(&mut r, PROBE_INTERVAL, 2 * SUSTAIN / PROBE_INTERVAL, &rows(&three(50)), &writes);
-    assert_eq!(r.placement.policy.moving(), None);
+    assert_eq!(r.placement.moving(), None);
 }
 
 #[test]
 fn a_recent_order_change_holds_placement_back() {
     let writes = [(0, 10), (1, 10)];
-    let mut r = leader(0, &[0, 1, 2]);
+    let mut u = Unit::new(0, &[0, 1, 2]);
     // The order changed five minutes before the gain appears; the hold is ten.
-    r.placement.policy.on_order_applied(Timestamp(PROBE_INTERVAL), HOLD, NodeId(0), NodeId(0), true);
-    let t = rounds(&mut r, 300 * PROBE_INTERVAL, SUSTAIN / PROBE_INTERVAL + 10, &rows(&three(50)), &writes);
-    assert_eq!(moved(&r), None, "within the hold");
+    u.placement.on_order_applied(Timestamp(PROBE_INTERVAL), HOLD, NodeId(0), NodeId(0), true);
+    let t = u.rounds(300 * PROBE_INTERVAL, SUSTAIN / PROBE_INTERVAL + 10, &rows(&three(50)), &writes);
+    assert_eq!(u.moved(), None, "within the hold");
     let until = PROBE_INTERVAL + HOLD;
-    rounds(&mut r, t, (until - t) / PROBE_INTERVAL + 2, &rows(&three(50)), &writes);
-    assert!(moved(&r).is_some(), "after the hold");
+    u.rounds(t, (until - t) / PROBE_INTERVAL + 2, &rows(&three(50)), &writes);
+    assert!(u.moved().is_some(), "after the hold");
 }
 
 #[test]
@@ -39,10 +39,10 @@ fn a_rotated_out_leader_is_not_placed_first_and_twice_as_long_the_next_time() {
     r.applied_schedule = s.clone();
     r.now = Timestamp(PROBE_INTERVAL);
     let first = 7 + crate::schedule::LAG;
-    r.note_applied(Slot(first - 1));
-    let e = r.placement.policy.exclusion(NodeId(0)).unwrap();
+    r.note_placement_applied(Slot(first - 1));
+    let e = r.placement.exclusion(NodeId(0)).unwrap();
     assert_eq!((e.factor, e.until), (1, Timestamp(PROBE_INTERVAL + HOLD)));
-    assert_eq!(r.placement.policy.changed_at(), Some(Timestamp(PROBE_INTERVAL)));
+    assert_eq!(r.placement.changed_at(), Some(Timestamp(PROBE_INTERVAL)));
     // Restored by a change and rotated out again before it led for a whole hold.
     let back = first;
     s.reconfigure(Slot(back), s.generation(), alloc::vec![NodeId(0), NodeId(1), NodeId(2)]).unwrap();
@@ -52,11 +52,11 @@ fn a_rotated_out_leader_is_not_placed_first_and_twice_as_long_the_next_time() {
     }
     r.applied_schedule = s;
     r.now = Timestamp(3 * PROBE_INTERVAL);
-    r.note_applied(Slot(from - 1));
-    assert_eq!(r.placement.policy.exclusion(NodeId(0)).unwrap().factor, 1, "a decided change is no demotion");
+    r.note_placement_applied(Slot(from - 1));
+    assert_eq!(r.placement.exclusion(NodeId(0)).unwrap().factor, 1, "a decided change is no demotion");
     r.now = Timestamp(4 * PROBE_INTERVAL);
-    r.note_applied(Slot(from + 7 + crate::schedule::LAG - 1));
-    let e = r.placement.policy.exclusion(NodeId(0)).unwrap();
+    r.note_placement_applied(Slot(from + 7 + crate::schedule::LAG - 1));
+    let e = r.placement.exclusion(NodeId(0)).unwrap();
     assert_eq!((e.factor, e.until), (2, Timestamp(4 * PROBE_INTERVAL + 2 * HOLD)));
 }
 
@@ -65,7 +65,7 @@ fn the_move_never_reaches_the_application() {
     let writes = [(0, 10), (1, 10)];
     let mut r = leader(0, &[0, 1, 2]);
     rounds(&mut r, PROBE_INTERVAL, SUSTAIN / PROBE_INTERVAL + 1, &rows(&three(50)), &writes);
-    let id = r.placement.policy.moving().expect("a move");
+    let id = r.placement.moving().expect("a move");
     assert_eq!(
         r.propose_reconfiguration(r.now, alloc::vec![NodeId(0), NodeId(1), NodeId(2)], Vec::new()),
         Err(Error::ReconfigurationPending)
@@ -89,7 +89,7 @@ fn the_move_never_reaches_the_application() {
             |a| matches!(a, Action::Committed { id: c, .. } | Action::Dropped { id: c, .. } if *c == id)
         )
     );
-    assert_eq!(r.placement.policy.moving(), None);
+    assert_eq!(r.placement.moving(), None);
     assert!(!r.entries.own().contains_key(&id));
 }
 
@@ -118,9 +118,9 @@ fn placements_own_move_is_no_demotion() {
     s.reconfigure(Slot(0), 0, alloc::vec![NodeId(0), NodeId(1), NodeId(2), NodeId(4), NodeId(3)]).unwrap();
     r.applied_schedule = s;
     r.now = Timestamp(PROBE_INTERVAL);
-    r.note_applied(Slot(crate::schedule::LAG - 1));
-    assert!((0..5).all(|n| r.placement.policy.exclusion(NodeId(n)).is_none()));
-    assert_eq!(r.placement.policy.changed_at(), Some(Timestamp(PROBE_INTERVAL)));
+    r.note_placement_applied(Slot(crate::schedule::LAG - 1));
+    assert!((0..5).all(|n| r.placement.exclusion(NodeId(n)).is_none()));
+    assert_eq!(r.placement.changed_at(), Some(Timestamp(PROBE_INTERVAL)));
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn a_rotation_not_yet_in_force_holds_placement_back() {
         r.schedule.observe(Slot(slot), NodeId(1), crate::schedule::BatchKind::Normal);
     }
     rounds(&mut r, PROBE_INTERVAL, 2 * SUSTAIN / PROBE_INTERVAL, &rows(&three(50)), &writes);
-    assert_eq!(r.placement.policy.moving(), None);
+    assert_eq!(r.placement.moving(), None);
 }
 
 #[test]
@@ -140,16 +140,16 @@ fn a_fenced_or_snapshot_resolved_move_is_never_reported() {
     let writes = [(0, 10), (1, 10)];
     let mut r = leader(0, &[0, 1, 2]);
     rounds(&mut r, PROBE_INTERVAL, SUSTAIN / PROBE_INTERVAL + 1, &rows(&three(50)), &writes);
-    let id = r.placement.policy.moving().expect("a move");
+    let id = r.placement.moving().expect("a move");
     r.fence();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     assert!(!out.iter().any(|a| matches!(a, Action::Dropped { id: d, .. } if *d == id)), "{out:?}");
-    assert_eq!(r.placement.policy.moving(), None);
+    assert_eq!(r.placement.moving(), None);
 
     let mut r = leader(0, &[0, 1, 2]);
     rounds(&mut r, PROBE_INTERVAL, SUSTAIN / PROBE_INTERVAL + 1, &rows(&three(50)), &writes);
-    let id = r.placement.policy.moving().expect("a move");
+    let id = r.placement.moving().expect("a move");
     let mut dedup = crate::dedup::Dedup::default();
     dedup.first_time(NodeId(0), r.incarnation, id);
     let members = [NodeId(0), NodeId(1), NodeId(2)];
@@ -168,7 +168,7 @@ fn a_fenced_or_snapshot_resolved_move_is_never_reported() {
         ),
         "{out:?}"
     );
-    assert_eq!(r.placement.policy.moving(), None);
+    assert_eq!(r.placement.moving(), None);
 }
 
 #[test]
@@ -210,16 +210,15 @@ fn a_move_that_takes_effect_advances_the_epoch_and_counts() {
 
 #[test]
 fn a_leader_that_led_for_exactly_a_whole_hold_is_no_longer_excluded() {
-    let mut r = leader(0, &[0, 1, 2]);
-    r.placement.policy.on_restart(Timestamp(PROBE_INTERVAL), NodeId(0), false);
+    let mut p = Placement::new(Timestamp(0), NodeId(0));
+    let members = [NodeId(0), NodeId(1), NodeId(2)];
+    p.on_restart(Timestamp(PROBE_INTERVAL), NodeId(0), false);
     let until = Timestamp(10 * HOLD);
-    r.placement.policy.insert_exclusion(NodeId(0), Exclusion { until, factor: 4 });
-    r.now = Timestamp(PROBE_INTERVAL + HOLD - 1);
-    r.close_round();
-    assert!(r.placement.policy.exclusion(NodeId(0)).is_some(), "not yet a whole hold");
-    r.now = Timestamp(PROBE_INTERVAL + HOLD);
-    r.close_round();
-    assert!(r.placement.policy.exclusion(NodeId(0)).is_none());
+    p.seed_exclusion(NodeId(0), Exclusion { until, factor: 4 });
+    p.force_close_round(Timestamp(PROBE_INTERVAL + HOLD - 1), NodeId(0), HOLD, &members);
+    assert!(p.exclusion(NodeId(0)).is_some(), "not yet a whole hold");
+    p.force_close_round(Timestamp(PROBE_INTERVAL + HOLD), NodeId(0), HOLD, &members);
+    assert!(p.exclusion(NodeId(0)).is_none());
 }
 
 #[test]
@@ -229,13 +228,21 @@ fn a_snapshot_after_an_order_change_restarts_the_hold() {
     let install = |schedule: Schedule| {
         let mut r = leader(0, &[0, 1, 2]);
         // Member 1 gains over 0 from time 1 on.
-        let periods = Periods { sustain: SUSTAIN, hold: HOLD };
-        let costs = [Some(1_000 * u128::from(MS)), Some(u128::from(MS)), None];
-        r.placement.policy.decide(Timestamp(1), periods, WRITE_FLOOR, Some((&members, &costs)));
-        assert_eq!(r.placement.policy.target(), Some(target));
+        r.placement.seed_rtt(NodeId(1), 1_000 * MS, Timestamp(1));
+        r.placement.seed_rtt(NodeId(2), 1_000 * MS, Timestamp(1));
+        r.placement.seed_table(
+            NodeId(1),
+            alloc::vec![(NodeId(0), 1_000 * MS), (NodeId(2), MS)],
+            Timestamp(1),
+        );
+        r.placement.seed_writes(Timestamp(1), [(NodeId(1), WRITE_FLOOR)]);
+        r.handle_timeout(Timestamp(1)).unwrap();
+        let mut out = Vec::new();
+        r.poll_actions(&mut out);
+        assert_eq!(r.placement.target(), Some(target));
         let state = CoreState { next: 10, leaders: members.to_vec(), schedule, dedup: Default::default() };
         assert_eq!(r.install_snapshot(Timestamp(PROBE_INTERVAL), Slot(9), state.encode()), Ok(true));
-        (r.placement.policy.changed_at(), r.placement.policy.target())
+        (r.placement.changed_at(), r.placement.target())
     };
     let mut changed = Schedule::with_order(members.to_vec());
     changed.reconfigure(Slot(0), 0, alloc::vec![NodeId(1), NodeId(0), NodeId(2)]).unwrap();
@@ -246,24 +253,29 @@ fn a_snapshot_after_an_order_change_restarts_the_hold() {
 #[test]
 fn the_hold_ends_exactly_a_hold_after_the_last_order_change() {
     let writes = [(0, 10), (1, 10)];
-    let mut r = leader(0, &[0, 1, 2]);
-    r.placement.policy.on_order_applied(Timestamp(PROBE_INTERVAL), HOLD, NodeId(0), NodeId(0), true);
-    let t = rounds(&mut r, PROBE_INTERVAL, HOLD / PROBE_INTERVAL, &rows(&three(50)), &writes);
-    assert_eq!(moved(&r), None, "within the hold");
+    let mut u = Unit::new(0, &[0, 1, 2]);
+    u.placement.on_order_applied(Timestamp(PROBE_INTERVAL), HOLD, NodeId(0), NodeId(0), true);
+    let t = u.rounds(PROBE_INTERVAL, HOLD / PROBE_INTERVAL, &rows(&three(50)), &writes);
+    assert_eq!(u.moved(), None, "within the hold");
     assert_eq!(t, PROBE_INTERVAL + HOLD);
-    round(&mut r, t, &rows(&three(50)), &writes);
-    assert_eq!(moved(&r).map(|o| o[0]), Some(1));
+    u.round(t, &rows(&three(50)), &writes);
+    assert_eq!(u.first(), Some(1));
 }
 
 #[test]
 fn a_membership_change_without_an_order_puts_the_best_placed_member_first() {
     // ap-ne leads; us-east (0) is best placed: removing sa-east (4) also reorders.
-    let mut r = leader(3, &[3, 0, 1, 2, 4]);
+    let mut u = Unit::new(3, &[3, 0, 1, 2, 4]);
     let all = [(0, 10), (1, 10), (2, 10), (3, 10), (4, 10)];
-    round(&mut r, PROBE_INTERVAL, &wan(), &all);
+    u.round(PROBE_INTERVAL, &wan(), &all);
     let in_force: Vec<NodeId> = [3, 0, 1, 2, 4].map(NodeId).to_vec();
     let members: Vec<NodeId> = [0, 1, 2, 3, 5].map(NodeId).to_vec();
-    let order: Vec<u32> = r.placed_order(&in_force, &members).into_iter().map(|n| n.0).collect();
+    let order: Vec<u32> = u
+        .placement
+        .placed_order(Timestamp(PROBE_INTERVAL), u.me, &in_force, &members)
+        .into_iter()
+        .map(|n| n.0)
+        .collect();
     assert_eq!(order[0], 0, "{order:?}");
     assert_eq!(order.last(), Some(&5), "the new member goes last: {order:?}");
 }

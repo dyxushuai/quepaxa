@@ -153,9 +153,22 @@ impl Replica {
                         self.on_read_reply(from, incarnation, round, high)
                     }
                     Body::RttProbe { incarnation, sent, commit, table } => {
-                        self.on_rtt_probe(from, incarnation, sent, commit, table)
+                        if self.cfg.placement
+                            && let Some(reply) = self.placement.on_rtt_probe(
+                                self.now,
+                                from,
+                                super::placement::RttProbeInput { incarnation, sent, commit, table },
+                                self.schedule.members(Slot(self.committed)),
+                            )
+                        {
+                            self.send(from, reply);
+                        }
                     }
-                    Body::RttReply { incarnation, sent } => self.on_rtt_reply(from, incarnation, sent),
+                    Body::RttReply { incarnation, sent } => {
+                        if self.cfg.placement {
+                            self.placement.on_rtt_reply(self.now, self.incarnation, from, incarnation, sent);
+                        }
+                    }
                     Body::Data { id, bytes } => self.on_data(from, id, bytes),
                     Body::Fetch { slot, ids } => self.on_fetch(from, slot, ids),
                 }

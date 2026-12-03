@@ -388,7 +388,9 @@ impl Replica {
                 let (custody, dedup, entries) = (&mut self.custody, &self.dedup, &self.entries);
                 custody.release_committed_own(dedup, |id| entries.contains_ref(id));
             }
-            self.count_writes(&items);
+            if self.cfg.placement {
+                self.placement.record_writes(self.now, &items);
+            }
             let mine: Vec<ProposalId> = items
                 .iter()
                 .filter(|i| i.entry.origin == self.me && i.entry.incarnation == self.incarnation)
@@ -403,7 +405,7 @@ impl Replica {
                     continue;
                 }
                 // Placement's own move: applied or ignored, the application never sees it.
-                if self.placement.policy.on_resolved(id) {
+                if self.placement.on_resolved(id) {
                     continue;
                 }
                 if superseded.contains(&id) {
@@ -413,8 +415,8 @@ impl Replica {
                     continue;
                 }
                 if let Some(Own { since, kind, hedged, .. }) = own {
-                    if kind == Kind::App {
-                        self.note_commit_latency(self.now.0.saturating_sub(since.0));
+                    if self.cfg.placement && kind == Kind::App {
+                        self.placement.record_commit_latency(self.now.0.saturating_sub(since.0));
                     }
                     // A hedged entry waited out the hedge delay itself, and an entry emitted while
                     // this replica's own disk is stalled (`Stuck` / `SharedStall`) waited out that
@@ -455,9 +457,20 @@ impl Replica {
             }
             self.emitted += 1;
             if self.cfg.placement {
-                self.note_applied(slot);
+                self.note_placement_applied(slot);
             }
         }
+    }
+
+    /// Reports a leadership change taking effect from `applied + 1` to placement.
+    pub(super) fn note_placement_applied(&mut self, applied: Slot) {
+        let next = Slot(applied.0 + 1);
+        if self.applied_schedule.members(applied) == self.applied_schedule.members(next) {
+            return;
+        }
+        let (old, new) = (self.applied_schedule.leader(applied), self.applied_schedule.leader(next));
+        let decided = self.applied_schedule.epoch().1 == next.0;
+        self.placement.on_order_applied(self.now, self.cfg.placement_hold, old, new, decided);
     }
 
     fn expand_batch(custody: &super::custody::Custody, value: &Bytes) -> Result<Vec<batch::Item>, ()> {

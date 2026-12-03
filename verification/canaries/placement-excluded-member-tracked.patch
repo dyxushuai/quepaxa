@@ -1,7 +1,7 @@
-diff --git a/crates/quepaxa/src/placement_policy.rs b/crates/quepaxa/src/placement_policy.rs
+diff --git a/crates/quepaxa/src/replica/placement/policy.rs b/crates/quepaxa/src/replica/placement/policy.rs
 index d84ad1a..a14a358 100644
---- a/crates/quepaxa/src/placement_policy.rs
-+++ b/crates/quepaxa/src/placement_policy.rs
+--- a/crates/quepaxa/src/replica/placement/policy.rs
++++ b/crates/quepaxa/src/replica/placement/policy.rs
 @@ -320,7 +320,7 @@ impl Policy {
          let may_lead = |i: usize| {
              costs[i].is_some_and(|c| {

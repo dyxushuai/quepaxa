@@ -88,7 +88,7 @@ impl Replica {
             .iter()
             .map(|&id| MemberView {
                 id,
-                round_trip: self.fresh_rtt(id),
+                round_trip: self.cfg.placement.then(|| self.placement.fresh_rtt(self.now, id)).flatten(),
                 committed: if id == self.me {
                     Some(self.committed)
                 } else {
@@ -187,7 +187,7 @@ impl Replica {
             // included), so the change itself puts the best-placed member first; new ones,
             // never measured, go last.
             let in_force = self.schedule.member_sets_from(Slot(self.committed)).last().unwrap_or_default();
-            self.placed_order(in_force, &by_id)
+            self.placement.placed_order(self.now, self.me, in_force, &by_id)
         } else {
             by_id.clone()
         };
