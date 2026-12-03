@@ -23,6 +23,11 @@ milliseconds, placement in minutes) count as decoupled in practice.
 
 **Safety (FR1–FR4) is decoupled.** It depends on DP1–DP5 only, in a triangle, and on no
 timing parameter: timers decide when a replica acts, never whether the result is correct.
+Inside DP2–DP4, `replica/log_state.rs` and `replica/log_state/replay.rs` consolidate the
+timing-free safety state (`Register`s, decided `Log` prefix, ordered watermarks
+`floor <= emitted <= held <= committed`, dual `Schedule`s, `Dedup`, and `SnapshotFloor`)
+behind an invariant-preserving `LogState` boundary for FR1–FR4, strictly upstream of all
+timed orchestration in `Replica`.
 Inside DP5, `replica/custody.rs` owns the timing-free content store, retention leases, and
 Rule-R/Rule-P waiter state (FR2, FR7), while `replica/custody/fetch.rs` layers timed
 `FetchPhase` scheduling and staged-forward expiration (FR5, FR6) strictly downstream.

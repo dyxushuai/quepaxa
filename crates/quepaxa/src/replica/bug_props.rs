@@ -333,7 +333,7 @@ proptest! {
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         drain_persists(&mut r, &mut out, Timestamp(0));
-        r.committed = 10;
+        r.log_state.seed_committed_for_test(10);
         if let Some(tn) = r.tuner.as_mut() {
             for s in 0..10u64 {
                 tn.note_decided(Slot(s), Timestamp((s + 1) * 20_000_000));

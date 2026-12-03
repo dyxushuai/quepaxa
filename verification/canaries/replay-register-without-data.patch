@@ -1,7 +1,7 @@
-diff --git a/crates/quepaxa/src/replica/init.rs b/crates/quepaxa/src/replica/init.rs
---- a/crates/quepaxa/src/replica/init.rs
-+++ b/crates/quepaxa/src/replica/init.rs
-@@ -79,7 +79,7 @@
+diff --git a/crates/quepaxa/src/replica/log_state/replay.rs b/crates/quepaxa/src/replica/log_state/replay.rs
+--- a/crates/quepaxa/src/replica/log_state/replay.rs
++++ b/crates/quepaxa/src/replica/log_state/replay.rs
+@@ -66,7 +66,7 @@
                      // Records are durable in order, and a register's content is written
                      // ahead of it: a reference without its `Data` record breaks promise 1.
                      for p in [&reg.first, &reg.agg, &reg.prev_agg].into_iter().flatten() {

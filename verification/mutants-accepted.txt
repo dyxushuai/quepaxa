@@ -34,9 +34,9 @@ crates/quepaxa/src/rng.rs: replace && with || in ChaCha20::priority
 crates/quepaxa/src/replica/log.rs: replace > with >= in Replica::on_catch_up
 crates/quepaxa/src/replica/proposing.rs: replace + with * in Replica::drive
 crates/quepaxa/src/replica/proposing.rs: replace && with || in Replica::start
+crates/quepaxa/src/replica/log_state/replay.rs: replace > with >= in LogState::install_snapshot
 crates/quepaxa/src/replica/snapshot.rs: replace > with < in Replica::install_snapshot
 crates/quepaxa/src/replica/snapshot.rs: replace > with == in Replica::install_snapshot
-crates/quepaxa/src/replica/snapshot.rs: replace > with >= in Replica::install_snapshot
 crates/quepaxa/src/replica/snapshot.rs: replace > with >= in Replica::install_snapshot
 crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_slot_committed
 crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_slot_committed

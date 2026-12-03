@@ -167,7 +167,7 @@ fn observer_follows_the_log_indefinitely_and_serves_linearizable_reads() {
         assert_eq!(c.r(3).commit_index(), c.r(0).commit_index());
         assert_eq!(c.r(3).emitted_index(), c.r(0).emitted_index());
         assert_eq!(c.r(3).metrics().live_registers, 0, "observer never holds recorder registers");
-        assert!(c.r(3).registers.is_empty());
+        assert_eq!(c.r(3).log_state.register_count(), 0);
     }
 
     // Write on leader 0 without ticking follow, then issue a linearizable read on observer 3:

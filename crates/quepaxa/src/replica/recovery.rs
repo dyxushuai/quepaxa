@@ -322,13 +322,14 @@ impl Replica {
             .members
             .iter()
             .copied()
-            .chain(self.schedule.everyone().iter().copied())
+            .chain(self.log_state.schedule().everyone().iter().copied())
             .filter(|&m| m != self.me)
             .collect();
         // Nobody to ask (a single member): nothing to wait for either.
         self.phase.probed((!peers.is_empty()).then(|| self.now.after(self.cfg.retransmit_interval)));
+        let committed = Slot(self.log_state.committed());
         for peer in peers {
-            self.send(peer, Body::CatchUp { from: Slot(self.committed) });
+            self.send(peer, Body::CatchUp { from: committed });
         }
     }
 
@@ -336,7 +337,7 @@ impl Replica {
     /// this replica, answered it. Checked after a page is applied: a page that crosses into a
     /// new epoch must be answered by its members, not the old ones.
     pub(super) fn check_probe_answers(&mut self) {
-        let members = self.schedule.members(Slot(self.committed));
+        let members = self.log_state.committed_members();
         self.phase.check(self.me, members);
     }
 
@@ -379,10 +380,10 @@ impl Replica {
         if let Some(p) = preferred {
             push(p);
         }
-        for &m in self.schedule.members(Slot(self.committed)) {
+        for &m in self.log_state.committed_members() {
             push(m);
         }
-        for &m in self.schedule.everyone() {
+        for &m in self.log_state.schedule().everyone() {
             push(m);
         }
         for &m in &self.cfg.members {
@@ -412,7 +413,7 @@ impl Replica {
     /// Fetches the decided prefix from `committed` in bulk.
     pub(super) fn request_catch_up(&mut self, peer: NodeId) {
         self.catch_up.requested(peer, self.now);
-        self.send(peer, Body::CatchUp { from: Slot(self.committed) });
+        self.send(peer, Body::CatchUp { from: Slot(self.log_state.committed()) });
     }
 }
 

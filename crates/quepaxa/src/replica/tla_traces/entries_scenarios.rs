@@ -197,7 +197,7 @@ fn run_entries_step_aside_and_handover(seed: u64) -> EntriesTracker {
     //    to `from - 1`, propose "h1" right across handover so 1 hands back to Origin (D3).
     c.propose_leader_order(1, ids(&[0, 1, 2]), &mut hook).expect("order change");
     drain_cluster(&mut c, &mut hook, 8);
-    let from = c.replicas[1].as_ref().expect("live").schedule.epoch().1;
+    let from = c.replicas[1].as_ref().expect("live").log_state.schedule().epoch().1;
     while c.replicas[1].as_ref().is_some_and(|r| r.commit_index() + 1 < from) {
         c.propose(1, Bytes::from_static(b"pad"), &mut hook).expect("pad");
         drain_cluster(&mut c, &mut hook, 6);

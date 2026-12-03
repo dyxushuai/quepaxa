@@ -85,10 +85,7 @@ impl Reads {
 impl Replica {
     /// The first slot past every slot this replica holds state for.
     pub(super) fn high_water(&self) -> u64 {
-        let past = |s: Option<&Slot>| s.map_or(0, |s| s.0.saturating_add(1));
-        past(self.registers.last_key_value().map(|(s, _)| s))
-            .max(past(self.log.last_key_value().map(|(s, _)| s)))
-            .max(self.floor)
+        self.log_state.high_water()
     }
 
     pub(super) fn on_read_query(&mut self, from: NodeId, incarnation: u64, round: u64) {
@@ -131,7 +128,7 @@ impl Replica {
 
     /// Member sets of every epoch from the decided prefix on, without repeats.
     fn read_member_sets(&self) -> &[Vec<NodeId>] {
-        self.schedule.read_member_sets(Slot(self.committed))
+        self.log_state.schedule().read_member_sets(Slot(self.log_state.committed()))
     }
 
     fn ask(&mut self, number: u64, members: impl IntoIterator<Item = NodeId>) {
@@ -156,7 +153,7 @@ impl Replica {
                 continue;
             };
             let k = round.answers.values().copied().max().unwrap_or(0).max(1);
-            if self.committed < k || self.emitted < self.committed {
+            if self.log_state.committed() < k || self.log_state.emitted() < self.log_state.committed() {
                 self.wait_for(k);
                 return;
             }
@@ -185,8 +182,9 @@ impl Replica {
                 return;
             }
             let Some(round) = self.reads.round.take() else { return };
+            let ready_slot = self.log_state.read_ready_slot();
             for id in round.reads {
-                self.actions.push(Action::ReadReady { id, slot: Slot(self.emitted - 1) });
+                self.actions.push(Action::ReadReady { id, slot: ready_slot });
             }
         }
     }
@@ -194,7 +192,7 @@ impl Replica {
     fn start_round(&mut self) {
         let number = self.reads.next_round;
         self.reads.next_round += 1;
-        let members = self.schedule.read_members_union(Slot(self.committed));
+        let members = self.log_state.schedule().read_members_union(Slot(self.log_state.committed()));
         let asked: BTreeSet<NodeId> = members.iter().copied().collect();
         let n_members = members.len();
         let reads = mem::take(&mut self.reads.queued);
@@ -202,7 +200,7 @@ impl Replica {
         self.reads.round =
             Some(Round { number, reads, asked, answers: BTreeMap::new(), started_at: self.now, resend_at });
         for i in 0..n_members {
-            let m = self.schedule.read_members_union(Slot(self.committed))[i];
+            let m = self.log_state.schedule().read_members_union(Slot(self.log_state.committed()))[i];
             self.send(m, Body::ReadQuery { incarnation: self.incarnation, round: number });
         }
     }
@@ -212,8 +210,9 @@ impl Replica {
     /// replica that decided them says so in every envelope, which starts a catch-up; driving
     /// them from here would only contend with their proposers.
     fn wait_for(&mut self, k: u64) {
-        if self.committed < k {
-            self.seen.entry(Slot(self.committed)).or_insert(self.now);
+        let committed = self.log_state.committed();
+        if committed < k {
+            self.seen.entry(Slot(committed)).or_insert(self.now);
         }
     }
 
@@ -223,7 +222,7 @@ impl Replica {
     pub(super) fn read_catch_up_from(&self) -> Option<NodeId> {
         let round = self.reads.round.as_ref().filter(|_| self.outside())?;
         let (peer, mark) = round.answers.iter().max_by_key(|(_, m)| **m)?;
-        (self.committed < *mark).then_some(*peer)
+        (self.log_state.committed() < *mark).then_some(*peer)
     }
 
     /// Asks again the members that have not answered the round in flight.

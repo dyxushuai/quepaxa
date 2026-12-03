@@ -11,8 +11,6 @@ use super::Replica;
 use super::entries::Left;
 use crate::api::{Action, DropReason, Error};
 use crate::batch::Kind;
-use crate::core_state::CoreState;
-use crate::durable::Record;
 use crate::types::{NodeId, Slot, Timestamp};
 
 impl Replica {
@@ -20,20 +18,14 @@ impl Replica {
     /// snapshot: the application state corresponds to this prefix.
     #[must_use]
     pub fn emitted_index(&self) -> u64 {
-        self.emitted
+        self.log_state.emitted()
     }
 
     /// Replica state that must be stored with an application snapshot. It covers exactly
     /// the commits already returned by [`Replica::poll_actions`]; take it after applying them.
     #[must_use]
     pub fn core_state(&self) -> Bytes {
-        CoreState {
-            next: self.emitted,
-            leaders: self.cfg.leaders(),
-            schedule: self.applied_schedule.clone(),
-            dedup: self.dedup.clone(),
-        }
-        .encode()
+        self.log_state.core_state(self.cfg.leaders())
     }
 
     /// Discards log state up to and including `through`, which the application has
@@ -56,12 +48,10 @@ impl Replica {
         if self.phase.fenced() {
             return Err(Error::Fenced);
         }
-        let state = self.check_state(through, &core_state)?;
-        if state.next > self.emitted {
-            return Err(Error::InvalidCoreState);
-        }
-        if state.next > self.floor {
-            self.raise_floor(state.next, core_state);
+        if let Some(next) =
+            self.log_state.compact(through, core_state, &self.cfg.members, &self.cfg.leaders())?
+        {
+            self.raise_floor_side_effects(next);
         }
         self.flush();
         Ok(())
@@ -97,35 +87,32 @@ impl Replica {
         if self.phase.fenced() {
             return Err(Error::Fenced);
         }
-        let state = self.check_state(through, &core_state)?;
-        if state.next <= self.emitted {
-            return Ok(false);
-        }
         let direct = self.proposes_directly();
-        self.applied_schedule = state.schedule.clone();
-        self.schedule = state.schedule;
-        if self.schedule.knows(self.me) {
-            self.was_member = true;
-        }
+        let Some(installed) = self.log_state.install_snapshot(
+            through,
+            core_state,
+            &self.cfg.members,
+            &self.cfg.leaders(),
+            self.me,
+        )?
+        else {
+            return Ok(false);
+        };
         if !self.outside() {
             self.follow.stop();
         } else if self.cfg.follow_interval > 0 {
             self.follow.arm_if_idle(self.now, self.cfg.follow_interval);
         }
-        self.dedup = state.dedup;
-        self.emitted = state.next;
-        if state.next > self.committed {
+        if installed.committed_advanced {
             self.last_committed_at = Some(self.now);
         }
-        self.committed = state.next;
-        self.held = state.next;
         if self.cfg.placement {
             self.restart_placement_hold();
         }
         // Local work the snapshot already contains is resolved from its dedup state. Local
         // batches in covered slots, still proposed or already decided there but not yet
         // applied: whatever of them committed is resolved here, the rest is proposed again.
-        let done = self.entries.installed_snapshot(state.next, &self.dedup);
+        let done = self.entries.installed_snapshot(installed.next, self.log_state.dedup());
         for Left { id, own } in done {
             self.watch.forget_entry(id);
             let kind = own.kind;
@@ -142,14 +129,14 @@ impl Replica {
             }
             self.actions.push(Action::Committed { id, slot: through });
         }
-        self.proposers = self.proposers.split_off(&Slot(state.next));
+        self.proposers = self.proposers.split_off(&Slot(installed.next));
         #[cfg(feature = "model")]
         self.probe_released();
         // The snapshot may carry this replica past its last led slot (`advance_committed`).
         if direct && !self.proposes_directly() {
             self.hand_on_unstarted();
         }
-        self.raise_floor(state.next, core_state);
+        self.raise_floor_side_effects(installed.next);
         self.advance_committed();
         self.advance_held();
         self.emit_commits();
@@ -158,7 +145,7 @@ impl Replica {
         // answered any outstanding request, so if peers compacted past it meanwhile, the
         // next one may be asked for at once.
         self.snapshot_asked = None;
-        if let Some(peer) = self.catch_up.installed(self.committed) {
+        if let Some(peer) = self.catch_up.installed(self.log_state.committed()) {
             self.request_catch_up(peer);
         }
         self.pump();
@@ -166,54 +153,21 @@ impl Replica {
         Ok(true)
     }
 
-    fn check_state(&self, through: Slot, core_state: &Bytes) -> Result<CoreState, Error> {
-        decode_state(through, core_state, &self.cfg.members)
-            .filter(|s| s.leaders == self.cfg.leaders())
-            .ok_or(Error::InvalidCoreState)
-    }
-
-    fn raise_floor(&mut self, next: u64, core_state: Bytes) {
-        let floor = Slot(next);
-        self.floor = next;
-        self.log = self.log.split_off(&floor);
-        self.registers = self.registers.split_off(&floor);
-        self.seen = self.seen.split_off(&floor);
+    fn raise_floor_side_effects(&mut self, next: u64) {
+        self.seen = self.seen.split_off(&Slot(next));
         self.raise_floor_content(next);
-        #[cfg(feature = "model")]
-        {
-            self.decided_steps = self.decided_steps.split_off(&floor);
-        }
         self.next_alloc = self.next_alloc.max(next);
-        self.snapshot_state = Some(core_state);
         self.checkpoint();
     }
 
     /// Rewrites the durable state from scratch: everything recovery needs, nothing below the floor.
     fn checkpoint(&mut self) {
-        let mut records = alloc::vec![Record::Incarnation(self.incarnation).encode()];
-        if let Some(t) = self.reservation.checkpoint() {
-            records.push(Record::Reservation { through: Slot(t) }.encode());
-        }
-        if let Some(state) = &self.snapshot_state {
-            records.push(
-                Record::Compacted { through: Slot(self.floor - 1), core_state: state.clone() }.encode(),
-            );
-        }
-        // Content ahead of the registers and decisions that reference it (promise 1).
-        records.extend(
-            self.custody.referenced().map(|(id, bytes)| Record::Data { id, bytes: bytes.clone() }.encode()),
+        let records = self.log_state.checkpoint_records(
+            self.incarnation,
+            self.reservation.checkpoint(),
+            self.custody.referenced(),
         );
         self.custody.mark_checkpointed();
-        records.extend(
-            self.registers
-                .iter()
-                .map(|(slot, reg)| Record::Recorder { slot: *slot, reg: reg.clone() }.encode()),
-        );
-        records.extend(
-            self.log
-                .iter()
-                .map(|(slot, d)| Record::Decided { slot: *slot, proposal: d.proposal.clone() }.encode()),
-        );
         // Writes made earlier in this call are already reflected in the checkpoint.
         self.gate.checkpoint(records);
     }
@@ -222,7 +176,7 @@ impl Replica {
     /// replica blocked on missing content has `emitted < committed` and still needs a
     /// snapshot when holders compact past `emitted` (#172).
     pub(super) fn on_compacted(&mut self, from: NodeId, through: Slot) {
-        if through.0 < self.emitted {
+        if through.0 < self.log_state.emitted() {
             return;
         }
         let quiet = self.snapshot_asked.is_none_or(|t| t.after(self.cfg.hedge_max) <= self.now);
@@ -231,10 +185,4 @@ impl Replica {
             self.actions.push(Action::SnapshotNeeded { peer: from, through });
         }
     }
-}
-
-/// Core state covering every slot through `through`, if `bytes` is one.
-pub(super) fn decode_state(through: Slot, bytes: &Bytes, members: &[NodeId]) -> Option<CoreState> {
-    let state = CoreState::decode(bytes, members).ok()?;
-    (through.0.checked_add(1) == Some(state.next) && state.next <= crate::types::MAX_SLOT).then_some(state)
 }

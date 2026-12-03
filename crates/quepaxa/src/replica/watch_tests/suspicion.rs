@@ -247,7 +247,11 @@ fn changing_target_does_not_reuse_an_old_forwards_silence_deadline() {
     r.propose(old_at, Bytes::from_static(b"old target")).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(forwards_to(&out, 0), 1);
-    r.schedule = crate::schedule::Schedule::with_order(alloc::vec![NodeId(1), NodeId(0), NodeId(2)]);
+    r.log_state.set_schedule_for_test(crate::schedule::Schedule::with_order(alloc::vec![
+        NodeId(1),
+        NodeId(0),
+        NodeId(2)
+    ]));
     assert_eq!(r.silent_at(old_at), None, "nothing has been forwarded to the new target");
     let new_at = Timestamp(10 * MS);
     r.propose(new_at, Bytes::from_static(b"new target")).unwrap();

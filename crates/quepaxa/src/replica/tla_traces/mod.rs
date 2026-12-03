@@ -3,7 +3,7 @@
 
 extern crate std;
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -285,7 +285,7 @@ impl Cluster {
         }
         let Some(r) = self.replicas[i].as_ref() else { return };
         let next = through + 1;
-        if through < r.floor || next != r.emitted_index() {
+        if through < r.log_state.floor() || next != r.emitted_index() {
             return;
         }
         let core_state = r.core_state();
@@ -473,8 +473,4 @@ pub(super) fn next_seed(i: u64) -> [u8; 32] {
         out[c * 8..(c + 1) * 8].copy_from_slice(&rng.next_u64().to_le_bytes());
     }
     out
-}
-
-pub(super) fn sorted_keys(log: &BTreeMap<Slot, super::Decision>) -> BTreeSet<u64> {
-    log.keys().map(|s| s.0).collect()
 }

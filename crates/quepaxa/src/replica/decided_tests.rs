@@ -31,7 +31,7 @@ fn catch_ups(sent: &[(NodeId, Body)]) -> Vec<(NodeId, Slot)> {
 }
 
 fn decided_value(r: &Replica, slot: u64) -> Option<Bytes> {
-    r.log.get(&Slot(slot)).map(|d| d.proposal.value.clone())
+    r.log_state.decision_value(Slot(slot)).cloned()
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn a_decision_resolves_from_the_registers_previous_aggregate() {
         r.handle(Timestamp(1), from_peer(0, 1, body)).unwrap();
         sent(&mut r);
     }
-    let reg = &r.registers[&Slot(0)];
+    let reg = r.log_state.register(Slot(0)).unwrap();
     assert!(reg.first.as_ref().is_some_and(|f| f.key == q.key));
     assert!(reg.prev_agg.as_ref().is_some_and(|a| a.key == p.key));
     r.handle(Timestamp(2), from_peer(0, 1, Body::decided(Slot(0), p))).unwrap();
@@ -75,7 +75,7 @@ fn a_decision_resolves_from_the_proposers_own_value() {
     sent(&mut r);
     let own = r.proposers[&Slot(0)].prop.request_for(NodeId(1)).unwrap().clone();
     // Only the proposer holds it: no register, no local batch.
-    r.registers.clear();
+    r.log_state.clear_registers_for_test();
     r.entries.applied(own.key.seq);
     assert!(r.entries.batch_value(own.key).is_none());
     r.handle(Timestamp(2), from_peer(1, 0, Body::decided(Slot(0), own.clone()))).unwrap();
@@ -100,7 +100,9 @@ fn a_decision_resolves_from_a_value_a_recorder_reported() {
     };
     r.handle(Timestamp(2), from_peer(1, 0, reply)).unwrap();
     sent(&mut r);
-    assert!(r.registers.get(&Slot(0)).is_none_or(|g| g.first.as_ref().is_none_or(|f| f.key != other.key)));
+    assert!(
+        r.log_state.register(Slot(0)).is_none_or(|g| g.first.as_ref().is_none_or(|f| f.key != other.key))
+    );
     r.handle(Timestamp(3), from_peer(1, 0, Body::decided(Slot(0), other))).unwrap();
     assert!(catch_ups(&sent(&mut r)).is_empty());
     assert_eq!(decided_value(&r, 0).as_deref(), Some(&b"theirs"[..]));
@@ -175,7 +177,7 @@ fn decided_broadcast_advertises_the_advanced_held_prefix() {
     // Replica 0 already learned slot 1 while a peer missed it; held is still 0.
     r0.learn(Slot(1), p1, false, Some(NodeId(2)), false);
     sent(&mut r0);
-    assert_eq!(r0.held, 0);
+    assert_eq!(r0.log_state.held(), 0);
 
     // Deciding slot 0 with broadcast advances held to 2 before encoding Decided,
     // so peers hear commit_index = 2 rather than the stale 0.

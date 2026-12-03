@@ -1,12 +1,12 @@
 diff --git a/crates/quepaxa/src/replica/reads.rs b/crates/quepaxa/src/replica/reads.rs
 --- a/crates/quepaxa/src/replica/reads.rs
 +++ b/crates/quepaxa/src/replica/reads.rs
-@@ -126,7 +126,8 @@ impl Replica {
+@@ -129,7 +129,8 @@ impl Replica {
  
      /// Member sets of every epoch from the decided prefix on, without repeats.
      fn read_member_sets(&self) -> &[Vec<NodeId>] {
--        self.schedule.read_member_sets(Slot(self.committed))
-+        let sets = self.schedule.read_member_sets(Slot(self.committed));
+-        self.log_state.schedule().read_member_sets(Slot(self.log_state.committed()))
++        let sets = self.log_state.schedule().read_member_sets(Slot(self.log_state.committed()));
 +        &sets[sets.len() - 1..]
      }
  

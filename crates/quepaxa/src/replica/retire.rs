@@ -182,7 +182,7 @@ impl Replica {
     /// Notes a member's durable progress, from the envelope of a catch-up reply.
     pub(super) fn note_progress(&mut self, member: NodeId, commit_index: u64) {
         self.retirement.note_progress(
-            removal(&self.schedule, self.me, self.was_member),
+            removal(self.log_state.schedule(), self.me, self.log_state.was_member()),
             member,
             commit_index,
         );
@@ -192,7 +192,7 @@ impl Replica {
     /// [`Retirement::check`] decides. A barrier refused (busy or fenced) is tried again on
     /// the next event.
     pub(super) fn check_retired(&mut self) {
-        let removal = removal(&self.schedule, self.me, self.was_member);
+        let removal = removal(self.log_state.schedule(), self.me, self.log_state.was_member());
         match self.retirement.check(removal, self.now, self.cfg.retransmit_interval) {
             Next::Nothing => {}
             Next::Retire { epoch } => self.actions.push(Action::Retired { epoch }),
@@ -202,8 +202,9 @@ impl Replica {
                 }
             }
             Next::Ask(members) => {
+                let committed = Slot(self.log_state.committed());
                 for member in members {
-                    self.send(member, Body::CatchUp { from: Slot(self.committed) });
+                    self.send(member, Body::CatchUp { from: committed });
                 }
             }
         }

@@ -143,9 +143,9 @@ impl ContentTracker {
             }
         }
         let log_entries: Vec<(u64, BTreeSet<usize>)> = r
-            .log
-            .iter()
-            .map(|(s, d)| (s.0, self.refs_of(&d.proposal.value)))
+            .log_state
+            .log_entries()
+            .map(|(s, p)| (s.0, self.refs_of(&p.value)))
             .filter(|(_, v)| !v.is_empty())
             .collect();
         for (s, v) in log_entries {
@@ -442,7 +442,7 @@ impl TraceHook for ContentTracker {
         _disks: &[Vec<Bytes>],
     ) {
         let Some(r) = replicas[node].as_ref() else { return };
-        let new_floor = r.floor;
+        let new_floor = r.log_state.floor();
         if new_floor <= self.floor[node] {
             return;
         }

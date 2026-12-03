@@ -33,10 +33,11 @@ impl Replica {
         if self.phase.fenced() {
             return Ok(());
         }
+        let emitted = self.log_state.emitted();
         for (seq, b) in &self.entries.batches {
             let Some(slot) = b.slot else { continue };
             let proposed = self.proposers.get(&slot).is_some_and(|a| a.batch == *seq);
-            let unapplied = slot.0 >= self.emitted && self.log.contains_key(&slot);
+            let unapplied = slot.0 >= emitted && self.log_state.contains_decided(slot);
             if !proposed && !unapplied {
                 return Err(format!(
                     "E6: n{}'s batch {seq} is in slot {} with no proposer, and not decided there unapplied",
@@ -47,7 +48,18 @@ impl Replica {
         let may_hold_pending = self.proposes_directly()
             || (self.forward_flush_at().is_some()
                 && !self.entries.pending_urgent(self.cfg.max_batch_bytes as usize));
-        self.entries.check(may_hold_pending, &self.dedup).map_err(|e| format!("n{}: {e}", self.me.0))?;
+        self.entries
+            .check(may_hold_pending, self.log_state.dedup())
+            .map_err(|e| format!("n{}: {e}", self.me.0))?;
+        self.log_state.check_invariants(self.me).map_err(|e| format!("n{}: {e}", self.me.0))?;
+        if !self.custody.has_mismatched_log() && self.log_state.emitted() > self.log_state.held() {
+            return Err(format!(
+                "n{}: L1: emitted {} > held {} without mismatched log",
+                self.me.0,
+                self.log_state.emitted(),
+                self.log_state.held()
+            ));
+        }
         self.watch
             .check_invariants(self.entries.forwarded_since())
             .map_err(|e| format!("n{}: {e}", self.me.0))?;

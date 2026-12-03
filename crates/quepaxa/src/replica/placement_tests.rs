@@ -99,7 +99,7 @@ fn apply_writes(r: &mut Replica, at: Timestamp, origins: &[u32]) {
             entry: Entry {
                 origin: NodeId(o),
                 incarnation: 1,
-                id: ProposalId(r.committed * 16 + i as u64),
+                id: ProposalId(r.commit_index() * 16 + i as u64),
                 payload: Bytes::from_static(b"w"),
             },
             kind: Kind::App,
@@ -112,10 +112,10 @@ fn apply_writes(r: &mut Replica, at: Timestamp, origins: &[u32]) {
 fn apply_items(r: &mut Replica, at: Timestamp, items: &[Item]) {
     let decided = Proposal {
         priority: 1,
-        key: ValueKey { origin: NodeId(1), incarnation: 1, seq: r.committed },
+        key: ValueKey { origin: NodeId(1), incarnation: 1, seq: r.commit_index() },
         value: batch::encode(items),
     };
-    let slot = Slot(r.committed);
+    let slot = Slot(r.commit_index());
     announce(r, at, 1, slot, decided);
 }
 

@@ -209,8 +209,9 @@ impl Replica {
     /// Expired members from earlier unpruned epochs are excluded so the observer never
     /// stays pinned to a removed member after a reconfiguration takes effect.
     fn follow_peers(&self) -> Vec<NodeId> {
-        self.schedule
-            .read_members_union(Slot(self.committed))
+        self.log_state
+            .schedule()
+            .read_members_union(Slot(self.log_state.committed()))
             .iter()
             .copied()
             .filter(|&m| m != self.me)
@@ -219,7 +220,11 @@ impl Replica {
 
     /// Whether `node` is a voting member in any active or pending epoch from `committed` on.
     pub(super) fn is_follow_peer(&self, node: NodeId) -> bool {
-        self.schedule.read_members_union(Slot(self.committed)).binary_search(&node).is_ok()
+        self.log_state
+            .schedule()
+            .read_members_union(Slot(self.log_state.committed()))
+            .binary_search(&node)
+            .is_ok()
     }
 
     /// Starts following the log on startup when configured and outside the latest epoch.
@@ -231,8 +236,9 @@ impl Replica {
         }
         let peers = self.follow_peers();
         if !already_probed {
+            let committed = Slot(self.log_state.committed());
             for peer in peers {
-                self.send(peer, Body::CatchUp { from: Slot(self.committed) });
+                self.send(peer, Body::CatchUp { from: committed });
             }
         }
         self.follow.arm(self.now, interval);
@@ -270,7 +276,7 @@ impl Replica {
         }
         let peers = self.follow_peers();
         if let Some(peer) = self.follow.fire(self.now, interval, outside, &peers) {
-            self.send(peer, Body::CatchUp { from: Slot(self.committed) });
+            self.send(peer, Body::CatchUp { from: Slot(self.log_state.committed()) });
         }
     }
 }

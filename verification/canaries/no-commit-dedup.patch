@@ -1,15 +1,12 @@
-diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.rs
---- a/crates/quepaxa/src/replica/log.rs
-+++ b/crates/quepaxa/src/replica/log.rs
-@@ -382,9 +382,9 @@ impl Replica {
-                     }
+diff --git a/crates/quepaxa/src/replica/log_state.rs b/crates/quepaxa/src/replica/log_state.rs
+--- a/crates/quepaxa/src/replica/log_state.rs
++++ b/crates/quepaxa/src/replica/log_state.rs
+@@ -403,7 +403,7 @@
                  }
              }
--            items.retain(|i| self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id));
-+            items.retain(|i| { self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id); true });
-             self.entries.dedup_grew();
-             {
-                 let (custody, dedup, entries) = (&mut self.custody, &self.dedup, &self.entries);
-                 custody.release_committed_own(dedup, |id| entries.contains_ref(id));
-             }
-             if self.cfg.placement {
+         }
+-        items.retain(|i| self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id));
++        items.retain(|i| { self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id); true });
+         self.watermarks.advance_emitted();
+         EmittedSlot { reconfigured, superseded, items, corrupt }
+     }

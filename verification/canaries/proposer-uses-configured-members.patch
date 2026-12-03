@@ -1,11 +1,11 @@
 diff --git a/crates/quepaxa/src/replica/proposing.rs b/crates/quepaxa/src/replica/proposing.rs
 --- a/crates/quepaxa/src/replica/proposing.rs
 +++ b/crates/quepaxa/src/replica/proposing.rs
-@@ -424,7 +424,7 @@
+@@ -467,7 +467,7 @@
              self.after_durable(super::Effect::ReservationDurable(through));
          }
          // The slot's epoch is fixed: it was decided at least `LAG` slots before any slot we drive.
--        let recorders = self.schedule.members(slot).to_vec();
+-        let recorders = self.log_state.schedule().members(slot).to_vec();
 +        let recorders = self.cfg.members.clone();
          let prop = SlotProposer::new(recorders, role, proposal, &mut self.rng);
          self.proposers.insert(

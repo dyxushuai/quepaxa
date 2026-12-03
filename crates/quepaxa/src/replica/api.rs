@@ -29,7 +29,7 @@ impl Replica {
     /// covered by a snapshot): the next slot to be decided in order.
     #[must_use]
     pub fn commit_index(&self) -> u64 {
-        self.committed
+        self.log_state.committed()
     }
 
     /// Counters for observability; see [`Metrics`] and
@@ -76,20 +76,21 @@ impl Replica {
     /// joining) follow the log and serve linearizable reads without voting.
     #[must_use]
     pub fn is_member(&self) -> bool {
-        self.schedule.members(Slot(self.committed)).contains(&self.me)
+        self.log_state.is_member(self.me)
     }
 
     /// The members of the epoch in force at the committed prefix, in leader order (the
     /// leader first), with what this replica knows of each.
     #[must_use]
     pub fn members(&self) -> Vec<MemberView> {
-        self.schedule
-            .members(Slot(self.committed))
+        let committed = self.log_state.committed();
+        self.log_state
+            .committed_members()
             .iter()
             .map(|&id| MemberView {
                 id,
                 round_trip: self.cfg.placement.then(|| self.placement.fresh_rtt(self.now, id)).flatten(),
-                committed: if id == self.me { Some(self.committed) } else { self.watch.peer_committed(id) },
+                committed: if id == self.me { Some(committed) } else { self.watch.peer_committed(id) },
                 last_heard: self.watch.last_heard(id),
             })
             .collect()
@@ -182,7 +183,8 @@ impl Replica {
             // scheduled for ties and for those without one, a rotation not yet in force
             // included), so the change itself puts the best-placed member first; new ones,
             // never measured, go last.
-            let in_force = self.schedule.member_sets_from(Slot(self.committed)).last().unwrap_or_default();
+            let committed = Slot(self.log_state.committed());
+            let in_force = self.log_state.schedule().member_sets_from(committed).last().unwrap_or_default();
             self.placement.placed_order(self.now, self.me, in_force, &by_id)
         } else {
             by_id.clone()
@@ -193,7 +195,7 @@ impl Replica {
             return Err(Error::InvalidConfig("leader_order must list every member exactly once"));
         }
         self.check_no_change_pending()?;
-        let change = crate::schedule::encode_change(self.schedule.generation(), &order);
+        let change = crate::schedule::encode_change(self.log_state.schedule().generation(), &order);
         self.enqueue(now, change, Kind::Reconfigure)
     }
 
@@ -210,7 +212,7 @@ impl Replica {
     /// - As [`Replica::propose`] otherwise.
     pub fn propose_leader_order(&mut self, now: Timestamp, order: Vec<NodeId>) -> Result<ProposalId, Error> {
         self.check_no_change_pending()?;
-        let mut in_force = self.schedule.members(Slot(self.committed)).to_vec();
+        let mut in_force = self.log_state.committed_members().to_vec();
         in_force.sort_unstable();
         let mut given = order.clone();
         given.sort_unstable();
@@ -221,7 +223,7 @@ impl Replica {
     }
 
     fn check_no_change_pending(&self) -> Result<(), Error> {
-        if self.schedule.epoch().1 > self.committed || self.entries.proposing_change() {
+        if self.log_state.has_pending_reconfiguration() || self.entries.proposing_change() {
             return Err(Error::ReconfigurationPending);
         }
         Ok(())

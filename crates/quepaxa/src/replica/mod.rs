@@ -14,6 +14,7 @@ mod follow;
 mod gate;
 mod init;
 mod log;
+mod log_state;
 mod messages;
 mod placement;
 mod proposing;
@@ -26,6 +27,7 @@ mod watch;
 use self::gate::Gate;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
+#[cfg(test)]
 use bytes::Bytes;
 
 use crate::api::{Action, Config, DropReason, Error, Metrics};
@@ -38,41 +40,22 @@ use crate::codec::{Body, WireCtx};
 use crate::codec::{Envelope, Message};
 #[cfg(test)]
 use crate::core_state::CoreState;
+#[cfg(test)]
 use crate::dedup::Dedup;
 #[cfg(test)]
 use crate::durable::Record;
-use crate::proposal::{Proposal, ValueKey};
+#[cfg(test)]
+use crate::proposal::Proposal;
+use crate::proposal::ValueKey;
 use crate::proposer::SlotProposer;
+#[cfg(test)]
 use crate::recorder::Register;
 use crate::rng::ChaCha20;
+#[cfg(test)]
 use crate::schedule::Schedule;
 #[cfg(test)]
 use crate::types::{MAX_SLOT, ProposalId};
 use crate::types::{NodeId, PersistId, Slot, Timestamp};
-
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
-struct Decision {
-    proposal: Proposal,
-    #[cfg(feature = "model")]
-    digest: u64,
-}
-
-impl Decision {
-    fn new(proposal: Proposal) -> Self {
-        #[cfg(feature = "model")]
-        let digest = crate::inspect::fast_hash64(&proposal.value);
-        Self {
-            proposal,
-            #[cfg(feature = "model")]
-            digest,
-        }
-    }
-
-    #[cfg(feature = "model")]
-    fn view(&self) -> crate::inspect::ProposalView {
-        crate::inspect::ProposalView::with_digest(&self.proposal, self.digest)
-    }
-}
 
 /// Rule P phase of an [`Active`] proposer: waiting for referenced data batches or waiting
 /// for recorder answers.
@@ -150,14 +133,8 @@ pub struct Replica {
     actions: Vec<Action>,
     inbox: VecDeque<(NodeId, Body)>,
 
-    // Recorder and decided log.
-    registers: BTreeMap<Slot, Register>,
-    log: BTreeMap<Slot, Decision>,
-    committed: u64,
-    /// Contiguous decided prefix whose referenced content is all held and written to the
-    /// durable log; used for catch-up and retirement progress (#172).
-    held: u64,
-    emitted: u64,
+    // Recorder, decided log, schedules, dedup, and watermarks (`log_state.rs`).
+    log_state: log_state::LogState,
     /// Undecided slots someone else drives, with when they last made progress.
     seen: BTreeMap<Slot, Timestamp>,
     /// Slots announced decided whose value this replica does not hold, with the peer last
@@ -167,14 +144,6 @@ pub struct Replica {
     catch_up: recovery::CatchUp,
     /// Periodic `CatchUp` polling while outside the latest epoch (`follow.rs`).
     follow: follow::Follow,
-    /// True once this replica has been a voting member of any epoch (configured, recovered,
-    /// or learned); a never-a-member observer never retires (`retire.rs`).
-    was_member: bool,
-    /// Leader schedule as of the decided prefix (`committed`), used to drive slots.
-    schedule: Schedule,
-    /// The same schedule as of the emitted prefix (`emitted`), carried in `core_state`.
-    applied_schedule: Schedule,
-    dedup: Dedup,
     /// Batch content custody, rule-R/P parking, staged forwards, and fetch scheduling (`custody.rs`).
     custody: custody::Custody,
 
@@ -211,17 +180,10 @@ pub struct Replica {
     /// The slots this incarnation may lead at the top priority (`recovery.rs`).
     reservation: recovery::Reservation,
 
-    // Compaction.
-    /// First slot not covered by a snapshot; nothing below it is kept.
-    floor: u64,
-    /// Core state of the latest snapshot, carried into checkpoints.
-    snapshot_state: Option<Bytes>,
+    // Compaction cooldown and retirement.
     snapshot_asked: Option<Timestamp>,
 
     retirement: retire::Retirement,
-    /// Steps at which this replica's proposers decided, for verification only.
-    #[cfg(feature = "model")]
-    decided_steps: BTreeMap<Slot, (Proposal, u32)>,
 }
 
 const _: () = {
@@ -235,13 +197,13 @@ impl core::fmt::Debug for Replica {
             .field("id", &self.me)
             .field("incarnation", &self.incarnation)
             .field("phase", &self.phase)
-            .field("committed", &self.committed)
-            .field("held", &self.held)
-            .field("emitted", &self.emitted)
+            .field("committed", &self.log_state.committed())
+            .field("held", &self.log_state.held())
+            .field("emitted", &self.log_state.emitted())
             .field("in_flight_slots", &self.in_flight_slots)
             .field("proposers", &self.proposers.len())
-            .field("registers", &self.registers.len())
-            .field("log", &self.log.len())
+            .field("registers", &self.log_state.register_count())
+            .field("log", &self.log_state.log_count())
             .finish_non_exhaustive()
     }
 }
@@ -250,7 +212,7 @@ impl Replica {
     /// Not a member of the latest epoch this replica knows: joining, removed, or added back
     /// by a change it has not learned yet.
     fn outside(&self) -> bool {
-        !self.schedule.members(Slot(self.schedule.epoch().1)).contains(&self.me)
+        self.log_state.outside(self.me)
     }
 
     /// Configured maximum window (`cfg.max_in_flight_slots`): bounds peer acceptance,
@@ -282,12 +244,11 @@ impl Replica {
     }
 
     fn flush(&mut self) {
-        self.metrics.retained_slots = self.log.len() as u64;
-        self.metrics.live_registers = self.registers.len() as u64;
-        let applied = Slot(self.emitted);
-        let (epoch, from) = self.applied_schedule.epoch();
-        self.metrics.epoch = if from <= applied.0 { epoch } else { epoch - 1 };
-        self.metrics.leader_position = self.applied_schedule.position(self.me, applied);
+        self.metrics.retained_slots = self.log_state.log_count() as u64;
+        self.metrics.live_registers = self.log_state.register_count() as u64;
+        let (epoch, leader_position) = self.log_state.applied_epoch_and_position(self.me);
+        self.metrics.epoch = epoch;
+        self.metrics.leader_position = leader_position;
         let before = self.gate.issued();
         self.gate.flush(&mut self.actions);
         if self.gate.issued() > before {
@@ -310,15 +271,14 @@ impl Replica {
             Effect::ReservationDurable(t) => self.reservation.made_durable(t),
             // The recorder state is only garbage once the decision is durable here.
             Effect::DecidedDurable(slot) => {
-                self.registers.remove(&slot);
+                self.log_state.retire_register(slot);
             }
             Effect::LocalReply(body) => self.inbox.push_back((self.me, body)),
         }
     }
 
     pub(super) fn restart_placement_hold(&mut self) {
-        let leader = self.applied_schedule.leader(Slot(self.emitted));
-        let changed = self.applied_schedule.generation() > 0;
+        let (leader, changed) = self.log_state.applied_leader_and_changed();
         self.placement.on_restart(self.now, leader, changed);
     }
 
@@ -347,9 +307,9 @@ impl Replica {
     #[must_use]
     pub fn inspect(&self) -> crate::inspect::Inspection {
         crate::inspect::Inspection {
-            registers: self.registers.iter().map(|(s, r)| (s.0, r.into())).collect(),
-            decided_here: self.decided_steps.iter().map(|(s, (p, step))| (s.0, p.into(), *step)).collect(),
-            decided: self.log.iter().map(|(s, d)| (s.0, d.view())).collect(),
+            registers: self.log_state.register_views(),
+            decided_here: self.log_state.decided_here_views(),
+            decided: self.log_state.decided_views(),
             local_batches: self.entries.batch_count(),
             entries: self.entry_probes(),
         }
@@ -370,25 +330,16 @@ impl Replica {
     pub fn observe_state_from<E>(
         &self,
         min_slot: u64,
-        mut visit: impl FnMut(crate::inspect::Observation) -> Result<(), E>,
+        visit: impl FnMut(crate::inspect::Observation) -> Result<(), E>,
     ) -> Result<(), E> {
-        for (s, d) in self.log.range(Slot(min_slot)..) {
-            visit(crate::inspect::Observation::Decided(s.0, d.view()))?;
-        }
-        for (s, (p, step)) in self.decided_steps.range(Slot(min_slot)..) {
-            visit(crate::inspect::Observation::DecidedHere(s.0, p.into(), *step))?;
-        }
-        for (s, r) in &self.registers {
-            visit(crate::inspect::Observation::Register(s.0, r.into()))?;
-        }
-        Ok(())
+        self.log_state.observe_from(min_slot, visit)
     }
 
     /// Single slot's register view for incremental G3 verification.
     #[doc(hidden)]
     #[must_use]
     pub fn register_view(&self, slot: u64) -> Option<crate::inspect::RegisterView> {
-        self.registers.get(&Slot(slot)).map(Into::into)
+        self.log_state.register_view(slot)
     }
 
     /// Hash of the complete replica state, for state-space exploration in tests only.

@@ -20,12 +20,12 @@ impl Replica {
     }
 
     fn first_unsuspected(&self) -> NodeId {
-        let order = self.schedule.routing_order(Slot(self.committed));
+        let order = self.log_state.committed_routing_order();
         self.watch.first_unsuspected(order, self.me)
     }
 
     fn next_after_me(&self) -> NodeId {
-        let order = self.schedule.routing_order(Slot(self.committed));
+        let order = self.log_state.committed_routing_order();
         self.watch.next_after_me(order, self.me)
     }
 
@@ -62,7 +62,7 @@ impl Replica {
             return;
         }
         self.metrics.stepped_aside += 1;
-        self.entries.step_aside(&self.dedup);
+        self.entries.step_aside(self.log_state.dedup());
     }
 
     /// Whether this replica proposes its own entries itself.
@@ -73,7 +73,7 @@ impl Replica {
     /// Whether the current leader has answered recently enough that a non-direct, non-deputy
     /// proposal is a hedge around a live leader rather than a takeover of a silent one (#258).
     pub(in crate::replica) fn leader_talking(&self) -> bool {
-        let leader = self.schedule.routing_order(Slot(self.committed))[0];
+        let leader = self.log_state.committed_routing_order()[0];
         self.watch.is_leader_talking(leader, self.me, self.now, self.hedge_delay(), self.busy_delay())
     }
 
@@ -323,8 +323,8 @@ impl Replica {
 
     /// When to take over `slot`, seen at `seen`, from whoever started it.
     pub(in crate::replica) fn takeover_at(&self, slot: Slot, seen: Timestamp) -> Timestamp {
-        let position = self.schedule.position(self.me, slot);
-        let leader = self.schedule.leader(slot);
+        let position = self.log_state.schedule().position(self.me, slot);
+        let leader = self.log_state.schedule().leader(slot);
         let usual = seen.after((position + 1).saturating_mul(self.hedge_delay()));
         match self.silence_wait(leader) {
             Some(sigma) if leader != self.me => {

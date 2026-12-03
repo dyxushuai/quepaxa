@@ -186,7 +186,7 @@ fn the_member_view_reports_what_each_peer_said_last() {
     let view = r.members();
     assert_eq!(
         view[0],
-        MemberView { id: NodeId(0), round_trip: None, committed: Some(r.committed), last_heard: None }
+        MemberView { id: NodeId(0), round_trip: None, committed: Some(r.commit_index()), last_heard: None }
     );
     assert_eq!(view[1].committed, Some(9));
     assert_eq!(view[1].last_heard, Some(Timestamp(2 * PROBE_INTERVAL)));

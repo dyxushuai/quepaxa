@@ -36,7 +36,7 @@ fn a_rotated_out_leader_is_not_placed_first_and_twice_as_long_the_next_time() {
     for slot in 0..8 {
         s.observe(Slot(slot), NodeId(1), crate::schedule::BatchKind::Normal);
     }
-    r.applied_schedule = s.clone();
+    r.log_state.set_applied_schedule_for_test(s.clone());
     r.now = Timestamp(PROBE_INTERVAL);
     let first = 7 + crate::schedule::LAG;
     r.note_placement_applied(Slot(first - 1));
@@ -50,7 +50,7 @@ fn a_rotated_out_leader_is_not_placed_first_and_twice_as_long_the_next_time() {
     for slot in from..from + 8 {
         s.observe(Slot(slot), NodeId(1), crate::schedule::BatchKind::Normal);
     }
-    r.applied_schedule = s;
+    r.log_state.set_applied_schedule_for_test(s);
     r.now = Timestamp(3 * PROBE_INTERVAL);
     r.note_placement_applied(Slot(from - 1));
     assert_eq!(r.placement.exclusion(NodeId(0)).unwrap().factor, 1, "a decided change is no demotion");
@@ -78,7 +78,7 @@ fn the_move_never_reaches_the_application() {
         .find(|b| !batch::changes(&b.value).is_empty())
         .map(|b| (b.key, b.value.clone()))
         .unwrap();
-    let slot = Slot(r.committed);
+    let slot = Slot(r.commit_index());
     let decided = Proposal { priority: 1, key, value };
     r.handle(r.now, tests::from_peer(1, 0, Body::decided(slot, decided))).unwrap();
     let mut out = Vec::new();
@@ -114,9 +114,9 @@ fn a_membership_change_without_an_order_keeps_the_leader() {
 #[test]
 fn placements_own_move_is_no_demotion() {
     let mut r = leader(3, &[3, 0, 1, 2, 4]);
-    let mut s = r.applied_schedule.clone();
+    let mut s = r.log_state.applied_schedule().clone();
     s.reconfigure(Slot(0), 0, alloc::vec![NodeId(0), NodeId(1), NodeId(2), NodeId(4), NodeId(3)]).unwrap();
-    r.applied_schedule = s;
+    r.log_state.set_applied_schedule_for_test(s);
     r.now = Timestamp(PROBE_INTERVAL);
     r.note_placement_applied(Slot(crate::schedule::LAG - 1));
     assert!((0..5).all(|n| r.placement.exclusion(NodeId(n)).is_none()));
@@ -129,7 +129,7 @@ fn a_rotation_not_yet_in_force_holds_placement_back() {
     let mut r = leader(0, &[0, 1, 2]);
     // A rotation is counted but takes effect only after the move would be due.
     for slot in 0..8 {
-        r.schedule.observe(Slot(slot), NodeId(1), crate::schedule::BatchKind::Normal);
+        r.log_state.observe_schedule_for_test(Slot(slot), NodeId(1), crate::schedule::BatchKind::Normal);
     }
     rounds(&mut r, PROBE_INTERVAL, 2 * SUSTAIN / PROBE_INTERVAL, &rows(&three(50)), &writes);
     assert_eq!(r.placement.moving(), None);
@@ -184,7 +184,7 @@ fn a_move_that_takes_effect_advances_the_epoch_and_counts() {
         .find(|b| !batch::changes(&b.value).is_empty())
         .map(|b| (b.key, b.value.clone()))
         .unwrap();
-    let first = r.committed;
+    let first = r.commit_index();
     let decided = alloc::vec![Proposal { priority: 1, key, value }];
     r.handle(
         r.now,
