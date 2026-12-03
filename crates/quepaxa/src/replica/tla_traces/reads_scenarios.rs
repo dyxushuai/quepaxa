@@ -218,7 +218,7 @@ fn run_reads_replace_and_retire(seed: u64) -> ReadsTracker {
             allow_crashes: false,
             tag: "rcmp",
         },
-        |c| c.replicas[4].as_ref().is_some_and(|r| r.floor > 0 && r.reads.len() == 0),
+        |c| c.replicas[4].as_ref().is_some_and(|r| r.log_state.floor() > 0 && r.reads.len() == 0),
     );
     assert!(c.retired.contains(&0), "seed {seed}: node 0 must retire");
     hook
@@ -250,7 +250,7 @@ fn run_reads_grow_and_crash(seed: u64) -> ReadsTracker {
         },
         |c| {
             c.replicas[3].as_ref().is_some_and(|r| {
-                let (ep, from) = r.schedule.epoch();
+                let (ep, from) = r.log_state.schedule().epoch();
                 ep >= 1 && r.commit_index() >= from + 2 && r.reads.len() == 0
             })
         },
@@ -283,7 +283,11 @@ fn run_reads_rotate_and_compact(seed: u64) -> ReadsTracker {
             allow_crashes: false,
             tag: "rrot",
         },
-        |c| c.replicas[1].as_ref().is_some_and(|r| r.commit_index() >= 10 && r.schedule.generation() >= 1),
+        |c| {
+            c.replicas[1]
+                .as_ref()
+                .is_some_and(|r| r.commit_index() >= 10 && r.log_state.schedule().generation() >= 1)
+        },
     );
     settle_reads(&mut c, &mut hook, &[0, 1, 2, 3], 14);
     compact_aligned(&mut c, &mut hook, &[0, 1, 2, 3]);
@@ -298,7 +302,7 @@ fn run_reads_rotate_and_compact(seed: u64) -> ReadsTracker {
             allow_crashes: false,
             tag: "rfin",
         },
-        |c| c.replicas[3].as_ref().is_some_and(|r| r.reads.len() == 0 && r.floor > 0),
+        |c| c.replicas[3].as_ref().is_some_and(|r| r.reads.len() == 0 && r.log_state.floor() > 0),
     );
     hook
 }

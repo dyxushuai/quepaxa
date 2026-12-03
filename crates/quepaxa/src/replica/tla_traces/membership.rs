@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use bytes::Bytes;
 
 use super::std;
-use super::{Cluster, NetFaults, TraceHook, next_seed, sim_config, sorted_keys};
+use super::{Cluster, NetFaults, TraceHook, next_seed, sim_config};
 use crate::api::{Action, Config};
 use crate::batch;
 use crate::proposal::Proposal;
@@ -75,13 +75,13 @@ impl MembershipTracker {
     }
 
     fn sync_log(&mut self, node: usize, r: &Replica) {
-        let cur = sorted_keys(&r.log);
+        let cur = r.log_state.log_slots();
         let added: Vec<u64> = cur.difference(&self.log[node]).copied().collect();
         for s in added {
-            let d = &r.log[&Slot(s)];
+            let p = r.log_state.decision_proposal(Slot(s)).expect("decided slot");
             self.log[node].insert(s);
             if let alloc::collections::btree_map::Entry::Vacant(e) = self.decided.entry(s) {
-                e.insert(raw_from_proposal(&d.proposal));
+                e.insert(raw_from_proposal(p));
                 self.push(MemEvent::Decide { r: node, s });
             } else {
                 self.push(MemEvent::Learn { r: node, s });
@@ -374,8 +374,11 @@ fn drive_until(
         }
         step_cluster(c, hook, active, allow_crashes);
     }
-    let commits: Vec<_> =
-        c.replicas.iter().map(|r| r.as_ref().map(|x| (x.commit_index(), x.schedule.epoch()))).collect();
+    let commits: Vec<_> = c
+        .replicas
+        .iter()
+        .map(|r| r.as_ref().map(|x| (x.commit_index(), x.log_state.schedule().epoch())))
+        .collect();
     assert!(
         done(c),
         "{tag}: did not finish within budget; commits={commits:?}, net={}, pending={:?}",
@@ -400,11 +403,11 @@ fn run_grow_shrink_retire(seed: u64) -> MembershipTracker {
     // Phase 1: grow {0, 1, 2} -> {0, 1, 2, 3}. Let the change itself decide before enabling crashes.
     c.propose_reconfiguration(0, ids(&[0, 1, 2, 3]), ids(&[0, 1, 2, 3]), &mut hook).expect("reconfig 1");
     drive_until(&mut c, &mut hook, &[0, 1, 2], &[0, 1, 2, 3], false, "g0", |c| {
-        c.replicas[1].as_ref().is_some_and(|r| r.schedule.epoch().0 >= 1)
+        c.replicas[1].as_ref().is_some_and(|r| r.log_state.schedule().epoch().0 >= 1)
     });
     drive_until(&mut c, &mut hook, &[0, 1, 2], &[0, 1, 2, 3], true, "g", |c| {
         c.replicas[1].as_ref().is_some_and(|r| {
-            let (ep, from) = r.schedule.epoch();
+            let (ep, from) = r.log_state.schedule().epoch();
             ep >= 1 && r.commit_index() >= from + 2
         })
     });
@@ -434,7 +437,9 @@ fn run_reorder_and_rotation(seed: u64) -> MembershipTracker {
     // Cut leader 0 and drive >= 10 slots at node 1 to trigger miss-based rotation.
     c.cut.insert(0);
     drive_until(&mut c, &mut hook, &[1, 2], &[1, 2], false, "rot", |c| {
-        c.replicas[1].as_ref().is_some_and(|r| r.commit_index() >= 10 && r.schedule.generation() >= 1)
+        c.replicas[1]
+            .as_ref()
+            .is_some_and(|r| r.commit_index() >= 10 && r.log_state.schedule().generation() >= 1)
     });
     settle(&mut c, &mut hook, &[0, 1, 2], 12);
 
@@ -443,7 +448,7 @@ fn run_reorder_and_rotation(seed: u64) -> MembershipTracker {
     let _ = c.propose_leader_order(2, ids(&[1, 2, 0]), &mut hook);
     drive_until(&mut c, &mut hook, &[0, 1, 2], &[0, 1, 2], true, "ord", |c| {
         c.replicas[2].as_ref().is_some_and(|r| {
-            let (ep, from) = r.schedule.epoch();
+            let (ep, from) = r.log_state.schedule().epoch();
             ep >= 1 && r.commit_index() >= from + 2
         })
     });
@@ -453,7 +458,7 @@ fn run_reorder_and_rotation(seed: u64) -> MembershipTracker {
     c.propose_reconfiguration(2, ids(&[0, 1, 2, 3]), ids(&[2, 3, 0, 1]), &mut hook).expect("grow");
     drive_until(&mut c, &mut hook, &[1, 2, 3], &[0, 1, 2, 3], false, "g2", |c| {
         c.replicas[3].as_ref().is_some_and(|r| {
-            let (ep, from) = r.schedule.epoch();
+            let (ep, from) = r.log_state.schedule().epoch();
             ep >= 2 && r.commit_index() >= from + 2
         })
     });

@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use super::membership::{DecidedRaw, MembershipTracker, raw_from_proposal};
 use super::reads_scenarios::render_read_entry;
-use super::{Cluster, TraceHook, sorted_keys};
+use super::{Cluster, TraceHook};
 use crate::api::Action;
 use crate::codec::{Body, Message};
 use crate::durable::Record;
@@ -139,7 +139,7 @@ impl ReadsTracker {
     }
 
     fn sync_registers(&mut self, node: usize, r: &Replica) {
-        let cur: BTreeSet<u64> = r.registers.keys().map(|s| s.0).collect();
+        let cur = r.log_state.register_slots();
         let known_regs: BTreeSet<u64> = self.vreg[node].union(&self.reg[node]).copied().collect();
         let added: Vec<u64> = cur.difference(&known_regs).copied().collect();
         for s in added {
@@ -149,14 +149,14 @@ impl ReadsTracker {
     }
 
     fn sync_log(&mut self, node: usize, r: &Replica) {
-        let mut cur = sorted_keys(&r.log);
-        cur.extend(0..r.floor);
+        let mut cur = r.log_state.log_slots();
+        cur.extend(0..r.log_state.floor());
         let added: Vec<u64> = cur.difference(&self.log[node]).copied().collect();
         for s in added {
-            let d = &r.log[&Slot(s)];
+            let p = r.log_state.decision_proposal(Slot(s)).expect("decided slot");
             self.log[node].insert(s);
             if let alloc::collections::btree_map::Entry::Vacant(e) = self.decided.entry(s) {
-                e.insert(raw_from_proposal(&d.proposal));
+                e.insert(raw_from_proposal(p));
                 self.push(ReadEvent::Decide { r: node, s });
             } else {
                 self.push(ReadEvent::Learn { r: node, s });
@@ -165,7 +165,7 @@ impl ReadsTracker {
     }
 
     fn sync_drops(&mut self, node: usize, r: &Replica) {
-        let cur: BTreeSet<u64> = r.registers.keys().map(|s| s.0).collect();
+        let cur = r.log_state.register_slots();
         let known_regs: BTreeSet<u64> = self.vreg[node].union(&self.reg[node]).copied().collect();
         let dropped: Vec<u64> = known_regs.difference(&cur).copied().collect();
         for s in dropped {

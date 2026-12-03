@@ -300,7 +300,7 @@ fn outgoing_leader_hands_on_forwards_from_lagging_follower_during_pending_rotati
         r.handle(Timestamp(2 * MS + slot), Input::Message(Message { env, body }.encode())).unwrap();
         drain_persisting(&mut r, Timestamp(2 * MS + slot));
     }
-    assert_eq!(r.committed, 8);
+    assert_eq!(r.commit_index(), 8);
     assert_eq!(r.target(), NodeId(1));
     // A lagging follower (commit_index = 5) still forwards to node 0: node 0 must hand the
     // entry on to node 1 instead of proposing it itself as a deputy.

@@ -80,7 +80,7 @@ impl Replica {
                     self.note_request_rtt(self.now.0.saturating_sub(sent_at.0), resent);
                 }
                 #[cfg(feature = "model")]
-                self.decided_steps.insert(slot, (p.clone(), req_step));
+                self.log_state.record_decided_step(slot, &p, req_step);
                 self.learn(slot, p, true, Some(from), true);
             }
         }
@@ -147,7 +147,7 @@ impl Replica {
     }
 
     pub(super) fn leads_now(&self) -> bool {
-        self.schedule.leader(Slot(self.committed)) == self.me
+        self.log_state.leads_now(self.me)
     }
 
     /// A batch of entries (or references) a follower handed to this replica: as the leader,
@@ -178,10 +178,10 @@ impl Replica {
         pieces.retain(|p| match *p {
             Piece::Entry(ref i) => {
                 let (o, inc, id) = i.key();
-                !self.dedup.contains(o, inc, id)
+                !self.log_state.dedup().contains(o, inc, id)
             }
             Piece::Ref(r) => {
-                if self.custody.ref_all_committed(&self.dedup, r) {
+                if self.custody.ref_all_committed(self.log_state.dedup(), r) {
                     false
                 } else {
                     if self.custody.check_ref(r).is_ok() {
@@ -197,7 +197,7 @@ impl Replica {
         let lagging = self
             .watch
             .peer_committed(from)
-            .is_some_and(|c| self.schedule.routing_order(Slot(c))[0] == self.me);
+            .is_some_and(|c| self.log_state.schedule().routing_order(Slot(c))[0] == self.me);
         let to_pending = self.proposes_directly() || self.watch.is_aside() || lagging || !self.is_member();
         if !missing.is_empty() {
             // Do not let a forward referencing missing data enter `entries` (if its origin
@@ -217,7 +217,7 @@ impl Replica {
     }
 
     pub(super) fn forward_cap(&self) -> usize {
-        self.cfg.max_outstanding_proposals as usize * self.schedule.members(Slot(self.committed)).len()
+        self.cfg.max_outstanding_proposals as usize * self.log_state.committed_members().len()
     }
 
     /// Starts as many slots as the window allows, after handing entries to the target if
@@ -232,7 +232,7 @@ impl Replica {
         self.forward_pending(direct);
         // Batches whose entries all committed elsewhere are dead weight.
         let pruned_refs = {
-            let (custody, dedup) = (&self.custody, &self.dedup);
+            let (custody, dedup) = (&self.custody, self.log_state.dedup());
             self.entries.prune(dedup, |r| custody.ref_all_committed(dedup, r))
         };
         {
@@ -267,7 +267,7 @@ impl Replica {
                 Some(seq) => (seq, false),
                 None => {
                     let (cut, saturated, skipped_refs) = {
-                        let (custody, dedup) = (&self.custody, &self.dedup);
+                        let (custody, dedup) = (&self.custody, self.log_state.dedup());
                         self.entries
                             .cut(direct, batch, max, self.now, dedup, |r| custody.ref_all_committed(dedup, r))
                     };
@@ -303,7 +303,7 @@ impl Replica {
         {
             return;
         }
-        let pieces = self.entries.route(direct, self.now, &self.dedup);
+        let pieces = self.entries.route(direct, self.now, self.log_state.dedup());
         if pieces.is_empty() {
             return;
         }
@@ -392,7 +392,7 @@ impl Replica {
     /// No longer the leader (an order change took effect): the entries of batches not yet in
     /// a slot go to the new leader, instead of being proposed later in its slots.
     pub(super) fn hand_on_unstarted(&mut self) {
-        self.entries.lost_lead(&self.dedup);
+        self.entries.lost_lead(self.log_state.dedup());
         self.last_slot_started = None;
         if let Some(t) = &mut self.tuner {
             t.reset(1, self.now);
@@ -419,7 +419,7 @@ impl Replica {
             return;
         }
         let deciding = (winner == self.target() && self.watch.progressed_after(started)) || !self.is_member();
-        let refs = self.entries.lost_slot(seq, deciding, &self.dedup);
+        let refs = self.entries.lost_slot(seq, deciding, self.log_state.dedup());
         let (custody, entries) = (&mut self.custody, &self.entries);
         custody.release_entry_refs(refs.into_iter().map(|r| r.id), |id| entries.contains_ref(id));
     }
@@ -431,23 +431,21 @@ impl Replica {
     /// leader and hands the entries on.
     fn free_slot(&self) -> Option<Slot> {
         let as_leader = self.leads_now() && self.proposes_directly();
-        let end = self.committed + self.driving_window(as_leader);
+        let committed = self.log_state.committed();
+        let end = committed + self.driving_window(as_leader);
         // Skip slots already decided by a peer: proposing there loses the slot, re-queues the
         // batch, and blasts RecordRequests across the whole handover window during catch-up.
-        let mut s = self.next_alloc.max(self.committed).max(self.catch_up.ahead());
+        let mut s = self.next_alloc.max(committed).max(self.catch_up.ahead());
         while s < end {
             let slot = Slot(s);
-            if as_leader && self.schedule.leader(slot) != self.me {
+            if as_leader && self.log_state.schedule().leader(slot) != self.me {
                 return None;
             }
-            if !self.schedule.members(slot).contains(&self.me) {
+            if !self.log_state.schedule().members(slot).contains(&self.me) {
                 s += 1;
                 continue;
             }
-            if !self.log.contains_key(&slot)
-                && !self.proposers.contains_key(&slot)
-                && !self.registers.contains_key(&slot)
-            {
+            if !self.log_state.is_slot_occupied(slot) && !self.proposers.contains_key(&slot) {
                 return Some(slot);
             }
             s += 1;
@@ -458,7 +456,7 @@ impl Replica {
     fn start(&mut self, slot: Slot, seq: u64) {
         let Some((key, value)) = self.entries.start(seq, slot) else { return };
         let proposal = Proposal { priority: 0, key, value };
-        let leader = self.schedule.leader(slot) == self.me && self.reservation.may_lead(slot);
+        let leader = self.log_state.schedule().leader(slot) == self.me && self.reservation.may_lead(slot);
         let role = if leader {
             crate::proposer::ProposerRole::Leader
         } else {
@@ -469,7 +467,7 @@ impl Replica {
             self.after_durable(super::Effect::ReservationDurable(through));
         }
         // The slot's epoch is fixed: it was decided at least `LAG` slots before any slot we drive.
-        let recorders = self.schedule.members(slot).to_vec();
+        let recorders = self.log_state.schedule().members(slot).to_vec();
         let prop = SlotProposer::new(recorders, role, proposal, &mut self.rng);
         self.proposers.insert(
             slot,

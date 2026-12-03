@@ -88,18 +88,17 @@ impl EntriesTracker {
         replicas: &[Option<Replica>],
     ) {
         let mut new_slots: Vec<u64> =
-            r.log.keys().map(|s| s.0).filter(|s| !self.seen_log[node].contains(s)).collect();
+            r.log_state.log_slots().into_iter().filter(|s| !self.seen_log[node].contains(s)).collect();
         new_slots.sort_unstable();
         for rust_s in new_slots {
             self.seen_log[node].insert(rust_s);
-            let d = &r.log[&Slot(rust_s)];
-            let won = self.value_ents(&d.proposal.value);
-            let winner = d.proposal.key.origin.0 as usize;
+            let p = r.log_state.decision_proposal(Slot(rust_s)).expect("decided slot");
+            let won = self.value_ents(&p.value);
+            let winner = p.key.origin.0 as usize;
             let first = !self.decided_rust.contains_key(&rust_s);
             let has_any = self.rust_to_tla.contains_key(&rust_s);
             if first {
-                self.decided_rust
-                    .insert(rust_s, PendingDecided { winner, key: d.proposal.key, won: won.clone() });
+                self.decided_rust.insert(rust_s, PendingDecided { winner, key: p.key, won: won.clone() });
             }
             if won.is_empty() && !has_any {
                 continue;

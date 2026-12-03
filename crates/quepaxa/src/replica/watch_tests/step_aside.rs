@@ -175,7 +175,7 @@ fn a_repeat_of_a_slot_already_applied_is_not_progress_elsewhere() {
     // A compacted slot is no longer in the log, but `learn` ignores it: so must this.
     let (mut r, _) = leader_with_a_stuck_disk();
     let mut out = Vec::new();
-    r.emitted = 10;
+    r.log_state.seed_emitted_for_test(10);
     let decided = Body::decided(Slot(5), proposal(1, 1, 0));
     r.handle(Timestamp(10 * MS), from_peer(1, 0, decided)).unwrap();
     r.poll_actions(&mut out);

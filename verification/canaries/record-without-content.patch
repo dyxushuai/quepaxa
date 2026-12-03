@@ -1,12 +1,12 @@
 diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.rs
 --- a/crates/quepaxa/src/replica/log.rs
 +++ b/crates/quepaxa/src/replica/log.rs
-@@ -35,7 +35,7 @@ impl Replica {
-         }
-         let key = proposal.key;
-         let refs = batch::refs(&proposal.value);
--        if !refs.is_empty() && self.registers.get(&slot).is_none_or(|reg| reg.would_change(step, &proposal)) {
-+        if false && !refs.is_empty() && self.registers.get(&slot).is_none_or(|reg| reg.would_change(step, &proposal)) {
-             // Rule R (#172): apply a changing record only while holding every referenced
-             // data batch, writing its `Data` record ahead of `Recorder`.
-             let Ok(missing) = self.custody.check_refs(&refs) else {
+@@ -36,7 +36,7 @@ impl Replica {
+             }
+             RequestTarget::OutOfWindow => return,
+             RequestTarget::Active { needs_pin } => {
+-                if needs_pin {
++                if false && needs_pin {
+                     // Rule R (#172): apply a changing record only while holding every referenced
+                     // data batch, writing its `Data` record ahead of `Recorder`.
+                     let Ok(missing) = self.custody.check_refs(&refs) else {

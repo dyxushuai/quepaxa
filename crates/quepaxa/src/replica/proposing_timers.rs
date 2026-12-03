@@ -63,7 +63,7 @@ impl Replica {
         if self.tuner.is_none()
             || !self.leads_now()
             || !self.proposes_directly()
-            || self.schedule.members(Slot(self.committed)).len() <= 1
+            || self.log_state.committed_members().len() <= 1
         {
             return None;
         }
@@ -91,10 +91,10 @@ impl Replica {
     /// Undecided slots in the window someone else drives, with when to take them over.
     fn stalled(&self) -> impl Iterator<Item = (Slot, Timestamp)> + '_ {
         let limit = if self.tuner.is_some() { self.window() } else { self.active_window() };
-        let end = Slot(self.committed + limit);
+        let end = Slot(self.log_state.committed() + limit);
         self.seen
             .range(..end)
-            .filter(|(s, _)| !self.log.contains_key(s) && !self.proposers.contains_key(s))
+            .filter(|(s, _)| !self.log_state.contains_decided(**s) && !self.proposers.contains_key(s))
             .map(|(s, t)| (*s, self.takeover_at(*s, *t)))
     }
 
@@ -119,7 +119,7 @@ impl Replica {
         // Behind a peer: retry bulk catch-up on the timer, not only when a message arrives.
         let outside = self.outside();
         consider(self.catch_up.deadline_with(
-            self.committed,
+            self.log_state.committed(),
             outside,
             self.catch_up_window(),
             self.last_committed_at,
@@ -213,7 +213,7 @@ impl Replica {
         let retrying = self.catch_up.in_flight() || outside;
         let timed_out = self.catch_up.timed_out_peer(now, interval);
         if let Some(peer) = self.catch_up.retry_with(
-            self.committed,
+            self.log_state.committed(),
             outside,
             self.catch_up_window(),
             self.last_committed_at,
@@ -245,7 +245,7 @@ impl Replica {
     fn tick_placement(&mut self) {
         let may_move = self.leads_now()
             && !self.stepped_aside()
-            && self.schedule.settled(Slot(self.committed))
+            && self.log_state.schedule().settled(Slot(self.log_state.committed()))
             && !self.entries.any_change();
         let out = self.placement.tick(placement::TickInput {
             now: self.now,
@@ -255,15 +255,15 @@ impl Replica {
                 sustain: self.cfg.placement_sustain,
                 hold: self.cfg.placement_hold,
             },
-            applied_members: self.applied_schedule.members(Slot(self.emitted)),
-            committed_order: self.schedule.members(Slot(self.committed)),
+            applied_members: self.log_state.applied_members(),
+            committed_order: self.log_state.committed_members(),
             may_move,
         });
         for (to, body) in out.probes {
             self.send(to, body);
         }
         if let Some(new_order) = out.move_order {
-            let change = crate::schedule::encode_change(self.schedule.generation(), &new_order);
+            let change = crate::schedule::encode_change(self.log_state.schedule().generation(), &new_order);
             if let Ok(id) = self.submit(change, Kind::Reconfigure) {
                 self.metrics.placement_moves += 1;
                 self.placement.on_submitted(id);

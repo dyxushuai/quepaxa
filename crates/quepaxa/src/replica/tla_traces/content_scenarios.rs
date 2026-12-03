@@ -137,7 +137,7 @@ fn run_compacted_snapshot_stop(seed: u64) -> (ContentTracker, u64, u64) {
     hook.push(ContentEvent::Stop { r: 1 });
     c.propose(2, Bytes::from(alloc::vec![b'z'; 160]), &mut hook).expect("propose post-stop");
     drain_all(&mut c, &mut hook, 10);
-    assert!(c.replicas[2].as_ref().is_some_and(|r| r.floor > 0));
+    assert!(c.replicas[2].as_ref().is_some_and(|r| r.log_state.floor() > 0));
     (hook, 1, 1)
 }
 

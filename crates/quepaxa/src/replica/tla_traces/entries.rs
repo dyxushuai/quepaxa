@@ -159,7 +159,7 @@ impl EntriesTracker {
 
     pub(super) fn r_has_committed(&self, r: &Replica, e: usize) -> bool {
         let k = self.entry_keys[e - 1];
-        r.dedup.contains(k.0, k.1, k.2)
+        r.log_state.dedup().contains(k.0, k.1, k.2)
     }
 
     pub(super) fn ents_of(

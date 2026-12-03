@@ -333,8 +333,8 @@ fn hedged_slots_around_a_talking_leader_do_not_rotate_it() {
         out.clear();
         now += 2 * MS;
     }
-    assert_eq!(r.schedule.leader(Slot(7 + crate::schedule::LAG)), NodeId(0));
-    assert_eq!(r.applied_schedule.leader(Slot(7 + crate::schedule::LAG)), NodeId(0));
+    assert_eq!(r.log_state.schedule().leader(Slot(7 + crate::schedule::LAG)), NodeId(0));
+    assert_eq!(r.log_state.applied_schedule().leader(Slot(7 + crate::schedule::LAG)), NodeId(0));
 
     // When the leader is silent instead, batches proposed on silent-leader takeover do not
     // carry the hedge flag and still rotate the leader in 8 slots.
@@ -365,6 +365,6 @@ fn hedged_slots_around_a_talking_leader_do_not_rotate_it() {
         }
         t += 2 * MS;
     }
-    assert_eq!(silent.schedule.leader(Slot(7 + crate::schedule::LAG)), NodeId(1));
-    assert_eq!(silent.applied_schedule.leader(Slot(7 + crate::schedule::LAG)), NodeId(1));
+    assert_eq!(silent.log_state.schedule().leader(Slot(7 + crate::schedule::LAG)), NodeId(1));
+    assert_eq!(silent.log_state.applied_schedule().leader(Slot(7 + crate::schedule::LAG)), NodeId(1));
 }

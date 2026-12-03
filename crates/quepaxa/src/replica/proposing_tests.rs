@@ -57,7 +57,7 @@ fn the_leaders_value_decided_after_the_first_step_is_not_a_fast_path_decision() 
         r.handle(r.now, from_peer(from, 0, reply)).unwrap();
         r.poll_actions(&mut out);
     }
-    assert!(r.log.get(&slot).is_some_and(|d| d.proposal.key == own.key), "decided at step 6");
+    assert!(r.log_state.decision_proposal(slot).is_some_and(|p| p.key == own.key), "decided at step 6");
     assert_eq!(r.metrics().fast_path_decisions, 0);
 }
 
@@ -217,7 +217,7 @@ fn decide_at_the_first_step(r: &mut Replica, at: Timestamp, slot: Slot, own: &Pr
         r.handle(at, from_peer(from, 0, reply)).unwrap();
         r.poll_actions(&mut out);
     }
-    assert!(r.log.contains_key(&slot), "decided at the first step");
+    assert!(r.log_state.contains_decided(slot), "decided at the first step");
 }
 
 /// Waits from each retransmission of `slot`'s current step to the next, in ms.
@@ -372,7 +372,7 @@ fn joiner_does_not_drive_pre_handover_slots_of_prior_epoch() {
     step(&mut rs);
     rs[0].propose_reconfiguration(t0, members(&[0, 1, 2, 3]), members(&[0, 1, 2, 3])).unwrap();
     step(&mut rs);
-    assert_eq!(rs[3].schedule.epoch(), (1, crate::schedule::LAG));
+    assert_eq!(rs[3].log_state.schedule().epoch(), (1, crate::schedule::LAG));
     assert!(
         rs[3].seen.is_empty(),
         "joiner 3 must not mark pre-handover epoch-0 slots as seen: {:?}",
@@ -435,7 +435,7 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
     assert!(!rs[2].entries.has_relayed(), "removed replica must not hold entries in relayed");
     assert!(rs[2].proposers.is_empty(), "removed replica must not propose in non-member slots");
     deliver(&mut rs, t1);
-    assert!(rs[2].dedup.contains(NodeId(2), 1, id1));
+    assert!(rs[2].log_state.dedup().contains(NodeId(2), 1, id1));
 
     // Even if every member of the new epoch was suspected, a non-member still targets a member
     // rather than trying to propose directly.
@@ -457,7 +457,7 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
 
     deliver(&mut rs, t2);
     assert!(
-        rs[2].dedup.contains(NodeId(2), 1, id2),
+        rs[2].log_state.dedup().contains(NodeId(2), 1, id2),
         "re-forwarded entry from removed replica must commit via current members"
     );
 }
@@ -600,13 +600,14 @@ fn leaving_epoch_hands_relayed_entries_to_new_members() {
     assert!(rs[2].entries.has_relayed());
 
     // Deliver a peer catch-up page so node 2 crosses LAG and leaves epoch 0.
-    let proposals: Vec<_> =
-        (0..rs[0].committed).filter_map(|s| rs[0].log.get(&Slot(s)).map(|d| d.proposal.clone())).collect();
+    let proposals: Vec<_> = (0..rs[0].commit_index())
+        .filter_map(|s| rs[0].log_state.decision_proposal(Slot(s)).cloned())
+        .collect();
     let env = Envelope {
         cluster_id: rs[2].wire.cluster_id,
         from: NodeId(0),
         to: NodeId(2),
-        commit_index: rs[0].committed,
+        commit_index: rs[0].commit_index(),
     };
     let page =
         Message { env, body: Body::Entries { first: Slot(0), proposals, content: Vec::new() } }.encode();

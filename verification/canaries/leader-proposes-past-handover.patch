@@ -1,12 +1,12 @@
 diff --git a/crates/quepaxa/src/replica/proposing.rs b/crates/quepaxa/src/replica/proposing.rs
 --- a/crates/quepaxa/src/replica/proposing.rs
 +++ b/crates/quepaxa/src/replica/proposing.rs
-@@ -433,7 +433,7 @@
-         let mut s = self.next_alloc.max(self.committed).max(self.catch_up.ahead());
+@@ -438,7 +438,7 @@
+         let mut s = self.next_alloc.max(committed).max(self.catch_up.ahead());
          while s < end {
              let slot = Slot(s);
--            if as_leader && self.schedule.leader(slot) != self.me {
-+            if false && as_leader && self.schedule.leader(slot) != self.me {
+-            if as_leader && self.log_state.schedule().leader(slot) != self.me {
++            if false && as_leader && self.log_state.schedule().leader(slot) != self.me {
                  return None;
              }
-             if !self.schedule.members(slot).contains(&self.me) {
+             if !self.log_state.schedule().members(slot).contains(&self.me) {

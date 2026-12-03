@@ -1,12 +1,12 @@
-diff --git a/crates/quepaxa/src/replica/init.rs b/crates/quepaxa/src/replica/init.rs
---- a/crates/quepaxa/src/replica/init.rs
-+++ b/crates/quepaxa/src/replica/init.rs
-@@ -112,7 +112,7 @@
-                 "leader_order differs from the one this replica's durable state was built with",
+diff --git a/crates/quepaxa/src/replica/log_state/replay.rs b/crates/quepaxa/src/replica/log_state/replay.rs
+--- a/crates/quepaxa/src/replica/log_state/replay.rs
++++ b/crates/quepaxa/src/replica/log_state/replay.rs
+@@ -102,7 +102,7 @@
              ));
          }
+ 
 -        let reservation = recovery::Reservation::recovered(reservation.map(|(t, _)| t))
 +        let reservation = recovery::Reservation::recovered(None)
              .ok_or(Error::CorruptRecord { index: reservation.map_or(0, |(_, i)| i) })?;
-         let floor = snapshot.as_ref().map_or(0, |(s, _)| s.next);
-         log = log.split_off(&Slot(floor));
+ 
+         let floor_state = match snapshot

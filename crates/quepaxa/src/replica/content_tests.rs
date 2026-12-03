@@ -105,7 +105,7 @@ fn a_decision_missing_content_fetches_and_emits_once_it_arrives() {
     // Decision advances `committed`, while `emitted` and `held` wait for content.
     assert_eq!(r.commit_index(), 1);
     assert_eq!(r.emitted_index(), 0);
-    assert_eq!(r.held, 0);
+    assert_eq!(r.log_state.held(), 0);
     assert!(!out.iter().any(|a| matches!(a, Action::Commit { .. })));
     // Once incarnation persists, the queued Fetch goes out to the origin (1).
     let mut msgs = drain_persists(&mut r, &mut out, Timestamp(1));
@@ -122,7 +122,7 @@ fn a_decision_missing_content_fetches_and_emits_once_it_arrives() {
     out.clear();
     r.poll_actions(&mut out);
     assert_eq!(r.emitted_index(), 1);
-    assert_eq!(r.held, 1);
+    assert_eq!(r.log_state.held(), 1);
     assert!(out.iter().any(|a| matches!(a, Action::Commit { slot: Slot(0), entries } if entries.len() == 1 && entries[0].payload == Bytes::from_static(b"x"))));
     msgs.clear();
     let _ = drain_persists(&mut r, &mut out, Timestamp(3));
@@ -222,7 +222,7 @@ fn rule_r_parks_changing_requests_and_writes_data_before_recorder() {
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     assert_eq!(r.metrics().parked_requests, 1);
-    assert!(r.registers.is_empty(), "parked request is not recorder state");
+    assert_eq!(r.log_state.register_count(), 0, "parked request is not recorder state");
     let msgs = sent(&out);
     assert!(msgs.iter().any(|o| {
         o.to == NodeId(0)
@@ -388,7 +388,7 @@ fn catch_up_and_envelope_progress_use_held_prefix_not_committed() {
     r.poll_actions(&mut out);
     drain_persists(&mut r, &mut out, Timestamp(1));
     assert_eq!(r.commit_index(), 1);
-    assert_eq!(r.held, 0);
+    assert_eq!(r.log_state.held(), 0);
 
     // Peer 0 asks for CatchUp from slot 0 (as a removed replica probing progress for retirement).
     r.handle(Timestamp(2), from_peer(0, 1, Body::CatchUp { from: Slot(0) })).unwrap();
@@ -411,7 +411,7 @@ fn catch_up_and_envelope_progress_use_held_prefix_not_committed() {
     out.clear();
     r.poll_actions(&mut out);
     drain_persists(&mut r, &mut out, Timestamp(5));
-    assert_eq!(r.held, 1);
+    assert_eq!(r.log_state.held(), 1);
 
     r.handle(Timestamp(6), from_peer(0, 1, Body::CatchUp { from: Slot(0) })).unwrap();
     out.clear();
@@ -668,13 +668,14 @@ fn waking_missing_log_broadcasts_the_newly_held_tip() {
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(1));
     assert_eq!(rep.commit_index(), 2);
-    assert_eq!(rep.held, 1);
+    assert_eq!(rep.log_state.held(), 1);
+    assert_eq!(rep.log_state.held(), 1);
 
     // Delivering the missing data for slot 1 advances held to 2 and advertises slot 1 to peers.
     rep.handle(Timestamp(2), from_peer(2, 1, Body::Data { id: data_id, bytes: data_bytes })).unwrap();
     out.clear();
     rep.poll_actions(&mut out);
-    assert_eq!(rep.held, 2);
+    assert_eq!(rep.log_state.held(), 2);
     assert_eq!(rep.custody.active_waiter_slot(data_id), None);
     let decided: Vec<(NodeId, u64, Slot)> = sent(&out)
         .into_iter()
@@ -1036,9 +1037,9 @@ fn evicted_batch_fetches_immediately_without_grace() {
 #[test]
 fn fetch_ring_falls_back_to_current_epoch_and_known_members() {
     let mut rep = replica_as(4);
-    assert!(rep.schedule.reconfigure(Slot(0), 0, alloc::vec![NodeId(4), NodeId(6)]).is_some());
-    assert!(rep.schedule.reconfigure(Slot(64), 1, alloc::vec![NodeId(6)]).is_some());
-    rep.committed = 128;
+    assert!(rep.log_state.reconfigure_for_test(Slot(0), 0, alloc::vec![NodeId(4), NodeId(6)]));
+    assert!(rep.log_state.reconfigure_for_test(Slot(64), 1, alloc::vec![NodeId(6)]));
+    rep.log_state.seed_committed_for_test(128);
     let ring = rep.fetch_ring(Slot(5), NodeId(2), NodeId(1));
     assert_eq!(
         ring,
@@ -1206,12 +1207,12 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     let mut out = Vec::new();
     r_log.poll_actions(&mut out);
     drain_persists(&mut r_log, &mut out, Timestamp(1));
-    assert_eq!(r_log.held, 1);
+    assert_eq!(r_log.log_state.held(), 1);
     r_log.handle(Timestamp(2), from_peer(2, 0, Body::Data { id: id_a, bytes: bytes_a.clone() })).unwrap();
     out.clear();
     r_log.poll_actions(&mut out);
     assert!(r_log.custody.get(&id_a).is_some());
-    assert_eq!(r_log.held, 1);
+    assert_eq!(r_log.log_state.held(), 1);
     assert_eq!(r_log.custody.active_waiter_slot(id_a), Some(Slot(1)));
     assert!(
         sent(&out).iter().all(|o| !matches!(decode_msg(&o.bytes).body, Body::Decided { .. })),

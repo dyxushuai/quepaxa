@@ -1,11 +1,12 @@
---- a/crates/quepaxa/src/replica/log.rs
-+++ b/crates/quepaxa/src/replica/log.rs
-@@ -152,7 +152,7 @@
-     /// replica holds under it is the decided one.
-     fn resolve_decided(&self, slot: Slot, key: ValueKey) -> Option<Bytes> {
-         let reg = self.registers.get(&slot).into_iter().flat_map(|r| [&r.first, &r.agg, &r.prev_agg]);
--        let held = reg.flatten().find(|p| p.key == key).map(|p| &p.value);
-+        let held = reg.flatten().next().map(|p| &p.value);
-         held.or_else(|| self.proposers.get(&slot).and_then(|a| a.prop.value_of(key)))
-             .or_else(|| self.entries.batch_value(key))
-             .or_else(|| self.custody.parked_value(slot, key))
+diff --git a/crates/quepaxa/src/replica/log_state.rs b/crates/quepaxa/src/replica/log_state.rs
+--- a/crates/quepaxa/src/replica/log_state.rs
++++ b/crates/quepaxa/src/replica/log_state.rs
+@@ -355,7 +355,7 @@
+ 
+     pub(super) fn register_value(&self, slot: Slot, key: ValueKey) -> Option<&Bytes> {
+         let reg = self.registers.get(&slot)?;
+-        [&reg.first, &reg.agg, &reg.prev_agg].into_iter().flatten().find(|p| p.key == key).map(|p| &p.value)
++        [&reg.first, &reg.agg, &reg.prev_agg].into_iter().flatten().next().map(|p| &p.value)
+     }
+ 
+     pub(super) fn register_count(&self) -> usize {

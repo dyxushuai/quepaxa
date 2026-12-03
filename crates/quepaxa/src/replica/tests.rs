@@ -274,8 +274,8 @@ fn decisions_are_applied_before_their_local_record_is_durable() {
     assert_eq!(r.emitted_index(), 10);
     assert_eq!(out.iter().filter(|a| matches!(a, Action::Commit { .. })).count(), 10);
     let state = CoreState::decode(&r.core_state(), &r.cfg.members).unwrap();
-    assert_eq!(state.schedule, r.schedule);
-    assert_ne!(r.schedule, Schedule::new(&[NodeId(0), NodeId(1), NodeId(2)]));
+    assert_eq!(state.schedule, *r.log_state.schedule());
+    assert_ne!(*r.log_state.schedule(), Schedule::new(&[NodeId(0), NodeId(1), NodeId(2)]));
 }
 
 proptest! {
@@ -553,7 +553,7 @@ fn a_catch_up_page_that_also_adds_the_replica_back_does_not_retire_it() {
     )
     .unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.schedule.epoch(), (1, 64), "removed from slot 64 on");
+    assert_eq!(r.log_state.schedule().epoch(), (1, 64), "removed from slot 64 on");
     let barrier = r.submit(Bytes::new(), Kind::Barrier).unwrap();
     r.retirement.submitted(1, barrier);
     let own = Item {
@@ -590,7 +590,7 @@ fn a_change_learned_from_others_blocks_another_until_it_takes_effect() {
     let body = Body::Entries { first: Slot(0), proposals: alloc::vec![decided], content: Vec::new() };
     r.handle(Timestamp(1), Input::Message(Message { env, body }.encode())).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.schedule.epoch(), (1, 64));
+    assert_eq!(r.log_state.schedule().epoch(), (1, 64));
     let again =
         r.propose_reconfiguration(Timestamp(1), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], Vec::new());
     assert_eq!(again, Err(Error::ReconfigurationPending));
@@ -630,8 +630,8 @@ fn a_local_change_overtaken_by_another_is_dropped_as_superseded() {
     r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
     out.clear();
     r.poll_actions(&mut out);
-    assert_eq!(r.schedule.epoch(), (1, 64), "only the first change applies");
-    assert_eq!(r.schedule.position(NodeId(0), Slot(64)), 2, "removed by the first change");
+    assert_eq!(r.log_state.schedule().epoch(), (1, 64), "only the first change applies");
+    assert_eq!(r.log_state.schedule().position(NodeId(0), Slot(64)), 2, "removed by the first change");
     assert!(out.contains(&Action::Dropped { id: mine, reason: DropReason::Superseded }), "{out:?}");
     assert!(!out.iter().any(|a| matches!(a, Action::Committed { id, .. } if *id == mine)), "{out:?}");
     assert_eq!(out.iter().filter(|a| matches!(a, Action::Reconfigured { .. })).count(), 1, "{out:?}");
@@ -675,7 +675,7 @@ fn a_peers_superseded_change_does_not_drop_a_local_entry_with_the_same_id() {
         .unwrap();
     out.clear();
     r.poll_actions(&mut out);
-    assert_eq!(r.schedule.epoch(), (1, 64), "only the first change applies");
+    assert_eq!(r.log_state.schedule().epoch(), (1, 64), "only the first change applies");
     assert!(out.contains(&Action::Committed { id: mine, slot: Slot(1) }), "{out:?}");
     assert!(!out.iter().any(|a| matches!(a, Action::Dropped { .. })), "{out:?}");
 }
@@ -706,7 +706,7 @@ fn a_local_change_decided_twice_in_one_batch_commits_once() {
     r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
     out.clear();
     r.poll_actions(&mut out);
-    assert_eq!(r.schedule.epoch(), (1, 64));
+    assert_eq!(r.log_state.schedule().epoch(), (1, 64));
     assert!(out.iter().any(|a| matches!(a, Action::Committed { id, .. } if *id == mine)), "{out:?}");
     assert!(!out.iter().any(|a| matches!(a, Action::Dropped { .. })), "{out:?}");
 }
@@ -755,7 +755,7 @@ fn a_snapshot_over_a_decided_but_unapplied_local_batch_releases_it() {
     let decided = Proposal { priority: 1, key, value };
     r.handle(Timestamp(1), from_peer(Body::decided(Slot(1), decided))).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.emitted, 0, "slot 0 is still unknown");
+    assert_eq!(r.emitted_index(), 0, "slot 0 is still unknown");
     // Another local batch in flight in slot 2, the first one the snapshot leaves open.
     r.propose(Timestamp(1), Bytes::from_static(b"y")).unwrap();
     r.poll_actions(&mut out);
@@ -953,7 +953,7 @@ fn the_mark_survives_register_removal_compaction_and_restart() {
         r.handle(Timestamp(1), from_peer(1, 0, Body::decided(Slot(slot), proposal(1, 1, slot)))).unwrap();
         persist_all(&mut r, &mut records);
     }
-    assert!(r.registers.is_empty(), "registers go once their decisions are durable");
+    assert_eq!(r.log_state.register_count(), 0, "registers go once their decisions are durable");
     assert_eq!(mark(&mut r), 3);
     // Restarted from what was durable.
     let cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
@@ -972,7 +972,7 @@ fn the_mark_survives_register_removal_compaction_and_restart() {
     .encode();
     assert_eq!(r.install_snapshot(Timestamp(3), Slot(9), state), Ok(true));
     persist_all(&mut r, &mut records);
-    assert!(r.log.is_empty());
+    assert_eq!(r.log_state.log_count(), 0);
     assert_eq!(mark(&mut r), 10);
 }
 
@@ -1060,7 +1060,7 @@ fn the_leader_leaves_the_next_leaders_slots_to_it() {
     r.handle(Timestamp(1), from_peer(1, 0, Body::Entries { first: Slot(0), proposals, content: Vec::new() }))
         .unwrap();
     r.poll_actions(&mut out);
-    assert_eq!((r.committed, r.schedule.leader(Slot(64))), (60, NodeId(1)));
+    assert_eq!((r.commit_index(), r.log_state.schedule().leader(Slot(64))), (60, NodeId(1)));
     for k in 0..20u32 {
         r.propose(Timestamp(2), Bytes::from(k.to_le_bytes().to_vec())).unwrap();
         r.poll_actions(&mut out);
@@ -1076,7 +1076,7 @@ fn the_leader_leaves_the_next_leaders_slots_to_it() {
     )
     .unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.committed, 64);
+    assert_eq!(r.commit_index(), 64);
     let forwarded = out.iter().any(|a| {
         matches!(a, Action::Send(o) if o.to == NodeId(1)
             && matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::Forward { .. }, .. })))
@@ -1199,9 +1199,9 @@ fn tuner_paces_non_full_leader_slots_and_bypasses_on_full_batch() {
 #[test]
 fn timed_out_catch_up_rotates_through_known_peers() {
     let mut r = replica_as(3);
-    assert!(r.schedule.reconfigure(Slot(0), 0, alloc::vec![NodeId(2)]).is_some());
-    assert!(r.schedule.reconfigure(Slot(64), 1, alloc::vec![NodeId(6)]).is_some());
-    r.committed = 128;
+    assert!(r.log_state.reconfigure_for_test(Slot(0), 0, alloc::vec![NodeId(2)]));
+    assert!(r.log_state.reconfigure_for_test(Slot(64), 1, alloc::vec![NodeId(6)]));
+    r.log_state.seed_committed_for_test(128);
     let mut out = Vec::new();
     let interval = r.cfg.retransmit_interval;
 

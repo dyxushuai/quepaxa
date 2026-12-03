@@ -62,7 +62,7 @@ impl Replica {
 
     #[cfg(test)]
     pub(in crate::replica) fn fetch_ring(&self, slot: Slot, origin: NodeId, first: NodeId) -> Vec<NodeId> {
-        fetch_ring_from(&self.schedule, self.me, self.committed, slot, origin, first)
+        fetch_ring_from(self.log_state.schedule(), self.me, self.log_state.committed(), slot, origin, first)
     }
 
     fn send_fetch_batches(&mut self, sends: Vec<(Slot, NodeId, Vec<DataId>)>, is_retry: bool) {
@@ -81,9 +81,9 @@ impl Replica {
         {
             Disseminated::Inline(pieces) => pieces,
             Disseminated::Remote { piece, id, bytes } => {
-                let n_peers = self.schedule.everyone().len();
+                let n_peers = self.log_state.schedule().everyone().len();
                 for i in 0..n_peers {
-                    let peer = self.schedule.everyone()[i];
+                    let peer = self.log_state.schedule().everyone()[i];
                     if peer != self.me {
                         self.metrics.data_sent += 1;
                         self.send(peer, Body::Data { id, bytes: bytes.clone() });
@@ -137,7 +137,8 @@ impl Replica {
         grace: u64,
     ) {
         let timing = self.fetch_timing();
-        let (custody, schedule, me, committed) = (&mut self.custody, &self.schedule, self.me, self.committed);
+        let (custody, schedule, me, committed) =
+            (&mut self.custody, self.log_state.schedule(), self.me, self.log_state.committed());
         let sends = custody.fetch_refs_after(slot, first, missing, grace, timing, |s, o, f| {
             fetch_ring_from(schedule, me, committed, s, o, f)
         });
@@ -171,7 +172,7 @@ impl Replica {
     }
 
     pub(in crate::replica) fn on_data(&mut self, _from: NodeId, id: DataId, bytes: Bytes) {
-        let Ok(wakeups) = self.custody.on_data(id, bytes, &self.dedup) else {
+        let Ok(wakeups) = self.custody.on_data(id, bytes, self.log_state.dedup()) else {
             self.metrics.messages_rejected += 1;
             return;
         };
@@ -190,13 +191,8 @@ impl Replica {
             self.gate.write(Record::Data { id: data_id, bytes: data_bytes }.encode());
         }
         if wakeups.log_woken {
-            let before = self.held;
-            self.advance_held();
-            if self.held > before
-                && let Some(d) = self.log.get(&Slot(self.held - 1))
-            {
-                let (priority, key) = (d.proposal.priority, d.proposal.key);
-                self.broadcast_decided(Slot(self.held - 1), priority, key);
+            if let Some((slot, priority, key)) = self.advance_held_tip() {
+                self.broadcast_decided(slot, priority, key);
             }
             self.emit_commits();
         }
@@ -211,7 +207,7 @@ impl Replica {
     }
 
     pub(in crate::replica) fn on_fetch(&mut self, from: NodeId, slot: Slot, ids: Vec<DataId>) {
-        match self.custody.serve_fetch(slot, ids, self.floor) {
+        match self.custody.serve_fetch(slot, ids, self.log_state.floor()) {
             FetchServe::Rejected => self.metrics.messages_rejected += 1,
             FetchServe::Reply { data, compacted } => {
                 for (id, bytes) in data {
@@ -251,12 +247,10 @@ impl Replica {
         }
         self.check_probe_answers();
         let outside = self.outside();
-        if let Some(peer) = self.catch_up.page(from, empty, self.committed, outside, self.now) {
+        let committed = self.log_state.committed();
+        if let Some(peer) = self.catch_up.page(from, empty, committed, outside, self.now) {
             self.request_catch_up(peer);
-        } else if !empty
-            && self.catch_up.behind_by(self.committed, self.catch_up_lag())
-            && self.catch_up_due()
-        {
+        } else if !empty && self.catch_up.behind_by(committed, self.catch_up_lag()) && self.catch_up_due() {
             self.request_catch_up(from);
         }
     }
@@ -264,10 +258,15 @@ impl Replica {
     pub(in crate::replica) fn retry_fetches(&mut self) {
         let timing = self.fetch_timing();
         let outcome = {
-            let (custody, schedule, me, committed, entries) =
-                (&mut self.custody, &self.schedule, self.me, self.committed, &self.entries);
+            let (custody, schedule, me, committed, entries) = (
+                &mut self.custody,
+                self.log_state.schedule(),
+                self.me,
+                self.log_state.committed(),
+                &self.entries,
+            );
             custody.retry_fetches(
-                self.floor,
+                self.log_state.floor(),
                 timing,
                 |s, o, f| fetch_ring_from(schedule, me, committed, s, o, f),
                 |id| entries.contains_ref(id),
@@ -282,21 +281,17 @@ impl Replica {
     }
 
     pub(in crate::replica) fn advance_held(&mut self) {
-        if !self.custody.has_unready_log() {
-            self.held = self.committed;
-            return;
-        }
-        while let Some(d) = self.log.get(&Slot(self.held)) {
-            if !self.custody.slot_ready(&d.proposal.value) {
-                break;
-            }
-            self.held += 1;
-        }
+        let _ = self.advance_held_tip();
+    }
+
+    fn advance_held_tip(&mut self) -> Option<(Slot, u64, crate::proposal::ValueKey)> {
+        let custody = &self.custody;
+        self.log_state.advance_held(custody.has_unready_log(), |value| custody.slot_ready(value))
     }
 
     pub(in crate::replica) fn raise_floor_content(&mut self, next: u64) {
         let (custody, schedule, dedup, entries) =
-            (&mut self.custody, &self.schedule, &self.dedup, &self.entries);
+            (&mut self.custody, self.log_state.schedule(), self.log_state.dedup(), &self.entries);
         custody.raise_floor(next, |origin| schedule.knows(origin), dedup, |id| entries.contains_ref(id));
     }
 

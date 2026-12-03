@@ -10,7 +10,12 @@ use crate::types::{NodeId, Slot};
 
 impl Replica {
     pub(super) fn encode(&self, to: NodeId, body: Body) -> Outbound {
-        let env = Envelope { cluster_id: self.wire.cluster_id, from: self.me, to, commit_index: self.held };
+        let env = Envelope {
+            cluster_id: self.wire.cluster_id,
+            from: self.me,
+            to,
+            commit_index: self.log_state.held(),
+        };
         Outbound { to, bytes: Message { env, body }.encode() }
     }
 
@@ -39,7 +44,8 @@ impl Replica {
         // A replica outside the latest epoch it knows (joining, removed, or added back) may
         // have lost every replica it knows to later changes: only members of an epoch it has
         // not learned yet can tell it the log, so it listens to anyone in the cluster.
-        let known = self.outside() || self.cfg.members.contains(&from) || self.schedule.knows(from);
+        let known =
+            self.outside() || self.cfg.members.contains(&from) || self.log_state.schedule().knows(from);
         // Anyone may read, disseminate or fetch: a joining or removed replica exchanges
         // these with members it may not know yet.
         let request = matches!(
@@ -61,6 +67,7 @@ impl Replica {
             return;
         }
         let outside = self.outside();
+        let committed = self.log_state.committed();
         self.heard_from(from);
         self.watch.note_committed(from, msg.env.commit_index);
         if self.tuner.is_some()
@@ -74,7 +81,7 @@ impl Replica {
                     | Body::Entries { .. }
                     | Body::Data { .. }
             )
-            && self.schedule.members(Slot(self.committed)).contains(&from)
+            && self.log_state.committed_members().contains(&from)
         {
             let silence_limit = self
                 .request_rtt
@@ -82,7 +89,7 @@ impl Replica {
                 .saturating_mul(4)
                 .max(self.cfg.retransmit_interval.saturating_mul(2));
             if let Some(w) = self.tuner.as_mut().and_then(|t| {
-                t.on_peer_commit(from, msg.env.commit_index, self.committed, self.now, silence_limit)
+                t.on_peer_commit(from, msg.env.commit_index, committed, self.now, silence_limit)
             }) {
                 self.apply_tuned_w(w);
             }
@@ -91,7 +98,7 @@ impl Replica {
             Body::Entries { proposals, .. } => (true, !proposals.is_empty()),
             _ => (false, false),
         };
-        let advanced = non_empty_entries || msg.env.commit_index > self.committed;
+        let advanced = non_empty_entries || msg.env.commit_index > committed;
         self.note_follow_heard(from, is_entries, advanced);
         // Control/liveness messages may travel on a separate stream ahead of `Decided`; do not
         // let their envelope trigger speculative bulk catch-up on voting members before
@@ -101,18 +108,18 @@ impl Replica {
             matches!(msg.body, Body::ForwardAck { .. } | Body::RttProbe { .. } | Body::RttReply { .. });
         if outside || !control {
             self.catch_up.heard(from, msg.env.commit_index);
-            if !outside && self.catch_up.ahead_of(self.committed) {
-                self.seen.entry(Slot(self.committed)).or_insert(self.now);
+            if !outside && self.catch_up.ahead_of(committed) {
+                self.seen.entry(Slot(committed)).or_insert(self.now);
             }
             let lag = self.catch_up_lag();
             // `Entries` is handled after applying its page in `on_entries`, so an observer's
             // non-empty follow reply does not echo a stale duplicate `CatchUp` before advancing.
             if !outside && matches!(msg.body, Body::Data { .. }) {
-                if self.catch_up.behind(self.committed, false) {
+                if self.catch_up.behind(committed, false) {
                     self.catch_up.defer(self.now);
                 }
             } else if !matches!(msg.body, Body::Compacted { .. } | Body::Entries { .. })
-                && msg.env.commit_index > self.committed.saturating_add(lag)
+                && msg.env.commit_index > committed.saturating_add(lag)
                 && self.catch_up_due()
             {
                 self.request_catch_up(from);
@@ -155,7 +162,7 @@ impl Replica {
                                 self.now,
                                 from,
                                 super::placement::RttProbeInput { incarnation, sent, commit, table },
-                                self.schedule.members(Slot(self.committed)),
+                                self.log_state.committed_members(),
                             )
                         {
                             self.send(from, reply);

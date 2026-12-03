@@ -163,6 +163,11 @@ impl Custody {
         !self.missing_log.is_empty() || !self.mismatched_log.is_empty()
     }
 
+    #[cfg(any(test, feature = "model"))]
+    pub(super) fn has_mismatched_log(&self) -> bool {
+        !self.mismatched_log.is_empty()
+    }
+
     pub(super) fn is_missing_slot(&self, slot: Slot) -> bool {
         !self.missing_log.is_empty() && self.missing_log.contains_key(&slot)
     }

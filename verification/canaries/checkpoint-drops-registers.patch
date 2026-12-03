@@ -1,8 +1,7 @@
-diff --git a/crates/quepaxa/src/replica/snapshot.rs b/crates/quepaxa/src/replica/snapshot.rs
-index 97cea09..fec7c7b 100644
---- a/crates/quepaxa/src/replica/snapshot.rs
-+++ b/crates/quepaxa/src/replica/snapshot.rs
-@@ -149,6 +149,7 @@ impl Replica {
+diff --git a/crates/quepaxa/src/replica/log_state/replay.rs b/crates/quepaxa/src/replica/log_state/replay.rs
+--- a/crates/quepaxa/src/replica/log_state/replay.rs
++++ b/crates/quepaxa/src/replica/log_state/replay.rs
+@@ -173,6 +173,7 @@
          records.extend(
              self.registers
                  .iter()
