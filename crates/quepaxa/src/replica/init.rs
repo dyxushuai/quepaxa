@@ -6,9 +6,10 @@ use bytes::Bytes;
 
 use super::gate::Gate;
 use super::{
-    Decision, Replica, content, entries, follow, placement, reads, recovery, retire, snapshot, watch,
+    Decision, Replica, custody, entries, follow, placement, reads, recovery, retire, snapshot, watch,
 };
 use crate::api::{Config, Error, Metrics};
+use crate::batch;
 use crate::codec::WireCtx;
 use crate::content::{PinError, Store};
 use crate::core_state::CoreState;
@@ -172,8 +173,7 @@ impl Replica {
             follow: follow::Follow::default(),
             was_member,
             dedup: snapshot.as_ref().map_or_else(Dedup::default, |(s, _)| s.dedup.clone()),
-            content,
-            fetching: content::Fetching::default(),
+            custody: custody::Custody::new(content),
             in_flight_slots,
             tuner,
             proposers: BTreeMap::new(),
@@ -197,11 +197,12 @@ impl Replica {
         };
         r.advance_committed();
         for slot in missing_decided {
-            r.note_missing_slot(slot, None);
             if let Some(d) = r.log.get(&slot) {
                 let origin = d.proposal.key.origin;
                 let value = d.proposal.value.clone();
-                if let Ok(missing) = r.check_refs(&value)
+                let refs = batch::refs(&value);
+                r.custody.note_missing_slot(slot, None, refs.clone());
+                if let Ok(missing) = r.custody.check_refs(&refs)
                     && !missing.is_empty()
                 {
                     r.fetch_refs(slot, origin, &missing);

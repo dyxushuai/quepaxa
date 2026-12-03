@@ -8,4 +8,4 @@
 +        let held = reg.flatten().next().map(|p| &p.value);
          held.or_else(|| self.proposers.get(&slot).and_then(|a| a.prop.value_of(key)))
              .or_else(|| self.entries.batch_value(key))
-             .or_else(|| self.parked_value(slot, key))
+             .or_else(|| self.custody.parked_value(slot, key))

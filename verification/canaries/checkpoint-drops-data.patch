@@ -1,15 +1,14 @@
 diff --git a/crates/quepaxa/src/replica/snapshot.rs b/crates/quepaxa/src/replica/snapshot.rs
 --- a/crates/quepaxa/src/replica/snapshot.rs
 +++ b/crates/quepaxa/src/replica/snapshot.rs
-@@ -187,7 +187,10 @@ impl Replica {
-         }
+@@ -202,6 +202,9 @@ impl Replica {
          // Content ahead of the registers and decisions that reference it (promise 1).
          records.extend(
--            self.content.referenced().map(|(id, bytes)| Record::Data { id, bytes: bytes.clone() }.encode()),
-+            self.content
+-            self.custody.referenced().map(|(id, bytes)| Record::Data { id, bytes: bytes.clone() }.encode()),
++            self.custody
 +                .referenced()
 +                .filter(|_| false)
 +                .map(|(id, bytes)| Record::Data { id, bytes: bytes.clone() }.encode()),
          );
-         self.content.mark_checkpointed();
+         self.custody.mark_checkpointed();
          records.extend(

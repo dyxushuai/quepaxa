@@ -48,8 +48,8 @@ crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish
 
 # Leader-side flow control: bounds memory under a flood of forwards; a larger or smaller
 # cap changes only when followers hedge instead.
-crates/quepaxa/src/replica/content_wake.rs: replace * with + in Replica::wake_pending_forwards
-crates/quepaxa/src/replica/content_wake.rs: replace * with / in Replica::wake_pending_forwards
+crates/quepaxa/src/replica/proposing.rs: replace * with + in Replica::forward_cap
+crates/quepaxa/src/replica/proposing.rs: replace * with / in Replica::forward_cap
 
 # Equivalent: drive forwards every pending entry before it cuts a batch unless it proposes
 # directly, so a follower finds `pending` empty.

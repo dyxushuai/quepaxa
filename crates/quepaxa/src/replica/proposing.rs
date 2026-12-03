@@ -15,7 +15,8 @@ mod timers;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use super::{Active, Replica};
+use super::custody::ForwardTarget;
+use super::{Active, ProposerPhase, Replica};
 use crate::batch::{self, Kind, Piece};
 use crate::codec::{Body, WireProposal};
 use crate::content::PinError;
@@ -43,7 +44,7 @@ impl Replica {
         if req_step != active.prop.step() {
             return;
         }
-        let (sent_at, resent) = (active.sent_at, active.prop.was_resent());
+        let (sent_at, resent) = (active.sent_at(), active.prop.was_resent());
         let Some(request) = active.prop.request_for(from) else { return };
         let req_key = request.key;
         let resolve = |w: Option<WireProposal>| w.map(|w| w.resolve(request).ok_or(())).transpose();
@@ -73,7 +74,9 @@ impl Replica {
                 // The first step is the slot's first: never resent, the decision answers the
                 // one copy of each request, so the sample is a true round trip; if resent,
                 // the time since the last copy is a lower bound that only raises the estimate.
-                if req_step == 4 {
+                if req_step == 4
+                    && let Some(sent_at) = sent_at
+                {
                     self.note_request_rtt(self.now.0.saturating_sub(sent_at.0), resent);
                 }
                 #[cfg(feature = "model")]
@@ -95,25 +98,29 @@ impl Replica {
             return;
         };
         if !refs.is_empty() {
-            match self.pin_ref_list_for_proposer(&refs, slot) {
+            let pin = {
+                let (custody, entries) = (&mut self.custody, &self.entries);
+                custody.pin_for_proposer(slot, &refs, |id| entries.contains_ref(id))
+            };
+            match pin {
                 Err(()) => {
                     if let Some(a) = self.proposers.remove(&slot) {
-                        if a.waiting_content {
-                            self.release_value_refs(&a.prop.working().value);
-                        }
                         self.lost_slot(a.batch, self.me, a.started);
                     }
                     return;
                 }
                 Ok(missing) if !missing.is_empty() => {
                     if let Some(a) = self.proposers.get_mut(&slot) {
-                        a.waiting_content = true;
+                        a.phase = ProposerPhase::WaitingContent;
                     }
                     self.fetch_refs(slot, holder, &missing);
                     return;
                 }
                 Ok(_) => {}
             }
+        } else {
+            let (custody, entries) = (&mut self.custody, &self.entries);
+            custody.drop_proposer(slot, |id| entries.contains_ref(id));
         }
         let (me, now) = (self.me, self.now);
         let h_ready = self.reservation.covers(slot);
@@ -121,9 +128,7 @@ impl Replica {
         let resent = resend.then(|| a.prop.resent());
         let wait = self.resend_wait(resent);
         let Some(a) = self.proposers.get_mut(&slot) else { return };
-        a.waiting_content = false;
-        a.sent_at = now;
-        a.resend_at = now.after(wait);
+        a.phase = ProposerPhase::Requesting { sent_at: now, resend_at: now.after(wait) };
         let step = a.prop.step();
         let reqs: Vec<(NodeId, Proposal)> =
             a.prop.requests().filter(|(j, _)| !(resend && *j == me)).map(|(j, p)| (j, p.clone())).collect();
@@ -160,7 +165,7 @@ impl Replica {
         let mut missing = Vec::new();
         for p in &pieces {
             if let Piece::Ref(r) = *p {
-                match self.content.check(r) {
+                match self.custody.check_ref(r) {
                     Ok(()) => {}
                     Err(PinError::Missing) => missing.push(r),
                     Err(PinError::Mismatch) => {
@@ -176,10 +181,10 @@ impl Replica {
                 !self.dedup.contains(o, inc, id)
             }
             Piece::Ref(r) => {
-                if Self::ref_all_committed(&self.content, &self.dedup, r) {
+                if self.custody.ref_all_committed(&self.dedup, r) {
                     false
                 } else {
-                    if self.content.check(r).is_ok() {
+                    if self.custody.check_ref(r).is_ok() {
                         refs.push(r.id);
                     }
                     true
@@ -199,18 +204,22 @@ impl Replica {
             // Do not let a forward referencing missing data enter `entries` (if its origin
             // crashed before anyone received `Data`, it could otherwise poison a local batch
             // and wedge a slot). Stage it briefly while fetching from `from`.
-            self.stage_forward(from, seq, to_pending, pieces, &missing);
+            let target = if to_pending { ForwardTarget::Pending } else { ForwardTarget::Relayed };
+            self.stage_forward(from, seq, target, pieces, &missing);
             return;
         }
-        let cap =
-            self.cfg.max_outstanding_proposals as usize * self.schedule.members(Slot(self.committed)).len();
+        let cap = self.forward_cap();
         if self.entries.received(pieces, to_pending, cap, self.now) {
             for id in refs {
-                self.content.keep(id);
+                self.custody.keep_entry_ref(id);
             }
             self.watch.fwd.took(from, seq);
             self.ack_forward(from);
         }
+    }
+
+    pub(super) fn forward_cap(&self) -> usize {
+        self.cfg.max_outstanding_proposals as usize * self.schedule.members(Slot(self.committed)).len()
     }
 
     /// Starts as many slots as the window allows, after handing entries to the target if
@@ -225,11 +234,12 @@ impl Replica {
         self.forward_pending(direct);
         // Batches whose entries all committed elsewhere are dead weight.
         let pruned_refs = {
-            let (content, dedup) = (&self.content, &self.dedup);
-            self.entries.prune(dedup, |r| Self::ref_all_committed(content, dedup, r))
+            let (custody, dedup) = (&self.custody, &self.dedup);
+            self.entries.prune(dedup, |r| custody.ref_all_committed(dedup, r))
         };
-        for id in pruned_refs {
-            self.maybe_release_content(id);
+        {
+            let (custody, entries) = (&mut self.custody, &self.entries);
+            custody.release_entry_refs(pruned_refs, |id| entries.contains_ref(id));
         }
         // Hedging around a target that still talks: one slot at a time, or the hedges contend
         // with its slots and stretch a slowdown they were meant to cover. Entries other
@@ -259,13 +269,13 @@ impl Replica {
                 Some(seq) => (seq, false),
                 None => {
                     let (cut, saturated, skipped_refs) = {
-                        let (content, dedup) = (&self.content, &self.dedup);
-                        self.entries.cut(direct, batch, max, self.now, dedup, |r| {
-                            Self::ref_all_committed(content, dedup, r)
-                        })
+                        let (custody, dedup) = (&self.custody, &self.dedup);
+                        self.entries
+                            .cut(direct, batch, max, self.now, dedup, |r| custody.ref_all_committed(dedup, r))
                     };
-                    for id in skipped_refs {
-                        self.maybe_release_content(id);
+                    {
+                        let (custody, entries) = (&mut self.custody, &self.entries);
+                        custody.release_entry_refs(skipped_refs, |id| entries.contains_ref(id));
                     }
                     let Some(seq) = cut else { break };
                     (seq, saturated)
@@ -348,8 +358,7 @@ impl Replica {
                 let disseminated = this.disseminate_chunk(items);
                 if let [Piece::Ref(r)] = disseminated.as_slice() {
                     flush_inline(this, chunk);
-                    let r = *r;
-                    this.send_forward(leader, &disseminated, ids, alloc::vec![r]);
+                    this.send_forward(leader, &disseminated, ids, alloc::vec![*r]);
                 } else {
                     for p in disseminated {
                         if !chunk.fits(&p) {
@@ -379,9 +388,8 @@ impl Replica {
             flush_apps(self, &mut apps, &mut chunk);
         }
         flush_inline(self, &mut chunk);
-        for id in routed_refs {
-            self.maybe_release_content(id);
-        }
+        let (custody, entries) = (&mut self.custody, &self.entries);
+        custody.release_entry_refs(routed_refs, |id| entries.contains_ref(id));
     }
 
     /// No longer the leader (an order change took effect): the entries of batches not yet in
@@ -415,9 +423,8 @@ impl Replica {
         }
         let deciding = (winner == self.target() && self.watch.progressed > started) || !self.is_member();
         let refs = self.entries.lost_slot(seq, deciding, &self.dedup);
-        for r in refs {
-            self.maybe_release_content(r.id);
-        }
+        let (custody, entries) = (&mut self.custody, &self.entries);
+        custody.release_entry_refs(refs.into_iter().map(|r| r.id), |id| entries.contains_ref(id));
     }
 
     /// The next slot in the window this replica may start. The leader proposing its own and
@@ -472,10 +479,8 @@ impl Replica {
             Active {
                 prop,
                 batch: seq,
-                resend_at: self.now,
-                sent_at: self.now,
+                phase: ProposerPhase::WaitingContent,
                 started: self.now,
-                waiting_content: false,
                 holder: None,
                 holders: BTreeMap::new(),
             },

@@ -267,3 +267,19 @@ fn pin_refs_keeps_mismatch_over_later_missing() {
         crate::batch::encode_pieces(&[crate::batch::Piece::Ref(mismatch), crate::batch::Piece::Ref(missing)]);
     assert_eq!(s.pin_refs(&val, Slot(0)), Err(PinError::Mismatch));
 }
+
+#[test]
+fn insert_kept_with_crc_never_evicts_and_trims_on_release() {
+    let mut s = Store::new(10);
+    let loose = batch(8, 1);
+    assert!(s.insert(id(1, 0), loose.clone()));
+    let kept = batch(12, 2);
+    let crc = crate::crc::crc32c(&kept);
+    assert!(s.insert_kept_with_crc(id(1, 1), kept.clone(), crc));
+    assert!(!s.insert_kept_with_crc(id(1, 1), batch(12, 9), crate::crc::crc32c(&batch(12, 9))));
+    assert_eq!(s.get(&id(1, 0)), Some(&loose), "kept insert does not evict unpinned batches");
+    assert_eq!(s.get(&id(1, 1)), Some(&kept), "duplicate keep preserves first bytes");
+    s.release(id(1, 1));
+    assert_eq!(s.get(&id(1, 0)), None, "releasing trims oldest unpinned over cap");
+    assert_eq!(s.get(&id(1, 1)), None, "releasing oversised unpinned batch trims it too");
+}

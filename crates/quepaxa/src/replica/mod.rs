@@ -8,7 +8,7 @@
 //! they commit.
 
 mod api;
-mod content;
+mod custody;
 mod disk;
 mod entries;
 mod follow;
@@ -39,7 +39,6 @@ use crate::batch::{self, Entry, Item, Kind, Piece};
 use crate::codec::{Body, WireCtx};
 #[cfg(test)]
 use crate::codec::{Envelope, Message};
-use crate::content::Store;
 #[cfg(test)]
 use crate::core_state::CoreState;
 use crate::dedup::Dedup;
@@ -78,21 +77,47 @@ impl Decision {
     }
 }
 
+/// Rule P phase of an [`Active`] proposer: waiting for referenced data batches or waiting
+/// for recorder answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+pub(super) enum ProposerPhase {
+    WaitingContent,
+    Requesting { sent_at: Timestamp, resend_at: Timestamp },
+}
+
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
 struct Active {
     prop: SlotProposer,
     batch: u64,
-    resend_at: Timestamp,
-    /// When the current step's requests were last sent.
-    sent_at: Timestamp,
+    phase: ProposerPhase,
     /// When this replica started proposing in the slot.
     started: Timestamp,
-    /// Rule P: waiting for referenced content before sending this step's record requests.
-    waiting_content: bool,
     /// Recorder that reported the currently adopted working value, if any.
     holder: Option<NodeId>,
     /// Recorders that reported candidate values in the current step's replies.
     holders: BTreeMap<ValueKey, NodeId>,
+}
+
+impl Active {
+    #[cfg(test)]
+    pub(super) fn is_waiting_content(&self) -> bool {
+        matches!(self.phase, ProposerPhase::WaitingContent)
+    }
+
+    pub(super) fn resend_at(&self) -> Option<Timestamp> {
+        match self.phase {
+            ProposerPhase::WaitingContent => None,
+            ProposerPhase::Requesting { resend_at, .. } => Some(resend_at),
+        }
+    }
+
+    pub(super) fn sent_at(&self) -> Option<Timestamp> {
+        match self.phase {
+            ProposerPhase::WaitingContent => None,
+            ProposerPhase::Requesting { sent_at, .. } => Some(sent_at),
+        }
+    }
 }
 
 /// Work deferred until the next `Persist` is acknowledged.
@@ -153,10 +178,8 @@ pub struct Replica {
     /// The same schedule as of the emitted prefix (`emitted`), carried in `core_state`.
     applied_schedule: Schedule,
     dedup: Dedup,
-    /// Content of the data batches that values reference (`content.rs`).
-    content: Store,
-    /// Content dissemination, rule-R parking, and fetch state (`replica/content.rs`).
-    fetching: content::Fetching,
+    /// Batch content custody, rule-R/P parking, staged forwards, and fetch scheduling (`custody.rs`).
+    custody: custody::Custody,
 
     // Proposer side.
     /// Active in-flight slot limit (`1..=cfg.max_in_flight_slots`), movable at runtime
@@ -311,7 +334,7 @@ impl Replica {
         self.follow.stop();
         self.proposers.clear();
         self.unresolved.clear();
-        self.fence_content();
+        self.custody.fence();
         self.inbox.clear();
         self.gate.fence();
     }

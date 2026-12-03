@@ -140,6 +140,7 @@ impl Store {
     }
 
     /// Adds a received batch using a caller-verified CRC-32C (`debug_assert` checked).
+    #[cfg(test)]
     pub fn insert_with_crc(&mut self, id: DataId, bytes: Bytes, crc: u32) -> bool {
         if !self.batches.contains_key(&id) {
             self.insert_raw_with_crc(id, bytes, false, crc);
@@ -148,18 +149,23 @@ impl Store {
         self.batches.contains_key(&id)
     }
 
-    /// Adds a received batch without trimming yet using a caller-verified CRC-32C, so
-    /// callers that immediately pin or keep a fetched batch do not have it evicted ahead of
-    /// newer unpinned batches from the same origin. Follow with [`Store::trim_origin`].
-    pub fn insert_untrimmed_with_crc(&mut self, id: DataId, bytes: Bytes, crc: u32) {
-        if !self.batches.contains_key(&id) {
-            self.insert_raw_with_crc(id, bytes, false, crc);
+    /// Adds a received batch already kept for immediate wakeup resolution, using a
+    /// caller-verified CRC-32C (`debug_assert` checked). Never inflates the unpinned cap;
+    /// callers release it via [`Store::release`] if no lease retains it. Returns `true`
+    /// when newly inserted.
+    pub fn insert_kept_with_crc(&mut self, id: DataId, bytes: Bytes, crc: u32) -> bool {
+        debug_assert_eq!(crc, crc32c(&bytes));
+        let floor = self.floor;
+        if let Some(held) = self.batches.get_mut(&id) {
+            if !held.pinned(floor) {
+                let len = held.bytes.len();
+                unloose(&mut self.loose, id.origin, len);
+            }
+            held.kept = true;
+            return false;
         }
-    }
-
-    /// Applies the per-origin unpinned byte cap for `origin`.
-    pub fn trim_origin(&mut self, origin: NodeId) {
-        self.trim(origin);
+        self.batches.insert(id, Held { crc, bytes, slot: None, kept: true, written: false });
+        true
     }
 
     /// Adds a batch from a durable `Data` record, unpinned and without evicting anything:

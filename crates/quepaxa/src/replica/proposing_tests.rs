@@ -223,12 +223,12 @@ fn decide_at_the_first_step(r: &mut Replica, at: Timestamp, slot: Slot, own: &Pr
 /// Waits from each retransmission of `slot`'s current step to the next, in ms.
 fn resend_gaps(r: &mut Replica, slot: Slot, n: usize) -> Vec<u64> {
     let mut out = Vec::new();
-    let mut at = r.proposers[&slot].resend_at;
+    let mut at = r.proposers[&slot].resend_at().unwrap();
     (0..n)
         .map(|_| {
             r.handle_timeout(at).unwrap();
             r.poll_actions(&mut out);
-            let next = r.proposers[&slot].resend_at;
+            let next = r.proposers[&slot].resend_at().unwrap();
             let gap = (next.0 - at.0) / MS;
             at = next;
             gap
@@ -239,7 +239,7 @@ fn resend_gaps(r: &mut Replica, slot: Slot, n: usize) -> Vec<u64> {
 #[test]
 fn resends_of_a_step_back_off_up_to_hedge_max() {
     let (mut r, slot, own) = leading();
-    assert_eq!(r.proposers[&slot].resend_at, Timestamp(1).after(50 * MS), "retransmit_interval");
+    assert_eq!(r.proposers[&slot].resend_at(), Some(Timestamp(1).after(50 * MS)), "retransmit_interval");
     // A request queued behind a saturated link is not lost: each resend waits twice as long.
     assert_eq!(resend_gaps(&mut r, slot, 6), [100, 200, 400, 800, 1000, 1000], "doubling to hedge_max");
     assert_eq!(r.metrics().retransmits, 6);
@@ -250,7 +250,7 @@ fn resends_of_a_step_back_off_up_to_hedge_max() {
     r.handle(now, from_peer(1, 0, reply)).unwrap();
     r.poll_actions(&mut Vec::new());
     assert_eq!(r.proposers[&slot].prop.step(), 6);
-    assert_eq!(r.proposers[&slot].resend_at, now.after(50 * MS), "a new step is not backed off");
+    assert_eq!(r.proposers[&slot].resend_at(), Some(now.after(50 * MS)), "a new step is not backed off");
     assert_eq!(resend_gaps(&mut r, slot, 2), [100, 200]);
 }
 
@@ -264,7 +264,7 @@ fn resends_wait_at_least_twice_the_first_step_round_trip() {
     r.propose(at, Bytes::from_static(b"y")).unwrap();
     r.poll_actions(&mut Vec::new());
     let (&next, a) = r.proposers.iter().next().expect("the next slot is driven");
-    assert_eq!(a.resend_at, at.after(80 * MS), "2 × 40 ms, above retransmit_interval");
+    assert_eq!(a.resend_at(), Some(at.after(80 * MS)), "2 × 40 ms, above retransmit_interval");
     assert_eq!(resend_gaps(&mut r, next, 2), [160, 320]);
     // A faster slot pulls the round trip down slowly; a slower one raises it at once.
     let (mut r, slot, own) = leading();
@@ -311,7 +311,7 @@ fn pin_mismatch_releases_local_batch_and_keeps_e6() {
     let (mut r, slot, own) = leading();
     let id = crate::batch::DataId { origin: NodeId(1), incarnation: 1, seq: 9 };
     let stored = Bytes::from_static(b"held-bytes");
-    r.content.insert(id, stored.clone());
+    r.custody.insert_test_batch(id, stored.clone());
     let mismatch = crate::batch::Ref { id, len: stored.len() as u32, crc: crate::crc::crc32c(&stored) ^ 1 };
     let bad = Proposal {
         priority: 0,
