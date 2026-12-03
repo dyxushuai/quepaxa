@@ -447,7 +447,7 @@ fn mismatched_data_and_refs_are_rejected() {
     out.clear();
     r.poll_actions(&mut out);
     assert_eq!(r.metrics().messages_rejected, before + 1);
-    assert!(r.content.get(&data_id(1, 0)).is_none());
+    assert!(r.custody.get(&data_id(1, 0)).is_none());
     // Same expected length with wrong CRC must also be rejected without clearing valid bytes.
     r.handle(
         Timestamp(3),
@@ -461,7 +461,7 @@ fn mismatched_data_and_refs_are_rejected() {
     out.clear();
     r.poll_actions(&mut out);
     assert_eq!(r.metrics().messages_rejected, before + 2);
-    assert!(r.content.get(&data_id(1, 0)).is_none());
+    assert!(r.custody.get(&data_id(1, 0)).is_none());
     // Inline_batch_bytes < 64 is rejected at config validation.
     let mut bad_cfg = cfg();
     bad_cfg.inline_batch_bytes = 63;
@@ -494,7 +494,7 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
     };
     let flood = |r: &mut Replica, from: u64| {
         for seq in from..from + 4 {
-            r.content.insert(data_id(1, seq), Bytes::from(alloc::vec![0u8; 80]));
+            r.custody.insert_test_batch(data_id(1, seq), Bytes::from(alloc::vec![0u8; 80]));
         }
     };
 
@@ -502,24 +502,24 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
     let rej_before = r.metrics().messages_rejected;
     let (id_a, bytes_a, ref_a) = make_data(0);
     let (id_b, _, ref_b) = make_data(1);
-    r.content.insert(id_a, bytes_a);
+    r.custody.insert_test_batch(id_a, bytes_a);
     let bad_ref_b = Ref { crc: ref_b.crc ^ 1, ..ref_b };
     let staged = batch::encode_pieces(&[Piece::Ref(ref_a), Piece::Ref(bad_ref_b)]);
     r.handle(Timestamp(2), from_peer(1, 0, Body::Forward { seq: 0, batch: staged })).unwrap();
     out.clear();
     r.poll_actions(&mut out);
     // Delivering bytes that mismatch `bad_ref_b` (without matching fetch check by inserting directly)
-    // triggers `wake_pending_forwards` mismatch path and must release `id_a`.
-    r.content.insert(id_b, Bytes::from(alloc::vec![9u8; ref_b.len as usize]));
+    // triggers staged-forward mismatch path and must release `id_a`.
+    r.custody.insert_test_batch(id_b, Bytes::from(alloc::vec![9u8; ref_b.len as usize]));
     r.on_data(NodeId(1), data_id(2, 0), Bytes::from_static(b"wake"));
     assert_eq!(r.metrics().messages_rejected, rej_before + 1);
     flood(&mut r, 100);
-    assert!(r.content.get(&id_a).is_none(), "sibling ref released when staged forward dropped");
+    assert!(r.custody.get(&id_a).is_none(), "sibling ref released when staged forward dropped");
 
     // 2. Proposer waiting on missing content retains kept sibling ref until `learn` releases it.
     let (id_c, bytes_c, ref_c) = make_data(150);
     let (_, _, ref_d) = make_data(151);
-    r.content.insert(id_c, bytes_c);
+    r.custody.insert_test_batch(id_c, bytes_c);
     r.propose(Timestamp(3), Bytes::from_static(b"x")).unwrap();
     out.clear();
     r.poll_actions(&mut out);
@@ -540,13 +540,13 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
     r.handle(Timestamp(5), from_peer(1, 0, reply)).unwrap();
     out.clear();
     r.poll_actions(&mut out);
-    assert!(r.proposers[&Slot(0)].waiting_content);
+    assert!(r.proposers[&Slot(0)].is_waiting_content());
     flood(&mut r, 160);
-    assert!(r.content.get(&id_c).is_some(), "waiting proposer must keep sibling ref");
+    assert!(r.custody.get(&id_c).is_some(), "waiting proposer must keep sibling ref");
     // Slot 0 decides with an inline value instead, removing the waiting proposer.
     r.learn(Slot(0), proposal(10, 2, 0), false, None, false);
     flood(&mut r, 200);
-    assert!(r.content.get(&id_c).is_none(), "sibling ref released when waiting proposer decided elsewhere");
+    assert!(r.custody.get(&id_c).is_none(), "sibling ref released when waiting proposer decided elsewhere");
 
     // 3. `Piece::Ref` routed out by `forward_pending` releases its `keep` once handed on.
     let mut cf = Config::new([3; 16], NodeId(1), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
@@ -557,12 +557,12 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
     rf_node.poll_actions(&mut out);
     drain_persists(&mut rf_node, &mut out, Timestamp(1));
     let (id_e, bytes_e, ref_e) = make_data(4);
-    rf_node.content.insert(id_e, bytes_e);
-    rf_node.content.keep(id_e);
+    rf_node.custody.insert_test_batch(id_e, bytes_e);
+    rf_node.custody.keep_test_batch(id_e);
     rf_node.entries.received(alloc::vec![Piece::Ref(ref_e)], true, 16, Timestamp(0));
     rf_node.drive();
     flood(&mut rf_node, 300);
-    assert!(rf_node.content.get(&id_e).is_none(), "routed ref released after forward_pending");
+    assert!(rf_node.custody.get(&id_e).is_none(), "routed ref released after forward_pending");
 }
 
 #[test]
@@ -674,7 +674,7 @@ fn waking_missing_log_broadcasts_the_newly_held_tip() {
     out.clear();
     rep.poll_actions(&mut out);
     assert_eq!(rep.held, 2);
-    assert_eq!(rep.active_waiter_slot(data_id), None);
+    assert_eq!(rep.custody.active_waiter_slot(data_id), None);
     let decided: Vec<(NodeId, u64, Slot)> = sent(&out)
         .into_iter()
         .filter_map(|o| {
@@ -700,14 +700,14 @@ fn lowering_in_flight_slots_at_runtime_does_not_evict_content_or_shrink_cap() {
 
     // Three 200-byte unpinned batches (600 B) fit in the 1024 B store cap, past a W=1 cap (256 B).
     for seq in 0..3 {
-        assert!(r.content.insert(data_id(1, seq), Bytes::from(alloc::vec![seq as u8; 200])));
+        assert!(r.custody.insert_test_batch(data_id(1, seq), Bytes::from(alloc::vec![seq as u8; 200])));
     }
     r.set_in_flight_slots(1).unwrap();
     assert_eq!(r.in_flight_slots(), 1);
     // A fourth 200-byte batch (800 B total <= 1024 B) still triggers zero evictions.
-    assert!(r.content.insert(data_id(1, 3), Bytes::from(alloc::vec![3u8; 200])));
+    assert!(r.custody.insert_test_batch(data_id(1, 3), Bytes::from(alloc::vec![3u8; 200])));
     for seq in 0..4 {
-        assert!(r.content.get(&data_id(1, seq)).is_some(), "batch {seq} must not be evicted at W=1");
+        assert!(r.custody.get(&data_id(1, seq)).is_some(), "batch {seq} must not be evicted at W=1");
     }
 
     // Active driving respects the lowered W=1 even though the store cap stayed 1024 B.
@@ -726,11 +726,13 @@ fn lowering_in_flight_slots_at_runtime_does_not_evict_content_or_shrink_cap() {
     c_static.content_cache_bytes = Some(1024);
     let mut r_static = Replica::new(c_static, [], Timestamp(0)).unwrap();
     for seq in 0..4 {
-        assert!(r_static.content.insert(data_id(1, seq), Bytes::from(alloc::vec![seq as u8; 200])));
+        assert!(
+            r_static.custody.insert_test_batch(data_id(1, seq), Bytes::from(alloc::vec![seq as u8; 200]))
+        );
     }
     for seq in 0..4 {
         assert!(
-            r_static.content.get(&data_id(1, seq)).is_some(),
+            r_static.custody.get(&data_id(1, seq)).is_some(),
             "explicit content_cache_bytes holds batch {seq}"
         );
     }
@@ -1008,7 +1010,7 @@ fn evicted_batch_fetches_immediately_without_grace() {
         out.clear();
         rep.poll_actions(&mut out);
     }
-    assert!(rep.content.was_evicted(id0), "seq 0 must be marked evicted after cache trim");
+    assert!(rep.custody.was_evicted(id0), "seq 0 must be marked evicted after cache trim");
 
     // Parking a RecordRequest referencing the evicted batch must fetch immediately (no fetch_grace).
     let p = Proposal {
@@ -1065,7 +1067,7 @@ fn compaction_preserves_live_fetch_after_stale_parked_slot() {
     .unwrap();
     out.clear();
     rep.poll_actions(&mut out);
-    assert_eq!(rep.fetch_slot(id), Some(Slot(0)));
+    assert_eq!(rep.custody.fetch_slot(id), Some(Slot(0)));
 
     let inline_prop = proposal(0, 0, 1);
     rep.handle(
@@ -1103,7 +1105,7 @@ fn compaction_preserves_live_fetch_after_stale_parked_slot() {
     out.clear();
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(13));
-    assert_eq!(rep.fetch_slot(id), Some(Slot(1)));
+    assert_eq!(rep.custody.fetch_slot(id), Some(Slot(1)));
 
     // Compacting slot 0 must preserve the live fetch needed by decided slot 1.
     let cs = rep.core_state();
@@ -1111,7 +1113,7 @@ fn compaction_preserves_live_fetch_after_stale_parked_slot() {
     out.clear();
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(14));
-    assert_eq!(rep.fetch_slot(id), Some(Slot(1)));
+    assert_eq!(rep.custody.fetch_slot(id), Some(Slot(1)));
 
     // Delivering `Body::Data` completes the fetch and emits slot 1.
     rep.handle(Timestamp(15), from_peer(2, 1, Body::Data { id, bytes })).unwrap();
@@ -1207,9 +1209,9 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     r_log.handle(Timestamp(2), from_peer(2, 0, Body::Data { id: id_a, bytes: bytes_a.clone() })).unwrap();
     out.clear();
     r_log.poll_actions(&mut out);
-    assert!(r_log.content.get(&id_a).is_some());
+    assert!(r_log.custody.get(&id_a).is_some());
     assert_eq!(r_log.held, 1);
-    assert_eq!(r_log.active_waiter_slot(id_a), Some(Slot(1)));
+    assert_eq!(r_log.custody.active_waiter_slot(id_a), Some(Slot(1)));
     assert!(
         sent(&out).iter().all(|o| !matches!(decode_msg(&o.bytes).body, Body::Decided { .. })),
         "non-advancing partial Data must not broadcast Decided"
@@ -1249,7 +1251,7 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     r.handle(Timestamp(4), from_peer(2, 0, reply_ab)).unwrap();
     out.clear();
     r.poll_actions(&mut out);
-    assert!(r.proposers[&Slot(0)].waiting_content);
+    assert!(r.proposers[&Slot(0)].is_waiting_content());
 
     r.handle(Timestamp(5), from_peer(2, 0, Body::Data { id: id_a, bytes: bytes_a.clone() })).unwrap();
     out.clear();
@@ -1260,12 +1262,12 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
         "partial arrival must keep still-missing sibling deferred"
     );
 
-    // 3. Duplicate Data for a proposer whose `waiting_content` is false must not re-send requests.
+    // 3. Duplicate Data for a proposer that is not waiting on content must not re-send requests.
     let mut r_idle = replica_as(0);
     out.clear();
     r_idle.poll_actions(&mut out);
     drain_persists(&mut r_idle, &mut out, Timestamp(1));
-    r_idle.content.insert(id_a, bytes_a.clone());
+    r_idle.custody.insert_test_batch(id_a, bytes_a.clone());
     r_idle.propose(Timestamp(2), Bytes::from_static(b"seed")).unwrap();
     out.clear();
     r_idle.poll_actions(&mut out);
@@ -1286,7 +1288,7 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     out.clear();
     r_idle.poll_actions(&mut out);
     drain_persists(&mut r_idle, &mut out, Timestamp(3));
-    assert!(!r_idle.proposers[&Slot(0)].waiting_content);
+    assert!(!r_idle.proposers[&Slot(0)].is_waiting_content());
 
     r_idle.handle(Timestamp(4), from_peer(2, 0, Body::Data { id: id_a, bytes: bytes_a })).unwrap();
     out.clear();
@@ -1320,7 +1322,7 @@ fn stage_forward_dedups_only_on_matching_sender_and_seq() {
     r.stage_forward(
         NodeId(1),
         1,
-        true,
+        super::custody::ForwardTarget::Pending,
         alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_a.clone())],
         &[ref_m],
     );
@@ -1332,7 +1334,13 @@ fn stage_forward_dedups_only_on_matching_sender_and_seq() {
         .saturating_mul(4)
         .min(r.cfg.hedge_max.max(r.cfg.retransmit_interval.saturating_mul(2)));
     r.now = Timestamp(20);
-    r.stage_forward(NodeId(1), 1, true, alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_dup)], &[ref_m]);
+    r.stage_forward(
+        NodeId(1),
+        1,
+        super::custody::ForwardTarget::Pending,
+        alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_dup)],
+        &[ref_m],
+    );
     out.clear();
     r.poll_actions(&mut out);
     r.handle_timeout(Timestamp(10 + ttl + 1)).unwrap();
@@ -1350,21 +1358,21 @@ fn stage_forward_dedups_only_on_matching_sender_and_seq() {
     r2.stage_forward(
         NodeId(1),
         1,
-        true,
+        super::custody::ForwardTarget::Pending,
         alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_a.clone())],
         &[ref_m],
     );
     r2.stage_forward(
         NodeId(1),
         2,
-        true,
+        super::custody::ForwardTarget::Pending,
         alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_b.clone())],
         &[ref_m],
     );
     r2.stage_forward(
         NodeId(2),
         1,
-        true,
+        super::custody::ForwardTarget::Pending,
         alloc::vec![Piece::Ref(ref_m), Piece::Entry(item_c.clone())],
         &[ref_m],
     );
@@ -1383,7 +1391,7 @@ fn stage_forward_dedups_only_on_matching_sender_and_seq() {
 fn on_fetch_validates_slot_bounds_nonempty_ids_and_metrics() {
     let mut r = replica_as(0);
     let id = data_id(1, 0);
-    r.content.insert(id, content());
+    r.custody.insert_test_batch(id, content());
 
     r.on_fetch(NodeId(1), Slot(MAX_SLOT), alloc::vec![id]);
     r.on_fetch(NodeId(1), Slot(MAX_SLOT), alloc::vec![id]);

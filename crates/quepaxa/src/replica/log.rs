@@ -38,7 +38,7 @@ impl Replica {
         if !refs.is_empty() && self.registers.get(&slot).is_none_or(|reg| reg.would_change(step, &proposal)) {
             // Rule R (#172): apply a changing record only while holding every referenced
             // data batch, writing its `Data` record ahead of `Recorder`.
-            let Ok(missing) = self.check_ref_list(&refs) else {
+            let Ok(missing) = self.custody.check_refs(&refs) else {
                 self.metrics.messages_rejected += 1;
                 return;
             };
@@ -96,7 +96,7 @@ impl Replica {
                 if included.contains(&r.id) || extra.iter().any(|(id, _)| *id == r.id) {
                     continue;
                 }
-                let Some(bytes) = self.content.get_checked(r) else {
+                let Some(bytes) = self.custody.get_checked(r) else {
                     ok = false;
                     break;
                 };
@@ -155,7 +155,7 @@ impl Replica {
         let held = reg.flatten().find(|p| p.key == key).map(|p| &p.value);
         held.or_else(|| self.proposers.get(&slot).and_then(|a| a.prop.value_of(key)))
             .or_else(|| self.entries.batch_value(key))
-            .or_else(|| self.parked_value(slot, key))
+            .or_else(|| self.custody.parked_value(slot, key))
             .cloned()
     }
 
@@ -200,7 +200,10 @@ impl Replica {
         defer_fetch: bool,
     ) {
         self.unresolved.remove(&slot);
-        self.clear_parked_slot(slot);
+        {
+            let (custody, entries) = (&mut self.custody, &self.entries);
+            custody.clear_parked_slot(slot, |id| entries.contains_ref(id));
+        }
         if slot.0 < self.emitted || slot.0 > MAX_SLOT || self.log.contains_key(&slot) {
             return;
         }
@@ -209,15 +212,14 @@ impl Replica {
         let missing = match self.pin_and_write_ref_list(&refs, slot) {
             Ok(missing) => missing,
             Err(()) => {
-                self.note_mismatched_slot(slot);
+                self.custody.note_mismatched_slot(slot);
                 Vec::new()
             }
         };
         self.gate.write(Record::encode_decided(slot, &proposal));
         if let Some(a) = self.proposers.remove(&slot) {
-            if a.waiting_content {
-                self.release_value_refs(&a.prop.working().value);
-            }
+            let (custody, entries) = (&mut self.custody, &self.entries);
+            custody.drop_proposer(slot, |id| entries.contains_ref(id));
             if self.entries.batch_key(a.batch).is_some_and(|k| k != proposal.key) {
                 self.lost_slot(a.batch, proposal.key.origin, a.started);
             }
@@ -227,7 +229,7 @@ impl Replica {
         self.log.insert(slot, Decision::new(proposal));
         if !missing.is_empty() {
             let target = hint.unwrap_or(origin);
-            self.note_missing_slot(slot, hint);
+            self.custody.note_missing_slot(slot, hint, refs);
             let grace = if defer_fetch { self.fetch_grace(target) } else { 0 };
             self.fetch_refs_after(slot, target, &missing, grace);
         }
@@ -318,20 +320,23 @@ impl Replica {
     pub(super) fn emit_commits(&mut self) {
         while let Some(d) = self.log.get(&Slot(self.emitted)) {
             let slot = Slot(self.emitted);
-            if self.is_missing_slot(slot) {
+            if self.custody.is_missing_slot(slot) {
                 let refs = batch::refs(&d.proposal.value);
-                let missing: Vec<_> =
-                    refs.into_iter().filter(|r| self.content.check(*r) == Err(PinError::Missing)).collect();
+                let missing: Vec<_> = refs
+                    .iter()
+                    .copied()
+                    .filter(|r| self.custody.check_ref(*r) == Err(PinError::Missing))
+                    .collect();
                 if !missing.is_empty() {
-                    let target = self.decided_hint(slot).unwrap_or(d.proposal.key.origin);
-                    self.note_missing_slot(slot, Some(target));
+                    let target = self.custody.decided_hint(slot).unwrap_or(d.proposal.key.origin);
+                    self.custody.note_missing_slot(slot, Some(target), refs);
                     let grace = self.fetch_grace(target);
                     self.fetch_refs_after(slot, target, &missing, grace);
                     break;
                 }
             }
             let key = d.proposal.key;
-            let expanded = Self::expand_batch(&self.content, &d.proposal.value);
+            let expanded = Self::expand_batch(&self.custody, &d.proposal.value);
             let changes = expanded.is_err().then(|| batch::changes(&d.proposal.value));
             let mut items = match expanded {
                 Ok(items) => items,
@@ -379,7 +384,10 @@ impl Replica {
             }
             items.retain(|i| self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id));
             self.entries.dedup_grew();
-            self.release_committed_own_data();
+            {
+                let (custody, dedup, entries) = (&mut self.custody, &self.dedup, &self.entries);
+                custody.release_committed_own(dedup, |id| entries.contains_ref(id));
+            }
             self.count_writes(&items);
             let mine: Vec<ProposalId> = items
                 .iter()
@@ -424,8 +432,9 @@ impl Replica {
             }
             if key.origin == self.me && key.incarnation == self.incarnation {
                 let (refs, batch_info) = self.entries.applied(key.seq);
-                for r in refs {
-                    self.maybe_release_content(r.id);
+                {
+                    let (custody, entries) = (&mut self.custody, &self.entries);
+                    custody.release_entry_refs(refs.into_iter().map(|r| r.id), |id| entries.contains_ref(id));
                 }
                 if let Some((weight, enqueued_at, hedge)) = batch_info
                     && !hedge
@@ -451,9 +460,9 @@ impl Replica {
         }
     }
 
-    fn expand_batch(content: &crate::content::Store, value: &Bytes) -> Result<Vec<batch::Item>, ()> {
+    fn expand_batch(custody: &super::custody::Custody, value: &Bytes) -> Result<Vec<batch::Item>, ()> {
         batch::decode_expanded(value, |r| {
-            let bytes = content.get_checked(r).ok_or(DecodeError::BadTag)?;
+            let bytes = custody.get_checked(r).ok_or(DecodeError::BadTag)?;
             batch::decode_content(bytes)
         })
         .map_err(|_| ())

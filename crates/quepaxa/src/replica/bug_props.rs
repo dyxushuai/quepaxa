@@ -414,19 +414,25 @@ proptest! {
         // 1. Staged forward keeps Slot(MAX_SLOT) across retry_fetches & raise_floor_content.
         let mut r = replica_as(0);
         let mut out = Vec::new();
-        r.stage_forward(NodeId(2), seq, true, alloc::vec![Piece::Ref(ref_pf)], &[ref_pf]);
+        r.stage_forward(
+            NodeId(2),
+            seq,
+            super::custody::ForwardTarget::Pending,
+            alloc::vec![Piece::Ref(ref_pf)],
+            &[ref_pf],
+        );
         r.poll_actions(&mut out);
-        prop_assert_eq!(r.active_waiter_slot(id_pf), Some(Slot(MAX_SLOT)));
-        prop_assert_eq!(r.needed_data_slots().get(&id_pf).copied(), Some(Slot(MAX_SLOT)));
-        prop_assert_eq!(r.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
+        prop_assert_eq!(r.custody.active_waiter_slot(id_pf), Some(Slot(MAX_SLOT)));
+        prop_assert_eq!(r.custody.needed_data_slots().get(&id_pf).copied(), Some(Slot(MAX_SLOT)));
+        prop_assert_eq!(r.custody.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
         out.clear();
         r.now = Timestamp(r.cfg.retransmit_interval * 2);
         r.retry_fetches();
         r.poll_actions(&mut out);
-        prop_assert_eq!(r.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
+        prop_assert_eq!(r.custody.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
         prop_assert!(decode_fetches(&out).iter().all(|(s, _)| *s == Slot(MAX_SLOT)));
         r.raise_floor_content(floor);
-        prop_assert_eq!(r.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
+        prop_assert_eq!(r.custody.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
         prop_assert_eq!(r.check_entries(), Ok(()));
         prop_assert_eq!(r.check_fetch_and_tuner(), Ok(()));
 
@@ -440,9 +446,9 @@ proptest! {
         };
         r2.park_request(Slot(stale_slot), NodeId(2), 4, p_live.clone(), &[ref_live]);
         r2.park_request(Slot(live_slot), NodeId(1), 4, p_live, &[ref_live]);
-        r2.clear_parked_slot(Slot(stale_slot));
+        r2.custody.clear_parked_slot(Slot(stale_slot), |id| r2.entries.contains_ref(id));
         r2.raise_floor_content(floor);
-        prop_assert_eq!(r2.fetch_slot(id_live), Some(Slot(live_slot)));
+        prop_assert_eq!(r2.custody.fetch_slot(id_live), Some(Slot(live_slot)));
         let p_pf = Proposal {
             priority: 0,
             key: ValueKey { origin: NodeId(2), incarnation: 1, seq: seq + 200 },
@@ -482,7 +488,7 @@ proptest! {
 
         let id = data_id(1, seq);
         let stored = Bytes::from_static(b"held-bytes");
-        r.content.insert(id, stored.clone());
+        r.custody.insert_test_batch(id, stored.clone());
         let bad_ref = Ref {
             id,
             len: if wrong_len { stored.len() as u32 + 1 } else { stored.len() as u32 },
@@ -564,18 +570,18 @@ proptest! {
             )
             .unwrap();
             prop_assert_eq!(r.metrics().messages_rejected, rej_before + 1);
-            prop_assert!(r.fetch_slot(id).is_some());
+            prop_assert!(r.custody.fetch_slot(id).is_some());
 
             r.handle(Timestamp(20 + pos as u64), from_peer(2, 1, Body::Data { id, bytes: bytes.clone() }))
                 .unwrap();
             r.poll_actions(&mut out);
             drain_persists(&mut r, &mut out, Timestamp(20 + pos as u64));
-            prop_assert_eq!(r.fetch_slot(id), None);
+            prop_assert_eq!(r.custody.fetch_slot(id), None);
             if pos + 1 < n_refs {
-                prop_assert!(r.parked_value(Slot(0), key).is_some());
+                prop_assert!(r.custody.parked_value(Slot(0), key).is_some());
             }
         }
-        prop_assert!(r.parked_value(Slot(0), key).is_none());
+        prop_assert!(r.custody.parked_value(Slot(0), key).is_none());
         prop_assert_eq!(r.check_entries(), Ok(()));
         prop_assert_eq!(r.check_fetch_and_tuner(), Ok(()));
     }

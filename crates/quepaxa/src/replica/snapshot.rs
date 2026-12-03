@@ -142,11 +142,7 @@ impl Replica {
             }
             self.actions.push(Action::Committed { id, slot: through });
         }
-        let kept_proposers = self.proposers.split_off(&Slot(state.next));
-        let dropped_proposers = core::mem::replace(&mut self.proposers, kept_proposers);
-        for a in dropped_proposers.into_values().filter(|a| a.waiting_content) {
-            self.release_value_refs(&a.prop.working().value);
-        }
+        self.proposers = self.proposers.split_off(&Slot(state.next));
         #[cfg(feature = "model")]
         self.probe_released();
         // The snapshot may carry this replica past its last led slot (`advance_committed`).
@@ -205,9 +201,9 @@ impl Replica {
         }
         // Content ahead of the registers and decisions that reference it (promise 1).
         records.extend(
-            self.content.referenced().map(|(id, bytes)| Record::Data { id, bytes: bytes.clone() }.encode()),
+            self.custody.referenced().map(|(id, bytes)| Record::Data { id, bytes: bytes.clone() }.encode()),
         );
-        self.content.mark_checkpointed();
+        self.custody.mark_checkpointed();
         records.extend(
             self.registers
                 .iter()

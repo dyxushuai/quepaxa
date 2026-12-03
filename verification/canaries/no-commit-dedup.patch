@@ -1,12 +1,15 @@
 diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.rs
 --- a/crates/quepaxa/src/replica/log.rs
 +++ b/crates/quepaxa/src/replica/log.rs
-@@ -332,7 +332,7 @@ impl Replica {
+@@ -382,10 +382,10 @@ impl Replica {
                      }
                  }
              }
 -            items.retain(|i| self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id));
 +            items.retain(|i| { self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id); true });
              self.entries.dedup_grew();
-             self.release_committed_own_data();
+             {
+                 let (custody, dedup, entries) = (&mut self.custody, &self.dedup, &self.entries);
+                 custody.release_committed_own(dedup, |id| entries.contains_ref(id));
+             }
              self.count_writes(&items);

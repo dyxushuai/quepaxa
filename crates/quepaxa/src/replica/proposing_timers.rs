@@ -106,9 +106,7 @@ impl Replica {
         };
         if !self.proposers.is_empty() {
             for a in self.proposers.values() {
-                if !a.waiting_content {
-                    consider(Some(a.resend_at));
-                }
+                consider(a.resend_at());
             }
         }
         if !self.seen.is_empty() {
@@ -168,7 +166,7 @@ impl Replica {
         let due: Vec<Slot> = self
             .proposers
             .iter()
-            .filter(|(_, a)| !a.waiting_content && a.resend_at <= now)
+            .filter(|(_, a)| a.resend_at().is_some_and(|t| t <= now))
             .map(|(s, _)| *s)
             .collect();
         for slot in due {

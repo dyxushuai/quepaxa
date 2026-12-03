@@ -9,4 +9,4 @@ diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.
 +        if false && !refs.is_empty() && self.registers.get(&slot).is_none_or(|reg| reg.would_change(step, &proposal)) {
              // Rule R (#172): apply a changing record only while holding every referenced
              // data batch, writing its `Data` record ahead of `Recorder`.
-             let Ok(missing) = self.check_ref_list(&refs) else {
+             let Ok(missing) = self.custody.check_refs(&refs) else {

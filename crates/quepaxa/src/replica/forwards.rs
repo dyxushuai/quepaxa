@@ -226,7 +226,7 @@ impl Replica {
                 u.resends = k.saturating_add(1);
                 (u.sent_at, u.due) = (now, now.after(wait));
             }
-            let batch = if !refs.is_empty() && refs.iter().all(|r| self.content.check(*r).is_ok()) {
+            let batch = if !refs.is_empty() && refs.iter().all(|r| self.custody.check_ref(*r).is_ok()) {
                 let pieces: Vec<Piece> = refs.into_iter().map(Piece::Ref).collect();
                 batch::encode_pieces(&pieces)
             } else {

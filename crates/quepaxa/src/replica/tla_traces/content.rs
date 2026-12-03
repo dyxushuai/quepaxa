@@ -116,7 +116,7 @@ impl ContentTracker {
     }
 
     fn sync_replica_mem(&mut self, node: usize, r: &Replica) {
-        let held: BTreeSet<usize> = r.content.held_ids().map(|id| self.intern(id)).collect();
+        let held: BTreeSet<usize> = r.custody.held_ids().map(|id| self.intern(id)).collect();
         let added: Vec<usize> = held.difference(&self.data[node]).copied().collect();
         for b in added {
             self.data[node].insert(b);
@@ -132,7 +132,7 @@ impl ContentTracker {
         let proposers: Vec<(u64, BTreeSet<usize>)> = r
             .proposers
             .iter()
-            .filter(|(_, a)| !a.waiting_content)
+            .filter(|(_, a)| !a.is_waiting_content())
             .map(|(s, a)| (s.0, self.refs_of(&a.prop.working().value)))
             .filter(|(_, v)| !v.is_empty())
             .collect();

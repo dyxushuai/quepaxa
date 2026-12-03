@@ -23,6 +23,9 @@ milliseconds, placement in minutes) count as decoupled in practice.
 
 **Safety (FR1–FR4) is decoupled.** It depends on DP1–DP5 only, in a triangle, and on no
 timing parameter: timers decide when a replica acts, never whether the result is correct.
+Inside DP5, `replica/custody.rs` owns the timing-free content store, retention leases, and
+Rule-R/Rule-P waiter state (FR2, FR7), while `replica/custody/fetch.rs` layers timed
+`FetchPhase` scheduling and staged-forward expiration (FR5, FR6) strictly downstream.
 TLAPS, Verus and the model checker hold this; keep it that way.
 
 **Liveness and performance (FR5–FR7) are coupled.** Known loops:

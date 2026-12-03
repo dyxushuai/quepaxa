@@ -1,15 +1,15 @@
-diff --git a/crates/quepaxa/src/replica/content_fetch.rs b/crates/quepaxa/src/replica/content_fetch.rs
---- a/crates/quepaxa/src/replica/content_fetch.rs
-+++ b/crates/quepaxa/src/replica/content_fetch.rs
-@@ -291,6 +291,11 @@
+diff --git a/crates/quepaxa/src/replica/custody/fetch.rs b/crates/quepaxa/src/replica/custody/fetch.rs
+--- a/crates/quepaxa/src/replica/custody/fetch.rs
++++ b/crates/quepaxa/src/replica/custody/fetch.rs
+@@ -355,6 +355,11 @@ impl Custody {
          let mut initial_by_target: BTreeMap<(Slot, NodeId), Vec<DataId>> = BTreeMap::new();
          let mut retry_by_target: BTreeMap<(Slot, NodeId), Vec<DataId>> = BTreeMap::new();
-         for (id, slot, first, sent, prev_attempt) in due {
-+            if sent {
-+                let _ = (slot, first, prev_attempt, &mut retry_by_target);
-+                self.fetching.fetches.remove(&id);
+         for (id, slot, first, phase) in due {
++            if matches!(phase, FetchPhase::Sent { .. }) {
++                let _ = (slot, first, &mut retry_by_target);
++                self.fetches.remove(&id);
 +                continue;
 +            }
-             let ring = self.fetch_ring(slot, id.origin, first);
+             let ring = ring_for(slot, id.origin, first);
              if ring.is_empty() {
-                 self.fetching.fetches.remove(&id);
+                 self.fetches.remove(&id);
