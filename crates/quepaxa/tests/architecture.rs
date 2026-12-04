@@ -1,7 +1,4 @@
 //! Executable architecture, boundary, and doc-link invariants.
-//!
-//! Replaces prose rules from `AGENTS.md`, `GLOSSARY.md`, `STRATEGY.md`,
-//! `docs/design/axiomatic-design.md`, and `docs/adr/` with tests run in CI.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -261,6 +258,37 @@ fn production_source_files_respect_500_loc_budget() {
         assert!(
             lines <= cap,
             "{rel} has {lines} lines, exceeding cap {cap} (split module rather than growing past 500 LOC)"
+        );
+    }
+}
+
+#[test]
+fn test_files_respect_shrinking_loc_ratchet() {
+    let root = repo_root();
+    let ratchet: BTreeMap<&str, usize> = BTreeMap::from([
+        ("crates/quepaxa/src/replica/content_tests.rs", 1410),
+        ("crates/quepaxa/src/replica/proposing_tests.rs", 757),
+        ("crates/quepaxa/src/replica/tests.rs", 1277),
+        ("crates/quepaxa/tests/membership_api.rs", 732),
+    ]);
+
+    let mut files = Vec::new();
+    for rel in ["crates/quepaxa/src", "crates/quepaxa/tests"] {
+        collect_rs_files(&root.join(rel), &mut files);
+    }
+
+    for path in files {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let in_tests_dir = path.components().any(|c| c.as_os_str() == "tests");
+        if !(in_tests_dir || name.ends_with("tests.rs") || name.ends_with("_tests.rs")) {
+            continue;
+        }
+        let rel = path.strip_prefix(&root).unwrap().to_str().unwrap();
+        let lines = fs::read_to_string(&path).unwrap().lines().count();
+        let cap = ratchet.get(rel).copied().unwrap_or(500);
+        assert!(
+            lines <= cap,
+            "{rel} has {lines} lines, exceeding test-file cap {cap} (split into focused test module rather than appending)"
         );
     }
 }

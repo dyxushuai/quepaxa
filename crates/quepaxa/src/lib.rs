@@ -77,8 +77,8 @@
 //!
 //! These are checked by unit and property tests, a deterministic simulator with crashes,
 //! partitions and membership changes, model checking of the real replica, fuzzing, mutation
-//! testing, seeded-bug canaries and an independent TLA+ model (`VERIFICATION.md` in the
-//! repository). The crate assumes crash faults: peers are not malicious, so authenticate
+//! testing, seeded-bug canaries and an independent TLA+ model under `verification/tla/`.
+//! The crate assumes crash faults: peers are not malicious, so authenticate
 //! the network yourself if it is not trusted.
 //!
 //! # Features and platforms

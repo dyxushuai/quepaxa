@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The project's checks from one place: the fast lane CI runs on every PR (its jobs call
-# this script), and the release check that runs only before a release (VERIFICATION.md).
+# this script), and the release check that runs only before a release.
 #
 #   scripts/check.sh [fast]          lint, test, no-std and deny: what a PR must pass
 #   scripts/check.sh lint|test|no-std|deny
@@ -12,6 +12,8 @@ cd "$(dirname "$0")/.."
 lint() {
   cargo fmt --all --check
   cargo clippy --workspace --all-targets -- -D warnings
+  # Check quepaxa standalone (without workspace feature unification enabling `model`).
+  cargo clippy -p quepaxa --tests -- -D warnings
   # kv-tokio's shuttle build swaps std::sync for shuttle's.
   cargo clippy -p kv-tokio --all-targets --features shuttle -- -D warnings
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
