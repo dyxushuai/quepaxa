@@ -159,6 +159,7 @@ impl Custody {
         batch::all_content_keys(bytes, |o, inc, id| dedup.contains(o, inc, id))
     }
 
+    #[inline]
     pub(super) fn has_unready_log(&self) -> bool {
         !self.missing_log.is_empty() || !self.mismatched_log.is_empty()
     }
@@ -168,8 +169,9 @@ impl Custody {
         !self.mismatched_log.is_empty()
     }
 
+    #[inline]
     pub(super) fn is_missing_slot(&self, slot: Slot) -> bool {
-        !self.missing_log.is_empty() && self.missing_log.contains_key(&slot)
+        self.missing_log.contains_key(&slot)
     }
 
     pub(super) fn decided_hint(&self, slot: Slot) -> Option<NodeId> {
@@ -299,6 +301,7 @@ impl Custody {
         Ok(missing)
     }
 
+    #[inline]
     pub(super) fn drop_proposer(&mut self, slot: Slot, entries_has: impl Fn(DataId) -> bool) {
         if let Some(old) = self.waiting_proposers.remove(&slot) {
             for r in old {
@@ -315,6 +318,7 @@ impl Custody {
         self.mismatched_log.insert(slot);
     }
 
+    #[inline]
     pub(super) fn clear_parked_slot(&mut self, slot: Slot, entries_has: impl Fn(DataId) -> bool) {
         if self.parked.is_empty() {
             return;
@@ -343,6 +347,7 @@ impl Custody {
         }
     }
 
+    #[inline]
     pub(super) fn release_committed_own(&mut self, dedup: &Dedup, entries_has: impl Fn(DataId) -> bool) {
         if self.own_data.is_empty() {
             return;

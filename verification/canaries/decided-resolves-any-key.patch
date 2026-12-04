@@ -1,12 +1,13 @@
 diff --git a/crates/quepaxa/src/replica/log_state.rs b/crates/quepaxa/src/replica/log_state.rs
 --- a/crates/quepaxa/src/replica/log_state.rs
 +++ b/crates/quepaxa/src/replica/log_state.rs
-@@ -355,7 +355,7 @@
+@@ -254,7 +254,8 @@ impl LogState {
  
      pub(super) fn register_value(&self, slot: Slot, key: ValueKey) -> Option<&Bytes> {
          let reg = self.registers.get(&slot)?;
 -        [&reg.first, &reg.agg, &reg.prev_agg].into_iter().flatten().find(|p| p.key == key).map(|p| &p.value)
++        let _ = key;
 +        [&reg.first, &reg.agg, &reg.prev_agg].into_iter().flatten().next().map(|p| &p.value)
      }
  
-     pub(super) fn register_count(&self) -> usize {
+     #[inline]

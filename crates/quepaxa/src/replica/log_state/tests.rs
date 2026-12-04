@@ -58,14 +58,15 @@ fn watermark_invariants_hold_across_learn_emit_compact_and_snapshot() {
 
     // Only slot 0 is ready in custody -> held becomes 1, emitted can only reach 1.
     let s0_val = ls.decision_value(Slot(0)).unwrap().clone();
-    let tip = ls.advance_held(true, |v| *v == s0_val);
-    assert_eq!(tip.map(|(s, _, _)| s), Some(Slot(0)));
+    assert!(ls.advance_held(true, |v| *v == s0_val));
     assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (0, 0, 1, 2));
 
-    let (slot, _, val) = ls.next_emittable().unwrap();
+    let (slot, _, e0) = ls
+        .emit_next(NodeId(0), 1, |val| {
+            batch::decode_expanded(val, |_| unreachable!("inline")).map_err(|_| ())
+        })
+        .unwrap();
     assert_eq!(slot, Slot(0));
-    let expanded = batch::decode_expanded(&val, |_| unreachable!("inline")).map_err(|_| ());
-    let e0 = ls.emit_slot(NodeId(0), 1, expanded);
     assert_eq!(e0.items.len(), 1);
     assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (0, 1, 1, 2));
 
@@ -118,9 +119,7 @@ fn snapshot_floor_compacted_record_tracks_zero_vs_non_zero() {
     ls.learn_slot(Slot(0), p0);
     ls.advance_committed(NodeId(0), |_| {});
     ls.advance_held(false, |_| true);
-    let (_, _, val) = ls.next_emittable().unwrap();
-    let expanded = batch::decode_expanded(&val, |_| unreachable!("inline")).map_err(|_| ());
-    ls.emit_slot(NodeId(0), 1, expanded);
+    ls.emit_next(NodeId(0), 1, |val| batch::decode_expanded(val, |_| unreachable!("inline")).map_err(|_| ()));
     let core = ls.core_state(members());
     ls.compact(Slot(0), core.clone(), &members(), &members()).unwrap();
 
@@ -145,10 +144,12 @@ fn emit_slot_deduplicates_entries_and_updates_applied_schedule() {
     ls.advance_held(false, |_| true);
 
     for s in 0..2u64 {
-        let (slot, _, val) = ls.next_emittable().unwrap();
+        let (slot, _, out) = ls
+            .emit_next(NodeId(0), 1, |val| {
+                batch::decode_expanded(val, |_| unreachable!("inline")).map_err(|_| ())
+            })
+            .unwrap();
         assert_eq!(slot, Slot(s));
-        let expanded = batch::decode_expanded(&val, |_| unreachable!("inline")).map_err(|_| ());
-        let out = ls.emit_slot(NodeId(0), 1, expanded);
         assert_eq!(out.items.len(), usize::from(s == 0));
     }
     assert!(ls.dedup().contains(NodeId(1), 1, ProposalId(0)));
@@ -160,10 +161,7 @@ fn classify_request_and_high_water_cover_compacted_decided_window_and_registers(
     let mut ls = fresh_state(NodeId(0));
     let p = app_proposal(0, 1, 0, b"req");
     assert_eq!(ls.high_water(), 0);
-    assert!(matches!(
-        ls.classify_request(Slot(0), 4, &p, 4, false),
-        Ok(RequestTarget::Active { needs_pin: false })
-    ));
+    assert!(matches!(ls.classify_request(Slot(0), 4, 4), Ok(RequestTarget::Active)));
     let rec = ls.record(Slot(2), 4, p.clone());
     assert!(rec.record.is_some());
     assert_eq!(ls.high_water(), 3);
@@ -173,20 +171,15 @@ fn classify_request_and_high_water_cover_compacted_decided_window_and_registers(
     ls.learn_slot(Slot(0), p.clone());
     ls.advance_committed(NodeId(0), |_| {});
     ls.advance_held(false, |_| true);
-    let (_, _, val) = ls.next_emittable().unwrap();
-    let expanded = batch::decode_expanded(&val, |_| unreachable!("inline")).map_err(|_| ());
-    ls.emit_slot(NodeId(0), 1, expanded);
+    ls.emit_next(NodeId(0), 1, |val| batch::decode_expanded(val, |_| unreachable!("inline")).map_err(|_| ()));
     let core = ls.core_state(members());
     ls.compact(Slot(0), core, &members(), &members()).unwrap();
 
-    assert!(matches!(
-        ls.classify_request(Slot(0), 4, &p, 4, false),
-        Ok(RequestTarget::Compacted { through: Slot(0) })
-    ));
+    assert!(matches!(ls.classify_request(Slot(0), 4, 4), Ok(RequestTarget::Compacted { through: Slot(0) })));
     assert!(matches!(ls.catch_up_proposals(Slot(0)), CatchUpSlots::Compacted { through: Slot(0) }));
-    assert!(matches!(ls.classify_request(Slot(100), 4, &p, 4, false), Ok(RequestTarget::OutOfWindow)));
-    assert!(ls.classify_request(Slot(MAX_SLOT + 1), 4, &p, 4, false).is_err());
-    assert!(ls.classify_request(Slot(1), MAX_STEP + 1, &p, 4, false).is_err());
+    assert!(matches!(ls.classify_request(Slot(100), 4, 4), Ok(RequestTarget::OutOfWindow)));
+    assert!(ls.classify_request(Slot(MAX_SLOT + 1), 4, 4).is_err());
+    assert!(ls.classify_request(Slot(1), MAX_STEP + 1, 4).is_err());
     assert_eq!(ls.high_water(), 3);
 }
 
@@ -198,7 +191,7 @@ fn compact_past_corrupt_mismatched_slot_keeps_floor_le_held() {
     ls.advance_committed(NodeId(0), |_| {});
     // Simulate a corrupt/mismatched slot where held stays at 0 while emit_slot skips it.
     assert_eq!(ls.held(), 0);
-    let out = ls.emit_slot(NodeId(0), 1, Err(()));
+    let (_, _, out) = ls.emit_next(NodeId(0), 1, |_| Err(())).unwrap();
     assert!(out.corrupt);
     assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (0, 1, 0, 1));
 

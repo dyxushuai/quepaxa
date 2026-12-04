@@ -112,6 +112,7 @@ pub(super) struct Watch {
 
 impl Watch {
     /// First member of `order` not suspected (or `me`, or earliest-suspected if none).
+    #[inline]
     pub(in crate::replica) fn first_unsuspected(&self, order: &[NodeId], me: NodeId) -> NodeId {
         order
             .iter()
@@ -121,10 +122,12 @@ impl Watch {
     }
 
     /// First unsuspected member after `me` in `order` (`me` if none).
+    #[inline]
     pub(in crate::replica) fn next_after_me(&self, order: &[NodeId], me: NodeId) -> NodeId {
         order.iter().copied().skip_while(|n| *n != me).skip(1).find(|n| !self.is_suspected(*n)).unwrap_or(me)
     }
 
+    #[inline]
     pub(in crate::replica) fn is_suspected(&self, node: NodeId) -> bool {
         self.suspected_since(node).is_some()
     }
@@ -300,22 +303,27 @@ impl Watch {
         self.fwd.next_ack_due()
     }
 
+    #[inline]
     pub(in crate::replica) fn disk_issued(&mut self, id: u64, now: Timestamp) {
         self.disk.issued(id, now);
     }
 
+    #[inline]
     pub(in crate::replica) fn disk_completed(&mut self, id: u64, now: Timestamp, d: u64) {
         self.disk.completed(id, now, d);
     }
 
+    #[inline]
     pub(in crate::replica) fn disk_decided_elsewhere(&mut self, now: Timestamp) {
         self.disk.decided_elsewhere(now);
     }
 
+    #[inline]
     pub(in crate::replica) fn is_disk_stalled(&self, now: Timestamp, d: u64) -> bool {
         matches!(self.disk.health(now, d), Health::Stuck { .. } | Health::SharedStall { .. })
     }
 
+    #[inline]
     pub(in crate::replica) fn is_aside(&self) -> bool {
         self.aside.is_aside()
     }

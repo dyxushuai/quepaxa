@@ -204,6 +204,7 @@ impl Policy {
     /// decided change takes effect at its epoch's first slot; any other move of the leader
     /// is a rotation, which demotes `old` for a hold, twice as long each time it is demoted
     /// again before it led for a whole hold.
+    #[inline]
     pub(in crate::replica) fn on_order_applied(
         &mut self,
         now: Timestamp,
@@ -271,6 +272,7 @@ impl Policy {
 
     /// `id` resolved (decided, dropped, fenced or covered by a snapshot); whether it was
     /// placement's own move.
+    #[inline]
     pub(in crate::replica) fn on_resolved(&mut self, id: ProposalId) -> bool {
         if self.pending != Pending::Moving(id) {
             return false;

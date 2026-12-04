@@ -191,8 +191,12 @@ impl Replica {
             self.gate.write(Record::Data { id: data_id, bytes: data_bytes }.encode());
         }
         if wakeups.log_woken {
-            if let Some((slot, priority, key)) = self.advance_held_tip() {
-                self.broadcast_decided(slot, priority, key);
+            let before = self.log_state.held();
+            self.advance_held();
+            if self.log_state.held() > before
+                && let Some((priority, key)) = self.log_state.decided_summary(Slot(self.log_state.held() - 1))
+            {
+                self.broadcast_decided(Slot(self.log_state.held() - 1), priority, key);
             }
             self.emit_commits();
         }
@@ -280,13 +284,10 @@ impl Replica {
         self.custody.earliest_deadline()
     }
 
+    #[inline]
     pub(in crate::replica) fn advance_held(&mut self) {
-        let _ = self.advance_held_tip();
-    }
-
-    fn advance_held_tip(&mut self) -> Option<(Slot, u64, crate::proposal::ValueKey)> {
         let custody = &self.custody;
-        self.log_state.advance_held(custody.has_unready_log(), |value| custody.slot_ready(value))
+        self.log_state.advance_held(custody.has_unready_log(), |value| custody.slot_ready(value));
     }
 
     pub(in crate::replica) fn raise_floor_content(&mut self, next: u64) {

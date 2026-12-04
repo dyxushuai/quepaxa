@@ -1,12 +1,12 @@
 diff --git a/crates/quepaxa/src/replica/log_state.rs b/crates/quepaxa/src/replica/log_state.rs
 --- a/crates/quepaxa/src/replica/log_state.rs
 +++ b/crates/quepaxa/src/replica/log_state.rs
-@@ -403,7 +403,7 @@
+@@ -416,7 +416,7 @@ impl LogState {
                  }
              }
          }
 -        items.retain(|i| self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id));
 +        items.retain(|i| { self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id); true });
          self.watermarks.advance_emitted();
-         EmittedSlot { reconfigured, superseded, items, corrupt }
+         Some((slot, key, EmittedSlot { reconfigured, superseded, items, corrupt }))
      }
