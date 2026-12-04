@@ -3,6 +3,35 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0 any minor version may be breaking.
 
+## 0.10.2 — 2026-12-04
+
+Internal core and host architecture deepening with explicit state machines and
+lower-triangular module boundaries (no public API, C ABI, wire, or durable format
+changes).
+
+- `quepaxa` (#309): deepen batch custody behind `replica::custody::Custody`
+  (`custody/{fetch,replica}.rs`), replace `Store::insert_untrimmed_with_crc` +
+  `trim_origin` with `insert_kept_with_crc`, and make fetch/Rule-P phases explicit
+  (`FetchPhase`, `ProposerPhase`).
+- `quepaxa` (#311): consolidate RTT probing, tail ranking, and hysteresis policy into
+  standalone `replica::placement` (`placement/{ranking,policy}.rs`), encapsulating
+  all 13 previously exposed fields.
+- `quepaxa` (#312): deepen `replica::watch` (`watch/{disk,forwards,replica}.rs`), unify
+  forward-ack ownership under `Forwards` (removing duplicate `Entries::forwarded_unacked`
+  bookkeeping), and replace implicit liveness/disk flags with explicit enums
+  (`StepAside`, `Suspicion`, `UsualLatency`, `ForwardAckState`, `PeerAck`).
+- `quepaxa` (#313): consolidate timing-free FR1–FR4 safety state (`registers`, `log`,
+  `Watermarks`, `SnapshotFloor`, dual schedules, `dedup`) into `replica::log_state`
+  (`log_state/{watermarks,replay,inspect}.rs`), structurally enforcing
+  `floor <= emitted <= held <= committed`.
+- `kv-tokio` (#310): deepen internal `peer_io` (Tokio TCP + `turmoil` adapters) and
+  `persist` (ADR 0002 group-commit writer with Shuttle tests) modules strictly inside
+  `examples/kv-tokio`, replace implicit `Node` state flags with explicit enums, and
+  bring every host source file below 500 LOC.
+- `docs` & `verification` (#309–#313): document lower-triangular module boundaries in
+  `docs/design/axiomatic-design.md` and refresh all affected canary patches and
+  `verification/mutants-accepted.txt`.
+
 ## 0.10.1 — 2026-12-03
 
 Non-member forward rotation, additive C ABI 0.13 parity, core module splits, expanded
