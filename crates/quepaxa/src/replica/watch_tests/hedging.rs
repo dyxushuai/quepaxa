@@ -242,6 +242,8 @@ fn progress_announced_at_the_forward_itself_is_not_a_backlog() {
     r.watch.seed_progressed(at.after(500 * MS));
     assert_eq!(r.late_at(at, true), Some(at.after(500 * MS + 4 * 80 * MS)), "not from the forward");
     assert_eq!(r.late_at(at, false), Some(at.after(4 * 80 * MS)), "unacknowledged: from the forward");
+    r.watch.seed_progressed(at.after(4 * 400 * MS - 4 * 80 * MS));
+    assert_eq!(r.late(at, true), Some((at.after(4 * 400 * MS), false)), "exact 4 · hedge_max is not capped");
     r.watch.seed_progressed(at.after(2_000 * MS));
     assert_eq!(r.late(at, true), Some((at.after(4 * 400 * MS), true)), "at most 4 · hedge_max");
 }
