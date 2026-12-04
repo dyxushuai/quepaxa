@@ -361,6 +361,8 @@ mod decided_tests;
 #[cfg(test)]
 mod egress_tests;
 #[cfg(test)]
+mod mutant_kill_tests;
+#[cfg(test)]
 mod observer_tests;
 #[cfg(test)]
 mod placement_tests;

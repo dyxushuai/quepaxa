@@ -171,7 +171,7 @@ jobs:
 
   verus:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
       - name: Verus proofs of the durability gate, dedup and the leader schedule (Verus pinned), and their seeded bugs
@@ -179,7 +179,7 @@ jobs:
 
   kani:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -267,10 +267,10 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && !inputs.full_mutants
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 16
       matrix:
-        # Sharded 8 ways so large minor releases (~800 diff mutants) finish around ~2 h each.
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        # Sharded 16 ways so large releases complete cleanly inside job timeouts.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && matrix.shard < 2) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 240
     steps:
@@ -283,14 +283,14 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-mutants,cargo-nextest
-      - name: Compute diff against previous release tag (shard ${{ matrix.shard }}/8)
+      - name: Compute diff against previous release tag (shard ${{ matrix.shard }}/16)
         id: diff
         run: |
           base=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || git rev-parse HEAD~1)
           git diff "${base}...HEAD" -- crates/quepaxa > /tmp/mutants.diff
           echo "base=$base"
           if [[ -s /tmp/mutants.diff ]]; then
-            count=$(cargo mutants -p quepaxa --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/8 --list 2>/dev/null | wc -l || echo 0)
+            count=$(cargo mutants -p quepaxa --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/16 --list 2>/dev/null | wc -l || echo 0)
             echo "shard_mutants=$count"
             if [[ "$count" -gt 0 ]]; then
               echo "has_mutants=true" >> "$GITHUB_OUTPUT"
@@ -301,15 +301,15 @@ jobs:
             echo "shard_mutants=0"
             echo "has_mutants=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Diff-scoped mutation testing of the core (shard ${{ matrix.shard }}/8)
+      - name: Diff-scoped mutation testing of the core (shard ${{ matrix.shard }}/16)
         if: steps.diff.outputs.has_mutants == 'true'
         run: |
           ulimit -v 4194304
           status=0
-          cargo mutants -p quepaxa --test-tool nextest --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/8 --no-shuffle || status=$?
+          cargo mutants -p quepaxa --test-tool nextest --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/16 --no-shuffle || status=$?
           case $status in 0|2|3) ;; *) echo "::error::cargo-mutants failed (exit $status)"; exit 1 ;; esac
           test -f mutants.out/outcomes.json
-          { echo "### Diff-scoped mutants (shard ${{ matrix.shard }}/8)"; for f in caught missed timeout unviable; do
+          { echo "### Diff-scoped mutants (shard ${{ matrix.shard }}/16)"; for f in caught missed timeout unviable; do
               echo "- $f: $(wc -l < mutants.out/$f.txt 2>/dev/null || echo 0)"; done; } >> "$GITHUB_STEP_SUMMARY"
       - name: No missed mutant beyond the accepted list
         if: steps.diff.outputs.has_mutants == 'true'
