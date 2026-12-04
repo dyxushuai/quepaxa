@@ -181,8 +181,7 @@ Data: `target/eval-results/kv-apply-210/locked2/`.
 
 The core thread keeps the `Replica` and hands each turn's commits, proposal registrations,
 released reads and snapshot requests to an apply thread through one bounded FIFO (64
-batches). The apply thread owns the KV state and answers clients
-([ADR 0005](adr/0005-kv-tokio-runtime-threads.md)).
+batches). The apply thread owns the KV state and answers clients (core/writer/apply thread split).
 
 Same layout and workload as above, peers on 17100-17102 and clients on 17200-17202. Before
 is `6f92f76`, after is this change. Runs were interleaved, three 15 s runs per point, the

@@ -136,22 +136,19 @@ The first three share a small in-memory driver,
 
 - **Agreement and validity:** every replica applies the same entries in the same order,
   only entries that were proposed, each at most once.
-- **Crash recovery:** replies never leave before the state they report is durable
-  ([ADR 0002](https://github.com/dyxushuai/quepaxa/blob/main/docs/adr/0002-structural-persist-before-send.md)); a restarted replica
-  never contradicts what it said before.
+- **Crash recovery:** replies never leave before the state they report is durable; a
+  restarted replica never contradicts what it said before.
 - **Linearizable reads** on any replica: one round to a majority, no log slot and no write.
 - **Membership changes through the log** (`Replica::propose_reconfiguration`), effective
   64 slots after they are decided, and a configurable leader order (`Config::leader_order`)
-  to put the leader where a majority is closest
-  ([design](https://github.com/dyxushuai/quepaxa/blob/main/docs/design/reconfiguration.md)).
+  to put the leader where a majority is closest.
 
 Checked by unit and property tests; a deterministic simulator (loss, duplication,
 reordering, partitions, crash-restart with lost and torn writes, snapshots, membership
 changes) with agreement and linearizability oracles; delay-bounded model checking of the
 real replica; an independent TLA+ model, with a TLAPS proof that it never decides two
 values for any number of replicas and rounds, and trace validation of the Rust code against
-it; fuzzing; Miri; mutation testing with a ratchet;
-and seeded-bug canaries that must keep failing. See [VERIFICATION.md](https://github.com/dyxushuai/quepaxa/blob/main/VERIFICATION.md).
+it; fuzzing; Miri; mutation testing with a ratchet; and seeded-bug canaries that must keep failing.
 
 ## Performance
 
@@ -172,9 +169,7 @@ Android (emulator) and iOS (simulator); the core builds for `wasm32-unknown-unkn
 
 Pre-1.0. The wire format, durable format and C ABI may change between minor versions until
 1.0; the [changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) has upgrade notes. Not supported: Byzantine faults,
-witnesses (vote-only members). Design record:
-[spec](https://github.com/dyxushuai/quepaxa/blob/main/.scratch/quepaxa-v1/spec.md), [decisions](https://github.com/dyxushuai/quepaxa/blob/main/.scratch/quepaxa/map.md),
-[ADRs](https://github.com/dyxushuai/quepaxa/tree/main/docs/adr).
+witnesses (vote-only members).
 
 ## License
 
