@@ -15,6 +15,15 @@ lint() {
   # kv-tokio's shuttle build swaps std::sync for shuttle's.
   cargo clippy -p kv-tokio --all-targets --features shuttle -- -D warnings
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+  # Keep canary patches synchronized and applicable cleanly on every PR.
+  for patch in verification/canaries/*.patch; do
+    name=$(basename "$patch" .patch)
+    cut -f1 verification/canaries.tsv | grep -qx "$name" || {
+      echo "unlisted canary: $name (add it to verification/canaries.tsv)"
+      return 1
+    }
+    git apply --check "$patch"
+  done
 }
 
 tests() {
