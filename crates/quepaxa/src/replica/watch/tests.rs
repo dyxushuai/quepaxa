@@ -100,3 +100,80 @@ fn watch_step_aside_and_leader_talking_seams() {
     assert!(w.is_aside());
     assert_eq!(w.step_aside(), StepAside::Aside);
 }
+
+#[test]
+fn forwards_clear_resets_unacked_but_preserves_seq_and_ack_delay() {
+    let mut fwd = Forwards::default();
+    let p = NodeId(1);
+    let s0 = fwd.sent(p, vec![ProposalId(1)], vec![], Timestamp(10 * MS), Timestamp(50 * MS));
+    assert_eq!(s0, 0);
+    fwd.acked(p, &[s0], Timestamp(25 * MS));
+    let s1 = fwd.sent(p, vec![ProposalId(2)], vec![], Timestamp(30 * MS), Timestamp(80 * MS));
+    assert_eq!(s1, 1);
+    assert_eq!(fwd.unacked_count(p), 1);
+    assert!(fwd.due().is_some());
+
+    fwd.clear();
+    assert_eq!(fwd.unacked_count(p), 0);
+    assert_eq!(fwd.due(), None);
+    assert_eq!(fwd.ack_delay(p), Some(15 * MS));
+    let s2 = fwd.sent(p, vec![ProposalId(3)], vec![], Timestamp(90 * MS), Timestamp(140 * MS));
+    assert_eq!(s2, 2, "clear must keep monotonic forward sequence counter");
+}
+
+#[test]
+fn ack_forward_boundary_flushes_at_exact_due_in_idle_and_coalescing() {
+    let mut fwd = Forwards::default();
+    let every = 20 * MS;
+
+    // Idle state: exact due timestamp (`now == last_acked + every`) must flush immediately.
+    let p_idle = NodeId(2);
+    assert_eq!(
+        fwd.ack_forward(p_idle, Some(1), Timestamp(100 * MS), every, StepAside::Active),
+        Some(vec![1])
+    );
+    assert_eq!(
+        fwd.ack_forward(p_idle, Some(2), Timestamp(120 * MS), every, StepAside::Active),
+        Some(vec![2])
+    );
+
+    // Coalescing state: exact `*due` timestamp must also flush immediately.
+    let p_coal = NodeId(3);
+    assert_eq!(
+        fwd.ack_forward(p_coal, Some(10), Timestamp(100 * MS), every, StepAside::Active),
+        Some(vec![10])
+    );
+    assert_eq!(fwd.ack_forward(p_coal, Some(11), Timestamp(110 * MS), every, StepAside::Active), None);
+    assert_eq!(
+        fwd.ack_forward(p_coal, Some(12), Timestamp(120 * MS), every, StepAside::Active),
+        Some(vec![11, 12])
+    );
+}
+
+#[test]
+fn watch_self_suspicion_target_run_and_fence_seams() {
+    let mut w = Watch::default();
+    let me = NodeId(0);
+    let peer1 = NodeId(1);
+    let peer2 = NodeId(2);
+
+    w.heard_from(me, Timestamp(10 * MS), 500 * MS);
+    assert!(!w.is_leader_talking(me, me, Timestamp(11 * MS), 80 * MS, 320 * MS));
+
+    w.heard_from(peer1, Timestamp(10 * MS), 500 * MS);
+    w.note_forwarded(peer1, Timestamp(15 * MS));
+    w.suspect_target(peer2, me, Timestamp(50 * MS));
+    assert_eq!(w.asked_target(), Some(peer1), "unrelated target_run must survive suspecting peer2");
+    assert!(!w.is_leader_talking(peer2, me, Timestamp(51 * MS), 80 * MS, 320 * MS));
+
+    w.heard_from(peer2, Timestamp(60 * MS), 500 * MS);
+    assert_eq!(w.reply_delay(peer2), Some(10 * MS), "peer2 must measure delay from t=50, not peer1's t=15");
+
+    let s0 = w.forward_sent(peer1, vec![ProposalId(7)], vec![], Timestamp(70 * MS), Timestamp(120 * MS));
+    assert_eq!(s0, 0);
+    assert_eq!(w.unacked_forward_count(peer1), 1);
+    assert!(w.next_forward_resend_at().is_some());
+    w.fence();
+    assert_eq!(w.unacked_forward_count(peer1), 0);
+    assert_eq!(w.next_forward_resend_at(), None);
+}

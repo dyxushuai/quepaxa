@@ -69,3 +69,10 @@ crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_dis
 crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_peer_commit
 crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::on_slot_committed
 crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish_window
+
+# Equivalent: debug_assert!-only invariant verifier that never triggers on valid state.
+crates/quepaxa/src/replica/log_state/watermarks.rs: replace Watermarks::assert_invariants with ()
+
+# Equivalent: advance_committed leaves Slot(committed) absent from `self.log`, so checking
+# `held <= committed` looks up `Slot(committed)` == None and breaks cleanly.
+crates/quepaxa/src/replica/log_state.rs: replace < with <= in LogState::advance_held

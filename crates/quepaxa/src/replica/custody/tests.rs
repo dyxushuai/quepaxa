@@ -390,3 +390,53 @@ fn on_request_counts_each_rejected_classification_and_mismatch_once() {
     .unwrap();
     assert_eq!(r.metrics().messages_rejected, 4);
 }
+
+#[test]
+fn custody_has_unready_log_park_step_boundary_and_partial_wake() {
+    let mut c = Custody::new(Store::new(4096));
+    assert!(!c.has_unready_log());
+
+    let (id1, bytes1, ref1) = mk_chunk(0, 101, 0x01);
+    let (id2, bytes2, ref2) = mk_chunk(0, 102, 0x02);
+    let (id3, bytes3, _ref3) = mk_chunk(0, 103, 0x03);
+    let (id4, bytes4, ref4) = mk_chunk(0, 104, 0x04);
+
+    c.note_missing_slot(Slot(1), Some(NodeId(1)), alloc::vec![ref1]);
+    assert!(c.has_unready_log());
+    c.raise_floor(2, |_| true, &Dedup::default(), |_| false);
+    assert!(!c.has_unready_log());
+    c.note_mismatched_slot(Slot(3));
+    assert!(c.has_unready_log());
+    c.raise_floor(4, |_| true, &Dedup::default(), |_| false);
+    assert!(!c.has_unready_log());
+
+    let prop_with = |seq: u64, refs: &[Ref]| Proposal {
+        priority: 1,
+        key: ValueKey { origin: NodeId(0), incarnation: 1, seq },
+        value: batch::encode_pieces(&refs.iter().copied().map(Piece::Ref).collect::<Vec<_>>()),
+    };
+    let p_a = prop_with(10, &[ref1, ref2]);
+    let p_b = prop_with(11, &[ref1, ref2]);
+    assert!(c.park_request(Slot(10), NodeId(1), 2, p_a, |_| false));
+    assert!(!c.park_request(Slot(10), NodeId(1), 1, p_b.clone(), |_| false));
+    assert!(c.park_request(Slot(10), NodeId(1), 2, p_b.clone(), |_| false));
+    assert_eq!(c.parked_value(Slot(10), p_b.key), Some(&p_b.value));
+
+    assert!(c.on_data(id4, bytes4, &Dedup::default()).unwrap().ready_parked.is_empty());
+    let p_cached = prop_with(12, &[ref4]);
+    assert!(c.park_request(Slot(11), NodeId(2), 1, p_cached, |_| false));
+    assert_eq!(c.pin_for_proposer(Slot(12), &[ref1, ref2], |_| false).unwrap().len(), 2);
+
+    // Partial ref id1 alone must not wake Slot(10)/Slot(12), and unrelated id3 must not wake Slot(11).
+    let w1 = c.on_data(id1, bytes1, &Dedup::default()).unwrap();
+    assert!(w1.ready_parked.is_empty());
+    assert!(w1.ready_proposers.is_empty());
+    let w3 = c.on_data(id3, bytes3, &Dedup::default()).unwrap();
+    assert!(w3.ready_parked.is_empty());
+    assert!(w3.ready_proposers.is_empty());
+
+    let w2 = c.on_data(id2, bytes2, &Dedup::default()).unwrap();
+    assert_eq!(w2.ready_parked.len(), 1);
+    assert_eq!(w2.ready_parked[0].0, Slot(10));
+    assert_eq!(w2.ready_proposers, alloc::vec![Slot(12)]);
+}

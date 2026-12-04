@@ -199,3 +199,27 @@ fn slow_writes_while_peers_decide_do_not_ratchet_usual_past_delta() {
         "slow write >= delta while peers decided must not ratchet 4 * usual"
     );
 }
+
+#[test]
+fn fast_write_below_delta_with_later_decision_still_updates_usual() {
+    let mut disk = Disk::default();
+    disk.assume_usual(30 * MS);
+    disk.issued(1, t(10));
+    disk.decided_elsewhere(t(20));
+    disk.completed(1, t(50), D); // sample = 40ms < D=80ms, not stuck
+    let expected = 30 * MS - (30 * MS) / 8 + (40 * MS) / 8;
+    assert_eq!(disk.usual(), Some(expected), "fast write < delta must still calibrate usual");
+}
+
+#[test]
+fn decision_at_exact_issue_time_still_updates_usual() {
+    let mut disk = Disk::default();
+    disk.assume_usual(30 * MS);
+    disk.issued(1, t(10));
+    disk.decided_elsewhere(t(10));
+    // Write takes >= D (80 ms) while 4 * usual = 120 ms so disk is still Writing, not Stuck,
+    // and decided_elsewhere == issued_at does not prove another disk decided strictly after.
+    disk.completed(1, t(95), D);
+    let expected = 30 * MS - (30 * MS) / 8 + (85 * MS) / 8;
+    assert_eq!(disk.usual(), Some(expected), "decision at exact issue time must not suppress calibration");
+}
