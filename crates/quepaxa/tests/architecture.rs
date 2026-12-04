@@ -234,6 +234,10 @@ fn safety_modules_never_read_clock_or_timing_params() {
     }
 }
 
+fn rel_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).expect("path under repo root").to_string_lossy().replace('\\', "/")
+}
+
 #[test]
 fn production_source_files_respect_500_loc_budget() {
     let root = repo_root();
@@ -252,9 +256,9 @@ fn production_source_files_respect_500_loc_budget() {
         if is_test_only_file(&path) {
             continue;
         }
-        let rel = path.strip_prefix(&root).unwrap().to_str().unwrap();
+        let rel = rel_path(&root, &path);
         let lines = fs::read_to_string(&path).unwrap().lines().count();
-        let cap = ratchet.get(rel).copied().unwrap_or(500);
+        let cap = ratchet.get(rel.as_str()).copied().unwrap_or(500);
         assert!(
             lines <= cap,
             "{rel} has {lines} lines, exceeding cap {cap} (split module rather than growing past 500 LOC)"
@@ -283,9 +287,9 @@ fn test_files_respect_shrinking_loc_ratchet() {
         if !(in_tests_dir || name.ends_with("tests.rs") || name.ends_with("_tests.rs")) {
             continue;
         }
-        let rel = path.strip_prefix(&root).unwrap().to_str().unwrap();
+        let rel = rel_path(&root, &path);
         let lines = fs::read_to_string(&path).unwrap().lines().count();
-        let cap = ratchet.get(rel).copied().unwrap_or(500);
+        let cap = ratchet.get(rel.as_str()).copied().unwrap_or(500);
         assert!(
             lines <= cap,
             "{rel} has {lines} lines, exceeding test-file cap {cap} (split into focused test module rather than appending)"
@@ -323,7 +327,7 @@ fn core_crate_stays_no_std_sans_io_single_dep() {
         if is_test_only_file(&path) {
             continue;
         }
-        let rel = path.strip_prefix(&root).unwrap().to_str().unwrap();
+        let rel = rel_path(&root, &path);
         let prod = strip_non_prod_tokens(&fs::read_to_string(&path).unwrap());
         assert!(
             !prod.contains("std::") && !prod.contains("extern crate std"),
@@ -451,7 +455,7 @@ fn markdown_local_links_resolve() {
                 assert!(
                     resolved.exists(),
                     "broken markdown link in {}:{}: `{target}` -> {}",
-                    path.strip_prefix(&root).unwrap().display(),
+                    rel_path(&root, &path),
                     line_no + 1,
                     resolved.display()
                 );
