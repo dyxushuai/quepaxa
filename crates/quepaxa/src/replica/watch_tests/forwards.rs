@@ -301,6 +301,10 @@ fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
         },
     );
     assert_eq!(cold.forward_coalesce(NodeId(0)), cold.ack_every() / 2);
+    cold.cfg.inline_batch_bytes = 128;
+    cold.cfg.max_batch_bytes = 128;
+    assert!(cold.entries.pending_exceeds(cold.cfg.inline_batch_bytes as usize));
+    assert_eq!(cold.forward_coalesce(NodeId(0)), 0);
 }
 
 #[test]

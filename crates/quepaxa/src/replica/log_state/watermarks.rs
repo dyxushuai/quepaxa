@@ -16,6 +16,7 @@ pub(super) enum SnapshotFloor {
 }
 
 impl SnapshotFloor {
+    #[inline]
     pub(super) fn next(&self) -> u64 {
         match self {
             Self::Zero => 0,
@@ -23,6 +24,7 @@ impl SnapshotFloor {
         }
     }
 
+    #[inline]
     pub(super) fn compacted_record(&self) -> Option<(Slot, &Bytes)> {
         match self {
             Self::Zero => None,
@@ -50,10 +52,12 @@ impl Watermarks {
         Self { floor, emitted: next, held: next, committed: next }
     }
 
+    #[inline]
     pub(super) fn floor(&self) -> u64 {
         self.floor.next()
     }
 
+    #[inline]
     pub(super) fn assert_invariants(&self) {
         let floor = self.floor();
         debug_assert!(floor <= self.emitted, "floor {floor} > emitted {}", self.emitted);
@@ -67,22 +71,26 @@ impl Watermarks {
         debug_assert!(self.held <= self.committed, "held {} > committed {}", self.held, self.committed);
     }
 
+    #[inline]
     pub(super) fn advance_committed(&mut self) {
         self.committed += 1;
         self.assert_invariants();
     }
 
+    #[inline]
     pub(super) fn advance_held(&mut self) {
         debug_assert!(self.held < self.committed, "held {} >= committed {}", self.held, self.committed);
         self.held += 1;
         self.assert_invariants();
     }
 
+    #[inline]
     pub(super) fn set_held_to_committed(&mut self) {
         self.held = self.committed;
         self.assert_invariants();
     }
 
+    #[inline]
     pub(super) fn advance_emitted(&mut self) {
         debug_assert!(
             self.emitted < self.committed,

@@ -193,6 +193,7 @@ impl Placement {
         }
     }
 
+    #[inline]
     pub(super) fn next_probe_at(&self) -> Option<Timestamp> {
         self.probing.next_probe()
     }
@@ -203,6 +204,7 @@ impl Placement {
     }
 
     /// Counts applied application entries by origin and keeps probing while they flow.
+    #[inline]
     pub(super) fn record_writes(&mut self, now: Timestamp, items: &[Item]) {
         let mut any = false;
         for Item { entry: Entry { origin, .. }, kind } in items {
@@ -217,6 +219,7 @@ impl Placement {
     }
 
     /// Keeps an own entry's commit latency for this round's percentile.
+    #[inline]
     pub(super) fn record_commit_latency(&mut self, ns: u64) {
         self.latency.record(ns);
     }
@@ -270,6 +273,7 @@ impl Placement {
         }
     }
 
+    #[inline]
     pub(super) fn on_order_applied(
         &mut self,
         now: Timestamp,
@@ -289,6 +293,7 @@ impl Placement {
         self.policy.on_submitted(id);
     }
 
+    #[inline]
     pub(super) fn on_resolved(&mut self, id: ProposalId) -> bool {
         self.policy.on_resolved(id)
     }

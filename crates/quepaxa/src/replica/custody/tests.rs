@@ -15,7 +15,7 @@ use crate::dedup::Dedup;
 use crate::proposal::{Proposal, ValueKey};
 use crate::replica::Replica;
 use crate::replica::tests::{data_id, from_peer};
-use crate::types::{MAX_SLOT, NodeId, ProposalId, Slot, Timestamp};
+use crate::types::{MAX_SLOT, MAX_STEP, NodeId, ProposalId, Slot, Timestamp};
 
 fn mk_chunk(origin: u32, seq: u64, fill: u8) -> (DataId, Bytes, Ref) {
     let e = Entry {
@@ -223,4 +223,170 @@ fn waiter_retention_compaction_and_fencing_invariants() {
     assert_eq!(r.custody.check_fetch_slots(), Ok(()));
     r.custody.fence();
     assert!(r.custody.active_waiter_slot(id_a).is_none());
+}
+
+#[test]
+fn custody_missing_hint_ready_own_release_and_internal_retention() {
+    let mut custody = Custody::new(Store::new(64));
+    let (id_m, bytes_m, ref_m) = mk_chunk(2, 30, 0x61);
+    let (id_p, bytes_p, ref_p) = mk_chunk(2, 31, 0x62);
+    let (id_f, bytes_f, ref_f) = mk_chunk(2, 32, 0x63);
+    let (id_w, bytes_w, ref_w) = mk_chunk(2, 33, 0x64);
+    let (id_other, bytes_other, ref_other) = mk_chunk(2, 34, 0x65);
+    let val_m = batch::encode_pieces(&[Piece::Ref(ref_m)]);
+    let prop_p = Proposal {
+        priority: 0,
+        key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 31 },
+        value: batch::encode_pieces(&[Piece::Ref(ref_p)]),
+    };
+
+    // 1. Empty / missing / mismatched / decided_hint / slot_ready guards.
+    assert!(!custody.has_mismatched_log());
+    assert!(!custody.is_missing_slot(Slot(5)));
+    assert_eq!(custody.decided_hint(Slot(5)), None);
+    assert!(!custody.slot_ready(&val_m));
+
+    custody.note_missing_slot(Slot(5), Some(NodeId(2)), alloc::vec![ref_m]);
+    assert!(custody.is_missing_slot(Slot(5)));
+    assert!(!custody.is_missing_slot(Slot(6)));
+    assert_eq!(custody.decided_hint(Slot(5)), Some(NodeId(2)));
+
+    // Staged in memory with valid CRC, but not yet pinned/written -> slot_ready must stay false.
+    custody.stage_entry_batch(id_m, bytes_m.clone(), ref_m.crc);
+    assert!(!custody.slot_ready(&val_m));
+    assert!(custody.pin_and_take_unwritten(&[ref_m], Slot(5)).is_ok());
+    assert!(custody.slot_ready(&val_m));
+
+    // note_mismatched_slot sets has_mismatched_log; raise_floor clears it.
+    custody.note_mismatched_slot(Slot(3));
+    assert!(custody.has_mismatched_log());
+    assert!(custody.has_unready_log());
+    custody.raise_floor(4, |_| true, &Dedup::default(), |_| false);
+    assert!(!custody.has_mismatched_log());
+
+    // 2. release_committed_own retains uncommitted own batches and frees committed ones.
+    let e_keep = Entry {
+        origin: NodeId(0),
+        incarnation: 1,
+        id: ProposalId(1),
+        payload: Bytes::from(alloc::vec![1; 70]),
+    };
+    let e_done = Entry {
+        origin: NodeId(0),
+        incarnation: 1,
+        id: ProposalId(2),
+        payload: Bytes::from(alloc::vec![2; 70]),
+    };
+    let Disseminated::Remote { id: own_keep, .. } =
+        custody.disseminate(NodeId(0), 1, alloc::vec![Item { entry: e_keep, kind: Kind::App }], 64)
+    else {
+        panic!("expected remote own_keep");
+    };
+    let Disseminated::Remote { id: own_done, .. } =
+        custody.disseminate(NodeId(0), 1, alloc::vec![Item { entry: e_done, kind: Kind::App }], 64)
+    else {
+        panic!("expected remote own_done");
+    };
+    let mut dedup = Dedup::default();
+    assert!(dedup.first_time(NodeId(0), 1, ProposalId(2)));
+    custody.release_committed_own(&dedup, |_| false);
+    assert!(custody.get(&own_keep).is_some());
+    assert!(custody.get(&own_done).is_none());
+
+    // 3. Each remaining internal holder in kept_internally retains only its referenced id on reconcile_refs.
+    custody.stage_entry_batch(id_other, bytes_other.clone(), ref_other.crc);
+    custody.stage_entry_batch(id_f, bytes_f, ref_f.crc);
+    let _ = custody.stage_forward(
+        NodeId(1),
+        9,
+        ForwardTarget::Pending,
+        alloc::vec![Piece::Ref(ref_f)],
+        8,
+        FetchTiming { now: Timestamp(10), interval: 20, hedge_max: 80 },
+    );
+    custody.reconcile_refs([id_f, id_other], |_| false);
+    assert!(custody.get(&id_f).is_some(), "pending_forwards retains id_f");
+    assert!(custody.get(&id_other).is_none(), "unrelated batch must be released");
+
+    custody.stage_entry_batch(id_p, bytes_p, ref_p.crc);
+    custody.stage_entry_batch(id_other, bytes_other.clone(), ref_other.crc);
+    assert!(custody.park_request(Slot(9), NodeId(1), 4, prop_p, |_| false));
+    custody.reconcile_refs([id_p, id_other], |_| false);
+    assert!(custody.get(&id_p).is_some(), "parked retains id_p");
+    assert!(custody.get(&id_other).is_none(), "unrelated batch must be released");
+
+    custody.stage_entry_batch(id_w, bytes_w, ref_w.crc);
+    custody.stage_entry_batch(id_other, bytes_other, ref_other.crc);
+    assert!(custody.pin_for_proposer(Slot(10), &[ref_w, ref_m], |_| false).unwrap().is_empty());
+    // Wait: id_w is pinned by Slot(10); stage a missing-partner waiting_proposers entry for id_w.
+    let (_id_miss, _bytes_miss, ref_miss) = mk_chunk(2, 35, 0x66);
+    assert_eq!(custody.pin_for_proposer(Slot(11), &[ref_w, ref_miss], |_| false), Ok(alloc::vec![ref_miss]));
+    custody.reconcile_refs([id_w, id_other], |_| false);
+    assert!(custody.get(&id_w).is_some(), "waiting_proposers retains id_w");
+    assert!(custody.get(&id_other).is_none(), "unrelated batch must be released");
+
+    custody.fence();
+    custody.drop_proposer(Slot(11), |_| false);
+    custody.reconcile_refs([id_f, id_p], |_| false);
+    assert!(custody.get(&id_f).is_none());
+    assert!(custody.get(&id_p).is_none());
+}
+
+#[test]
+fn on_request_counts_each_rejected_classification_and_mismatch_once() {
+    let cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    for a in out.drain(..) {
+        if let Action::Persist { id, .. } = a {
+            r.handle(Timestamp(1), Input::Persisted(id)).unwrap();
+        }
+    }
+
+    let (_, bytes_a, ref_a) = mk_chunk(2, 40, 0x71);
+    let bad_step = Proposal {
+        priority: 0,
+        key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 40 },
+        value: Bytes::from_static(b"\0\0\0\0"),
+    };
+    let bad_ref = Ref { id: ref_a.id, len: ref_a.len + 1, crc: ref_a.crc };
+    let bad_ref_prop = Proposal {
+        priority: 0,
+        key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 41 },
+        value: batch::encode_pieces(&[Piece::Ref(bad_ref)]),
+    };
+
+    assert_eq!(r.metrics().messages_rejected, 0);
+    r.handle(
+        Timestamp(2),
+        from_peer(
+            2,
+            0,
+            Body::RecordRequest { slot: Slot(0), step: MAX_STEP + 1, proposal: bad_step.clone() },
+        ),
+    )
+    .unwrap();
+    assert_eq!(r.metrics().messages_rejected, 1);
+    r.handle(
+        Timestamp(3),
+        from_peer(2, 0, Body::RecordRequest { slot: Slot(0), step: MAX_STEP + 1, proposal: bad_step }),
+    )
+    .unwrap();
+    assert_eq!(r.metrics().messages_rejected, 2);
+
+    r.handle(Timestamp(4), from_peer(2, 0, Body::Data { id: ref_a.id, bytes: bytes_a })).unwrap();
+    assert_eq!(r.metrics().messages_rejected, 2);
+    r.handle(
+        Timestamp(5),
+        from_peer(2, 0, Body::RecordRequest { slot: Slot(0), step: 4, proposal: bad_ref_prop.clone() }),
+    )
+    .unwrap();
+    assert_eq!(r.metrics().messages_rejected, 3);
+    r.handle(
+        Timestamp(6),
+        from_peer(2, 0, Body::RecordRequest { slot: Slot(0), step: 4, proposal: bad_ref_prop }),
+    )
+    .unwrap();
+    assert_eq!(r.metrics().messages_rejected, 4);
 }

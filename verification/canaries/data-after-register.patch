@@ -1,7 +1,7 @@
 diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.rs
 --- a/crates/quepaxa/src/replica/log.rs
 +++ b/crates/quepaxa/src/replica/log.rs
-@@ -47,12 +47,15 @@ impl Replica {
+@@ -48,14 +48,18 @@ impl Replica {
                          self.park_request(slot, from, step, proposal, &missing);
                          return;
                      }
@@ -9,6 +9,8 @@ diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.
                  }
              }
          }
+         let key = proposal.key;
++        let refs = batch::refs(&proposal.value);
          let recorded = self.log_state.record(slot, step, proposal);
 -        if let Some(rec) = recorded.record {
 +        let changed = recorded.record.is_some();

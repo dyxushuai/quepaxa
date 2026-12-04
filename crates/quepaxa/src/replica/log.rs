@@ -18,16 +18,13 @@ use crate::types::{NodeId, ProposalId, Slot, Timestamp};
 
 impl Replica {
     pub(super) fn on_request(&mut self, from: NodeId, slot: Slot, step: u32, proposal: Proposal) {
-        let key = proposal.key;
-        let refs = batch::refs(&proposal.value);
-        let target =
-            match self.log_state.classify_request(slot, step, &proposal, self.window(), !refs.is_empty()) {
-                Ok(t) => t,
-                Err(()) => {
-                    self.metrics.messages_rejected += 1;
-                    return;
-                }
-            };
+        let target = match self.log_state.classify_request(slot, step, self.window()) {
+            Ok(t) => t,
+            Err(()) => {
+                self.metrics.messages_rejected += 1;
+                return;
+            }
+        };
         match target {
             RequestTarget::Compacted { through } => {
                 self.send(from, Body::Compacted { through });
@@ -38,8 +35,9 @@ impl Replica {
                 return;
             }
             RequestTarget::OutOfWindow => return,
-            RequestTarget::Active { needs_pin } => {
-                if needs_pin {
+            RequestTarget::Active => {
+                let refs = batch::refs(&proposal.value);
+                if !refs.is_empty() && self.log_state.register_would_change(slot, step, &proposal) {
                     // Rule R (#172): apply a changing record only while holding every referenced
                     // data batch, writing its `Data` record ahead of `Recorder`.
                     let Ok(missing) = self.custody.check_refs(&refs) else {
@@ -54,6 +52,7 @@ impl Replica {
                 }
             }
         }
+        let key = proposal.key;
         let recorded = self.log_state.record(slot, step, proposal);
         if let Some(rec) = recorded.record {
             self.gate.write(rec);
@@ -215,11 +214,15 @@ impl Replica {
         }
         self.metrics.slots_decided += 1;
         let refs = batch::refs(&proposal.value);
-        let missing = match self.pin_and_write_ref_list(&refs, slot) {
-            Ok(missing) => missing,
-            Err(()) => {
-                self.custody.note_mismatched_slot(slot);
-                Vec::new()
+        let missing = if refs.is_empty() {
+            Vec::new()
+        } else {
+            match self.pin_and_write_ref_list(&refs, slot) {
+                Ok(missing) => missing,
+                Err(()) => {
+                    self.custody.note_mismatched_slot(slot);
+                    Vec::new()
+                }
             }
         };
         self.gate.write(Record::encode_decided(slot, &proposal));
@@ -310,9 +313,12 @@ impl Replica {
     }
 
     pub(super) fn emit_commits(&mut self) {
-        while let Some((slot, key, value)) = self.log_state.next_emittable() {
-            if self.custody.is_missing_slot(slot) {
-                let refs = batch::refs(&value);
+        loop {
+            if self.custody.has_unready_log()
+                && let Some((slot, key, value)) = self.log_state.peek_emittable()
+                && self.custody.is_missing_slot(slot)
+            {
+                let refs = batch::refs(value);
                 let missing: Vec<_> = refs
                     .iter()
                     .copied()
@@ -326,8 +332,13 @@ impl Replica {
                     break;
                 }
             }
-            let expanded = Self::expand_batch(&self.custody, &value);
-            let emitted = self.log_state.emit_slot(self.me, self.incarnation, expanded);
+            let custody = &self.custody;
+            let Some((slot, key, emitted)) = self
+                .log_state
+                .emit_next(self.me, self.incarnation, |value| Self::expand_batch(custody, value))
+            else {
+                break;
+            };
             if emitted.corrupt {
                 self.metrics.corrupt_batches += 1;
             }

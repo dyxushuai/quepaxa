@@ -54,7 +54,7 @@ pub(super) enum RequestTarget {
     Compacted { through: Slot },
     AlreadyDecided { priority: u64, key: ValueKey },
     OutOfWindow,
-    Active { needs_pin: bool },
+    Active,
 }
 
 /// Result of recording a proposal in a slot's register.
@@ -119,18 +119,22 @@ pub(super) struct LogState {
 }
 
 impl LogState {
+    #[inline]
     pub(super) fn floor(&self) -> u64 {
         self.watermarks.floor()
     }
 
+    #[inline]
     pub(super) fn emitted(&self) -> u64 {
         self.watermarks.emitted
     }
 
+    #[inline]
     pub(super) fn held(&self) -> u64 {
         self.watermarks.held
     }
 
+    #[inline]
     pub(super) fn committed(&self) -> u64 {
         self.watermarks.committed
     }
@@ -139,10 +143,12 @@ impl LogState {
         Slot(self.watermarks.emitted.saturating_sub(1))
     }
 
+    #[inline]
     pub(super) fn schedule(&self) -> &Schedule {
         &self.schedule
     }
 
+    #[inline]
     pub(super) fn dedup(&self) -> &Dedup {
         &self.dedup
     }
@@ -151,18 +157,22 @@ impl LogState {
         self.was_member
     }
 
+    #[inline]
     pub(super) fn is_member(&self, me: NodeId) -> bool {
         self.schedule.members(Slot(self.watermarks.committed)).contains(&me)
     }
 
+    #[inline]
     pub(super) fn outside(&self, me: NodeId) -> bool {
         !self.schedule.members(Slot(self.schedule.epoch().1)).contains(&me)
     }
 
+    #[inline]
     pub(super) fn leads_now(&self, me: NodeId) -> bool {
         self.schedule.leader(Slot(self.watermarks.committed)) == me
     }
 
+    #[inline]
     pub(super) fn committed_members(&self) -> &[NodeId] {
         self.schedule.members(Slot(self.watermarks.committed))
     }
@@ -171,10 +181,12 @@ impl LogState {
         self.applied_schedule.members(Slot(self.watermarks.emitted))
     }
 
+    #[inline]
     pub(super) fn committed_routing_order(&self) -> &[NodeId] {
         self.schedule.routing_order(Slot(self.watermarks.committed))
     }
 
+    #[inline]
     pub(super) fn has_pending_reconfiguration(&self) -> bool {
         self.schedule.epoch().1 > self.watermarks.committed
     }
@@ -183,6 +195,7 @@ impl LogState {
         (self.applied_schedule.leader(Slot(self.watermarks.emitted)), self.applied_schedule.generation() > 0)
     }
 
+    #[inline]
     pub(super) fn applied_epoch_and_position(&self, me: NodeId) -> (u64, u64) {
         let applied = Slot(self.watermarks.emitted);
         let (epoch, from) = self.applied_schedule.epoch();
@@ -190,6 +203,7 @@ impl LogState {
         (effective, self.applied_schedule.position(me, applied))
     }
 
+    #[inline]
     pub(super) fn applied_order_change(&self, applied: Slot) -> Option<(NodeId, NodeId, bool)> {
         let next = Slot(applied.0 + 1);
         if self.applied_schedule.members(applied) == self.applied_schedule.members(next) {
@@ -233,6 +247,7 @@ impl LogState {
         self.log.last_key_value().is_some_and(|(&s, _)| s.0 >= slot)
     }
 
+    #[inline]
     pub(super) fn can_learn(&self, slot: Slot) -> bool {
         slot.0 >= self.watermarks.emitted && slot.0 <= MAX_SLOT && !self.log.contains_key(&slot)
     }
@@ -242,22 +257,18 @@ impl LogState {
         [&reg.first, &reg.agg, &reg.prev_agg].into_iter().flatten().find(|p| p.key == key).map(|p| &p.value)
     }
 
+    #[inline]
     pub(super) fn register_count(&self) -> usize {
         self.registers.len()
     }
 
+    #[inline]
     pub(super) fn log_count(&self) -> usize {
         self.log.len()
     }
 
-    pub(super) fn classify_request(
-        &self,
-        slot: Slot,
-        step: u32,
-        proposal: &Proposal,
-        window: u64,
-        has_refs: bool,
-    ) -> Result<RequestTarget, ()> {
+    #[inline]
+    pub(super) fn classify_request(&self, slot: Slot, step: u32, window: u64) -> Result<RequestTarget, ()> {
         if step > MAX_STEP || slot.0 > MAX_SLOT {
             return Err(());
         }
@@ -271,11 +282,15 @@ impl LogState {
         if slot.0 < self.watermarks.committed || slot.0 >= self.watermarks.committed + 4 * window {
             return Ok(RequestTarget::OutOfWindow);
         }
-        let needs_pin =
-            has_refs && self.registers.get(&slot).is_none_or(|reg| reg.would_change(step, proposal));
-        Ok(RequestTarget::Active { needs_pin })
+        Ok(RequestTarget::Active)
     }
 
+    #[inline]
+    pub(super) fn register_would_change(&self, slot: Slot, step: u32, proposal: &Proposal) -> bool {
+        self.registers.get(&slot).is_none_or(|reg| reg.would_change(step, proposal))
+    }
+
+    #[inline]
     pub(super) fn record(&mut self, slot: Slot, step: u32, proposal: Proposal) -> Recorded {
         let reg = self.registers.entry(slot).or_default();
         let before = reg.step;
@@ -296,11 +311,13 @@ impl LogState {
         CatchUpSlots::Ready(HeldProposals { log: &self.log, next: start.0, end: self.watermarks.held })
     }
 
+    #[inline]
     pub(super) fn learn_slot(&mut self, slot: Slot, proposal: Proposal) {
         debug_assert!(self.can_learn(slot), "learn_slot precondition violated for {slot:?}");
         self.log.insert(slot, Decision::new(proposal));
     }
 
+    #[inline]
     pub(super) fn advance_committed(&mut self, me: NodeId, mut on_slot: impl FnMut(Slot)) -> bool {
         let before = self.watermarks.committed;
         while let Some(d) = self.log.get(&Slot(self.watermarks.committed)) {
@@ -322,11 +339,12 @@ impl LogState {
         self.watermarks.committed > before
     }
 
+    #[inline]
     pub(super) fn advance_held(
         &mut self,
         has_unready: bool,
         mut slot_ready: impl FnMut(&Bytes) -> bool,
-    ) -> Option<(Slot, u64, ValueKey)> {
+    ) -> bool {
         let before = self.watermarks.held;
         if !has_unready {
             self.watermarks.set_held_to_committed();
@@ -339,36 +357,32 @@ impl LogState {
                 self.watermarks.advance_held();
             }
         }
-        if self.watermarks.held > before {
-            let slot = Slot(self.watermarks.held - 1);
-            self.log.get(&slot).map(|d| (slot, d.proposal.priority, d.proposal.key))
-        } else {
-            None
-        }
+        self.watermarks.held > before
     }
 
-    pub(super) fn next_emittable(&self) -> Option<(Slot, ValueKey, Bytes)> {
+    #[inline]
+    pub(super) fn decided_summary(&self, slot: Slot) -> Option<(u64, ValueKey)> {
+        self.log.get(&slot).map(|d| (d.proposal.priority, d.proposal.key))
+    }
+
+    #[inline]
+    pub(super) fn peek_emittable(&self) -> Option<(Slot, ValueKey, &Bytes)> {
         let slot = Slot(self.watermarks.emitted);
         let d = self.log.get(&slot)?;
-        Some((slot, d.proposal.key, d.proposal.value.clone()))
+        Some((slot, d.proposal.key, &d.proposal.value))
     }
 
-    pub(super) fn emit_slot(
+    #[inline]
+    pub(super) fn emit_next(
         &mut self,
         me: NodeId,
         incarnation: u64,
-        expanded: Result<Vec<batch::Item>, ()>,
-    ) -> EmittedSlot {
+        expand: impl FnOnce(&Bytes) -> Result<Vec<batch::Item>, ()>,
+    ) -> Option<(Slot, ValueKey, EmittedSlot)> {
         let slot = Slot(self.watermarks.emitted);
-        let Some(d) = self.log.get(&slot) else {
-            return EmittedSlot {
-                reconfigured: Vec::new(),
-                superseded: Vec::new(),
-                items: Vec::new(),
-                corrupt: false,
-            };
-        };
+        let d = self.log.get(&slot)?;
         let key = d.proposal.key;
+        let expanded = expand(&d.proposal.value);
         let corrupt = expanded.is_err();
         let changes = corrupt.then(|| batch::changes(&d.proposal.value));
         let mut items = expanded.unwrap_or_default();
@@ -404,6 +418,6 @@ impl LogState {
         }
         items.retain(|i| self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id));
         self.watermarks.advance_emitted();
-        EmittedSlot { reconfigured, superseded, items, corrupt }
+        Some((slot, key, EmittedSlot { reconfigured, superseded, items, corrupt }))
     }
 }

@@ -69,7 +69,11 @@ fn forwards_authoritative_ack_state_and_coalescing_transitions() {
     );
     assert_eq!(fwd.ack_forward(NodeId(1), Some(11), Timestamp(105 * MS), every, StepAside::Active), None);
     assert_eq!(fwd.next_ack_due(), Some(Timestamp(120 * MS)));
-    assert!(fwd.flush_due_acks(Timestamp(120 * MS), StepAside::Aside).is_empty());
+    assert!(fwd.flush_due_acks(Timestamp(119 * MS), StepAside::Active).is_empty());
+    assert_eq!(fwd.flush_due_acks(Timestamp(120 * MS), StepAside::Active), vec![(NodeId(1), vec![11])]);
+    assert_eq!(fwd.ack_forward(NodeId(1), Some(12), Timestamp(125 * MS), every, StepAside::Active), None);
+    assert_eq!(fwd.next_ack_due(), Some(Timestamp(140 * MS)));
+    assert!(fwd.flush_due_acks(Timestamp(140 * MS), StepAside::Aside).is_empty());
     assert_eq!(fwd.next_ack_due(), None);
 }
 
