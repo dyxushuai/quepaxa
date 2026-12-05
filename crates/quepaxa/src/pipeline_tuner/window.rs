@@ -127,6 +127,20 @@ impl PeerTracker {
         }
     }
 
+    fn peer_index(&self, peer: NodeId) -> Option<usize> {
+        self.peers.iter().position(|(id, _)| *id == peer)
+    }
+
+    fn insert_peer(&mut self, peer: NodeId, lag: PeerLag) -> usize {
+        self.peers.push((peer, lag));
+        let mut idx = self.peers.len() - 1;
+        while idx > 0 && self.peers[idx - 1].0 > peer {
+            self.peers.swap(idx - 1, idx);
+            idx -= 1;
+        }
+        idx
+    }
+
     /// Feeds one live peer's advertised `commit_index`. When `peer` has been continuously
     /// active, `!draining`, and `abort_limit` is `Some(limit)`, updates and returns the peer's
     /// consecutive sample streak above `limit`.
@@ -138,18 +152,20 @@ impl PeerTracker {
     ) -> Option<u8> {
         let PeerReport { peer, committed: peer_committed, local_committed, now, silence_limit_ns } = report;
         let Some(first) = self.first_recorded else {
-            match self.peers.binary_search_by_key(&peer, |(id, _)| *id) {
-                Ok(idx) => {
+            match self.peer_index(peer) {
+                Some(idx) => {
                     let p = &mut self.peers[idx].1;
                     p.last_heard = now;
                     p.last_committed = p.last_committed.max(peer_committed);
                 }
-                Err(idx) => self.peers.insert(idx, (peer, PeerLag::new(now, peer_committed))),
+                None => {
+                    self.insert_peer(peer, PeerLag::new(now, peer_committed));
+                }
             }
             return None;
         };
-        let (idx, continuous, advanced) = match self.peers.binary_search_by_key(&peer, |(id, _)| *id) {
-            Ok(idx) => {
+        let (idx, continuous, advanced) = match self.peer_index(peer) {
+            Some(idx) => {
                 let p = &mut self.peers[idx].1;
                 let gap = now.0.saturating_sub(p.last_heard.0);
                 if gap > silence_limit_ns {
@@ -172,8 +188,8 @@ impl PeerTracker {
                     }
                 }
             }
-            Err(idx) => {
-                self.peers.insert(idx, (peer, PeerLag::new(now, peer_committed)));
+            None => {
+                let idx = self.insert_peer(peer, PeerLag::new(now, peer_committed));
                 (idx, false, false)
             }
         };
@@ -230,7 +246,7 @@ impl PeerTracker {
 
     #[cfg(kani)]
     pub(super) fn peer_state(&self, peer: NodeId) -> Option<(u64, u64, u8)> {
-        self.peers.binary_search_by_key(&peer, |(id, _)| *id).ok().map(|idx| {
+        self.peer_index(peer).map(|idx| {
             let p = &self.peers[idx].1;
             (p.last_committed, p.max_stall_ns, p.high_streak)
         })
@@ -437,5 +453,41 @@ mod tests {
         assert_eq!(pt2.max_lag_ns(), 100);
         pt2.prune(Timestamp(100 + PEER_PRUNE_NS + 1));
         assert_eq!(pt2.max_lag_ns(), 0);
+    }
+
+    #[test]
+    fn peer_tracker_keeps_peers_sorted_and_updates_matching_peer() {
+        let mut pt = PeerTracker::new();
+        pt.note_decided(Slot(0), Timestamp(10));
+        for id in [NodeId(2), NodeId(4), NodeId(1), NodeId(3)] {
+            pt.observe(
+                PeerReport {
+                    peer: id,
+                    committed: 0,
+                    local_committed: 1,
+                    now: Timestamp(20),
+                    silence_limit_ns: 1_000,
+                },
+                false,
+                None,
+            );
+        }
+        let keys: Vec<NodeId> = pt.peers.iter().map(|(id, _)| *id).collect();
+        assert_eq!(keys.as_slice(), &[NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+        assert_eq!(
+            pt.observe(
+                PeerReport {
+                    peer: NodeId(2),
+                    committed: 1,
+                    local_committed: 1,
+                    now: Timestamp(50),
+                    silence_limit_ns: 1_000
+                },
+                false,
+                Some(20)
+            ),
+            Some(1)
+        );
+        assert_eq!(pt.peers[1].1.last_committed, 1);
     }
 }
