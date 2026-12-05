@@ -76,3 +76,7 @@ crates/quepaxa/src/replica/log_state/watermarks.rs: replace Watermarks::assert_i
 # Equivalent: advance_committed leaves Slot(committed) absent from `self.log`, so checking
 # `held <= committed` looks up `Slot(committed)` == None and breaks cleanly.
 crates/quepaxa/src/replica/log_state.rs: replace < with <= in LogState::advance_held
+
+# Equivalent: insert_peer is called only when peer_index(peer) is None, so duplicate NodeIds
+# never exist in self.peers.
+crates/quepaxa/src/pipeline_tuner/window.rs: replace > with >= in PeerTracker::insert_peer

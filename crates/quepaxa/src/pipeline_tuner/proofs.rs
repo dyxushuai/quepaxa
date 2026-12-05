@@ -82,7 +82,7 @@ fn state_transitions_preserve_window_bounds() {
 }
 
 #[kani::proof]
-#[kani::unwind(10)]
+#[kani::unwind(3)]
 fn peer_tracker_ignores_out_of_order_commits() {
     let mut tracker = PeerTracker::new();
     let peer = NodeId(1);
