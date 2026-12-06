@@ -338,21 +338,19 @@ fn outbound_class_and_coalesce_outbound_preserve_order_and_limits() {
 }
 
 #[test]
-fn data_and_record_request_split_exactly_above_coalesce_threshold() {
+fn data_and_record_request_split_and_coalesce_boundary() {
     let did = DataId { origin: NodeId(3), incarnation: 4, seq: 5 };
-    let data_1024 = Message {
-        env: env(),
-        body: Body::Data { id: did, bytes: Bytes::from(alloc::vec![1u8; COALESCE_MAX_FRAME_BYTES - 68]) },
-    }
-    .encode_frame();
+    let mk_data = |len| {
+        Message { env: env(), body: Body::Data { id: did, bytes: Bytes::from(alloc::vec![1u8; len]) } }
+            .encode_frame()
+    };
+    let data_1024 = mk_data(COALESCE_MAX_FRAME_BYTES - 68);
     assert_eq!(data_1024.len(), COALESCE_MAX_FRAME_BYTES);
     assert!(data_1024.tail().is_empty());
+    let out_1024 = Outbound { to: NodeId(2), frame: data_1024 };
+    assert_eq!(coalesce_outbound(alloc::vec![out_1024.clone(), out_1024], 64 * 1024).len(), 1);
 
-    let data_1025 = Message {
-        env: env(),
-        body: Body::Data { id: did, bytes: Bytes::from(alloc::vec![1u8; COALESCE_MAX_FRAME_BYTES - 67]) },
-    }
-    .encode_frame();
+    let data_1025 = mk_data(COALESCE_MAX_FRAME_BYTES - 67);
     assert_eq!(data_1025.len(), COALESCE_MAX_FRAME_BYTES + 1);
     assert!(!data_1025.tail().is_empty());
 
@@ -369,6 +367,35 @@ fn data_and_record_request_split_exactly_above_coalesce_threshold() {
     let req_1025 = mk_req(COALESCE_MAX_FRAME_BYTES - 87);
     assert_eq!(req_1025.len(), COALESCE_MAX_FRAME_BYTES + 1);
     assert!(!req_1025.tail().is_empty());
+}
+
+#[test]
+fn reader_and_coalesce_boundary_edge_cases() {
+    let b = Bytes::from_static(b"abc");
+    let mut r = Reader::new(&b);
+    assert_eq!(r.u8(), Ok(b'a'));
+    assert_eq!(r.remaining(), 2);
+    assert_eq!(Reader::new(&Bytes::new()).peek_u8(), Err(DecodeError::Truncated));
+
+    let body = Body::CatchUp { from: Slot(1) };
+    let base = Message { env: env(), body: body.clone() }.encode();
+    for flag in [FLAG_HAS_EXT, 0x10] {
+        let mut raw = base.to_vec();
+        raw[3] |= flag;
+        let out = Outbound { to: NodeId(2), frame: Frame::from_bytes(Bytes::from(raw)) };
+        assert_eq!(coalesce_outbound(alloc::vec![out.clone(), out], 64 * 1024).len(), 2);
+    }
+
+    let f1 = Outbound { to: NodeId(2), frame: Frame::from_bytes(base) };
+    let exact_cap = f1.frame.len() + (f1.frame.len() - HEADER_LEN);
+    assert_eq!(coalesce_outbound(alloc::vec![f1.clone(), f1.clone()], exact_cap).len(), 1);
+    assert_eq!(coalesce_outbound(alloc::vec![f1.clone(), f1.clone()], exact_cap - 1).len(), 2);
+    let f3 = Outbound {
+        to: NodeId(2),
+        frame: Message { env: Envelope { from: NodeId(99), ..env() }, body }.encode_frame(),
+    };
+    assert_eq!(coalesce_outbound(alloc::vec![f1.clone(), f3], 64 * 1024).len(), 2);
+    assert_eq!(coalesce_outbound(alloc::vec![f1; MAX_BATCH_MESSAGES + 1], 64 * 1024).len(), 2);
 }
 
 #[test]

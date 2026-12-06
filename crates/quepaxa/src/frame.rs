@@ -252,26 +252,90 @@ mod tests {
         assert_ne!(diff, full);
     }
 
+    #[test]
+    fn into_parts_is_empty_and_from_conversions_work() {
+        assert!(Frame::new().is_empty());
+        assert!(!Frame::from_parts(Bytes::new(), Bytes::from_static(b"a")).is_empty());
+        assert!(!Frame::from_parts(Bytes::from_static(b"a"), Bytes::new()).is_empty());
+
+        let (h, t) = (Bytes::from_static(b"ab"), Bytes::from_static(b"cd"));
+        assert_eq!(Frame::from_parts(h.clone(), t.clone()).into_parts(), (h.clone(), t));
+        assert_eq!(Frame::from(h.clone()), Frame::from_bytes(h));
+        assert_eq!(
+            Bytes::from(Frame::from_parts(Bytes::from_static(b"ab"), Bytes::from_static(b"cd"))).as_ref(),
+            b"abcd"
+        );
+    }
+
+    #[test]
+    fn equality_handles_matching_and_mismatched_tails() {
+        assert_eq!(
+            Frame::from_parts(Bytes::from_static(b"ab"), Bytes::from_static(b"cd")),
+            Frame::from_parts(Bytes::from_static(b"abc"), Bytes::from_static(b"d"))
+        );
+        assert_eq!(
+            Frame::from_bytes(Bytes::from_static(b"ab")),
+            Frame::from_parts(Bytes::from_static(b"a"), Bytes::from_static(b"b"))
+        );
+        assert_ne!(
+            Frame::from_parts(Bytes::from_static(b"ab"), Bytes::from_static(b"cd")),
+            Frame::from_parts(Bytes::from_static(b"ab"), Bytes::from_static(b"ce"))
+        );
+        assert_eq!(
+            Frame::from_parts(Bytes::from_static(b"ab"), Bytes::from_static(b"cd")),
+            Frame::from_parts(Bytes::from_static(b"ab"), Bytes::from_static(b"cd"))
+        );
+    }
+
     #[cfg(feature = "model")]
     #[test]
     fn hash_is_invariant_to_split_boundary() {
         use core::hash::{Hash, Hasher};
-        let hash_of = |f: &Frame| {
+        struct TestHasher(u64);
+        impl Hasher for TestHasher {
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                bytes.iter().for_each(|&b| self.write_u8(b));
+            }
+            fn write_u8(&mut self, i: u8) {
+                self.0 = self.0.wrapping_mul(0x100_0000_01b3) ^ u64::from(i);
+            }
+            fn write_u64(&mut self, i: u64) {
+                self.0 = self.0.wrapping_mul(0x100_0000_01b3) ^ i;
+            }
+            fn write_usize(&mut self, i: usize) {
+                self.0 = self.0.wrapping_mul(0x100_0000_01b3) ^ (i as u64);
+            }
+        }
+        let fast = |f: &Frame| {
             let mut h = crate::inspect::FastHasher::default();
             f.hash(&mut h);
             h.finish()
         };
+        let test_h = |f: &Frame| {
+            let mut h = TestHasher(0);
+            f.hash(&mut h);
+            h.finish()
+        };
+        let f1 = Frame::from_parts(Bytes::from_static(b"abcdefgh"), Bytes::from_static(b"ij"));
+        let f2 = Frame::from_parts(Bytes::from_static(b"ab"), Bytes::from_static(b"cdefghij"));
+        assert_eq!(test_h(&f1), test_h(&f2));
+        assert_ne!(test_h(&f1), test_h(&Frame::from_bytes(Bytes::from_static(b"abcdefghik"))));
+        assert_ne!(test_h(&f1), test_h(&Frame::from_bytes(Bytes::from_static(b"abcdefghi"))));
+
         for len in 0..=32 {
             let data: alloc::vec::Vec<u8> = (0..len as u8).map(|i| i.wrapping_mul(17)).collect();
             let full = Frame::from_bytes(Bytes::from(data.clone()));
-            let expected = hash_of(&full);
+            let expected = fast(&full);
             for split in 0..=len {
                 let split_frame = Frame::from_parts(
                     Bytes::copy_from_slice(&data[..split]),
                     Bytes::copy_from_slice(&data[split..]),
                 );
                 assert_eq!(split_frame, full);
-                assert_eq!(hash_of(&split_frame), expected, "len={len} split={split}");
+                assert_eq!(fast(&split_frame), expected, "len={len} split={split}");
             }
         }
     }

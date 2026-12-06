@@ -22,7 +22,7 @@ const HEADER_LEN: usize = 13;
 /// on the `flags == 0` fast path.
 const HEADER_PREFIX_CRC_V4: u32 = 0x61C2_C127;
 
-const FLAG_HAS_EXT: u8 = 1 << 0;
+const FLAG_HAS_EXT: u8 = 0x01;
 const CRITICAL_MASK: u8 = 0xF0;
 
 const KIND_INCARNATION: u8 = 1;
@@ -412,6 +412,13 @@ mod tests {
         for len in 0..bytes.len() {
             assert!(Record::decode(&bytes.slice(..len)).is_err());
         }
+    }
+
+    #[test]
+    fn exact_header_len_fails_checksum_not_truncated() {
+        let buf = Bytes::from_static(b"QR\x04\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00");
+        assert_eq!(buf.len(), HEADER_LEN);
+        assert_eq!(Record::decode(&buf), Err(DecodeError::BadChecksum));
     }
 
     #[test]
