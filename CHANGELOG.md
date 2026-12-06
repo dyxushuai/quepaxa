@@ -1,7 +1,21 @@
 # Changelog
 
 All notable changes to this project are documented here. The project follows
-[Semantic Versioning](https://semver.org/); before 1.0 any minor version may be breaking.
+[Semantic Versioning](https://semver.org/).
+
+## 1.0.0-rc.1 — 2026-12-06
+
+1.0 release candidate: C ABI `1.0` freeze, all production source modules within the
+500-LOC budget, and full verification gates.
+
+- `quepaxa-ffi`: freeze C ABI at `1.0` (`QPX_ABI_VERSION_MAJOR = 1`,
+  `QPX_ABI_VERSION_MINOR = 0`, `qpx_abi_version() == 0x0001_0000`) over the `0.14`
+  layout, constants, and exported symbols.
+- `quepaxa`, `quepaxa-ffi`: drain all three remaining production 500-LOC ratchets in
+  `crates/quepaxa/tests/architecture.rs` by splitting `crates/quepaxa/src/api/config.rs`,
+  `crates/quepaxa/src/pipeline_tuner/scoring.rs`, and `crates/quepaxa-ffi/src/handle.rs`.
+- Docs & release prep: update crate and README `1.0` stability guarantees; ready for
+  promotion via `scripts/check.sh release 1.0.0` followed by `scripts/check.sh tag 1.0.0`.
 
 ## 0.12.0 — 2026-12-06
 

@@ -24,7 +24,7 @@ pub(crate) const MAGIC: [u8; 2] = *b"QP";
 pub(crate) const WIRE_VERSION: u8 = 4;
 pub(crate) const HEADER_LEN: usize = 38;
 
-pub(crate) const FLAG_BROADCAST: u8 = 1 << 0;
+pub(crate) const FLAG_BROADCAST: u8 = 0x01;
 pub(crate) const FLAG_HAS_EXT: u8 = 1 << 1;
 pub(crate) const CRITICAL_MASK: u8 = 0xF0;
 pub(crate) const SUB_FLAG_CRITICAL: u8 = 0x80;
@@ -336,14 +336,15 @@ fn write_header(out: &mut Vec<u8>, env: &Envelope, class: OutboundClass, msg_cou
 #[inline]
 fn encode_single_frame(env: &Envelope, body: &Body) -> Frame {
     let total_len = HEADER_LEN + 6 + body.framing_len();
+    let split = total_len > COALESCE_MAX_FRAME_BYTES;
     let tail_len = match body {
-        Body::Data { bytes, .. } if total_len > COALESCE_MAX_FRAME_BYTES => bytes.len(),
-        Body::RecordRequest { proposal, .. } if total_len > COALESCE_MAX_FRAME_BYTES => proposal.value.len(),
+        Body::Data { bytes, .. } if split => bytes.len(),
+        Body::RecordRequest { proposal, .. } if split => proposal.value.len(),
         _ => 0,
     };
     let mut out = Vec::with_capacity(total_len - tail_len);
     write_header(&mut out, env, body.class(), 1);
-    let tail = write_sub_message(&mut out, body, true);
+    let tail = write_sub_message(&mut out, body, split);
     debug_assert_eq!(out.len(), out.capacity());
     match tail {
         Some(tail) => Frame::from_parts(Bytes::from(out), tail),

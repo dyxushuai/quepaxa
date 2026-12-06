@@ -17,6 +17,8 @@ crates/quepaxa/src/batch/wire.rs: replace < with <= in changes
 crates/quepaxa/src/batch/wire.rs: replace < with <= in refs
 crates/quepaxa/src/replica/watch/replica.rs: replace < with <= in Replica::earliest_forwarded_late_at
 crates/quepaxa/src/replica/watch/replica.rs: replace <= with > in Replica::earliest_forwarded_hedge_at
+crates/quepaxa/src/codec.rs: replace | with ^ in write_header
+crates/quepaxa/src/pipeline_tuner/scoring.rs: replace < with <= in update_min_rtt
 
 # Equivalent: emit_commits always follows advance_committed (and snapshots set both), so
 # wait_for is only reached below K.

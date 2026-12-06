@@ -149,6 +149,8 @@ fn peek_header_and_two_segment_broadcast_frames_work() {
     assert_eq!(hdr.msg_count, 1);
 
     let full = frame.to_bytes();
+    assert_eq!(peek_header(&full[..HEADER_LEN]), Some(hdr));
+    assert_eq!(peek_header(&full[..HEADER_LEN - 1]), None);
     let decoded = Message::decode(&full, &CTX).unwrap();
     assert!(decoded.env.broadcast);
     assert_eq!(decoded.env.to, NodeId(u32::MAX));
@@ -224,6 +226,18 @@ fn forward_compat_skips_extensions_unknown_submessages_and_trailing_fields() {
     let empty_pkt = Packet::decode(&empty_bytes, &CTX).unwrap();
     assert!(empty_pkt.bodies.is_empty());
 
+    // Multi-message packets whose unknown non-critical sub-messages leave 1 or 0 bodies in decode_fast.
+    let mut one_known = known[..HEADER_LEN].to_vec();
+    one_known[36..38].copy_from_slice(&2u16.to_le_bytes());
+    one_known.extend_from_slice(&[0xfe, 0, 1, 0, 0, 0, 0]);
+    one_known.extend_from_slice(&known[HEADER_LEN..]);
+    assert_eq!(decode_fast(&Bytes::from(one_known), &CTX), Ok(DecodedPacket::One(env(), request().body)));
+
+    let mut two_unknown = known[..HEADER_LEN].to_vec();
+    two_unknown[36..38].copy_from_slice(&2u16.to_le_bytes());
+    two_unknown.extend_from_slice(&[0xfe, 0, 1, 0, 0, 0, 0, 0xfe, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(decode_fast(&Bytes::from(two_unknown), &CTX), Ok(DecodedPacket::Empty));
+
     // Critical header flag fails BadTag.
     v[3] |= 0x20;
     assert_eq!(Packet::decode(&Bytes::from(v), &CTX), Err(DecodeError::BadTag));
@@ -254,6 +268,8 @@ fn pre_allocation_and_bounds_checks_reject_malformed_inputs() {
     assert_eq!(Message::decode(&bytes, &tight_val), Err(DecodeError::TooLarge));
     let tight_msg = WireCtx { max_message_bytes: bytes.len() as u32 - 1, ..CTX };
     assert_eq!(Message::decode(&bytes, &tight_msg), Err(DecodeError::TooLarge));
+    let exact_msg = WireCtx { max_message_bytes: bytes.len() as u32, ..CTX };
+    assert_eq!(Message::decode(&bytes, &exact_msg), Ok(request()));
 
     let fetch = Message {
         env: env(),
@@ -314,6 +330,45 @@ fn outbound_class_and_coalesce_outbound_preserve_order_and_limits() {
     assert_eq!(outbound_class(&out[2].frame), OutboundClass::Control);
     assert_eq!(outbound_class(&out[5].frame), OutboundClass::Bulk);
     assert_eq!(outbound_class(&Frame::from_bytes(Bytes::from_static(b"bad"))), OutboundClass::Consensus);
+    assert_eq!(
+        outbound_class(&Frame::from_bytes(Bytes::from_static(b"QP\x03\x04"))),
+        OutboundClass::Consensus
+    );
+    assert_eq!(outbound_class(&Frame::from_bytes(Bytes::from_static(b"QP\x04\x04"))), OutboundClass::Control);
+}
+
+#[test]
+fn data_and_record_request_split_exactly_above_coalesce_threshold() {
+    let did = DataId { origin: NodeId(3), incarnation: 4, seq: 5 };
+    let data_1024 = Message {
+        env: env(),
+        body: Body::Data { id: did, bytes: Bytes::from(alloc::vec![1u8; COALESCE_MAX_FRAME_BYTES - 68]) },
+    }
+    .encode_frame();
+    assert_eq!(data_1024.len(), COALESCE_MAX_FRAME_BYTES);
+    assert!(data_1024.tail().is_empty());
+
+    let data_1025 = Message {
+        env: env(),
+        body: Body::Data { id: did, bytes: Bytes::from(alloc::vec![1u8; COALESCE_MAX_FRAME_BYTES - 67]) },
+    }
+    .encode_frame();
+    assert_eq!(data_1025.len(), COALESCE_MAX_FRAME_BYTES + 1);
+    assert!(!data_1025.tail().is_empty());
+
+    let mk_req = |len| {
+        let mut p = prop(9, 1, 0);
+        p.value = Bytes::from(alloc::vec![2u8; len]);
+        Message { env: env(), body: Body::RecordRequest { slot: Slot(6), step: 4, proposal: p } }
+            .encode_frame()
+    };
+    let req_1024 = mk_req(COALESCE_MAX_FRAME_BYTES - 88);
+    assert_eq!(req_1024.len(), COALESCE_MAX_FRAME_BYTES);
+    assert!(req_1024.tail().is_empty());
+
+    let req_1025 = mk_req(COALESCE_MAX_FRAME_BYTES - 87);
+    assert_eq!(req_1025.len(), COALESCE_MAX_FRAME_BYTES + 1);
+    assert!(!req_1025.tail().is_empty());
 }
 
 #[test]

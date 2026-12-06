@@ -87,8 +87,8 @@
 //! core builds for any target with `alloc`, including `wasm32-unknown-unknown` and
 //! `thumbv7em-none-eabihf`; it is tested on Linux, macOS and Windows. Minimum Rust: 1.89.
 //!
-//! The wire format, durable format and API may change in minor versions before 1.0; the
-//! changelog lists every such change with upgrade notes.
+//! Wire v4, Durable v4, CoreState v6, and the public Rust API follow Semantic Versioning for
+//! `1.0`: minor versions remain backwards-compatible, and the changelog lists every release.
 #![no_std]
 #![warn(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 // A replica must never take its host down: failures are `Error`s or fencing.

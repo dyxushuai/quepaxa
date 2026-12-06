@@ -200,7 +200,7 @@ impl<'a> Reader<'a> {
 }
 
 #[inline]
-pub(super) fn write_sub_message(out: &mut Vec<u8>, body: &Body, allow_split: bool) -> Option<Bytes> {
+pub(super) fn write_sub_message(out: &mut Vec<u8>, body: &Body, split: bool) -> Option<Bytes> {
     let kind_pos = out.len();
     out.put_u8(0); // sub_kind placeholder
     out.put_u8(0); // sub_flags
@@ -213,7 +213,7 @@ pub(super) fn write_sub_message(out: &mut Vec<u8>, body: &Body, allow_split: boo
             out.put_u64_le(slot.0);
             out.put_u32_le(*step);
             put_head(out, proposal.priority, proposal.key);
-            tail = put_maybe_split(out, &proposal.value, allow_split);
+            tail = put_maybe_split(out, &proposal.value, split);
             KIND_RECORD_REQUEST
         }
         Body::RecordReply { slot, req_step, step, first, prev_agg } => {
@@ -287,7 +287,7 @@ pub(super) fn write_sub_message(out: &mut Vec<u8>, body: &Body, allow_split: boo
         }
         Body::Data { id, bytes } => {
             put_data_id(out, *id);
-            tail = put_maybe_split(out, bytes, allow_split);
+            tail = put_maybe_split(out, bytes, split);
             KIND_DATA
         }
         Body::Fetch { slot, ids } => {
@@ -302,8 +302,8 @@ pub(super) fn write_sub_message(out: &mut Vec<u8>, body: &Body, allow_split: boo
     tail
 }
 
-fn put_maybe_split(out: &mut Vec<u8>, bytes: &Bytes, allow_split: bool) -> Option<Bytes> {
-    if allow_split && !bytes.is_empty() && out.len() + 4 + bytes.len() > COALESCE_MAX_FRAME_BYTES {
+fn put_maybe_split(out: &mut Vec<u8>, bytes: &Bytes, split: bool) -> Option<Bytes> {
+    if split {
         out.put_u32_le(bytes.len() as u32);
         Some(bytes.clone())
     } else {
