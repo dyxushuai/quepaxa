@@ -14,6 +14,7 @@ use crate::content::{PinError, Store};
 use crate::core_state::CoreState;
 use crate::dedup::Dedup;
 use crate::durable::Record;
+use crate::frame::Frame;
 use crate::replica::recovery;
 use crate::schedule::Schedule;
 use crate::types::{MAX_SLOT, MAX_STEP, NodeId, Slot};
@@ -29,8 +30,8 @@ pub(in crate::replica) struct RecoveredLog {
 }
 
 /// Core state covering every slot through `through`, if `bytes` is valid.
-fn decode_state(through: Slot, bytes: &Bytes, members: &[NodeId]) -> Option<CoreState> {
-    let state = CoreState::decode(bytes, members).ok()?;
+fn decode_state(through: Slot, bytes: &Bytes, members: &[NodeId], cluster_id: [u8; 16]) -> Option<CoreState> {
+    let state = CoreState::decode(bytes, members, cluster_id).ok()?;
     (through.0.checked_add(1) == Some(state.next) && state.next <= MAX_SLOT).then_some(state)
 }
 
@@ -39,8 +40,11 @@ fn check_state(
     core_state: &Bytes,
     members: &[NodeId],
     leaders: &[NodeId],
+    cluster_id: [u8; 16],
 ) -> Result<CoreState, Error> {
-    decode_state(through, core_state, members).filter(|s| s.leaders == leaders).ok_or(Error::InvalidCoreState)
+    decode_state(through, core_state, members, cluster_id)
+        .filter(|s| s.leaders == leaders)
+        .ok_or(Error::InvalidCoreState)
 }
 
 impl LogState {
@@ -89,7 +93,7 @@ impl LogState {
                     decided_at.insert(slot, index);
                 }
                 Record::Compacted { through, core_state } => {
-                    let state = decode_state(through, &core_state, &cfg.members)
+                    let state = decode_state(through, &core_state, &cfg.members, cfg.cluster_id)
                         .ok_or(Error::CorruptRecord { index })?;
                     if snapshot.as_ref().is_none_or(|(s, _)| s.next < state.next) {
                         snapshot = Some((state, core_state));
@@ -157,8 +161,9 @@ impl LogState {
         Ok(RecoveredLog { log_state, content, incarnation, reservation, missing_decided, started_slots })
     }
 
-    pub(in crate::replica) fn core_state(&self, leaders: Vec<NodeId>) -> Bytes {
+    pub(in crate::replica) fn core_state(&self, cluster_id: [u8; 16], leaders: Vec<NodeId>) -> Bytes {
         CoreState {
+            cluster_id,
             next: self.watermarks.emitted,
             leaders,
             schedule: self.applied_schedule.clone(),
@@ -173,8 +178,9 @@ impl LogState {
         core_state: Bytes,
         members: &[NodeId],
         leaders: &[NodeId],
+        cluster_id: [u8; 16],
     ) -> Result<Option<u64>, Error> {
-        let state = check_state(through, &core_state, members, leaders)?;
+        let state = check_state(through, &core_state, members, leaders, cluster_id)?;
         if state.next > self.watermarks.emitted {
             return Err(Error::InvalidCoreState);
         }
@@ -195,9 +201,10 @@ impl LogState {
         core_state: Bytes,
         members: &[NodeId],
         leaders: &[NodeId],
+        cluster_id: [u8; 16],
         me: NodeId,
     ) -> Result<Option<InstalledSnapshot>, Error> {
-        let state = check_state(through, &core_state, members, leaders)?;
+        let state = check_state(through, &core_state, members, leaders, cluster_id)?;
         if state.next <= self.watermarks.emitted {
             return Ok(None);
         }
@@ -232,7 +239,7 @@ impl LogState {
         incarnation: u64,
         reservation: Option<u64>,
         referenced: impl Iterator<Item = (DataId, &'a Bytes)>,
-    ) -> Vec<Bytes> {
+    ) -> Vec<Frame> {
         let mut records = alloc::vec![Record::Incarnation(incarnation).encode()];
         if let Some(t) = reservation {
             records.push(Record::Reservation { through: Slot(t) }.encode());

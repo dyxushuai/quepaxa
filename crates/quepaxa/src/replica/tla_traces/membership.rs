@@ -248,7 +248,7 @@ impl TraceHook for MembershipTracker {
     fn on_pre_persist(
         &mut self,
         node: usize,
-        _records: &[Bytes],
+        _records: &[crate::frame::Frame],
         _replace: bool,
         disk: &[Bytes],
         _replicas: &[Option<Replica>],

@@ -162,7 +162,7 @@ impl ContentTracker {
         }
     }
 
-    fn apply_records(&mut self, node: usize, records: &[Bytes], replace: bool, disk: &[Bytes]) {
+    fn apply_records(&mut self, node: usize, records: &[crate::frame::Frame], replace: bool, disk: &[Bytes]) {
         if replace {
             let mut new_ddata = BTreeSet::new();
             for bytes in disk {
@@ -177,8 +177,8 @@ impl ContentTracker {
             return;
         }
         let mut staged_data = BTreeSet::new();
-        for bytes in records {
-            let Ok(rec) = Record::decode(bytes) else { continue };
+        for frame in records {
+            let Ok(rec) = Record::decode(&frame.to_bytes()) else { continue };
             match rec {
                 Record::Data { id, .. } => {
                     staged_data.insert(self.intern(id));
@@ -394,7 +394,7 @@ impl TraceHook for ContentTracker {
     fn on_pre_persist(
         &mut self,
         node: usize,
-        records: &[Bytes],
+        records: &[crate::frame::Frame],
         replace: bool,
         disk: &[Bytes],
         _replicas: &[Option<Replica>],

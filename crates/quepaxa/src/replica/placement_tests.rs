@@ -60,24 +60,44 @@ type Sent = (NodeId, u64, Vec<(NodeId, u64)>);
 fn probes(out: &[Action]) -> Vec<Sent> {
     out.iter()
         .filter_map(|a| match a {
-            Action::Send(o) => match Message::decode(&o.bytes, &r_wire()) {
-                Ok(Message { body: Body::RttProbe { sent, table, .. }, .. }) => Some((o.to, sent, table)),
-                _ => None,
-            },
+            Action::Send(o) => {
+                let to = o.to;
+                Some(
+                    crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                        .ok()?
+                        .bodies
+                        .into_iter()
+                        .filter_map(move |b| match b {
+                            Body::RttProbe { sent, table, .. } => Some((to, sent, table)),
+                            _ => None,
+                        }),
+                )
+            }
             _ => None,
         })
+        .flatten()
         .collect()
 }
 
 fn rtt_replies(out: &[Action]) -> Vec<(NodeId, u64)> {
     out.iter()
         .filter_map(|a| match a {
-            Action::Send(o) => match Message::decode(&o.bytes, &r_wire()) {
-                Ok(Message { body: Body::RttReply { sent, .. }, .. }) => Some((o.to, sent)),
-                _ => None,
-            },
+            Action::Send(o) => {
+                let to = o.to;
+                Some(
+                    crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                        .ok()?
+                        .bodies
+                        .into_iter()
+                        .filter_map(move |b| match b {
+                            Body::RttReply { sent, .. } => Some((to, sent)),
+                            _ => None,
+                        }),
+                )
+            }
             _ => None,
         })
+        .flatten()
         .collect()
 }
 

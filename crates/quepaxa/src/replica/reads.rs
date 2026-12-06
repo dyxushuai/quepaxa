@@ -132,9 +132,7 @@ impl Replica {
     }
 
     fn ask(&mut self, number: u64, members: impl IntoIterator<Item = NodeId>) {
-        for m in members {
-            self.send(m, Body::ReadQuery { incarnation: self.incarnation, round: number });
-        }
+        self.broadcast(members, Body::ReadQuery { incarnation: self.incarnation, round: number });
     }
 
     /// Starts a round for the queued reads, finishes the round in flight once it is ready,
@@ -192,17 +190,13 @@ impl Replica {
     fn start_round(&mut self) {
         let number = self.reads.next_round;
         self.reads.next_round += 1;
-        let members = self.log_state.schedule().read_members_union(Slot(self.log_state.committed()));
+        let members = self.log_state.schedule().read_members_union(Slot(self.log_state.committed())).to_vec();
         let asked: BTreeSet<NodeId> = members.iter().copied().collect();
-        let n_members = members.len();
         let reads = mem::take(&mut self.reads.queued);
         let resend_at = self.now.after(self.cfg.retransmit_interval);
         self.reads.round =
             Some(Round { number, reads, asked, answers: BTreeMap::new(), started_at: self.now, resend_at });
-        for i in 0..n_members {
-            let m = self.log_state.schedule().read_members_union(Slot(self.log_state.committed()))[i];
-            self.send(m, Body::ReadQuery { incarnation: self.incarnation, round: number });
-        }
+        self.ask(number, members);
     }
 
     /// Below K: the next slot is driven if nobody else does (on a fresh cluster nobody has

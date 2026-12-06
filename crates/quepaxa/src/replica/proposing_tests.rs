@@ -349,25 +349,28 @@ fn joiner_does_not_drive_pre_handover_slots_of_prior_epoch() {
         .map(|i| Replica::new(sim_config(i, &[0, 1, 2], next_seed(900 + u64::from(i))), [], t0).unwrap())
         .collect();
     let mut q = alloc::collections::VecDeque::new();
-    let mut step = |rs: &mut [Replica]| {
-        loop {
-            for (i, r) in rs.iter_mut().enumerate() {
-                let mut out = Vec::new();
-                r.poll_actions(&mut out);
-                for a in out {
-                    match a {
-                        Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.bytes))),
-                        Action::Persist { id, then, .. } => {
-                            q.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
-                            q.push_back((i, Input::Persisted(id)));
-                        }
-                        _ => {}
-                    }
+    let drain_one = |i: usize, r: &mut Replica, q: &mut alloc::collections::VecDeque<(usize, Input)>| {
+        let mut out = Vec::new();
+        r.poll_actions(&mut out);
+        for a in out {
+            match a {
+                Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.frame.into_bytes()))),
+                Action::Persist { id, then, .. } => {
+                    q.extend(
+                        then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.frame.into_bytes()))),
+                    );
+                    q.push_back((i, Input::Persisted(id)));
                 }
+                _ => {}
             }
-            let Some((to, input)) = q.pop_front() else { break };
-            rs[to].handle(t0, input).unwrap();
         }
+    };
+    let mut step = |rs: &mut [Replica]| loop {
+        for (i, r) in rs.iter_mut().enumerate() {
+            drain_one(i, r, &mut q);
+        }
+        let Some((to, input)) = q.pop_front() else { break };
+        rs[to].handle(t0, input).unwrap();
     };
     step(&mut rs);
     rs[0].propose_reconfiguration(t0, members(&[0, 1, 2, 3]), members(&[0, 1, 2, 3])).unwrap();
@@ -390,25 +393,25 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
         .map(|i| Replica::new(sim_config(i, &[0, 1, 2], next_seed(910 + u64::from(i))), [], t0).unwrap())
         .collect();
     let mut q = alloc::collections::VecDeque::new();
-    let mut deliver = |rs: &mut [Replica], now: Timestamp| {
-        loop {
-            for (i, r) in rs.iter_mut().enumerate() {
-                let mut out = Vec::new();
-                r.poll_actions(&mut out);
-                for a in out {
-                    match a {
-                        Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.bytes))),
-                        Action::Persist { id, then, .. } => {
-                            q.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
-                            q.push_back((i, Input::Persisted(id)));
-                        }
-                        _ => {}
+    let mut deliver = |rs: &mut [Replica], now: Timestamp| loop {
+        for (i, r) in rs.iter_mut().enumerate() {
+            let mut out = Vec::new();
+            r.poll_actions(&mut out);
+            for a in out {
+                match a {
+                    Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.frame.into_bytes()))),
+                    Action::Persist { id, then, .. } => {
+                        q.extend(
+                            then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.frame.into_bytes()))),
+                        );
+                        q.push_back((i, Input::Persisted(id)));
                     }
+                    _ => {}
                 }
             }
-            let Some((to, input)) = q.pop_front() else { break };
-            rs[to].handle(now, input).unwrap();
         }
+        let Some((to, input)) = q.pop_front() else { break };
+        rs[to].handle(now, input).unwrap();
     };
     deliver(&mut rs, t0);
     rs[1].propose_reconfiguration(t0, members(&[0, 1]), members(&[0, 1])).unwrap();
@@ -521,7 +524,6 @@ fn a_non_target_decision_after_target_progress_still_reproposes_foreign_entry() 
 fn outside_replica_with_own_entry_polls_catch_up_on_timeout() {
     use super::tla_traces::{next_seed, sim_config};
     use crate::api::Input;
-    use crate::codec::Message;
     let mut cfg = sim_config(3, &[0, 1, 2], next_seed(920));
     cfg.follow_interval = 0;
     let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
@@ -541,9 +543,8 @@ fn outside_replica_with_own_entry_polls_catch_up_on_timeout() {
     r.handle_timeout(t).unwrap();
     r.poll_actions(&mut out);
     let asked_catch_up = out.iter().any(|a| match a {
-        Action::Send(o) => {
-            Message::decode(&o.bytes, &r.wire).is_ok_and(|m| matches!(m.body, Body::CatchUp { .. }))
-        }
+        Action::Send(o) => crate::codec::Packet::decode(&o.frame.to_bytes(), &r.wire)
+            .is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::CatchUp { .. }))),
         _ => false,
     });
     assert!(asked_catch_up, "outside replica with an own pending entry must poll CatchUp on timeout");
@@ -560,17 +561,16 @@ fn leaving_epoch_hands_relayed_entries_to_new_members() {
     let mut rs: Vec<Replica> = cfgs.into_iter().map(|cfg| Replica::new(cfg, [], t0).unwrap()).collect();
     let mut q = alloc::collections::VecDeque::new();
     let mut step = |rs: &mut [Replica], skip_node2: bool| loop {
-        for (i, r) in rs.iter_mut().enumerate() {
-            if skip_node2 && i == 2 {
-                continue;
-            }
+        for (i, r) in rs.iter_mut().enumerate().filter(|&(i, _)| !(skip_node2 && i == 2)) {
             let mut out = Vec::new();
             r.poll_actions(&mut out);
             for a in out {
                 match a {
-                    Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                    Action::Send(o) => q.push_back((o.to.0 as usize, Input::Message(o.frame.into_bytes()))),
                     Action::Persist { id, then, .. } => {
-                        q.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        for o in then {
+                            q.push_back((o.to.0 as usize, Input::Message(o.frame.into_bytes())));
+                        }
                         q.push_back((i, Input::Persisted(id)));
                     }
                     _ => {}
@@ -578,10 +578,9 @@ fn leaving_epoch_hands_relayed_entries_to_new_members() {
             }
         }
         let Some((to, input)) = q.pop_front() else { break };
-        if skip_node2 && to == 2 {
-            continue;
+        if !(skip_node2 && to == 2) {
+            rs[to].handle(t0, input).unwrap();
         }
-        rs[to].handle(t0, input).unwrap();
     };
     step(&mut rs, false);
     rs[1].propose_reconfiguration(t0, members(&[0, 1]), members(&[0, 1])).unwrap();
@@ -608,6 +607,7 @@ fn leaving_epoch_hands_relayed_entries_to_new_members() {
         from: NodeId(0),
         to: NodeId(2),
         commit_index: rs[0].commit_index(),
+        broadcast: false,
     };
     let page =
         Message { env, body: Body::Entries { first: Slot(0), proposals, content: Vec::new() } }.encode();
@@ -619,8 +619,8 @@ fn leaving_epoch_hands_relayed_entries_to_new_members() {
     let forwarded = out.iter().any(|a| match a {
         Action::Send(o) => {
             members(&[0, 1]).contains(&o.to)
-                && Message::decode(&o.bytes, &rs[2].wire)
-                    .is_ok_and(|m| matches!(m.body, Body::Forward { .. }))
+                && crate::codec::Packet::decode(&o.frame.to_bytes(), &rs[2].wire)
+                    .is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::Forward { .. })))
         }
         _ => false,
     });

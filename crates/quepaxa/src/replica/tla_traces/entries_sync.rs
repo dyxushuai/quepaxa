@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use super::entries::{EntriesTracker, ORIGIN, PendingDecided, TlaBatch};
 use super::entries_render::EntriesEvent;
 use crate::api::Action;
-use crate::codec::{Body, Message};
+use crate::codec::Body;
 use crate::proposal::ValueKey;
 use crate::replica::Replica;
 use crate::types::{NodeId, Slot};
@@ -233,14 +233,16 @@ impl EntriesTracker {
         for a in actions {
             if resend_left > 0
                 && let Action::Send(out) = a
-                && let Ok(msg) = Message::decode(&out.bytes, &r.wire)
-                && let Body::Forward { batch, .. } = msg.body
+                && let Ok(pkt) = crate::codec::Packet::decode(&out.frame.to_bytes(), &r.wire)
             {
-                let ents = self.value_ents(&batch);
-                if !ents.is_empty() {
-                    resend_left -= 1;
-                    self.msgs.insert((out.to.0 as usize, ents.clone()));
-                    self.push(EntriesEvent::Resend { to: out.to.0 as usize, ents });
+                for body in pkt.bodies {
+                    let Body::Forward { batch, .. } = body else { continue };
+                    let ents = self.value_ents(&batch);
+                    if !ents.is_empty() && resend_left > 0 {
+                        resend_left -= 1;
+                        self.msgs.insert((out.to.0 as usize, ents.clone()));
+                        self.push(EntriesEvent::Resend { to: out.to.0 as usize, ents });
+                    }
                 }
             }
         }

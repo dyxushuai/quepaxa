@@ -104,7 +104,7 @@ impl PeerLink {
     /// Queues a protocol message on the connection matching its [`quepaxa::OutboundClass`].
     pub fn send_outbound(&self, o: quepaxa::Outbound) {
         let class = o.class();
-        self.send_on(PeerFrame::Msg(o.bytes), class);
+        self.send_on(PeerFrame::Msg(o.frame.into_bytes()), class);
     }
 
     fn send_on(&self, frame: PeerFrame, class: quepaxa::OutboundClass) {

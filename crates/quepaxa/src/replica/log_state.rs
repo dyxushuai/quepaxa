@@ -18,6 +18,7 @@ use self::watermarks::Watermarks;
 use crate::batch::{self, Kind};
 use crate::dedup::Dedup;
 use crate::durable::Record;
+use crate::frame::Frame;
 use crate::proposal::{Proposal, ValueKey};
 use crate::recorder::{Register, Summary};
 use crate::schedule::{BatchKind, Schedule};
@@ -60,7 +61,7 @@ pub(super) enum RequestTarget {
 /// Result of recording a proposal in a slot's register.
 pub(super) struct Recorded {
     pub(super) step_changed: bool,
-    pub(super) record: Option<Bytes>,
+    pub(super) record: Option<Frame>,
     pub(super) summary: Summary,
 }
 

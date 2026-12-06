@@ -371,10 +371,10 @@ fn drive(replica: &mut Replica, peers: &HashMap<u32, PeerLink>, seen: &Mutex<See
         }
         for a in actions.drain(..) {
             match a {
-                Action::Send(o) => peers[&o.to.0].send(PeerFrame::Msg(o.bytes)),
+                Action::Send(o) => peers[&o.to.0].send(PeerFrame::Msg(o.frame.into_bytes())),
                 Action::Persist { id: p, then, .. } => {
                     for o in then {
-                        peers[&o.to.0].send(PeerFrame::Msg(o.bytes));
+                        peers[&o.to.0].send(PeerFrame::Msg(o.frame.into_bytes()));
                     }
                     persisted.push(p);
                 }

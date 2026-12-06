@@ -10,8 +10,8 @@ fn wire() -> WireCtx {
     WireCtx { cluster_id: CLUSTER, max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 }
 }
 
-fn kind(bytes: &Bytes) -> &'static str {
-    match Message::decode(bytes, &wire()).unwrap().body {
+fn kind(body: &Body) -> &'static str {
+    match body {
         Body::RecordRequest { .. } => "RecordRequest",
         Body::RecordReply { .. } => "RecordReply",
         Body::Decided { .. } => "Decided",
@@ -73,12 +73,22 @@ impl Net {
                         _ => continue,
                     };
                     for o in sends {
+                        let bytes = o.frame.to_bytes();
                         if i == 0 {
-                            let e = self.leader_egress.entry(kind(&o.bytes)).or_default();
-                            e.0 += o.bytes.len();
-                            e.1 += 1;
+                            let pkt = crate::codec::Packet::decode(&bytes, &wire()).unwrap();
+                            if pkt.bodies.len() == 1 {
+                                let e = self.leader_egress.entry(kind(&pkt.bodies[0])).or_default();
+                                e.0 += bytes.len();
+                                e.1 += 1;
+                            } else {
+                                for body in &pkt.bodies {
+                                    let e = self.leader_egress.entry(kind(body)).or_default();
+                                    e.0 += bytes.len();
+                                    e.1 += 1;
+                                }
+                            }
                         }
-                        queue.push_back((o.to.0 as usize, Input::Message(o.bytes)));
+                        queue.push_back((o.to.0 as usize, Input::Message(bytes)));
                     }
                 }
             }
@@ -89,13 +99,13 @@ impl Net {
 }
 
 /// Leader egress per slot carrying a slot value of `v` bytes: each of the n−1 others gets one
-/// `RecordRequest` (36 envelope, 8 slot, 4 step, 28 head, 4 value length, then v) and
-/// one `Decided` naming the value by key (36, 8, 28), so (n−1)(152 + v).
-/// The `ForwardAck` to the origin (36 bytes, then 4 and 8 per forward it acknowledges) is rate-limited (`ack_every`), so it is not per
+/// `RecordRequest` (38 wire v4 header, 6 sub-header, 8 slot, 4 step, 28 head, 4 value length, then v) and
+/// one `Decided` naming the value by key (38, 6, 8, 28), so (n−1)(168 + v).
+/// The `ForwardAck` to the origin (38 header, 6 sub-header, 4 and 8 per forward it acknowledges) is rate-limited (`ack_every`), so it is not per
 /// slot: with time standing still only the first slot sends one, and the last slot is the one
 /// measured.
 fn expected(n: usize, v: usize) -> BTreeMap<&'static str, (usize, usize)> {
-    BTreeMap::from([("Decided", ((n - 1) * 72, n - 1)), ("RecordRequest", ((n - 1) * (80 + v), n - 1))])
+    BTreeMap::from([("Decided", ((n - 1) * 80, n - 1)), ("RecordRequest", ((n - 1) * (88 + v), n - 1))])
 }
 
 #[test]
@@ -117,7 +127,7 @@ fn leader_egress_bytes_per_slot() {
             let v = 29 + payload;
             assert_eq!(per_slot, expected(n, v), "n={n} payload={payload}");
             let total: usize = per_slot.values().map(|(b, _)| b).sum();
-            assert_eq!(total, (n - 1) * (152 + v), "n={n} payload={payload}");
+            assert_eq!(total, (n - 1) * (168 + v), "n={n} payload={payload}");
         }
     }
 }
@@ -148,7 +158,7 @@ fn leader_egress_bytes_per_slot_with_references() {
             let v_slot = if by_ref { V_REF } else { v_inline };
             assert_eq!(per_slot, expected(n, v_slot), "n={n} payload={payload}");
             let total: usize = per_slot.values().map(|(b, _)| b).sum();
-            assert_eq!(total, (n - 1) * (152 + v_slot), "n={n} payload={payload}");
+            assert_eq!(total, (n - 1) * (168 + v_slot), "n={n} payload={payload}");
             let expected_data_sent = if by_ref { (SLOTS * (n - 1)) as u64 } else { 0 };
             assert_eq!(net.rs[1].metrics().data_sent, expected_data_sent, "n={n} payload={payload}");
             for r in &net.rs {

@@ -45,7 +45,7 @@ their replies come back through `Replica::handle`; the loop is the same.
 
 ```rust
 use bytes::Bytes;
-use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};
+use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 
 fn main() -> Result<(), quepaxa::Error> {
     // Cluster id, this replica's id, the members, and a fresh random seed per start.
@@ -65,11 +65,11 @@ fn main() -> Result<(), quepaxa::Error> {
             match action {
                 // Make the records durable (append + fsync), then send `then`, then report.
                 Action::Persist { id, records, then, .. } => {
-                    disk.extend(records);
+                    disk.extend(records.into_iter().map(Frame::into_bytes));
                     assert!(then.is_empty()); // no peers here
                     replica.handle(Timestamp(0), Input::Persisted(id))?;
                 }
-                Action::Send(_out) => { /* deliver out.bytes to out.to */ }
+                Action::Send(_out) => { /* deliver out.frame to out.to */ }
                 Action::Commit { entries, .. } => {
                     // Apply to your state machine, in slot order.
                     committed.extend(entries.into_iter().map(|e| e.payload));

@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use proptest::prelude::*;
-use quepaxa::{Action, Config, Error, Input, NodeId, PersistId, Replica, Slot, Timestamp};
+use quepaxa::{Action, Config, Error, Frame, Input, NodeId, PersistId, Replica, Slot, Timestamp};
 
 fn base_cfg(id: u32) -> Config {
     Config::new([11; 16], NodeId(id), vec![NodeId(0), NodeId(1), NodeId(2)], [id as u8 + 1; 32])
@@ -24,7 +24,7 @@ proptest! {
         let first_persist = out
             .iter()
             .find_map(|a| match a {
-                Action::Persist { records, .. } => records.first().cloned(),
+                Action::Persist { records, .. } => records.first().cloned().map(Frame::into_bytes),
                 _ => None,
             })
             .expect("startup emits incarnation persist");

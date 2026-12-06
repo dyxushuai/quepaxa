@@ -18,7 +18,16 @@ fn sent(r: &mut Replica) -> Vec<(NodeId, Body)> {
         Action::Persist { then, .. } => then,
         _ => Vec::new(),
     });
-    sends.map(|o| (o.to, Message::decode(&o.bytes, &r_wire()).unwrap().body)).collect()
+    sends
+        .flat_map(|o| {
+            let to = o.to;
+            crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                .unwrap()
+                .bodies
+                .into_iter()
+                .map(move |b| (to, b))
+        })
+        .collect()
 }
 
 fn catch_ups(sent: &[(NodeId, Body)]) -> Vec<(NodeId, Slot)> {
@@ -188,8 +197,11 @@ fn decided_broadcast_advertises_the_advanced_held_prefix() {
         .into_iter()
         .find_map(|a| match a {
             Action::Send(o) if o.to == NodeId(1) => {
-                let m = Message::decode(&o.bytes, &r_wire()).unwrap();
-                matches!(m.body, Body::Decided { slot: Slot(0), .. }).then_some((o, m))
+                let pkt = crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire()).unwrap();
+                pkt.bodies
+                    .iter()
+                    .any(|b| matches!(b, Body::Decided { slot: Slot(0), .. }))
+                    .then_some((o, pkt))
             }
             _ => None,
         })
@@ -205,7 +217,7 @@ fn decided_broadcast_advertises_the_advanced_held_prefix() {
     r1.handle(Timestamp(1), from_peer(0, 1, Body::RecordRequest { slot: Slot(0), step: 4, proposal: p0 }))
         .unwrap();
     sent(&mut r1);
-    r1.handle(Timestamp(2), Input::Message(decided_to_n1.0.bytes)).unwrap();
+    r1.handle(Timestamp(2), Input::Message(decided_to_n1.0.frame.into_bytes())).unwrap();
     sent(&mut r1);
     assert_eq!(r1.commit_index(), 1);
     assert!(r1.seen.contains_key(&Slot(1)), "n1 must schedule slot 1 after hearing commit_index = 2");

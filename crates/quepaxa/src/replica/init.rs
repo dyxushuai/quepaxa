@@ -78,7 +78,7 @@ impl Replica {
             now,
             phase: recovery::Phase::start(incarnation > 1, now),
             metrics,
-            gate: Gate::new(Record::Incarnation(incarnation).encode()),
+            gate: Gate::new(Record::Incarnation(incarnation).encode(), wire.max_message_bytes as usize),
             actions: Vec::new(),
             inbox: VecDeque::new(),
             log_state,

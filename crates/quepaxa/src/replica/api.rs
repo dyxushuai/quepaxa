@@ -16,6 +16,13 @@ impl Replica {
         self.me
     }
 
+    /// The `cluster_id` bytes sent and expected on the wire (incorporating any custom
+    /// [`crate::Config::leader_order`]).
+    #[must_use]
+    pub fn wire_cluster_id(&self) -> [u8; 16] {
+        self.wire.cluster_id
+    }
+
     /// This start's incarnation, advanced on every recovery from durable records.
     ///
     /// Match it with [`Entry::incarnation`] and [`Replica::id`] when associating committed

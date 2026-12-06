@@ -130,7 +130,7 @@ Keep `retained_slots` bounded by taking periodic snapshots off the core thread:
 
 ```rust
 use bytes::Bytes;
-use quepaxa::{Action, Config, Input, NodeId, Outbound, Replica, Slot, Timestamp};
+use quepaxa::{Action, Config, Frame, Input, NodeId, Outbound, Replica, Slot, Timestamp};
 use std::collections::BTreeMap;
 
 # fn drain_one(
@@ -151,13 +151,13 @@ use std::collections::BTreeMap;
 #                     if replace {
 #                         disk.clear();
 #                     }
-#                     disk.extend(records);
-#                     for Outbound { to, bytes } in then {
-#                         inbox.push((to, bytes));
+#                     disk.extend(records.into_iter().map(Frame::into_bytes));
+#                     for Outbound { to, frame } in then {
+#                         inbox.push((to, frame.into_bytes()));
 #                     }
 #                     r.handle(Timestamp(now), Input::Persisted(id))?;
 #                 }
-#                 Action::Send(Outbound { to, bytes }) => inbox.push((to, bytes)),
+#                 Action::Send(Outbound { to, frame }) => inbox.push((to, frame.into_bytes())),
 #                 other => observed.push((r.id(), other)),
 #             }
 #         }
@@ -271,7 +271,7 @@ index `0`, deputy at index `1` when healthy).
 
 ```rust
 use bytes::Bytes;
-use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};
+use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 
 # fn settle_one(r: &mut Replica, disk: &mut Vec<Bytes>) -> Result<(), quepaxa::Error> {
 #     let mut actions = Vec::new();
@@ -280,7 +280,7 @@ use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};
 #         for action in std::mem::take(&mut actions) {
 #             if let Action::Persist { id, records, replace, .. } = action {
 #                 if replace { disk.clear(); }
-#                 disk.extend(records);
+#                 disk.extend(records.into_iter().map(Frame::into_bytes));
 #                 r.handle(Timestamp(10), Input::Persisted(id))?;
 #             }
 #         }

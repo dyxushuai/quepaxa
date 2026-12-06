@@ -154,6 +154,7 @@ fn a_fenced_or_snapshot_resolved_move_is_never_reported() {
     dedup.first_time(NodeId(0), r.incarnation, id);
     let members = [NodeId(0), NodeId(1), NodeId(2)];
     let state = CoreState {
+        cluster_id: [3; 16],
         next: 10,
         leaders: members.to_vec(),
         schedule: Schedule::with_order(members.to_vec()),
@@ -240,7 +241,13 @@ fn a_snapshot_after_an_order_change_restarts_the_hold() {
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         assert_eq!(r.placement.target(), Some(target));
-        let state = CoreState { next: 10, leaders: members.to_vec(), schedule, dedup: Default::default() };
+        let state = CoreState {
+            cluster_id: [3; 16],
+            next: 10,
+            leaders: members.to_vec(),
+            schedule,
+            dedup: Default::default(),
+        };
         assert_eq!(r.install_snapshot(Timestamp(PROBE_INTERVAL), Slot(9), state.encode()), Ok(true));
         (r.placement.changed_at(), r.placement.target())
     };

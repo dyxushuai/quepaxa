@@ -34,7 +34,7 @@ slightly stale reading is harmless.
 | Action | What to do |
 |---|---|
 | [`Persist { id, records, then, replace }`](crate::Action::Persist) | Make `records` durable after every earlier persist (or, with `replace`, atomically replace all earlier records). **Then** send every `then` message, **then** call `handle(Input::Persisted(id))`. |
-| [`Send(out)`](crate::Action::Send) | Send `out.bytes` to `out.to`. No durability needed. |
+| [`Send(out)`](crate::Action::Send) | Send `out.frame` to `out.to`. No durability needed. |
 | [`Commit { slot, entries }`](crate::Action::Commit) | Apply `entries` to your state machine. Slots arrive in order, without gaps. |
 | [`Committed { id, slot }`](crate::Action::Committed) | Your proposal `id` is in the log: answer the client. |
 | [`ReadReady { id, slot }`](crate::Action::ReadReady) | Read barrier `id`: once `slot` is applied, serve the read. |
@@ -94,7 +94,7 @@ few lines:
 
 ```
 use bytes::Bytes;
-use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};
+use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 use std::collections::VecDeque;
 
 let cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0)], [42; 32]);
@@ -117,7 +117,7 @@ while let Some(action) = queue.pop_front() {
     match action {
         Action::Persist { id, records, then, replace } => {
             if replace { disk.clear(); }
-            disk.extend(records);              // 1. durable
+            disk.extend(records.into_iter().map(Frame::into_bytes)); // 1. durable
             assert!(then.is_empty());          // 2. send `then` (nobody to send to here)
             replica.handle(Timestamp(2), Input::Persisted(id))?; // 3. report
             replica.poll_actions(&mut actions);

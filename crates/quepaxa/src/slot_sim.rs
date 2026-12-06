@@ -247,6 +247,7 @@ impl Sim {
             from: NodeId(from as u32),
             to: NodeId(to as u32),
             commit_index: 0,
+            broadcast: false,
         }
     }
 

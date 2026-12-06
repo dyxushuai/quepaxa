@@ -7,12 +7,25 @@ use super::*;
 use crate::batch::Ref;
 use crate::crc::crc32c;
 
-fn decode_msg(bytes: &Bytes) -> Message {
+fn decode_pkt(frame: &crate::frame::Frame) -> crate::codec::Packet {
     let wire = WireCtx { cluster_id: [3; 16], max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 };
-    Message::decode(bytes, &wire).unwrap_or_else(|_| {
+    let bytes = frame.to_bytes();
+    crate::codec::Packet::decode(&bytes, &wire).unwrap_or_else(|_| {
         let alt = WireCtx { cluster_id: [1; 16], ..wire };
-        Message::decode(bytes, &alt).unwrap()
+        crate::codec::Packet::decode(&bytes, &alt).unwrap()
     })
+}
+
+fn decode_bodies(frame: &crate::frame::Frame) -> Vec<Body> {
+    decode_pkt(frame).bodies
+}
+
+fn has_body(o: &Outbound, pred: impl FnMut(&Body) -> bool) -> bool {
+    decode_bodies(&o.frame).iter().any(pred)
+}
+
+fn find_body<T>(msgs: &[Outbound], to: u32, f: impl FnMut(Body) -> Option<T>) -> Option<T> {
+    msgs.iter().filter(|o| o.to == NodeId(to)).flat_map(|o| decode_bodies(&o.frame)).find_map(f)
 }
 
 fn sent(out: &[Action]) -> Vec<Outbound> {
@@ -28,18 +41,14 @@ fn sent(out: &[Action]) -> Vec<Outbound> {
 fn drain_persists(r: &mut Replica, out: &mut Vec<Action>, now: Timestamp) -> Vec<Outbound> {
     let mut msgs = sent(out);
     let ids: Vec<PersistId> = out
-        .iter()
-        .filter_map(|a| match a {
-            Action::Persist { id, .. } => Some(*id),
-            _ => None,
-        })
+        .drain(..)
+        .filter_map(|a| if let Action::Persist { id, .. } = a { Some(id) } else { None })
         .collect();
-    out.clear();
     for id in ids {
         r.handle(now, Input::Persisted(id)).unwrap();
-        let mut more = Vec::new();
-        r.poll_actions(&mut more);
-        msgs.extend(sent(&more));
+        r.poll_actions(out);
+        msgs.extend(sent(out));
+        out.clear();
     }
     msgs
 }
@@ -77,7 +86,7 @@ fn data() -> Record {
 }
 
 fn start(records: &[Record]) -> Result<Replica, Error> {
-    Replica::new(cfg(), records.iter().map(Record::encode), Timestamp(0))
+    Replica::new(cfg(), records.iter().map(|r| r.encode().into_bytes()), Timestamp(0))
 }
 
 #[test]
@@ -108,12 +117,10 @@ fn a_decision_missing_content_fetches_and_emits_once_it_arrives() {
     assert_eq!(r.log_state.held(), 0);
     assert!(!out.iter().any(|a| matches!(a, Action::Commit { .. })));
     // Once incarnation persists, the queued Fetch goes out to the origin (1).
-    let mut msgs = drain_persists(&mut r, &mut out, Timestamp(1));
+    let msgs = drain_persists(&mut r, &mut out, Timestamp(1));
     assert!(
-        msgs.iter().any(|o| {
-            o.to == NodeId(1)
-                && matches!(decode_msg(&o.bytes).body, Body::Fetch { slot: Slot(0), ref ids } if ids == &[data_id(1, 0)])
-        }),
+        msgs.iter().any(|o| o.to == NodeId(1)
+            && has_body(o, |b| matches!(b, Body::Fetch { slot: Slot(0), ids } if ids == &[data_id(1, 0)]))),
         "expected fetch to origin: {msgs:?}"
     );
     assert_eq!(r.metrics().fetches, 1);
@@ -124,7 +131,6 @@ fn a_decision_missing_content_fetches_and_emits_once_it_arrives() {
     assert_eq!(r.emitted_index(), 1);
     assert_eq!(r.log_state.held(), 1);
     assert!(out.iter().any(|a| matches!(a, Action::Commit { slot: Slot(0), entries } if entries.len() == 1 && entries[0].payload == Bytes::from_static(b"x"))));
-    msgs.clear();
     let _ = drain_persists(&mut r, &mut out, Timestamp(3));
 }
 
@@ -141,7 +147,7 @@ fn a_checkpoint_rewrites_referenced_content_ahead_of_its_register() {
     out.clear();
     r.poll_actions(&mut out);
     let Some(Action::Persist { records, replace: true, .. }) = out.last() else { panic!("{out:?}") };
-    let records: Vec<Record> = records.iter().map(|b| Record::decode(b).unwrap()).collect();
+    let records: Vec<Record> = records.iter().map(|f| Record::decode(&f.to_bytes()).unwrap()).collect();
     let at = |want: &Record| records.iter().position(|r| r == want);
     assert!(at(&data()).unwrap() < at(&at_slot(1, referencing())).unwrap(), "{records:?}");
     // Content nothing references is not rewritten.
@@ -159,6 +165,7 @@ fn restart_pins_data_restored_after_decided_before_compaction() {
     // Compacting through slot 0 must keep slot 1's data in the checkpoint even though
     // `Record::Data` appeared after `Record::Decided` on disk.
     let state = CoreState {
+        cluster_id: [3; 16],
         next: 1,
         leaders: cfg().leaders(),
         schedule: Schedule::with_order(cfg().leaders()),
@@ -169,7 +176,7 @@ fn restart_pins_data_restored_after_decided_before_compaction() {
     out.clear();
     r.poll_actions(&mut out);
     let Some(Action::Persist { records, replace: true, .. }) = out.last() else { panic!("{out:?}") };
-    let records: Vec<Record> = records.iter().map(|b| Record::decode(b).unwrap()).collect();
+    let records: Vec<Record> = records.iter().map(|f| Record::decode(&f.to_bytes()).unwrap()).collect();
     assert!(records.contains(&data()), "slot 1's data must be rewritten in checkpoint: {records:?}");
 }
 
@@ -188,7 +195,7 @@ fn origin_disseminates_large_chunks_as_data_and_forwards_a_ref() {
     r.poll_actions(&mut out);
     let msgs = sent(&out);
     assert_eq!(r.metrics().data_sent, 0);
-    assert!(msgs.iter().all(|o| !matches!(decode_msg(&o.bytes).body, Body::Data { .. })));
+    assert!(msgs.iter().all(|o| !decode_bodies(&o.frame).iter().any(|b| matches!(b, Body::Data { .. }))));
 
     // A large payload (> 64 bytes encoded) disseminates Data to all peers and sends a Ref in Forward.
     let big = Bytes::from(alloc::vec![b'a'; 128]);
@@ -198,15 +205,17 @@ fn origin_disseminates_large_chunks_as_data_and_forwards_a_ref() {
     let msgs = sent(&out);
     let data_to: Vec<NodeId> = msgs
         .iter()
-        .filter(|o| matches!(decode_msg(&o.bytes).body, Body::Data { .. }))
+        .filter(|o| decode_bodies(&o.frame).iter().any(|b| matches!(b, Body::Data { .. })))
         .map(|o| o.to)
         .collect();
     assert_eq!(data_to, alloc::vec![NodeId(0), NodeId(2)], "Data sent to every peer");
     assert_eq!(r.metrics().data_sent, 2);
     let fwd = msgs
         .iter()
-        .find_map(|o| match decode_msg(&o.bytes).body {
-            Body::Forward { batch, .. } if o.to == NodeId(0) => Some(batch),
+        .filter(|o| o.to == NodeId(0))
+        .flat_map(|o| decode_bodies(&o.frame))
+        .find_map(|b| match b {
+            Body::Forward { batch, .. } => Some(batch),
             _ => None,
         })
         .expect("Forward to leader");
@@ -224,11 +233,9 @@ fn rule_r_parks_changing_requests_and_writes_data_before_recorder() {
     assert_eq!(r.metrics().parked_requests, 1);
     assert_eq!(r.log_state.register_count(), 0, "parked request is not recorder state");
     let msgs = sent(&out);
-    assert!(msgs.iter().any(|o| {
-        o.to == NodeId(0)
-            && matches!(decode_msg(&o.bytes).body, Body::Fetch { slot: Slot(0), ref ids } if ids == &[data_id(1, 0)])
-    }));
-    assert!(!msgs.iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::RecordReply { .. })));
+    assert!(msgs.iter().any(|o| o.to == NodeId(0)
+        && has_body(o, |b| matches!(b, Body::Fetch { slot: Slot(0), ids } if ids == &[data_id(1, 0)]))));
+    assert!(!msgs.iter().any(|o| has_body(o, |b| matches!(b, Body::RecordReply { .. }))));
 
     // Delivering the Data replays on_request: Record::Data lands BEFORE Record::Recorder!
     r.handle(Timestamp(2), from_peer(0, 2, Body::Data { id: data_id(1, 0), bytes: content() })).unwrap();
@@ -239,13 +246,12 @@ fn rule_r_parks_changing_requests_and_writes_data_before_recorder() {
     else {
         panic!("expected Persist: {out:?}");
     };
-    let decoded: Vec<Record> = records.iter().map(|b| Record::decode(b).unwrap()).collect();
+    let decoded: Vec<Record> = records.iter().map(|f| Record::decode(&f.to_bytes()).unwrap()).collect();
     let data_pos = decoded.iter().position(|r| matches!(r, Record::Data { id, .. } if *id == data_id(1, 0)));
     let rec_pos = decoded.iter().position(|r| matches!(r, Record::Recorder { slot: Slot(0), .. }));
     assert!(data_pos.unwrap() < rec_pos.unwrap(), "Data must precede Recorder: {decoded:?}");
     assert!(
-        then.iter()
-            .any(|o| o.to == NodeId(0) && matches!(decode_msg(&o.bytes).body, Body::RecordReply { .. })),
+        then.iter().any(|o| o.to == NodeId(0) && has_body(o, |b| matches!(b, Body::RecordReply { .. }))),
         "reply is gated behind Data + Recorder persist"
     );
 }
@@ -271,10 +277,8 @@ fn rule_r_answers_non_changing_requests_without_their_content() {
     assert_eq!(r.metrics().parked_requests, 0);
     assert_eq!(r.metrics().fetches, 0);
     let msgs = sent(&out);
-    assert!(
-        msgs.iter()
-            .any(|o| o.to == NodeId(1) && matches!(decode_msg(&o.bytes).body, Body::RecordReply { .. }))
-    );
+    assert!(msgs.iter().any(|o| o.to == NodeId(1)
+        && decode_bodies(&o.frame).iter().any(|b| matches!(b, Body::RecordReply { .. }))));
 }
 
 #[test]
@@ -305,14 +309,12 @@ fn rule_p_holds_proposer_requests_until_adopted_content_arrives() {
     let msgs = sent(&out);
     // Must NOT send step-5 RecordRequests yet; must fetch from recorder 1 first.
     assert!(
-        !msgs.iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::RecordRequest { step: 5, .. })),
+        !msgs.iter().any(|o| has_body(o, |b| matches!(b, Body::RecordRequest { step: 5, .. }))),
         "rule P must hold step-5 requests while content is missing"
     );
     assert!(
-        msgs.iter().any(|o| {
-            o.to == NodeId(1)
-                && matches!(decode_msg(&o.bytes).body, Body::Fetch { slot: Slot(0), ref ids } if ids == &[data_id(1, 0)])
-        }),
+        msgs.iter().any(|o| o.to == NodeId(1)
+            && has_body(o, |b| matches!(b, Body::Fetch { slot: Slot(0), ids } if ids == &[data_id(1, 0)]))),
         "must fetch adopted content from reporting recorder 1"
     );
 
@@ -322,7 +324,7 @@ fn rule_p_holds_proposer_requests_until_adopted_content_arrives() {
     r.poll_actions(&mut out);
     let msgs = drain_persists(&mut r, &mut out, Timestamp(5));
     assert!(
-        msgs.iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::RecordRequest { step: 5, .. })),
+        msgs.iter().any(|o| has_body(o, |b| matches!(b, Body::RecordRequest { step: 5, .. }))),
         "step-5 requests sent once content arrives"
     );
 }
@@ -339,7 +341,7 @@ fn fetch_rotates_from_requester_to_origin_to_members() {
     let fetch_targets = |out: &[Action]| -> Vec<NodeId> {
         sent(out)
             .into_iter()
-            .filter(|o| matches!(decode_msg(&o.bytes).body, Body::Fetch { .. }))
+            .filter(|o| decode_bodies(&o.frame).iter().any(|b| matches!(b, Body::Fetch { .. })))
             .map(|o| o.to)
             .collect()
     };
@@ -383,26 +385,31 @@ fn catch_up_and_envelope_progress_use_held_prefix_not_committed() {
     let mut c = Config::new([3; 16], NodeId(1), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     c.inline_batch_bytes = 64;
     let decided = Record::Decided { slot: Slot(0), proposal: referencing() };
-    let mut r = Replica::new(c, [Record::Incarnation(1).encode(), decided.encode()], Timestamp(0)).unwrap();
+    let recs = [Record::Incarnation(1).encode().into_bytes(), decided.encode().into_bytes()];
+    let mut r = Replica::new(c, recs, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     drain_persists(&mut r, &mut out, Timestamp(1));
     assert_eq!(r.commit_index(), 1);
     assert_eq!(r.log_state.held(), 0);
 
+    let entries_reply = |msgs: &[Outbound]| {
+        msgs.iter()
+            .find_map(|o| {
+                let p = decode_pkt(&o.frame);
+                p.bodies.into_iter().find(|b| matches!(b, Body::Entries { .. })).map(|b| (p.env, b))
+            })
+            .expect("Entries reply")
+    };
     // Peer 0 asks for CatchUp from slot 0 (as a removed replica probing progress for retirement).
     r.handle(Timestamp(2), from_peer(0, 1, Body::CatchUp { from: Slot(0) })).unwrap();
     out.clear();
     r.poll_actions(&mut out);
     let msgs = drain_persists(&mut r, &mut out, Timestamp(3));
-    let entries_msg = msgs
-        .iter()
-        .map(|o| decode_msg(&o.bytes))
-        .find(|m| matches!(m.body, Body::Entries { .. }))
-        .expect("Entries reply");
-    assert_eq!(entries_msg.env.commit_index, 0, "envelope must report held (0), not committed (1)");
+    let (entries_env, entries_body) = entries_reply(&msgs);
+    assert_eq!(entries_env.commit_index, 0, "envelope must report held (0), not committed (1)");
     assert!(
-        matches!(entries_msg.body, Body::Entries { ref proposals, ref content, .. } if proposals.is_empty() && content.is_empty()),
+        matches!(entries_body, Body::Entries { ref proposals, ref content, .. } if proposals.is_empty() && content.is_empty()),
         "cannot serve slots past held prefix"
     );
 
@@ -417,14 +424,10 @@ fn catch_up_and_envelope_progress_use_held_prefix_not_committed() {
     out.clear();
     r.poll_actions(&mut out);
     let msgs = drain_persists(&mut r, &mut out, Timestamp(7));
-    let entries_msg = msgs
-        .iter()
-        .map(|o| decode_msg(&o.bytes))
-        .find(|m| matches!(m.body, Body::Entries { .. }))
-        .expect("Entries reply");
-    assert_eq!(entries_msg.env.commit_index, 1, "envelope now reports held = 1");
+    let (entries_env, entries_body) = entries_reply(&msgs);
+    assert_eq!(entries_env.commit_index, 1, "envelope now reports held = 1");
     assert!(matches!(
-        entries_msg.body,
+        entries_body,
         Body::Entries { ref proposals, ref content, .. } if proposals.len() == 1 && content.len() == 1
     ));
 }
@@ -583,20 +586,12 @@ fn ref_forwards_track_ack_resend_compactly_and_ack_after_staging_wakes() {
     out.clear();
     follower.poll_actions(&mut out);
     let msgs = sent(&out);
-    let (data_id, data_bytes) = msgs
-        .iter()
-        .find_map(|o| match decode_msg(&o.bytes).body {
-            Body::Data { id, bytes } if o.to == NodeId(0) => Some((id, bytes)),
-            _ => None,
-        })
-        .expect("Data to leader");
-    let (seq, fwd_batch) = msgs
-        .iter()
-        .find_map(|o| match decode_msg(&o.bytes).body {
-            Body::Forward { seq, batch } if o.to == NodeId(0) => Some((seq, batch)),
-            _ => None,
-        })
-        .expect("Forward to leader");
+    let (data_id, data_bytes) =
+        find_body(&msgs, 0, |b| if let Body::Data { id, bytes } = b { Some((id, bytes)) } else { None })
+            .expect("Data to leader");
+    let (seq, fwd_batch) =
+        find_body(&msgs, 0, |b| if let Body::Forward { seq, batch } = b { Some((seq, batch)) } else { None })
+            .expect("Forward to leader");
     assert!(!follower.watch.is_forward_acked(id), "not acked before leader responds");
 
     // Unacknowledged past forward_wait (< δ): resend_forwards resends compact Ref (not inline 128 bytes).
@@ -606,10 +601,9 @@ fn ref_forwards_track_ack_resend_compactly_and_ack_after_staging_wakes() {
     follower.poll_actions(&mut out);
     let resends: Vec<(u64, Bytes)> = sent(&out)
         .into_iter()
-        .filter_map(|o| match decode_msg(&o.bytes).body {
-            Body::Forward { seq, batch } if o.to == NodeId(0) => Some((seq, batch)),
-            _ => None,
-        })
+        .filter(|o| o.to == NodeId(0))
+        .flat_map(|o| decode_bodies(&o.frame))
+        .filter_map(|b| if let Body::Forward { seq, batch } = b { Some((seq, batch)) } else { None })
         .collect();
     assert_eq!(resends.len(), 1);
     assert_eq!(resends[0].0, seq);
@@ -621,7 +615,7 @@ fn ref_forwards_track_ack_resend_compactly_and_ack_after_staging_wakes() {
     out.clear();
     leader.poll_actions(&mut out);
     assert!(
-        !sent(&out).iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::ForwardAck { .. })),
+        !sent(&out).iter().any(|o| has_body(o, |b| matches!(b, Body::ForwardAck { .. }))),
         "staged forward must not be acknowledged before Data arrives"
     );
 
@@ -629,14 +623,9 @@ fn ref_forwards_track_ack_resend_compactly_and_ack_after_staging_wakes() {
     leader.handle(Timestamp(4), from_peer(1, 0, Body::Data { id: data_id, bytes: data_bytes })).unwrap();
     out.clear();
     leader.poll_actions(&mut out);
-    let acks: Vec<u64> = sent(&out)
-        .into_iter()
-        .filter_map(|o| match decode_msg(&o.bytes).body {
-            Body::ForwardAck { seqs } if o.to == NodeId(1) => Some(seqs),
-            _ => None,
-        })
-        .flatten()
-        .collect();
+    let acks: Vec<u64> =
+        find_body(&sent(&out), 1, |b| if let Body::ForwardAck { seqs } = b { Some(seqs) } else { None })
+            .unwrap_or_default();
     assert_eq!(acks, alloc::vec![seq], "waking staged forward must acknowledge its seq");
 
     // Delivering ForwardAck marks the follower's entry acknowledged.
@@ -659,16 +648,16 @@ fn waking_missing_log_broadcasts_the_newly_held_tip() {
     let data_id = data_id(1, 0);
     let p1 = referencing();
     let records = [
-        Record::Incarnation(1).encode(),
-        Record::Decided { slot: Slot(0), proposal: p0 }.encode(),
-        Record::Decided { slot: Slot(1), proposal: p1 }.encode(),
-    ];
+        Record::Incarnation(1),
+        Record::Decided { slot: Slot(0), proposal: p0 },
+        Record::Decided { slot: Slot(1), proposal: p1 },
+    ]
+    .map(|r| r.encode().into_bytes());
     let mut rep = Replica::new(c, records, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(1));
     assert_eq!(rep.commit_index(), 2);
-    assert_eq!(rep.log_state.held(), 1);
     assert_eq!(rep.log_state.held(), 1);
 
     // Delivering the missing data for slot 1 advances held to 2 and advertises slot 1 to peers.
@@ -680,11 +669,11 @@ fn waking_missing_log_broadcasts_the_newly_held_tip() {
     let decided: Vec<(NodeId, u64, Slot)> = sent(&out)
         .into_iter()
         .filter_map(|o| {
-            let m = decode_msg(&o.bytes);
-            match m.body {
-                Body::Decided { slot, .. } => Some((o.to, m.env.commit_index, slot)),
+            let p = decode_pkt(&o.frame);
+            p.bodies.into_iter().find_map(|b| match b {
+                Body::Decided { slot, .. } => Some((o.to, p.env.commit_index, slot)),
                 _ => None,
-            }
+            })
         })
         .collect();
     assert_eq!(decided, [(NodeId(0), 2, Slot(1)), (NodeId(2), 2, Slot(1))]);
@@ -770,7 +759,8 @@ fn rule_r_parking_waits_for_arrival_grace_before_fetching() {
     assert!(
         sent(&out)
             .iter()
-            .any(|o| o.to == NodeId(0) && matches!(decode_msg(&o.bytes).body, Body::Fetch { .. })),
+            .any(|o| o.to == NodeId(0)
+                && decode_bodies(&o.frame).iter().any(|b| matches!(b, Body::Fetch { .. }))),
         "initial Fetch goes to requester after grace"
     );
 
@@ -806,10 +796,9 @@ fn staged_forward_defers_fetch_and_signals_liveness_without_acking_seq() {
     assert_eq!(leader.metrics().fetches, 0, "Fetch deferred for in-flight Data");
     let acks: Vec<Vec<u64>> = sent(&out)
         .into_iter()
-        .filter_map(|o| match decode_msg(&o.bytes).body {
-            Body::ForwardAck { seqs } if o.to == NodeId(1) => Some(seqs),
-            _ => None,
-        })
+        .filter(|o| o.to == NodeId(1))
+        .flat_map(|o| decode_bodies(&o.frame))
+        .filter_map(|b| if let Body::ForwardAck { seqs } = b { Some(seqs) } else { None })
         .collect();
     assert_eq!(acks, alloc::vec![Vec::<u64>::new()], "liveness ForwardAck does not ack staged seq");
 
@@ -821,14 +810,9 @@ fn staged_forward_defers_fetch_and_signals_liveness_without_acking_seq() {
     leader.handle_timeout(Timestamp(100_000_000)).unwrap();
     out.clear();
     leader.poll_actions(&mut out);
-    let acked_seqs: Vec<u64> = sent(&out)
-        .into_iter()
-        .filter_map(|o| match decode_msg(&o.bytes).body {
-            Body::ForwardAck { seqs } if o.to == NodeId(1) => Some(seqs),
-            _ => None,
-        })
-        .flatten()
-        .collect();
+    let acked_seqs =
+        find_body(&sent(&out), 1, |b| if let Body::ForwardAck { seqs } = b { Some(seqs) } else { None })
+            .unwrap_or_default();
     assert_eq!(acked_seqs, alloc::vec![7]);
 }
 
@@ -849,7 +833,13 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     // A Body::Data arriving on the bulk stream advertising commit_index far ahead records the
     // peer's progress for timer-driven recovery without triggering an immediate CatchUp.
     let data_msg = Message {
-        env: Envelope { cluster_id: [3; 16], from: NodeId(0), to: NodeId(2), commit_index: 20 },
+        env: Envelope {
+            cluster_id: [3; 16],
+            from: NodeId(0),
+            to: NodeId(2),
+            commit_index: 20,
+            broadcast: false,
+        },
         body: Body::Data { id: data_id(0, 0), bytes: content() },
     };
     rep.handle(Timestamp(1_000_000), Input::Message(data_msg.encode())).unwrap();
@@ -858,7 +848,7 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     assert_eq!(rep.metrics().messages_rejected, 0);
     assert_eq!(rep.catch_up.ahead(), 20, "Body::Data still records peer commit_index");
     assert!(
-        !sent(&out).iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::CatchUp { .. })),
+        !sent(&out).iter().any(|o| has_body(o, |b| matches!(b, Body::CatchUp { .. }))),
         "Body::Data must not trigger immediate speculative CatchUp"
     );
     assert_eq!(
@@ -871,7 +861,7 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     out.clear();
     rep.poll_actions(&mut out);
     assert!(
-        !sent(&out).iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::CatchUp { .. })),
+        !sent(&out).iter().any(|o| has_body(o, |b| matches!(b, Body::CatchUp { .. }))),
         "unrelated timer before retransmit_interval must not fire deferred Body::Data CatchUp"
     );
     // Once retransmit_interval passes without commits advancing, timer-driven CatchUp fires.
@@ -879,7 +869,7 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     out.clear();
     rep.poll_actions(&mut out);
     assert!(
-        sent(&out).iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::CatchUp { from: Slot(0) })),
+        sent(&out).iter().any(|o| has_body(o, |b| matches!(b, Body::CatchUp { from: Slot(0) }))),
         "deferred Body::Data CatchUp must fire once retransmit_interval elapses"
     );
 
@@ -909,7 +899,13 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     assert_eq!(rep.commit_index(), 1);
 
     let within = Message {
-        env: Envelope { cluster_id: [3; 16], from: NodeId(0), to: NodeId(2), commit_index: 9 },
+        env: Envelope {
+            cluster_id: [3; 16],
+            from: NodeId(0),
+            to: NodeId(2),
+            commit_index: 9,
+            broadcast: false,
+        },
         body: Body::Decided { slot: Slot(0), priority: p0.priority, key: p0.key },
     };
     rep.handle(Timestamp(20_000_000), Input::Message(within.encode())).unwrap();
@@ -917,7 +913,7 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     rep.poll_actions(&mut out);
     assert_eq!(rep.metrics().messages_rejected, 0);
     assert!(
-        !sent(&out).iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::CatchUp { .. })),
+        !sent(&out).iter().any(|o| has_body(o, |b| matches!(b, Body::CatchUp { .. }))),
         "active commits tolerate up to 2 * max_in_flight_slots of peer commit_index lead"
     );
 
@@ -926,7 +922,9 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
     out.clear();
     rep.poll_actions(&mut out);
     assert!(
-        sent(&out).iter().any(|o| matches!(decode_msg(&o.bytes).body, Body::CatchUp { from: Slot(1) })),
+        sent(&out)
+            .iter()
+            .any(|o| decode_bodies(&o.frame).iter().any(|b| matches!(b, Body::CatchUp { from: Slot(1) }))),
         "stalled replica must request CatchUp after retransmit_interval"
     );
 }
@@ -1199,10 +1197,11 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
         value: Bytes::from_static(b"slot0"),
     };
     let records = [
-        Record::Incarnation(1).encode(),
-        Record::Decided { slot: Slot(0), proposal: p0 }.encode(),
-        Record::Decided { slot: Slot(1), proposal: two_prop.clone() }.encode(),
-    ];
+        Record::Incarnation(1),
+        Record::Decided { slot: Slot(0), proposal: p0 },
+        Record::Decided { slot: Slot(1), proposal: two_prop.clone() },
+    ]
+    .map(|r| r.encode().into_bytes());
     let mut r_log = Replica::new(c0, records, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r_log.poll_actions(&mut out);
@@ -1215,7 +1214,7 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     assert_eq!(r_log.log_state.held(), 1);
     assert_eq!(r_log.custody.active_waiter_slot(id_a), Some(Slot(1)));
     assert!(
-        sent(&out).iter().all(|o| !matches!(decode_msg(&o.bytes).body, Body::Decided { .. })),
+        sent(&out).iter().all(|o| !has_body(o, |b| matches!(b, Body::Decided { .. }))),
         "non-advancing partial Data must not broadcast Decided"
     );
 
@@ -1260,7 +1259,7 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     r.poll_actions(&mut out);
     assert_eq!(r.metrics().parked_requests, parked_before);
     assert!(
-        sent(&out).iter().all(|o| !matches!(decode_msg(&o.bytes).body, Body::Fetch { .. })),
+        sent(&out).iter().all(|o| !has_body(o, |b| matches!(b, Body::Fetch { .. }))),
         "partial arrival must keep still-missing sibling deferred"
     );
 

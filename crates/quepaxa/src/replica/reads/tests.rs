@@ -31,7 +31,7 @@ fn settle(r: &mut Replica, disk: &mut Vec<Bytes>) -> Vec<Action> {
                     if replace {
                         disk.clear();
                     }
-                    disk.extend(records);
+                    disk.extend(records.into_iter().map(crate::frame::Frame::into_bytes));
                     last = Some(id);
                 }
                 other => seen.push(other),
@@ -94,6 +94,7 @@ fn legacy_snapshot_holes_and_high_write_ids_remain_valid_after_recovery_and_inst
         dedup.first_time(NodeId(0), 1, ProposalId(id));
     }
     let state = CoreState {
+        cluster_id: [1; 16],
         next: 1,
         leaders: vec![NodeId(0)],
         schedule: Schedule::with_order(vec![NodeId(0)]),
@@ -101,8 +102,8 @@ fn legacy_snapshot_holes_and_high_write_ids_remain_valid_after_recovery_and_inst
     }
     .encode();
     let mut disk = vec![
-        Record::Incarnation(1).encode(),
-        Record::Compacted { through: Slot(0), core_state: state.clone() }.encode(),
+        Record::Incarnation(1).encode().into_bytes(),
+        Record::Compacted { through: Slot(0), core_state: state.clone() }.encode().into_bytes(),
     ];
     let mut recovered = Replica::new(config(), disk.clone(), NOW).unwrap();
     settle(&mut recovered, &mut disk);
@@ -131,7 +132,8 @@ fn legacy_snapshot_holes_and_high_write_ids_remain_valid_after_recovery_and_inst
                 value: batch::encode(&entries),
             },
         }
-        .encode(),
+        .encode()
+        .into_bytes(),
     );
     let mut replayed = Replica::new(config(), disk.clone(), NOW).unwrap();
     let applied: Vec<_> = settle(&mut replayed, &mut disk)
@@ -151,7 +153,7 @@ fn legacy_snapshot_holes_and_high_write_ids_remain_valid_after_recovery_and_inst
 /// Where replica 3, no member of {0, 1, 2}, asks for slots once its read's round timer
 /// fires, after member 0 answered the round with mark `high`; and its catch-up retries.
 fn outside_catch_ups(high: u64) -> (Vec<NodeId>, u64) {
-    use crate::codec::Message;
+    use crate::codec::Packet;
     use crate::replica::tests::{from_peer, r_wire, replica_as};
     let mut r = replica_as(3);
     let mut out = Vec::new();
@@ -167,10 +169,10 @@ fn outside_catch_ups(high: u64) -> (Vec<NodeId>, u64) {
     let to = out
         .iter()
         .filter_map(|a| match a {
-            Action::Send(o) => match Message::decode(&o.bytes, &r_wire()) {
-                Ok(Message { body: Body::CatchUp { .. }, .. }) => Some(o.to),
-                _ => None,
-            },
+            Action::Send(o) => Packet::decode(&o.frame.to_bytes(), &r_wire())
+                .ok()
+                .filter(|p| p.bodies.iter().any(|b| matches!(b, Body::CatchUp { .. })))
+                .map(|_| o.to),
             _ => None,
         })
         .collect();

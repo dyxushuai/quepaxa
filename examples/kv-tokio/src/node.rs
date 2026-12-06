@@ -407,6 +407,7 @@ impl Node {
             match a {
                 Action::Send(o) => self.peers.send_outbound(o),
                 Action::Persist { id, records, then, replace } => {
+                    let records = records.into_iter().map(quepaxa::Frame::into_bytes).collect();
                     self.persist.queue(id, records, then, replace);
                 }
                 Action::Commit { slot, entries } => {

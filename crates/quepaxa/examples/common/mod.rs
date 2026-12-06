@@ -20,7 +20,7 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use quepaxa::{Action, Config, Input, NodeId, ProposalId, Replica, Slot, Timestamp};
+use quepaxa::{Action, Config, Frame, Input, NodeId, ProposalId, Replica, Slot, Timestamp};
 
 /// One replica with its durable storage and application state.
 pub struct Node {
@@ -234,15 +234,15 @@ impl Cluster {
                     if replace {
                         disk.clear();
                     }
-                    disk.extend(records);
+                    disk.extend(records.into_iter().map(Frame::into_bytes));
                     // 2. Only now may the messages that depend on them leave.
-                    self.net.extend(then.into_iter().map(|o| (o.to, o.bytes)));
+                    self.net.extend(then.into_iter().map(|o| (o.to, o.frame.into_bytes())));
                     // 3. Report completion; this may produce more actions.
                     let now = Timestamp(self.now);
                     self.replica(i).handle(now, Input::Persisted(id)).expect("issued id");
                     self.drain(i);
                 }
-                Action::Send(out) => self.net.push_back((out.to, out.bytes)),
+                Action::Send(out) => self.net.push_back((out.to, out.frame.into_bytes())),
                 Action::Commit { slot, entries } => {
                     let node = &mut self.nodes[i];
                     // Slots arrive in order; after a restart some are emitted again.

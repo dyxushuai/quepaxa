@@ -80,19 +80,12 @@ fn lost_catch_up_request_is_retried_on_the_timer() {
     let mut out = Vec::new();
     let catch_ups = |out: &[Action]| {
         out.iter()
-            .filter(|a| match a {
-                Action::Send(o) => {
-                    matches!(
-                        Message::decode(&o.bytes, &r_wire()),
-                        Ok(Message { body: Body::CatchUp { .. }, .. })
-                    )
-                }
-                _ => false,
-            })
+            .filter(|a| matches!(a, Action::Send(o) if bodies(&o.frame).iter().any(|b| matches!(b, Body::CatchUp { .. }))))
             .count()
     };
     // A peer advertises ten decided slots; the request it triggers is lost.
-    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 10 };
+    let env =
+        Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 10, broadcast: false };
     let msg = Message { env, body: Body::CatchUp { from: Slot(0) } }.encode();
     r.handle(Timestamp(1), Input::Message(msg)).unwrap();
     r.poll_actions(&mut out);
@@ -133,7 +126,13 @@ fn misaddressed_and_out_of_range_messages_are_rejected_at_the_exact_bounds() {
     ];
     for (from, to, body, rejected) in cases {
         let mut r = replica();
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(to), commit_index: 0 };
+        let env = Envelope {
+            cluster_id: [3; 16],
+            from: NodeId(from),
+            to: NodeId(to),
+            commit_index: 0,
+            broadcast: false,
+        };
         let what = alloc::format!("{from}->{to} {body:?}");
         r.handle(Timestamp(1), Input::Message(Message { env, body }.encode())).unwrap();
         assert_eq!(r.metrics().messages_rejected, u64::from(rejected), "{what}");
@@ -143,10 +142,9 @@ fn misaddressed_and_out_of_range_messages_are_rejected_at_the_exact_bounds() {
 #[test]
 fn a_decided_value_that_is_not_a_batch_commits_nothing_and_is_counted() {
     let mut r = replica();
-    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
     let proposal = Proposal { value: Bytes::from_static(b"garbage"), ..proposal(1, 1, 0) };
     let body = Body::Entries { first: Slot(0), proposals: alloc::vec![proposal], content: Vec::new() };
-    r.handle(Timestamp(1), Input::Message(Message { env, body }.encode())).unwrap();
+    r.handle(Timestamp(1), from_peer(1, 0, body)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     assert!(out.iter().any(|a| matches!(a, Action::Commit { slot: Slot(0), entries } if entries.is_empty())));
@@ -157,13 +155,12 @@ fn a_decided_value_that_is_not_a_batch_commits_nothing_and_is_counted() {
 fn decisions_are_learned_up_to_the_last_valid_slot() {
     for (slot, learned) in [(0, 1), (MAX_SLOT, 1), (MAX_SLOT + 1, 0)] {
         let mut r = replica();
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
         let body = Body::Entries {
             first: Slot(slot),
             proposals: alloc::vec![proposal(1, 1, 0)],
             content: Vec::new(),
         };
-        r.handle(Timestamp(1), Input::Message(Message { env, body }.encode())).unwrap();
+        r.handle(Timestamp(1), from_peer(1, 0, body)).unwrap();
         assert_eq!(r.metrics().slots_decided, learned, "slot {slot}");
     }
 }
@@ -171,7 +168,8 @@ fn decisions_are_learned_up_to_the_last_valid_slot() {
 #[test]
 fn restart_rejects_a_decision_beyond_the_last_valid_slot() {
     let cfg = || Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    let decided = |slot| Record::Decided { slot: Slot(slot), proposal: proposal(1, 1, 0) }.encode();
+    let decided =
+        |slot| Record::Decided { slot: Slot(slot), proposal: proposal(1, 1, 0) }.encode().into_bytes();
     assert!(Replica::new(cfg(), [decided(MAX_SLOT)], Timestamp(0)).is_ok());
     assert_eq!(
         Replica::new(cfg(), [decided(MAX_SLOT + 1)], Timestamp(0)).err(),
@@ -182,7 +180,7 @@ fn restart_rejects_a_decision_beyond_the_last_valid_slot() {
 #[test]
 fn restart_rejects_a_reservation_through_the_last_slot() {
     let cfg = || Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    let reserved = |through| Record::Reservation { through: Slot(through) }.encode();
+    let reserved = |through| Record::Reservation { through: Slot(through) }.encode().into_bytes();
     assert!(Replica::new(cfg(), [reserved(u64::MAX - 1)], Timestamp(0)).is_ok());
     assert_eq!(
         Replica::new(cfg(), [reserved(40), reserved(u64::MAX), reserved(41)], Timestamp(0)).err(),
@@ -193,7 +191,7 @@ fn restart_rejects_a_reservation_through_the_last_slot() {
 #[test]
 fn restart_rejects_the_last_incarnation() {
     let cfg = || Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    let inc = |n| Record::Incarnation(n).encode();
+    let inc = |n| Record::Incarnation(n).encode().into_bytes();
     assert_eq!(Replica::new(cfg(), [inc(u64::MAX - 1)], Timestamp(0)).map(|r| r.incarnation()), Ok(u64::MAX));
     assert_eq!(
         Replica::new(cfg(), [inc(4), inc(u64::MAX), inc(5)], Timestamp(0)).err(),
@@ -206,6 +204,7 @@ fn snapshots_may_cover_slots_up_to_the_last_valid_one() {
     let members = [NodeId(0), NodeId(1), NodeId(2)];
     let state = |next| {
         CoreState {
+            cluster_id: [3; 16],
             next,
             leaders: members.to_vec(),
             schedule: Schedule::new(&members),
@@ -222,20 +221,19 @@ fn snapshots_may_cover_slots_up_to_the_last_valid_one() {
 
 #[test]
 fn requests_below_the_floor_or_beyond_the_window_get_no_vote() {
-    let members = [NodeId(0), NodeId(1), NodeId(2)];
-    let state = CoreState {
-        next: 10,
-        leaders: members.to_vec(),
-        schedule: Schedule::new(&members),
-        dedup: Dedup::default(),
-    }
-    .encode();
+    let state = core_state(10, &[NodeId(0), NodeId(1), NodeId(2)], Dedup::default());
     let replies = |slot: u64| {
         let mut r = replica();
         assert_eq!(r.install_snapshot(Timestamp(1), Slot(9), state.clone()), Ok(true));
         let mut out = Vec::new();
         r.poll_actions(&mut out);
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
+        let env = Envelope {
+            cluster_id: [3; 16],
+            from: NodeId(1),
+            to: NodeId(0),
+            commit_index: 0,
+            broadcast: false,
+        };
         let body = Body::RecordRequest { slot: Slot(slot), step: 4, proposal: proposal(1, 1, 0) };
         r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
         out.clear();
@@ -248,7 +246,7 @@ fn requests_below_the_floor_or_beyond_the_window_get_no_vote() {
                 Action::Persist { then, .. } => then.clone(),
                 _ => Vec::new(),
             })
-            .filter_map(|o| Message::decode(&o.bytes, &r_wire()).ok().map(|m| m.body))
+            .flat_map(|o| bodies(&o.frame))
             .collect();
         (bodies, window)
     };
@@ -262,6 +260,10 @@ pub(super) fn r_wire() -> WireCtx {
     WireCtx { cluster_id: [3; 16], max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 }
 }
 
+fn bodies(frame: &crate::frame::Frame) -> Vec<Body> {
+    crate::codec::Packet::decode(&frame.to_bytes(), &r_wire()).map_or_else(|_| Vec::new(), |p| p.bodies)
+}
+
 #[test]
 fn decisions_are_applied_before_their_local_record_is_durable() {
     let mut r = replica();
@@ -273,7 +275,7 @@ fn decisions_are_applied_before_their_local_record_is_durable() {
     }
     assert_eq!(r.emitted_index(), 10);
     assert_eq!(out.iter().filter(|a| matches!(a, Action::Commit { .. })).count(), 10);
-    let state = CoreState::decode(&r.core_state(), &r.cfg.members).unwrap();
+    let state = CoreState::decode(&r.core_state(), &r.cfg.members, r.cfg.cluster_id).unwrap();
     assert_eq!(state.schedule, *r.log_state.schedule());
     assert_ne!(*r.log_state.schedule(), Schedule::new(&[NodeId(0), NodeId(1), NodeId(2)]));
 }
@@ -289,9 +291,7 @@ proptest! {
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         for (i, (from, body)) in msgs.into_iter().enumerate() {
-            let env = Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(0), commit_index: i as u64 };
-            let bytes = Message { env, body }.encode();
-            prop_assert!(r.handle(Timestamp(2 + i as u64), Input::Message(bytes)).is_ok());
+            prop_assert!(r.handle(Timestamp(2 + i as u64), msg_from(from, 0, i as u64, body)).is_ok());
             r.poll_actions(&mut out);
             let _ = r.handle_timeout(Timestamp(1_000_000_000 * (i as u64 + 1)));
             r.poll_actions(&mut out);
@@ -329,9 +329,7 @@ fn a_snapshot_is_asked_for_again_only_after_the_hedge_cap() {
     let mut r = replica();
     let hedge_max = r.cfg.hedge_max;
     let asks = |r: &mut Replica, at: u64| {
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
-        let body = Body::Compacted { through: Slot(9) };
-        r.handle(Timestamp(at), Input::Message(Message { env, body }.encode())).unwrap();
+        r.handle(Timestamp(at), from_peer(1, 0, Body::Compacted { through: Slot(9) })).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         out.iter().filter(|a| matches!(a, Action::SnapshotNeeded { through: Slot(9), .. })).count()
@@ -345,10 +343,7 @@ fn a_snapshot_is_asked_for_again_only_after_the_hedge_cap() {
 fn catch_up_replies_wait_for_durability_and_are_sent_even_when_empty() {
     let mut r = replica();
     let mut out = Vec::new();
-    let msg = |body| {
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
-        Input::Message(Message { env, body }.encode())
-    };
+    let msg = |body| from_peer(1, 0, body);
     let entries = |out: &[Action]| -> Vec<(u64, usize)> {
         out.iter()
             .flat_map(|a| match a {
@@ -356,12 +351,14 @@ fn catch_up_replies_wait_for_durability_and_are_sent_even_when_empty() {
                 Action::Persist { then, .. } => then.iter().collect(),
                 _ => Vec::new(),
             })
-            .filter_map(|o| match Message::decode(&o.bytes, &r_wire()) {
-                Ok(Message { env, body: Body::Entries { proposals, .. } }) => {
-                    Some((env.commit_index, proposals.len()))
-                }
-                _ => None,
+            .flat_map(|o| {
+                let p = crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire()).ok()?;
+                Some(p.bodies.into_iter().filter_map(move |b| match b {
+                    Body::Entries { proposals, .. } => Some((p.env.commit_index, proposals.len())),
+                    _ => None,
+                }))
             })
+            .flatten()
             .collect()
     };
     // Nothing decided: the reply still goes out, reporting no progress.
@@ -390,7 +387,8 @@ fn an_empty_catch_up_page_is_retried_only_on_the_timer() {
     let mut r = replica();
     let mut out = Vec::new();
     let from_peer = |commit_index, body| {
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index };
+        let env =
+            Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index, broadcast: false };
         Input::Message(Message { env, body }.encode())
     };
     // A peer advertises ten slots; the catch-up request comes back empty.
@@ -432,10 +430,13 @@ fn with_joiners_that_never_learn(new: &[u32]) -> Vec<(usize, Action)> {
                 r.poll_actions(&mut out);
                 for a in out {
                     match a {
-                        Action::Send(o) => queue.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                        Action::Send(o) => {
+                            queue.push_back((o.to.0 as usize, Input::Message(o.frame.into_bytes())))
+                        }
                         Action::Persist { id, then, .. } => {
-                            queue
-                                .extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                            for o in then {
+                                queue.push_back((o.to.0 as usize, Input::Message(o.frame.into_bytes())));
+                            }
                             queue.push_back((i, Input::Persisted(id)));
                         }
                         other => seen.push((i, other)),
@@ -445,7 +446,7 @@ fn with_joiners_that_never_learn(new: &[u32]) -> Vec<(usize, Action)> {
             let Some((to, input)) = queue.pop_front() else { return };
             if to >= 3
                 && let Input::Message(b) = &input
-                && Message::decode(b, &wire).is_ok_and(|m| learns(&m.body))
+                && crate::codec::Packet::decode(b, &wire).is_ok_and(|p| p.bodies.iter().any(learns))
             {
                 continue; // the joiners never learn a decision
             }
@@ -506,9 +507,7 @@ fn a_snapshot_resolving_the_retirement_barrier_still_reports_other_proposals() {
     for id in [app, barrier] {
         dedup.first_time(NodeId(0), r.incarnation, id);
     }
-    let members = [NodeId(0), NodeId(1), NodeId(2)];
-    let state =
-        CoreState { next: 10, leaders: members.to_vec(), schedule: Schedule::new(&members), dedup }.encode();
+    let state = core_state(10, &[NodeId(0), NodeId(1), NodeId(2)], dedup);
     assert_eq!(r.install_snapshot(Timestamp(2), Slot(9), state), Ok(true));
     out.clear();
     r.poll_actions(&mut out);
@@ -523,10 +522,7 @@ fn a_catch_up_page_that_also_adds_the_replica_back_does_not_retire_it() {
     // adding the replica back: by the end of the call it is a member again.
     let mut r = replica();
     let mut out = Vec::new();
-    let from_peer = |body| {
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
-        Input::Message(Message { env, body }.encode())
-    };
+    let from_peer = |body| from_peer(1, 0, body);
     let decided = |seq: u64, items: &[Item]| Proposal {
         priority: 1,
         key: ValueKey { origin: NodeId(1), incarnation: 1, seq },
@@ -586,9 +582,15 @@ fn a_change_learned_from_others_blocks_another_until_it_takes_effect() {
         key: ValueKey { origin: NodeId(1), incarnation: 1, seq: 0 },
         value: batch::encode(&[change]),
     };
-    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
-    let body = Body::Entries { first: Slot(0), proposals: alloc::vec![decided], content: Vec::new() };
-    r.handle(Timestamp(1), Input::Message(Message { env, body }.encode())).unwrap();
+    r.handle(
+        Timestamp(1),
+        from_peer(
+            1,
+            0,
+            Body::Entries { first: Slot(0), proposals: alloc::vec![decided], content: Vec::new() },
+        ),
+    )
+    .unwrap();
     r.poll_actions(&mut out);
     assert_eq!(r.log_state.schedule().epoch(), (1, 64));
     let again =
@@ -625,7 +627,8 @@ fn a_local_change_overtaken_by_another_is_dropped_as_superseded() {
         decided(0, &[item(1, 1, ProposalId(0), &[1, 2])]),
         decided(1, &[item(0, r.incarnation, mine, &[0, 1])]),
     ];
-    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
+    let env =
+        Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0, broadcast: false };
     let body = Body::Entries { first: Slot(0), proposals, content: Vec::new() };
     r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
     out.clear();
@@ -701,9 +704,15 @@ fn a_local_change_decided_twice_in_one_batch_commits_once() {
         key: ValueKey { origin: NodeId(1), incarnation: 1, seq: 0 },
         value: batch::encode(&[copy.clone(), copy]),
     };
-    let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
-    let body = Body::Entries { first: Slot(0), proposals: alloc::vec![decided], content: Vec::new() };
-    r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
+    r.handle(
+        Timestamp(2),
+        from_peer(
+            1,
+            0,
+            Body::Entries { first: Slot(0), proposals: alloc::vec![decided], content: Vec::new() },
+        ),
+    )
+    .unwrap();
     out.clear();
     r.poll_actions(&mut out);
     assert_eq!(r.log_state.schedule().epoch(), (1, 64));
@@ -720,9 +729,7 @@ fn a_local_change_resolved_by_a_snapshot_is_dropped_as_unresolved() {
     r.poll_actions(&mut out);
     let mut dedup = Dedup::default();
     dedup.first_time(NodeId(0), r.incarnation, mine);
-    let members = [NodeId(0), NodeId(1), NodeId(2)];
-    let state =
-        CoreState { next: 10, leaders: members.to_vec(), schedule: Schedule::new(&members), dedup }.encode();
+    let state = core_state(10, &[NodeId(0), NodeId(1), NodeId(2)], dedup);
     assert_eq!(r.install_snapshot(Timestamp(2), Slot(9), state), Ok(true));
     out.clear();
     r.poll_actions(&mut out);
@@ -737,10 +744,7 @@ fn a_snapshot_over_a_decided_but_unapplied_local_batch_releases_it() {
     // both: the batch, its entry committed, must not stay behind forever.
     let mut r = replica();
     let mut out = Vec::new();
-    let from_peer = |body| {
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 };
-        Input::Message(Message { env, body }.encode())
-    };
+    let from_peer = |body| from_peer(1, 0, body);
     r.handle(
         Timestamp(1),
         from_peer(Body::RecordRequest { slot: Slot(0), step: 4, proposal: proposal(1, 1, 0) }),
@@ -763,9 +767,7 @@ fn a_snapshot_over_a_decided_but_unapplied_local_batch_releases_it() {
     assert_eq!(open(&r), 1);
     let mut dedup = Dedup::default();
     dedup.first_time(NodeId(0), r.incarnation, id);
-    let members = [NodeId(0), NodeId(1), NodeId(2)];
-    let state =
-        CoreState { next: 2, leaders: members.to_vec(), schedule: Schedule::new(&members), dedup }.encode();
+    let state = core_state(2, &[NodeId(0), NodeId(1), NodeId(2)], dedup);
     assert_eq!(r.install_snapshot(Timestamp(2), Slot(1), state), Ok(true));
     r.poll_actions(&mut out);
     assert!(r.entries.batches().values().all(|b| b.key != key), "a covered, committed batch is released");
@@ -778,16 +780,7 @@ fn a_follower_hands_a_hedged_batch_that_lost_its_slot_back_to_the_leader() {
     let mut out = Vec::new();
     let forwards = |out: &[Action]| {
         out.iter()
-            .filter(|a| match a {
-                Action::Send(o) => {
-                    o.to == NodeId(0)
-                        && matches!(
-                            Message::decode(&o.bytes, &r_wire()),
-                            Ok(Message { body: Body::Forward { .. }, .. })
-                        )
-                }
-                _ => false,
-            })
+            .filter(|a| matches!(a, Action::Send(o) if o.to == NodeId(0) && bodies(&o.frame).iter().any(|b| matches!(b, Body::Forward { .. }))))
             .count()
     };
     let id = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
@@ -831,8 +824,16 @@ fn a_hedged_entry_does_not_stretch_the_hedge_delay() {
         .values()
         .find_map(|b| Some((b.slot?, b.key, b.value.clone())))
         .expect("a hedged batch");
-    let env = Envelope { cluster_id: [3; 16], from: NodeId(2), to: NodeId(1), commit_index: 0 };
-    let decided = Message { env, body: Body::decided(slot, Proposal { priority: 1, key, value }) };
+    let decided = Message {
+        env: Envelope {
+            cluster_id: [3; 16],
+            from: NodeId(2),
+            to: NodeId(1),
+            commit_index: 0,
+            broadcast: false,
+        },
+        body: Body::decided(slot, Proposal { priority: 1, key, value }),
+    };
     r.handle(Timestamp(r.now.0 + 500 * MS), Input::Message(decided.encode())).unwrap();
     r.poll_actions(&mut out);
     assert!(out.iter().any(|a| matches!(a, Action::Committed { id: c, .. } if *c == id)), "{out:?}");
@@ -848,12 +849,7 @@ pub(super) fn announce(r: &mut Replica, at: Timestamp, from: u32, slot: Slot, p:
     r.handle(at, from_peer(from, me, Body::decided(slot, p.clone()))).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
-    let asks = |a: &Action| match a {
-        Action::Send(o) if o.to == NodeId(from) => {
-            Message::decode(&o.bytes, &r_wire()).is_ok_and(|m| m.body == Body::CatchUp { from: slot })
-        }
-        _ => false,
-    };
+    let asks = |a: &Action| matches!(a, Action::Send(o) if o.to == NodeId(from) && bodies(&o.frame).contains(&Body::CatchUp { from: slot }));
     if let Some(i) = out.iter().position(asks) {
         out.remove(i);
         r.handle(
@@ -871,8 +867,24 @@ pub(super) fn announce(r: &mut Replica, at: Timestamp, from: u32, slot: Slot, p:
 }
 
 pub(super) fn from_peer(from: u32, to: u32, body: Body) -> Input {
-    let env = Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(to), commit_index: 0 };
+    msg_from(from, to, 0, body)
+}
+
+fn msg_from(from: u32, to: u32, commit_index: u64, body: Body) -> Input {
+    let env =
+        Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(to), commit_index, broadcast: false };
     Input::Message(Message { env, body }.encode())
+}
+
+fn core_state(next: u64, members: &[NodeId], dedup: Dedup) -> Bytes {
+    CoreState {
+        cluster_id: [3; 16],
+        next,
+        leaders: members.to_vec(),
+        schedule: Schedule::new(members),
+        dedup,
+    }
+    .encode()
 }
 
 /// The high-water mark `r` answers a read query with, sent at once (not gated on a persist).
@@ -884,12 +896,10 @@ fn mark(r: &mut Replica) -> u64 {
     r.poll_actions(&mut out);
     let marks: Vec<u64> = out
         .iter()
-        .filter_map(|a| match a {
-            Action::Send(o) => match Message::decode(&o.bytes, &r_wire()).map(|m| m.body) {
-                Ok(Body::ReadReply { incarnation: 4, round: 9, high }) => Some(high.0),
-                _ => None,
-            },
-            _ => None,
+        .filter_map(|a| if let Action::Send(o) = a { Some(bodies(&o.frame)) } else { None })
+        .flatten()
+        .filter_map(|b| {
+            if let Body::ReadReply { incarnation: 4, round: 9, high } = b { Some(high.0) } else { None }
         })
         .collect();
     assert_eq!(marks.len(), 1, "one ungated reply: {out:?}");
@@ -915,7 +925,7 @@ fn persist_all(r: &mut Replica, records: &mut Vec<Bytes>) {
             if replace {
                 records.clear();
             }
-            records.extend(rs);
+            records.extend(rs.into_iter().map(crate::frame::Frame::into_bytes));
             r.handle(r.now, Input::Persisted(id)).unwrap();
         }
     }
@@ -962,14 +972,7 @@ fn the_mark_survives_register_removal_compaction_and_restart() {
     persist_all(&mut restarted, &mut Vec::new());
     assert_eq!(mark(&mut restarted), 3);
     // Compacted: the log below the floor is gone, the mark is not.
-    let members = [NodeId(0), NodeId(1), NodeId(2)];
-    let state = CoreState {
-        next: 10,
-        leaders: members.to_vec(),
-        schedule: Schedule::new(&members),
-        dedup: Dedup::default(),
-    }
-    .encode();
+    let state = core_state(10, &[NodeId(0), NodeId(1), NodeId(2)], Dedup::default());
     assert_eq!(r.install_snapshot(Timestamp(3), Slot(9), state), Ok(true));
     persist_all(&mut r, &mut records);
     assert_eq!(r.log_state.log_count(), 0);
@@ -996,14 +999,18 @@ fn read_round_sent(r: &mut Replica, peer: u32) -> (u64, u64) {
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     out.iter()
-        .find_map(|a| match a {
-            Action::Send(o) if o.to == NodeId(peer) => {
-                match Message::decode(&o.bytes, &r_wire()).map(|m| m.body) {
-                    Ok(Body::ReadQuery { incarnation, round }) => Some((incarnation, round)),
-                    _ => None,
-                }
+        .filter_map(|a| {
+            if let Action::Send(o) = a
+                && o.to == NodeId(peer)
+            {
+                Some(bodies(&o.frame))
+            } else {
+                None
             }
-            _ => None,
+        })
+        .flatten()
+        .find_map(|b| {
+            if let Body::ReadQuery { incarnation, round } = b { Some((incarnation, round)) } else { None }
         })
         .expect("a read query")
 }
@@ -1077,11 +1084,12 @@ fn the_leader_leaves_the_next_leaders_slots_to_it() {
     .unwrap();
     r.poll_actions(&mut out);
     assert_eq!(r.commit_index(), 64);
-    let forwarded = out.iter().any(|a| {
-        matches!(a, Action::Send(o) if o.to == NodeId(1)
-            && matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::Forward { .. }, .. })))
-    });
-    assert!(forwarded, "{out:?}");
+    let has_fwd = |out: &[Action]| {
+        out.iter().any(|a| {
+            matches!(a, Action::Send(o) if o.to == NodeId(1) && bodies(&o.frame).iter().any(|b| matches!(b, Body::Forward { .. })))
+        })
+    };
+    assert!(has_fwd(&out), "{out:?}");
     assert!(r.proposers.is_empty(), "nothing is proposed in the new leader's slots");
     // A follower that has not seen the change yet still hands this replica its entries.
     out.clear();
@@ -1094,16 +1102,11 @@ fn the_leader_leaves_the_next_leaders_slots_to_it() {
         },
         kind: Kind::App,
     };
-    let env = Envelope { cluster_id: [3; 16], from: NodeId(2), to: NodeId(0), commit_index: 62 };
-    let body = Body::Forward { seq: 0, batch: batch::encode(&[entry]) };
-    r.handle(Timestamp(4), Input::Message(Message { env, body }.encode())).unwrap();
+    r.handle(Timestamp(4), msg_from(2, 0, 62, Body::Forward { seq: 0, batch: batch::encode(&[entry]) }))
+        .unwrap();
     r.poll_actions(&mut out);
     assert!(r.proposers.is_empty(), "a lagging follower's entries are not proposed here");
-    let handed_on = out.iter().any(|a| {
-        matches!(a, Action::Send(o) if o.to == NodeId(1)
-            && matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::Forward { .. }, .. })))
-    });
-    assert!(handed_on, "{out:?}");
+    assert!(has_fwd(&out), "{out:?}");
 }
 
 #[test]
@@ -1220,8 +1223,7 @@ fn timed_out_catch_up_rotates_through_known_peers() {
         r.poll_actions(&mut out);
         for a in &out {
             if let Action::Send(o) = a
-                && let Ok(msg) = Message::decode(&o.bytes, &r.wire)
-                && matches!(msg.body, Body::CatchUp { .. })
+                && bodies(&o.frame).iter().any(|b| matches!(b, Body::CatchUp { .. }))
             {
                 asked.push(o.to);
             }
@@ -1251,17 +1253,10 @@ fn stalled_outside_read_round_triggers_catch_up_fallback() {
     r.handle_timeout(t1).unwrap();
     out.clear();
     r.poll_actions(&mut out);
-    let targets: Vec<NodeId> = out
-        .iter()
-        .filter_map(|a| match a {
-            Action::Send(o) => match Message::decode(&o.bytes, &r.wire) {
-                Ok(msg) if matches!(msg.body, Body::CatchUp { .. }) => Some(o.to),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    assert!(!targets.is_empty(), "stalled outside read round must trigger fallback CatchUp");
+    assert!(
+        out.iter().any(|a| matches!(a, Action::Send(o) if bodies(&o.frame).iter().any(|b| matches!(b, Body::CatchUp { .. })))),
+        "stalled outside read round must trigger fallback CatchUp"
+    );
 }
 
 #[test]

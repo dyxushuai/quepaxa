@@ -10,7 +10,7 @@ use super::membership::{DecidedRaw, MembershipTracker, raw_from_proposal};
 use super::reads_scenarios::render_read_entry;
 use super::{Cluster, TraceHook};
 use crate::api::Action;
-use crate::codec::{Body, Message};
+use crate::codec::Body;
 use crate::durable::Record;
 use crate::replica::Replica;
 use crate::schedule::LAG;
@@ -175,10 +175,11 @@ impl ReadsTracker {
         }
     }
 
-    fn sync_disk(&mut self, node: usize, records: &[Bytes], disk: &[Bytes]) {
+    fn sync_disk(&mut self, node: usize, records: &[crate::frame::Frame], disk: &[Bytes]) {
         let mut added_regs = BTreeSet::new();
-        for b in records {
-            if let Record::Recorder { slot, .. } = Record::decode(b).expect("valid disk record")
+        for frame in records {
+            if let Record::Recorder { slot, .. } =
+                Record::decode(&frame.to_bytes()).expect("valid disk record")
                 && self.vreg[node].remove(&slot.0)
             {
                 self.reg[node].insert(slot.0);
@@ -206,16 +207,18 @@ impl ReadsTracker {
         for a in actions {
             if before_ready
                 && let Action::Send(out) = a
-                && let Ok(msg) = Message::decode(&out.bytes, &r.wire)
-                && let Body::ReadReply { incarnation, round, high } = msg.body
+                && let Ok(pkt) = crate::codec::Packet::decode(&out.frame.to_bytes(), &r.wire)
             {
-                let reader = out.to.0 as usize;
-                if let Some(&read_id) = self.read_by_round.get(&(reader, incarnation, round)) {
-                    assert_eq!(high.0, self.mark(node), "ReadReply mark mismatch on node {node}");
-                    let cand_seq = self.next_cand_seq;
-                    self.next_cand_seq += 1;
-                    self.cand_queues.entry((read_id, node, high.0)).or_default().push_back(cand_seq);
-                    self.push_with_mark(ReadEvent::Answer { id: read_id, q: node, cand_seq }, high.0);
+                for body in pkt.bodies {
+                    let Body::ReadReply { incarnation, round, high } = body else { continue };
+                    let reader = out.to.0 as usize;
+                    if let Some(&read_id) = self.read_by_round.get(&(reader, incarnation, round)) {
+                        assert_eq!(high.0, self.mark(node), "ReadReply mark mismatch on node {node}");
+                        let cand_seq = self.next_cand_seq;
+                        self.next_cand_seq += 1;
+                        self.cand_queues.entry((read_id, node, high.0)).or_default().push_back(cand_seq);
+                        self.push_with_mark(ReadEvent::Answer { id: read_id, q: node, cand_seq }, high.0);
+                    }
                 }
             }
             if !before_ready
@@ -377,7 +380,7 @@ impl TraceHook for ReadsTracker {
     fn on_pre_persist(
         &mut self,
         node: usize,
-        records: &[Bytes],
+        records: &[crate::frame::Frame],
         _replace: bool,
         disk: &[Bytes],
         _replicas: &[Option<Replica>],
@@ -403,7 +406,8 @@ impl TraceHook for ReadsTracker {
 
     fn on_crash(&mut self, node: usize, _torn: bool, disk: &[Bytes], _replicas: &[Option<Replica>]) {
         self.open_reader[node] = None;
-        self.sync_disk(node, disk, disk);
+        let frames: Vec<_> = disk.iter().cloned().map(crate::frame::Frame::from_bytes).collect();
+        self.sync_disk(node, &frames, disk);
         if self.log[node] != self.dlog[node] || !self.vreg[node].is_empty() {
             self.log[node] = self.dlog[node].clone();
             self.vreg[node].clear();

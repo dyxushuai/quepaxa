@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0 any minor version may be breaking.
 
+## 0.11.0 — 2026-12-06
+
+Zero-copy 2-segment `Frame` API, Format 1.0 (`Wire v4`, `Durable v4` with header CRC-32C,
+`CoreState v6`), multi-group routing header inspection, zero-copy broadcast, and
+Gate-safe flush-time message coalescing (direct pre-1.0 wire and durable format break).
+
+- `quepaxa`: add 2-segment zero-copy `Frame { head, tail }` with logical equality and
+  hash, `Outbound { to, frame }`, and `Action::Persist { id, records: Vec<Frame>, .. }`.
+- `quepaxa`: upgrade to Wire v4 (38-byte header with `cluster_id`, `FLAG_BROADCAST`,
+  `OutboundClass`, `FLAG_HAS_EXT`, and per-sub-message critical flags / length checks),
+  Durable v4 (header-CRC `"QR"` layout with 2-segment `Data`/`Decided`/`Compacted`
+  frames and incremental `crc32c_append`), and CoreState v6 (`cluster_id` verification on
+  recovery and `install_snapshot`).
+- `quepaxa`: expose `PacketHeader`, `peek_header`, and `Replica::wire_cluster_id` for
+  zero-copy multi-group packet routing without decoding packet bodies.
+- `quepaxa`: encode `Decided`, `Data`, `ReadQuery`, and unrandomized `RecordRequest`
+  broadcasts once with `FLAG_BROADCAST` and coalesce small Wire v4 messages per
+  `(to, OutboundClass)` strictly inside `Gate` durability fences.
+- `quepaxa`, `quepaxa-sim`, `quepaxa-ffi`, `kv-tokio`: adapt workspace drivers, docs,
+  examples, and golden compatibility fixtures (`tests/compat_v1.rs`) to `Frame` and
+  Format 1.0 (`quepaxa-ffi` keeps C ABI `0.13` via a transitional `scratch` adapter).
+
 ## 0.10.2 — 2026-12-04
 
 Internal core and host architecture deepening with explicit state machines and
