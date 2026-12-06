@@ -18,11 +18,11 @@
 // - Every start (including restarts) needs a fresh CSPRNG seed (qpx_config_new).
 // - A library panic returns QPX_ERR_PANIC and poisons the handle (QPX_ERR_POISONED).
 
-// ABI major version: incompatible changes bump it. While it is 0 the ABI is unstable and
-// every minor bump may be incompatible.
-#define QPX_ABI_VERSION_MAJOR 0
+// ABI major version: incompatible changes bump it. Starting at 1, minor bumps are
+// strictly additive and backwards-compatible.
+#define QPX_ABI_VERSION_MAJOR 1
 
-// ABI minor version: additive changes bump it (any change while the major is 0).
+// ABI minor version: additive, backwards-compatible changes bump it.
 // 0.2: `qpx_install_snapshot` may return `QPX_IGNORED`.
 // 0.3: size-aware `qpx_config_init`, `qpx_get_metrics`, `qpx_last_error`, strict draining.
 // 0.4: `qpx_config.leader_order` (appended; older layouts keep the default order).
@@ -49,7 +49,8 @@
 // `qpx_action_then`), `qpx_incarnation`, `qpx_emitted_index`, `qpx_wire_cluster_id`,
 // `qpx_peek_header`, `qpx_members_count`, `qpx_member`, `qpx_propose_leader_order`,
 // `qpx_recover_new_cluster`.
-#define QPX_ABI_VERSION_MINOR 14
+// 1.0: C ABI 1.0 freeze (freezes the 0.14 layout, constants, and exported symbols).
+#define QPX_ABI_VERSION_MINOR 0
 
 // Success.
 #define QPX_OK 0
@@ -107,7 +108,7 @@
 // replace all earlier records instead of appending.
 #define QPX_ACTION_PERSIST 1
 
-// Send `bytes` to `peer` (`flags` = `QPX_OUTBOUND_*`).
+// Send `head` followed by `tail` to `peer` (`flags` = `QPX_OUTBOUND_*`).
 #define QPX_ACTION_SEND 2
 
 // Apply the `count` entries of `slot` (read them with `qpx_action_entry`).

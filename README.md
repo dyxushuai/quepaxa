@@ -167,9 +167,10 @@ Android (emulator) and iOS (simulator); the core builds for `wasm32-unknown-unkn
 
 ## Status
 
-Pre-1.0. The wire format, durable format and C ABI may change between minor versions until
-1.0; the [changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) has upgrade notes. Not supported: Byzantine faults,
-witnesses (vote-only members).
+`1.0.0-rc.1` (1.0 release candidate). Wire v4, Durable v4, CoreState v6, and C ABI 1.0 are
+frozen; additive, backwards-compatible changes bump minor versions, and the
+[changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) records every
+release. Not supported: Byzantine faults, witnesses (vote-only members).
 
 ## License
 

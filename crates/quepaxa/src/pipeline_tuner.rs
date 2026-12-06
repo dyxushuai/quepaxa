@@ -21,20 +21,18 @@
 //!    distress or follower-lag regression; sustained distress while `W > w_floor` steps `W`
 //!    down directly so high-`W` overload never traps the leader.
 
+mod scoring;
 mod window;
 
+use self::scoring::{
+    EARLY_ABORT_LAG_SLACK_NS, MAX_LADDER, MAX_WINDOW_NS, MIN_LOW_RATE_SLOTS, MIN_SLOTS, Mode,
+    PROBE_LAG_SLACK_NS, ProbeEval, build_ladder, ceil_rung, demand_bpr_and_needed, min_window_duration,
+    next_rung, prev_rung, probe_won, regime_shifted, update_min_rtt,
+};
 use self::window::{PeerReport, PeerTracker, TailWindow, smooth_u64, smooth_u128};
 use crate::types::{NodeId, Slot, Timestamp};
 
-const MAX_LADDER: usize = 8;
 const MAX_SAMPLES: usize = 64;
-const MIN_SLOTS: u32 = 8;
-const MIN_LOW_RATE_SLOTS: u32 = 4;
-const MIN_PROBE_NS: u64 = 120_000_000;
-const MAX_PROBE_NS: u64 = 500_000_000;
-const MIN_EXPLOIT_NS: u64 = 400_000_000;
-const MAX_EXPLOIT_NS: u64 = 800_000_000;
-const MAX_WINDOW_NS: u64 = 2_000_000_000;
 const MAX_BACKOFF: u32 = 32;
 const SATURATION_HOLD_WINDOWS: u32 = 6;
 /// Minimum interval between consecutive `on_saturated` rung jumps (50 ms).
@@ -45,24 +43,7 @@ const FLOOR_JUMP_STREAK: u8 = 2;
 const DISTRESS_BACKOFF_STREAK: u8 = 2;
 /// Clean windows required after a distress step-down before `on_saturated` may step `W` up again.
 const DISTRESS_HOLD_WINDOWS: u32 = 2;
-const EARLY_ABORT_LAG_SLACK_NS: u64 = 60_000_000;
-const PROBE_LAG_SLACK_NS: u64 = 40_000_000;
-/// Minimum absolute leader-residence gain required for an upward latency probe (10 ms),
-/// preventing LAN clusters from trading 1–2 ms batch-wait jitter for 4x–8x fsync churn.
-const UP_GAIN_SLACK_NS: u64 = 10_000_000;
-const DOWN_TOL_SLACK_NS: u64 = 5_000_000;
-const REGIME_SCORE_SLACK_NS: u64 = 10_000_000;
-const REGIME_BPR_SLACK_BYTES: u128 = 32 * 1024;
 const REGIME_SHIFT_STREAK: u8 = 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
-enum Mode {
-    Warmup,
-    Exploit,
-    DrainProbe { origin: u32, origin_score: u64, origin_lag: u64 },
-    Probe { origin: u32, origin_score: u64, origin_lag: u64 },
-}
 
 /// Deterministic, `no_std`, bounded-memory online tuner for `in_flight_slots`.
 #[derive(Clone, Debug)]
@@ -281,12 +262,7 @@ impl PipelineTuner {
         }
 
         let elapsed = now.0.saturating_sub(self.win_start.0);
-        let min_dur = match self.mode {
-            Mode::Probe { .. } => slot_rtt_ns.saturating_mul(4).clamp(MIN_PROBE_NS, MAX_PROBE_NS),
-            Mode::Warmup | Mode::Exploit | Mode::DrainProbe { .. } => {
-                slot_rtt_ns.saturating_mul(6).clamp(MIN_EXPLOIT_NS, MAX_EXPLOIT_NS)
-            }
-        };
+        let min_dur = min_window_duration(self.mode, slot_rtt_ns);
         let ready = (self.win_slots >= MIN_SLOTS && elapsed >= min_dur)
             || (self.win_slots >= MIN_LOW_RATE_SLOTS && elapsed >= MAX_WINDOW_NS);
         if !ready {
@@ -300,17 +276,9 @@ impl PipelineTuner {
         let peer_lag = self.peers.max_lag_ns();
         let distress = self.win_distress;
         let raw_rtt = if slot_rtt_ns > 0 { slot_rtt_ns } else { score.max(1) };
-        if self.min_rtt == 0 || raw_rtt < self.min_rtt {
-            self.min_rtt = raw_rtt.max(1);
-        } else if !distress {
-            // Drift upward very slowly only on clean windows so genuine route changes track
-            // while overload RTT spikes cannot inflate `w_floor`.
-            self.min_rtt = self.min_rtt.saturating_add((raw_rtt - self.min_rtt) / 32).max(1);
-        }
-        let bpr = (u128::from(self.win_bytes).saturating_mul(u128::from(self.min_rtt)))
-            / u128::from(elapsed.max(1));
-        let target_fill = ((u128::from(self.max_batch_bytes) * 3) / 8).max(64);
-        let needed = bpr.div_ceil(target_fill).max(1).min(u128::from(self.max_w)) as u32;
+        self.min_rtt = update_min_rtt(self.min_rtt, raw_rtt, distress);
+        let (bpr, needed) =
+            demand_bpr_and_needed(self.win_bytes, self.min_rtt, elapsed, self.max_batch_bytes, self.max_w);
         let w_floor = self.ceil_rung(needed);
 
         self.peers.prune(now);
@@ -360,12 +328,7 @@ impl PipelineTuner {
                 None
             }
             Mode::Exploit => {
-                let score_shifted = score.abs_diff(self.baseline_score)
-                    > (self.baseline_score / 2).max(REGIME_SCORE_SLACK_NS);
-                let bpr_shifted = bpr.abs_diff(self.baseline_bpr) > REGIME_BPR_SLACK_BYTES
-                    && (bpr > self.baseline_bpr.saturating_mul(2)
-                        || self.baseline_bpr > bpr.saturating_mul(2));
-                if score_shifted || bpr_shifted {
+                if regime_shifted(score, self.baseline_score, bpr, self.baseline_bpr) {
                     self.shift_streak = self.shift_streak.saturating_add(1);
                     if self.shift_streak >= REGIME_SHIFT_STREAK {
                         self.up_backoff = 1;
@@ -395,19 +358,17 @@ impl PipelineTuner {
             }
             Mode::DrainProbe { .. } => None,
             Mode::Probe { origin, origin_score, origin_lag } => {
-                let lag_slack = (origin_lag.saturating_mul(30) / 100).max(PROBE_LAG_SLACK_NS);
-                let lag_ok = peer_lag <= origin_lag.saturating_add(lag_slack);
                 let upward = self.current > origin;
-                let won = if upward {
-                    let gain_req = (origin_score.saturating_mul(8) / 100).max(UP_GAIN_SLACK_NS);
-                    !distress && lag_ok && score.saturating_add(gain_req) <= origin_score
-                } else {
-                    let tol = (origin_score.saturating_mul(5) / 100).max(DOWN_TOL_SLACK_NS);
-                    !distress
-                        && lag_ok
-                        && self.current >= w_floor
-                        && score <= origin_score.saturating_add(tol)
-                };
+                let won = probe_won(ProbeEval {
+                    upward,
+                    distress,
+                    score,
+                    origin_score,
+                    peer_lag,
+                    origin_lag,
+                    current: self.current,
+                    w_floor,
+                });
                 if won {
                     if upward {
                         self.up_backoff = 1;
@@ -519,35 +480,16 @@ impl PipelineTuner {
     }
 
     fn next_rung(&self, w: u32) -> u32 {
-        self.ladder[..self.ladder_len].iter().copied().find(|&r| r > w).unwrap_or(self.max_w)
+        next_rung(&self.ladder[..self.ladder_len], self.max_w, w)
     }
 
     fn prev_rung(&self, w: u32) -> u32 {
-        self.ladder[..self.ladder_len].iter().copied().take_while(|&r| r < w).last().unwrap_or(1)
+        prev_rung(&self.ladder[..self.ladder_len], w)
     }
 
     fn ceil_rung(&self, needed: u32) -> u32 {
-        self.ladder[..self.ladder_len].iter().copied().find(|&r| r >= needed).unwrap_or(self.max_w)
+        ceil_rung(&self.ladder[..self.ladder_len], self.max_w, needed)
     }
-}
-
-fn build_ladder(max_w: u32) -> ([u32; MAX_LADDER], usize) {
-    let mut ladder = [0u32; MAX_LADDER];
-    let mut len = 0usize;
-    let mut r = 1u32;
-    while r <= max_w && len < MAX_LADDER {
-        ladder[len] = r;
-        len += 1;
-        match r.checked_mul(2) {
-            Some(next) => r = next,
-            None => break,
-        }
-    }
-    if len > 0 && ladder[len - 1] < max_w && len < MAX_LADDER {
-        ladder[len] = max_w;
-        len += 1;
-    }
-    (ladder, len)
 }
 
 #[cfg(kani)]

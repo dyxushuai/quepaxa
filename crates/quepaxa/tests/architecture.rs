@@ -242,12 +242,6 @@ fn rel_path(root: &Path, path: &Path) -> String {
 #[test]
 fn production_source_files_respect_500_loc_budget() {
     let root = repo_root();
-    let ratchet: BTreeMap<&str, usize> = BTreeMap::from([
-        ("crates/quepaxa-ffi/src/lib.rs", 588),
-        ("crates/quepaxa/src/api.rs", 591),
-        ("crates/quepaxa/src/pipeline_tuner.rs", 556),
-    ]);
-
     let mut files = Vec::new();
     for rel in ["crates/quepaxa/src", "crates/quepaxa-ffi/src", "examples/kv-tokio/src"] {
         collect_rs_files(&root.join(rel), &mut files);
@@ -259,10 +253,9 @@ fn production_source_files_respect_500_loc_budget() {
         }
         let rel = rel_path(&root, &path);
         let lines = fs::read_to_string(&path).unwrap().lines().count();
-        let cap = ratchet.get(rel.as_str()).copied().unwrap_or(500);
         assert!(
-            lines <= cap,
-            "{rel} has {lines} lines, exceeding cap {cap} (split module rather than growing past 500 LOC)"
+            lines <= 500,
+            "{rel} has {lines} lines, exceeding cap 500 (split module rather than growing past 500 LOC)"
         );
     }
 }
@@ -366,6 +359,7 @@ fn public_api_avoids_confusing_raft_glossary_terms() {
     let api_files = [
         "crates/quepaxa/src/lib.rs",
         "crates/quepaxa/src/api.rs",
+        "crates/quepaxa/src/api/config.rs",
         "crates/quepaxa/src/inspect.rs",
         "crates/quepaxa/src/replica/api.rs",
     ];

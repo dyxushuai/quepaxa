@@ -696,10 +696,10 @@ fn misaligned_pointers_and_overflowing_lengths_are_rejected_without_ub() {
 }
 
 #[test]
-fn abi_version_reflects_v0_14_additions() {
-    assert_eq!(QPX_ABI_VERSION_MAJOR, 0);
-    assert_eq!(QPX_ABI_VERSION_MINOR, 14);
-    assert_eq!(qpx_abi_version(), 14);
+fn abi_version_reflects_v1_0_freeze() {
+    assert_eq!(QPX_ABI_VERSION_MAJOR, 1);
+    assert_eq!(QPX_ABI_VERSION_MINOR, 0);
+    assert_eq!(qpx_abi_version(), 0x0001_0000);
 }
 
 #[test]
