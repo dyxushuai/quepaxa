@@ -106,23 +106,23 @@ fn snapshots_take_the_bulk_queue_and_nothing_else_does() {
     // The full bulk queue does not hold messages back.
     peers.send(1, PeerFrame::SnapshotRequest);
     peers.send(1, PeerFrame::Msg(Bytes::from_static(b"m")));
-    // OutboundClass routes Control (kind 10 = ForwardAck), Consensus (kind 1), Bulk (kind 13 = Data).
-    let wire = |kind: u8| {
-        let mut b = vec![b'Q', b'P', 3, kind];
-        b.extend_from_slice(&[0; 8]);
-        quepaxa::Outbound { to: quepaxa::NodeId(1), bytes: Bytes::from(b) }
+    // OutboundClass routes Control (class 1 = 0x04), Consensus (class 0 = 0x00), Bulk (class 2 = 0x08).
+    let wire = |class_code: u8| {
+        let mut b = vec![b'Q', b'P', 4, class_code << 2];
+        b.extend_from_slice(&[0; 34]);
+        quepaxa::Outbound { to: quepaxa::NodeId(1), frame: quepaxa::Frame::from_bytes(Bytes::from(b)) }
     };
-    peers.send_outbound(wire(10));
     peers.send_outbound(wire(1));
-    peers.send_outbound(wire(13));
+    peers.send_outbound(wire(0));
+    peers.send_outbound(wire(2));
     assert_eq!(bulk_rx.try_recv().unwrap(), snapshot().encode());
     assert!(bulk_rx.try_recv().is_err(), "the snapshot that did not fit was dropped");
-    assert_eq!(ctrl_rx.try_recv().unwrap(), PeerFrame::Msg(wire(10).bytes).encode());
+    assert_eq!(ctrl_rx.try_recv().unwrap(), PeerFrame::Msg(wire(1).frame.into_bytes()).encode());
     assert!(ctrl_rx.try_recv().is_err());
-    assert_eq!(data_rx.try_recv().unwrap(), PeerFrame::Msg(wire(13).bytes).encode());
+    assert_eq!(data_rx.try_recv().unwrap(), PeerFrame::Msg(wire(2).frame.into_bytes()).encode());
     assert!(data_rx.try_recv().is_err());
     assert_eq!(msgs_rx.try_recv().unwrap(), PeerFrame::SnapshotRequest.encode());
     assert_eq!(msgs_rx.try_recv().unwrap(), PeerFrame::Msg(Bytes::from_static(b"m")).encode());
-    assert_eq!(msgs_rx.try_recv().unwrap(), PeerFrame::Msg(wire(1).bytes).encode());
+    assert_eq!(msgs_rx.try_recv().unwrap(), PeerFrame::Msg(wire(0).frame.into_bytes()).encode());
     assert!(msgs_rx.try_recv().is_err());
 }

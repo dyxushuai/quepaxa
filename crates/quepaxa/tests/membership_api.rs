@@ -3,8 +3,8 @@
 mod common;
 
 use bytes::Bytes;
-use common::{T0, config, drain, ordered, settle};
-use quepaxa::{Action, Error, Input, NodeId, Replica, Timestamp};
+use common::{T0, config, drain, msg, ordered, settle};
+use quepaxa::{Action, Error, Frame, Input, NodeId, Replica, Timestamp};
 
 /// Like [`run_cluster`], but replicas in `down` neither send nor receive.
 fn run_without(rs: &mut [Replica], down: &[usize]) -> Vec<(usize, Action)> {
@@ -14,9 +14,9 @@ fn run_without(rs: &mut [Replica], down: &[usize]) -> Vec<(usize, Action)> {
         for (i, r) in rs.iter_mut().enumerate() {
             for a in drain(r) {
                 match a {
-                    Action::Send(o) => queue.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                    Action::Send(o) => queue.push_back(msg(o)),
                     Action::Persist { id, then, .. } => {
-                        queue.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        queue.extend(then.into_iter().map(msg));
                         queue.push_back((i, Input::Persisted(id)));
                     }
                     other => seen.push((i, other)),
@@ -237,9 +237,9 @@ fn run_holding(rs: &mut [Replica], hold: &[usize], held: &mut Vec<(usize, Input)
         for (i, r) in rs.iter_mut().enumerate() {
             for a in drain(r) {
                 match a {
-                    Action::Send(o) => queue.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                    Action::Send(o) => queue.push_back(msg(o)),
                     Action::Persist { id, then, .. } => {
-                        queue.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        queue.extend(then.into_iter().map(msg));
                         queue.push_back((i, Input::Persisted(id)));
                     }
                     other => seen.push((i, other)),
@@ -360,14 +360,13 @@ fn a_replica_removed_while_down_learns_it_when_restarted() {
             for (i, r) in rs.iter_mut().enumerate() {
                 for a in drain(r) {
                     match a {
-                        Action::Send(o) => queue.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                        Action::Send(o) => queue.push_back(msg(o)),
                         Action::Persist { id, records, then, replace } => {
                             if replace {
                                 disks[i].clear();
                             }
-                            disks[i].extend(records);
-                            queue
-                                .extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                            disks[i].extend(records.into_iter().map(Frame::into_bytes));
+                            queue.extend(then.into_iter().map(msg));
                             queue.push_back((i, Input::Persisted(id)));
                         }
                         other => seen.push((i, other)),
@@ -547,14 +546,13 @@ fn a_restarted_replica_keeps_asking_until_a_majority_answers() {
             for (i, r) in rs.iter_mut().enumerate() {
                 for a in drain(r) {
                     match a {
-                        Action::Send(o) => queue.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                        Action::Send(o) => queue.push_back(msg(o)),
                         Action::Persist { id, records, then, replace } => {
                             if replace {
                                 disks[i].clear();
                             }
-                            disks[i].extend(records);
-                            queue
-                                .extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                            disks[i].extend(records.into_iter().map(Frame::into_bytes));
+                            queue.extend(then.into_iter().map(msg));
                             queue.push_back((i, Input::Persisted(id)));
                         }
                         _ => {}
@@ -603,13 +601,13 @@ fn a_restarted_replica_counts_answers_against_the_membership_it_catches_up_into(
             for (i, r) in rs.iter_mut().enumerate() {
                 for a in drain(r) {
                     if let Action::Send(o) = a {
-                        queue.push_back((o.to.0 as usize, Input::Message(o.bytes)));
+                        queue.push_back(msg(o));
                     } else if let Action::Persist { id, records, then, replace } = a {
                         if replace {
                             disks[i].clear();
                         }
-                        disks[i].extend(records);
-                        queue.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        disks[i].extend(records.into_iter().map(Frame::into_bytes));
+                        queue.extend(then.into_iter().map(msg));
                         queue.push_back((i, Input::Persisted(id)));
                     }
                 }

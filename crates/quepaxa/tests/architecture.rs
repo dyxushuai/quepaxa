@@ -200,6 +200,7 @@ fn safety_modules_never_read_clock_or_timing_params() {
         "crates/quepaxa/src/crc.rs",
         "crates/quepaxa/src/dedup.rs",
         "crates/quepaxa/src/durable.rs",
+        "crates/quepaxa/src/frame.rs",
         "crates/quepaxa/src/guide.rs",
         "crates/quepaxa/src/inspect.rs",
         "crates/quepaxa/src/proposal.rs",

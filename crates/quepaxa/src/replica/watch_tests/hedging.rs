@@ -272,10 +272,8 @@ fn a_leader_acknowledges_a_forward_before_its_writes_are_durable() {
     let acked = out.iter().any(|a| match a {
         Action::Send(o) => {
             o.to == NodeId(1)
-                && matches!(
-                    Message::decode(&o.bytes, &r_wire()),
-                    Ok(Message { body: Body::ForwardAck { .. }, .. })
-                )
+                && crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                    .is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::ForwardAck { .. })))
         }
         _ => false,
     });
@@ -287,7 +285,7 @@ fn a_leader_acknowledges_a_forward_before_its_writes_are_durable() {
             .unwrap();
         r.poll_actions(&mut out);
         out.iter()
-            .filter(|a| matches!(a, Action::Send(o) if matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::ForwardAck { .. }, .. }))))
+            .filter(|a| matches!(a, Action::Send(o) if crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire()).is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::ForwardAck { .. })))))
             .count()
     };
     let every = r.cfg.retransmit_interval / 8;
@@ -301,7 +299,7 @@ fn a_leader_acknowledges_a_forward_before_its_writes_are_durable() {
     r.poll_actions(&mut out);
     assert!(
         out.iter().any(|a| matches!(a, Action::Send(o) if o.to == NodeId(1)
-        && matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::ForwardAck { .. }, .. })))),
+        && crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire()).is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::ForwardAck { .. }))))),
         "a suppressed ack is eventually sent without another forward or durable write"
     );
 }

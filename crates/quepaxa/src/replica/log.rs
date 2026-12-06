@@ -255,11 +255,13 @@ impl Replica {
 
     /// Announces `slot` decided to every known replica in the current or pending epoch.
     pub(super) fn broadcast_decided(&mut self, slot: Slot, priority: u64, key: ValueKey) {
-        let n = self.log_state.schedule().everyone().len();
-        for i in 0..n {
+        let body = Body::Decided { slot, priority, key };
+        let mut shared: Option<crate::frame::Frame> = None;
+        for i in 0..self.log_state.schedule().everyone().len() {
             let peer = self.log_state.schedule().everyone()[i];
             if peer != self.me {
-                self.send(peer, Body::Decided { slot, priority, key });
+                let frame = shared.get_or_insert_with(|| self.encode_broadcast(&body)).clone();
+                self.gate.send(crate::api::Outbound { to: peer, frame }, &mut self.actions);
             }
         }
     }

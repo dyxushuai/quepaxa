@@ -110,12 +110,19 @@ fn every_forward_taken_is_acknowledged_by_its_number() {
     let acks = |out: &[Action]| -> Vec<Vec<u64>> {
         out.iter()
             .filter_map(|a| match a {
-                Action::Send(o) => match Message::decode(&o.bytes, &r_wire()) {
-                    Ok(Message { body: Body::ForwardAck { seqs }, .. }) => Some(seqs),
-                    _ => None,
-                },
+                Action::Send(o) => Some(
+                    crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                        .ok()?
+                        .bodies
+                        .into_iter()
+                        .filter_map(|b| match b {
+                            Body::ForwardAck { seqs } => Some(seqs),
+                            _ => None,
+                        }),
+                ),
                 _ => None,
             })
+            .flatten()
             .collect()
     };
     let mut out = Vec::new();
@@ -228,7 +235,13 @@ fn control_messages_do_not_trigger_speculative_catch_up() {
     let mut r = with_latency(Some(5));
     let mut out = Vec::new();
     let ack = Message {
-        env: Envelope { cluster_id: [1; 16], from: NodeId(0), to: NodeId(1), commit_index: 10 },
+        env: Envelope {
+            cluster_id: [1; 16],
+            from: NodeId(0),
+            to: NodeId(1),
+            commit_index: 10,
+            broadcast: false,
+        },
         body: Body::ForwardAck { seqs: Vec::new() },
     };
     r.handle(Timestamp(2 * MS), Input::Message(ack.encode())).unwrap();
@@ -239,7 +252,8 @@ fn control_messages_do_not_trigger_speculative_catch_up() {
             matches!(
                 a,
                 Action::Send(o)
-                    if matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::CatchUp { .. }, .. }))
+                    if crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                        .is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::CatchUp { .. })))
             )
         })
         .count();

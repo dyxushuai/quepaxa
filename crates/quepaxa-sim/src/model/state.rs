@@ -233,9 +233,10 @@ impl State {
         let mut installs = Vec::new();
         for a in actions {
             match a {
-                Action::Send(o) => self.post(i, o.to.0 as usize, o.bytes),
+                Action::Send(o) => self.post(i, o.to.0 as usize, o.frame.into_bytes()),
                 Action::Persist { id, records, then, replace } => {
-                    let then = then.into_iter().map(|o| (o.to.0 as usize, o.bytes)).collect();
+                    let records = records.into_iter().map(quepaxa::Frame::into_bytes).collect();
+                    let then = then.into_iter().map(|o| (o.to.0 as usize, o.frame.into_bytes())).collect();
                     let data = Arc::new(PersistData { records, then, replace });
                     self.events.push_back(Event::Persisted { node: i, id, data });
                 }

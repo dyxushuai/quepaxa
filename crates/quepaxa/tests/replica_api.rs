@@ -3,8 +3,8 @@
 mod common;
 
 use bytes::Bytes;
-use common::{T0, config, drain, ordered, settle};
-use quepaxa::{Action, Config, DropReason, Error, Input, NodeId, PersistId, Replica, Slot};
+use common::{T0, config, drain, msg, ordered, settle};
+use quepaxa::{Action, Config, DropReason, Error, Frame, Input, NodeId, PersistId, Replica, Slot};
 
 #[test]
 fn fresh_replica_first_persists_its_incarnation() {
@@ -29,7 +29,7 @@ fn single_member_commits_a_proposal_only_after_it_is_durable() {
     let mut actions = Vec::new();
     for a in first {
         if let Action::Persist { id, records, .. } = a {
-            disk.extend(records);
+            disk.extend(records.into_iter().map(Frame::into_bytes));
             r.handle(T0, Input::Persisted(id)).unwrap();
             actions.extend(settle(&mut r, &mut disk));
         }
@@ -183,7 +183,7 @@ fn drain_and_ack(r: &mut Replica, durable: &mut Vec<Bytes>) -> Vec<Action> {
             if *replace {
                 durable.clear();
             }
-            durable.extend(records.iter().cloned());
+            durable.extend(records.iter().map(Frame::to_bytes));
             r.handle(T0, Input::Persisted(*id)).unwrap();
         }
     }
@@ -254,13 +254,13 @@ fn run_cluster_on_disk(rs: &mut [Replica], disks: &mut [Vec<Bytes>]) {
         for (i, r) in rs.iter_mut().enumerate() {
             for a in drain(r) {
                 match a {
-                    Action::Send(o) => queue.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                    Action::Send(o) => queue.push_back(msg(o)),
                     Action::Persist { id, then, records, replace } => {
                         if replace {
                             disks[i].clear();
                         }
-                        disks[i].extend(records);
-                        queue.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        disks[i].extend(records.into_iter().map(Frame::into_bytes));
+                        queue.extend(then.into_iter().map(msg));
                         queue.push_back((i, Input::Persisted(id)));
                     }
                     _ => {}

@@ -37,7 +37,7 @@ fn a_leader_whose_disk_is_stuck_hands_its_entries_on_while_others_decide() {
     }];
     r.handle(r.now, from_peer(2, 0, Body::Forward { seq: 0, batch: batch::encode(&entries) })).unwrap();
     r.poll_actions(&mut out);
-    let acked = out.iter().any(|a| matches!(a, Action::Send(o) if matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::ForwardAck { .. }, .. }))));
+    let acked = out.iter().any(|a| matches!(a, Action::Send(o) if crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire()).is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::ForwardAck { .. })))));
     assert!(!acked, "no acknowledgement while stepped aside");
     // The forward to the deputy was lost: still uncommitted after δ, it is handed over again
     // (not proposed here, where the slots are stuck).
@@ -280,10 +280,7 @@ fn a_coalesced_forward_ack_is_cleared_while_stepped_aside() {
     out.clear();
     r.poll_actions(&mut out);
     let acked = out.iter().any(|a| {
-        matches!(a, Action::Send(o) if matches!(
-            Message::decode(&o.bytes, &r_wire()),
-            Ok(Message { body: Body::ForwardAck { .. }, .. })
-        ))
+        matches!(a, Action::Send(o) if crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire()).is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::ForwardAck { .. }))))
     });
     assert!(!acked, "no ForwardAck sent while stepped aside");
     assert!(r.watch.ack_due_for(NodeId(2)).is_none(), "ack_due cleared while stepped aside");

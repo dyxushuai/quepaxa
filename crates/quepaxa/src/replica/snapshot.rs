@@ -25,7 +25,7 @@ impl Replica {
     /// the commits already returned by [`Replica::poll_actions`]; take it after applying them.
     #[must_use]
     pub fn core_state(&self) -> Bytes {
-        self.log_state.core_state(self.cfg.leaders())
+        self.log_state.core_state(self.cfg.cluster_id, self.cfg.leaders())
     }
 
     /// Discards log state up to and including `through`, which the application has
@@ -48,9 +48,13 @@ impl Replica {
         if self.phase.fenced() {
             return Err(Error::Fenced);
         }
-        if let Some(next) =
-            self.log_state.compact(through, core_state, &self.cfg.members, &self.cfg.leaders())?
-        {
+        if let Some(next) = self.log_state.compact(
+            through,
+            core_state,
+            &self.cfg.members,
+            &self.cfg.leaders(),
+            self.cfg.cluster_id,
+        )? {
             self.raise_floor_side_effects(next);
         }
         self.flush();
@@ -93,6 +97,7 @@ impl Replica {
             core_state,
             &self.cfg.members,
             &self.cfg.leaders(),
+            self.cfg.cluster_id,
             self.me,
         )?
         else {

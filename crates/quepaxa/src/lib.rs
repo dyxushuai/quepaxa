@@ -22,7 +22,7 @@
 //!
 //! ```
 //! use bytes::Bytes;
-//! use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};
+//! use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 //!
 //! let cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0)], [42; 32]);
 //! let mut replica = Replica::new(cfg, [], Timestamp(0))?;
@@ -39,11 +39,11 @@
 //!         match action {
 //!             // Durable first (append + fsync), then `then` messages, then report.
 //!             Action::Persist { id, records, then, .. } => {
-//!                 disk.extend(records);
+//!                 disk.extend(records.into_iter().map(Frame::into_bytes));
 //!                 assert!(then.is_empty());
 //!                 replica.handle(Timestamp(0), Input::Persisted(id))?;
 //!             }
-//!             Action::Send(_out) => { /* deliver out.bytes to out.to */ }
+//!             Action::Send(_out) => { /* deliver out.frame to out.to */ }
 //!             Action::Commit { entries, .. } => committed.extend(entries.into_iter().map(|e| e.payload)),
 //!             _ => {}
 //!         }
@@ -104,6 +104,7 @@ mod core_state;
 mod crc;
 mod dedup;
 mod durable;
+mod frame;
 pub mod guide;
 #[cfg(feature = "model")]
 #[doc(hidden)]
@@ -121,6 +122,8 @@ mod types;
 
 pub use api::{Action, Config, DropReason, Error, Input, MemberView, Metrics, Outbound, OutboundClass};
 pub use batch::Entry;
+pub use codec::{PacketHeader, peek_header};
+pub use frame::Frame;
 pub use replica::Replica;
 pub use types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
 
@@ -131,6 +134,8 @@ const _: () = {
     assert_send_sync::<Input>();
     assert_send_sync::<Outbound>();
     assert_send_sync::<OutboundClass>();
+    assert_send_sync::<Frame>();
+    assert_send_sync::<PacketHeader>();
     assert_send_sync::<Action>();
     assert_send_sync::<DropReason>();
     assert_send_sync::<MemberView>();

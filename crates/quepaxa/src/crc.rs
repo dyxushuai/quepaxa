@@ -40,9 +40,8 @@ mod sw {
         t
     };
 
-    pub(super) fn crc32c_sw(data: &[u8]) -> u32 {
+    fn crc32c_sw_fold(mut c: u32, data: &[u8]) -> u32 {
         let (chunks, tail) = data.as_chunks::<8>();
-        let mut c = !0u32;
         for b in chunks {
             let lo = c ^ u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             c = TABLES[7][(lo & 0xFF) as usize]
@@ -54,11 +53,27 @@ mod sw {
                 ^ TABLES[1][b[6] as usize]
                 ^ TABLES[0][b[7] as usize];
         }
-        !tail.iter().fold(c, |c, &b| TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
+        tail.iter().fold(c, |c, &b| TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
+    }
+
+    pub(super) fn crc32c_sw_append2(crc: u32, a: &[u8], b: &[u8]) -> u32 {
+        let c = crc32c_sw_fold(!crc, a);
+        !(if b.is_empty() { c } else { crc32c_sw_fold(c, b) })
+    }
+
+    #[cfg(test)]
+    pub(super) fn crc32c_sw(data: &[u8]) -> u32 {
+        crc32c_sw_append2(0, data, &[])
+    }
+
+    #[cfg(test)]
+    pub(super) fn crc32c_sw_append(crc: u32, data: &[u8]) -> u32 {
+        crc32c_sw_append2(crc, data, &[])
     }
 }
 
 #[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "sse4.2")))]
+#[inline]
 fn has_sse42() -> bool {
     use core::sync::atomic::{AtomicU8, Ordering};
     static HW_CRC: AtomicU8 = AtomicU8::new(0);
@@ -81,75 +96,97 @@ fn has_sse42() -> bool {
 /// Caller must ensure SSE4.2 instructions are supported on the current CPU.
 #[cfg(all(not(miri), target_arch = "x86_64"))]
 #[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_sse42(data: &[u8]) -> u32 {
+unsafe fn crc32c_sse42_append2(crc: u32, a: &[u8], b: &[u8]) -> u32 {
     use core::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
-    let (chunks, tail) = data.as_chunks::<8>();
-    let mut c = !0u32 as u64;
-    for b in chunks {
-        c = _mm_crc32_u64(c, u64::from_le_bytes(*b));
+    let mut c = u64::from(!crc);
+    for data in [a, b] {
+        if data.is_empty() {
+            continue;
+        }
+        let (chunks, tail) = data.as_chunks::<8>();
+        for chunk in chunks {
+            c = _mm_crc32_u64(c, u64::from_le_bytes(*chunk));
+        }
+        let mut c32 = c as u32;
+        for &byte in tail {
+            c32 = _mm_crc32_u8(c32, byte);
+        }
+        c = u64::from(c32);
     }
-    let mut c = c as u32;
-    for &b in tail {
-        c = _mm_crc32_u8(c, b);
-    }
-    !c
+    !(c as u32)
 }
 
 /// # Safety
 /// Caller must ensure ARMv8 CRC instructions are supported on the current CPU.
 #[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
 #[target_feature(enable = "crc")]
-unsafe fn crc32c_aarch64(data: &[u8]) -> u32 {
+unsafe fn crc32c_aarch64_append2(crc: u32, a: &[u8], b: &[u8]) -> u32 {
     use core::arch::aarch64::{__crc32cb, __crc32cd};
-    let (chunks, tail) = data.as_chunks::<8>();
-    let mut c = !0u32;
-    for b in chunks {
-        // SAFETY: caller ensures ARMv8 CRC instructions are enabled; `#[allow(unused_unsafe)]` spans MSRV/stable.
-        #[allow(
-            unused_unsafe,
-            reason = "ARMv8 CRC intrinsics are unsafe on MSRV 1.89 and safe on newer toolchains"
-        )]
-        {
-            c = unsafe { __crc32cd(c, u64::from_le_bytes(*b)) };
+    let mut c = !crc;
+    for data in [a, b] {
+        if data.is_empty() {
+            continue;
         }
-    }
-    for &b in tail {
-        // SAFETY: caller ensures ARMv8 CRC instructions are enabled; `#[allow(unused_unsafe)]` spans MSRV/stable.
-        #[allow(
-            unused_unsafe,
-            reason = "ARMv8 CRC intrinsics are unsafe on MSRV 1.89 and safe on newer toolchains"
-        )]
-        {
-            c = unsafe { __crc32cb(c, b) };
+        let (chunks, tail) = data.as_chunks::<8>();
+        for chunk in chunks {
+            // SAFETY: caller ensures ARMv8 CRC instructions are enabled; `#[allow(unused_unsafe)]` spans MSRV/stable.
+            #[allow(
+                unused_unsafe,
+                reason = "ARMv8 CRC intrinsics are unsafe on MSRV 1.89 and safe on newer toolchains"
+            )]
+            {
+                c = unsafe { __crc32cd(c, u64::from_le_bytes(*chunk)) };
+            }
+        }
+        for &byte in tail {
+            // SAFETY: caller ensures ARMv8 CRC instructions are enabled; `#[allow(unused_unsafe)]` spans MSRV/stable.
+            #[allow(
+                unused_unsafe,
+                reason = "ARMv8 CRC intrinsics are unsafe on MSRV 1.89 and safe on newer toolchains"
+            )]
+            {
+                c = unsafe { __crc32cb(c, byte) };
+            }
         }
     }
     !c
 }
 
-pub(crate) fn crc32c(data: &[u8]) -> u32 {
+#[inline]
+pub(crate) fn crc32c_append2(crc: u32, a: &[u8], b: &[u8]) -> u32 {
     #[cfg(all(not(miri), target_arch = "x86_64", target_feature = "sse4.2"))]
     {
         // SAFETY: target_feature sse4.2 is statically enabled.
-        unsafe { crc32c_sse42(data) }
+        unsafe { crc32c_sse42_append2(crc, a, b) }
     }
     #[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "sse4.2")))]
     {
         if has_sse42() {
             // SAFETY: has_sse42 confirmed CPUID leaf 1 ECX bit 20 (SSE4.2).
-            unsafe { crc32c_sse42(data) }
+            unsafe { crc32c_sse42_append2(crc, a, b) }
         } else {
-            sw::crc32c_sw(data)
+            sw::crc32c_sw_append2(crc, a, b)
         }
     }
     #[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
     {
         // SAFETY: target_feature crc is statically enabled.
-        unsafe { crc32c_aarch64(data) }
+        unsafe { crc32c_aarch64_append2(crc, a, b) }
     }
     #[cfg(any(miri, not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "crc")))))]
     {
-        sw::crc32c_sw(data)
+        sw::crc32c_sw_append2(crc, a, b)
     }
+}
+
+#[inline]
+pub(crate) fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
+    crc32c_append2(crc, data, &[])
+}
+
+#[inline]
+pub(crate) fn crc32c(data: &[u8]) -> u32 {
+    crc32c_append(0, data)
 }
 
 #[cfg(test)]
@@ -191,6 +228,22 @@ mod tests {
 
     fn bytewise(data: &[u8]) -> u32 {
         !data.iter().fold(!0u32, |c, &b| sw::TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
+    }
+
+    #[test]
+    fn append_matches_contiguous_across_splits() {
+        let data: [u8; 48] = core::array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(7));
+        let full = super::crc32c(&data);
+        for split in 0..=data.len() {
+            let prefix = super::crc32c(&data[..split]);
+            let combined = super::crc32c_append(prefix, &data[split..]);
+            assert_eq!(combined, full, "split={split}");
+            assert_eq!(sw::crc32c_sw_append(sw::crc32c_sw(&data[..split]), &data[split..]), full);
+            if split <= 24 {
+                assert_eq!(super::crc32c_append2(prefix, &data[split..24], &data[24..]), full);
+            }
+        }
+        assert_eq!(super::crc32c_append2(0, &data[..19], &data[19..]), full);
     }
 
     proptest::proptest! {

@@ -305,14 +305,14 @@ pub struct Outbound {
     /// Destination replica.
     pub to: NodeId,
     /// Encoded message.
-    pub bytes: Bytes,
+    pub frame: crate::frame::Frame,
 }
 
 impl Outbound {
     /// Traffic class of this message, for transports that separate streams per peer.
     #[must_use]
     pub fn class(&self) -> OutboundClass {
-        crate::codec::outbound_class(&self.bytes)
+        crate::codec::outbound_class(&self.frame)
     }
 }
 
@@ -345,7 +345,7 @@ pub enum Action {
         /// Completion token to report back.
         id: PersistId,
         /// Opaque records; hand all of them back, in order, to [`crate::Replica::new`] on restart.
-        records: Vec<Bytes>,
+        records: Vec<crate::frame::Frame>,
         /// Messages gated on this write.
         then: Vec<Outbound>,
         /// Replace every previously persisted record with `records` (atomically, e.g.

@@ -185,9 +185,21 @@ mod tests {
         !crc
     }
 
-    fn seal(mut body: Vec<u8>) -> Bytes {
-        body.put_u32_le(crc32c(&body));
-        Bytes::from(body)
+    fn seal(kind: u8, body: &[u8]) -> Bytes {
+        let mut out = Vec::with_capacity(13 + body.len());
+        out.put_slice(b"QR");
+        out.put_u8(4);
+        out.put_u8(0);
+        out.put_u32_le(0);
+        out.put_u8(kind);
+        out.put_u32_le(body.len() as u32);
+        out.put_slice(body);
+        let mut crc_input = Vec::with_capacity(4 + 5 + body.len());
+        crc_input.extend_from_slice(&out[0..4]);
+        crc_input.extend_from_slice(&out[8..]);
+        let crc = crc32c(&crc_input);
+        out[4..8].copy_from_slice(&crc.to_le_bytes());
+        Bytes::from(out)
     }
 
     fn put_value(out: &mut Vec<u8>, value: &[u8]) {
@@ -220,18 +232,18 @@ mod tests {
     }
 
     fn incarnation_record(incarnation: u64) -> Bytes {
-        let mut out = b"QR\x03\x01".to_vec();
-        out.put_u64_le(incarnation);
-        seal(out)
+        let mut body = Vec::new();
+        body.put_u64_le(incarnation);
+        seal(1, &body)
     }
 
     fn data_record(id: DataIdView, bytes: Bytes) -> Bytes {
-        let mut out = b"QR\x03\x07".to_vec();
-        out.put_u32_le(id.origin);
-        out.put_u64_le(id.incarnation);
-        out.put_u64_le(id.seq);
-        put_value(&mut out, &bytes);
-        seal(out)
+        let mut body = Vec::new();
+        body.put_u32_le(id.origin);
+        body.put_u64_le(id.incarnation);
+        body.put_u64_le(id.seq);
+        put_value(&mut body, &bytes);
+        seal(7, &body)
     }
 
     fn recorder_record(
@@ -240,33 +252,33 @@ mod tests {
         agg: Option<Bytes>,
         prev_agg: Option<Bytes>,
     ) -> Bytes {
-        let mut out = b"QR\x03\x06".to_vec();
-        out.put_u64_le(slot);
-        out.put_u32_le(4);
+        let mut body = Vec::new();
+        body.put_u64_le(slot);
+        body.put_u32_le(4);
         for field in [first, agg, prev_agg] {
             match field {
-                None => out.put_u8(0),
+                None => body.put_u8(0),
                 Some(v) => {
-                    out.put_u8(1);
-                    put_proposal(&mut out, slot, &v);
+                    body.put_u8(1);
+                    put_proposal(&mut body, slot, &v);
                 }
             }
         }
-        seal(out)
+        seal(6, &body)
     }
 
     fn decided_record(slot: u64, value: Bytes) -> Bytes {
-        let mut out = b"QR\x03\x04".to_vec();
-        out.put_u64_le(slot);
-        put_proposal(&mut out, slot, &value);
-        seal(out)
+        let mut body = Vec::new();
+        body.put_u64_le(slot);
+        put_proposal(&mut body, slot, &value);
+        seal(4, &body)
     }
 
     fn compacted_record(through: u64) -> Bytes {
-        let mut out = b"QR\x03\x05".to_vec();
-        out.put_u64_le(through);
-        put_value(&mut out, &[]);
-        seal(out)
+        let mut body = Vec::new();
+        body.put_u64_le(through);
+        put_value(&mut body, &[]);
+        seal(5, &body)
     }
 
     fn proposal_value(slot: u64, value: Bytes) -> (u32, u64, u64, u64) {

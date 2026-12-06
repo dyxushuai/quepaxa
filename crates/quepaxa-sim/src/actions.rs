@@ -10,7 +10,7 @@ use super::{Event, MS, PendingPersist, Sim, Snapshot, invariants};
 
 impl Sim {
     pub(crate) fn net_send(&mut self, from: usize, out: &Outbound) {
-        self.report.bytes_sent[from] += out.bytes.len() as u64;
+        self.report.bytes_sent[from] += out.frame.len() as u64;
         let to = out.to.0 as usize;
         if self.faults_on
             && (self.cut.contains(&from) != self.cut.contains(&to) || self.chance(self.cfg.drop))
@@ -21,7 +21,7 @@ impl Sim {
         for _ in 0..copies {
             let base = self.cfg.links_ms.as_ref().map_or(0, |l| l[from][to] * MS);
             let at = self.now + 1 + base + self.rng.below(self.cfg.max_latency_ms * MS);
-            self.push(at, Event::Deliver { to, bytes: out.bytes.clone() });
+            self.push(at, Event::Deliver { to, bytes: out.frame.to_bytes() });
         }
     }
 

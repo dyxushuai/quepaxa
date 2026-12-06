@@ -14,14 +14,19 @@ const MS: u64 = 1_000_000;
 fn forwards_sent(out: &[Action], to: u32) -> Vec<(u64, Vec<batch::Item>)> {
     out.iter()
         .filter_map(|a| match a {
-            Action::Send(o) if o.to == NodeId(to) => match Message::decode(&o.bytes, &r_wire()) {
-                Ok(Message { body: Body::Forward { seq, batch }, .. }) => {
-                    Some((seq, batch::decode(&batch).unwrap()))
-                }
-                _ => None,
-            },
+            Action::Send(o) if o.to == NodeId(to) => Some(
+                crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                    .ok()?
+                    .bodies
+                    .into_iter()
+                    .filter_map(|b| match b {
+                        Body::Forward { seq, batch } => Some((seq, batch::decode(&batch).unwrap())),
+                        _ => None,
+                    }),
+            ),
             _ => None,
         })
+        .flatten()
         .collect()
 }
 
@@ -48,17 +53,15 @@ fn forward_seqs(out: &[Action], to: u32) -> Vec<u64> {
 /// Entries `r` handed to `leader` among `out`.
 pub(super) fn forwards_to(out: &[Action], leader: u32) -> usize {
     out.iter()
-        .filter(|a| match a {
-            Action::Send(o) => {
-                o.to == NodeId(leader)
-                    && matches!(
-                        Message::decode(&o.bytes, &r_wire()),
-                        Ok(Message { body: Body::Forward { .. }, .. })
-                    )
+        .filter_map(|a| match a {
+            Action::Send(o) if o.to == NodeId(leader) => {
+                crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                    .ok()
+                    .map(|p| p.bodies.into_iter().filter(|b| matches!(b, Body::Forward { .. })).count())
             }
-            _ => false,
+            _ => None,
         })
-        .count()
+        .sum()
 }
 
 /// Replica 1 of three with a forwarded entry the silent leader (0) never commits, run

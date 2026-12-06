@@ -57,10 +57,12 @@ fn decode_fetches(out: &[Action]) -> Vec<(Slot, Vec<DataId>)> {
     let wire = WireCtx { cluster_id: [3; 16], max_message_bytes: 1 << 20, max_value_bytes: 1 << 19 };
     out.iter()
         .filter_map(|a| match a {
-            Action::Send(o) => match Message::decode(&o.bytes, &wire).ok()?.body {
-                Body::Fetch { slot, ids } => Some((slot, ids)),
-                _ => None,
-            },
+            Action::Send(o) => Some(crate::codec::Packet::decode(&o.frame.to_bytes(), &wire).ok()?.bodies),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|b| match b {
+            Body::Fetch { slot, ids } => Some((slot, ids)),
             _ => None,
         })
         .collect()
@@ -145,7 +147,7 @@ proptest! {
             slot: Slot(slot),
             proposal: prop_val(LEADER_PRIORITY, 0, inc.max(1), slot, 7),
         };
-        let encoded = rec.encode();
+        let encoded = rec.encode().into_bytes();
         prop_assert_eq!(Record::decode(&encoded), Ok(rec));
 
         let mut flipped = encoded.to_vec();
@@ -342,7 +344,13 @@ proptest! {
         }
         let lag0 = r.tuner.as_mut().unwrap().max_peer_lag_ns();
         let stale_data = Message {
-            env: Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0 },
+            env: Envelope {
+                cluster_id: [3; 16],
+                from: NodeId(1),
+                to: NodeId(0),
+                commit_index: 0,
+                broadcast: false,
+            },
             body: Body::Data { id: data_id(1, 77), bytes: batch::encode(&[]) },
         }
         .encode();

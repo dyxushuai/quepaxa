@@ -24,7 +24,7 @@ the application state.
 
 ```
 use bytes::Bytes;
-use quepaxa::{Action, Config, Input, NodeId, Replica, Slot, Timestamp};
+use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Slot, Timestamp};
 
 # fn settle(r: &mut Replica, disk: &mut Vec<Bytes>) -> Vec<Bytes> {
 #     let mut committed = Vec::new();
@@ -35,7 +35,7 @@ use quepaxa::{Action, Config, Input, NodeId, Replica, Slot, Timestamp};
 #             match action {
 #                 Action::Persist { id, records, replace, .. } => {
 #                     if replace { disk.clear(); }
-#                     disk.extend(records);
+#                     disk.extend(records.into_iter().map(Frame::into_bytes));
 #                     r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
 #                 }
 #                 Action::Commit { entries, .. } => committed.extend(entries.into_iter().map(|e| e.payload)),
@@ -55,7 +55,7 @@ use quepaxa::{Action, Config, Input, NodeId, Replica, Slot, Timestamp};
 #             match action {
 #                 Action::Persist { id, records, replace, .. } => {
 #                     if replace { disk.clear(); }
-#                     disk.extend(records);
+#                     disk.extend(records.into_iter().map(Frame::into_bytes));
 #                     r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
 #                 }
 #                 Action::Commit { slot, entries } => committed.extend(entries.into_iter().map(|e| (slot.0, e.payload))),

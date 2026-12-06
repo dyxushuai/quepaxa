@@ -62,12 +62,16 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
     let base_reg = Register { step: MAX_STEP, first: None, agg: None, prev_agg: None };
 
     assert!(
-        LogState::recover(&cfg, [Record::Recorder { slot: Slot(0), reg: base_reg.clone() }.encode()]).is_ok()
+        LogState::recover(
+            &cfg,
+            [Record::Recorder { slot: Slot(0), reg: base_reg.clone() }.encode().into_bytes()]
+        )
+        .is_ok()
     );
     assert!(
         LogState::recover(
             &cfg,
-            [Record::Recorder { slot: Slot(MAX_SLOT), reg: Register::default() }.encode()]
+            [Record::Recorder { slot: Slot(MAX_SLOT), reg: Register::default() }.encode().into_bytes()]
         )
         .is_ok()
     );
@@ -79,12 +83,12 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
         Record::Decided { slot: Slot(MAX_SLOT + 1), proposal: proposal(1, 0, 1) },
         Record::Decided { slot: Slot(MAX_SLOT + 2), proposal: proposal(1, 0, 1) },
     ] {
-        assert!(LogState::recover(&cfg, [bad.encode()]).is_err());
+        assert!(LogState::recover(&cfg, [bad.encode().into_bytes()]).is_err());
     }
     assert!(
         LogState::recover(
             &cfg,
-            [Record::Decided { slot: Slot(MAX_SLOT), proposal: proposal(1, 0, 1) }.encode()]
+            [Record::Decided { slot: Slot(MAX_SLOT), proposal: proposal(1, 0, 1) }.encode().into_bytes()]
         )
         .is_ok()
     );
@@ -93,13 +97,14 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
     let bad_leaders = vec![NodeId(2), NodeId(1), NodeId(0)];
     let snap = |next: u64, leaders: Vec<NodeId>, sched_members: Vec<NodeId>| {
         let cs = CoreState {
+            cluster_id: cfg.cluster_id,
             next,
             leaders,
             schedule: Schedule::with_order(sched_members),
             dedup: Dedup::default(),
         }
         .encode();
-        Record::Compacted { through: Slot(next - 1), core_state: cs }.encode()
+        Record::Compacted { through: Slot(next - 1), core_state: cs }.encode().into_bytes()
     };
     let rec_desc = LogState::recover(
         &cfg,
@@ -128,6 +133,7 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
     let joined_snap = Record::Compacted {
         through: Slot(69),
         core_state: CoreState {
+            cluster_id: cfg.cluster_id,
             next: 70,
             leaders: good_leaders,
             schedule: joined_sched,
@@ -135,11 +141,12 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
         }
         .encode(),
     }
-    .encode();
+    .encode()
+    .into_bytes();
     let outside_in_sched = LogState::recover(&cfg, [joined_snap]).unwrap();
     assert!(outside_in_sched.log_state.was_member());
 
-    let reg_rec = Record::Recorder { slot: Slot(0), reg: Register::default() }.encode();
+    let reg_rec = Record::Recorder { slot: Slot(0), reg: Register::default() }.encode().into_bytes();
     let outside_with_reg = LogState::recover(&cfg, [reg_rec]).unwrap();
     assert!(outside_with_reg.log_state.was_member());
 }
@@ -153,7 +160,13 @@ fn advance_committed_and_on_message_branches() {
         out
     };
     let encode_msg = |from: u32, to: u32, commit_index: u64, body: Body| {
-        let env = Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(to), commit_index };
+        let env = Envelope {
+            cluster_id: [3; 16],
+            from: NodeId(from),
+            to: NodeId(to),
+            commit_index,
+            broadcast: false,
+        };
         Input::Message(Message { env, body }.encode())
     };
     let persist_all = |r: &mut Replica| {

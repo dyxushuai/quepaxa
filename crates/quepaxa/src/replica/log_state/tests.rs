@@ -71,34 +71,42 @@ fn watermark_invariants_hold_across_learn_emit_compact_and_snapshot() {
     assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (0, 1, 1, 2));
 
     // Compact through slot 0 -> floor becomes 1.
-    let core = ls.core_state(members());
-    assert_eq!(ls.compact(Slot(0), core.clone(), &members(), &members()), Ok(Some(1)));
+    let cluster = [3; 16];
+    let core = ls.core_state(cluster, members());
+    assert_eq!(ls.compact(Slot(0), core.clone(), &members(), &members(), cluster), Ok(Some(1)));
     assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (1, 1, 1, 2));
     assert!(!ls.contains_decided(Slot(0)));
     assert!(ls.contains_decided(Slot(1)));
     // Repeated compaction through the same slot is a no-op.
-    assert_eq!(ls.compact(Slot(0), core, &members(), &members()), Ok(None));
+    assert_eq!(ls.compact(Slot(0), core, &members(), &members(), cluster), Ok(None));
     ls.check_invariants(NodeId(0)).unwrap();
 
     // Compacting past emitted is rejected.
     let bad_core = CoreState {
+        cluster_id: cluster,
         next: 2,
         leaders: members(),
         schedule: ls.applied_schedule().clone(),
         dedup: ls.dedup().clone(),
     }
     .encode();
-    assert_eq!(ls.compact(Slot(1), bad_core, &members(), &members()), Err(Error::InvalidCoreState));
+    assert_eq!(ls.compact(Slot(1), bad_core, &members(), &members(), cluster), Err(Error::InvalidCoreState));
 
     // Install snapshot past emitted (through slot 3 -> next = 4): all watermarks jump to 4.
     let mut snap_sched = Schedule::with_order(members());
     for s in 0..4 {
         snap_sched.observe(Slot(s), NodeId(0), BatchKind::Normal);
     }
-    let snap_core =
-        CoreState { next: 4, leaders: members(), schedule: snap_sched, dedup: Dedup::default() }.encode();
+    let snap_core = CoreState {
+        cluster_id: cluster,
+        next: 4,
+        leaders: members(),
+        schedule: snap_sched,
+        dedup: Dedup::default(),
+    }
+    .encode();
     let installed =
-        ls.install_snapshot(Slot(3), snap_core, &members(), &members(), NodeId(0)).unwrap().unwrap();
+        ls.install_snapshot(Slot(3), snap_core, &members(), &members(), cluster, NodeId(0)).unwrap().unwrap();
     assert_eq!(installed.next, 4);
     assert!(installed.committed_advanced);
     assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (4, 4, 4, 4));
@@ -109,10 +117,11 @@ fn watermark_invariants_hold_across_learn_emit_compact_and_snapshot() {
 #[test]
 fn snapshot_floor_compacted_record_tracks_zero_vs_non_zero() {
     let mut ls = fresh_state(NodeId(0));
+    let cluster = [3; 16];
     assert!(
         ls.checkpoint_records(1, None, core::iter::empty())
             .iter()
-            .all(|b| { !matches!(Record::decode(b).unwrap(), Record::Compacted { .. }) })
+            .all(|f| { !matches!(Record::decode(&f.to_bytes()).unwrap(), Record::Compacted { .. }) })
     );
 
     let p0 = app_proposal(0, 1, 0, b"a");
@@ -120,11 +129,11 @@ fn snapshot_floor_compacted_record_tracks_zero_vs_non_zero() {
     ls.advance_committed(NodeId(0), |_| {});
     ls.advance_held(false, |_| true);
     ls.emit_next(NodeId(0), 1, |val| batch::decode_expanded(val, |_| unreachable!("inline")).map_err(|_| ()));
-    let core = ls.core_state(members());
-    ls.compact(Slot(0), core.clone(), &members(), &members()).unwrap();
+    let core = ls.core_state(cluster, members());
+    ls.compact(Slot(0), core.clone(), &members(), &members(), cluster).unwrap();
 
     let records = ls.checkpoint_records(2, Some(7), core::iter::empty());
-    let decoded: Vec<Record> = records.iter().map(|b| Record::decode(b).unwrap()).collect();
+    let decoded: Vec<Record> = records.iter().map(|f| Record::decode(&f.to_bytes()).unwrap()).collect();
     assert!(
         decoded
             .iter()
@@ -172,8 +181,8 @@ fn classify_request_and_high_water_cover_compacted_decided_window_and_registers(
     ls.advance_committed(NodeId(0), |_| {});
     ls.advance_held(false, |_| true);
     ls.emit_next(NodeId(0), 1, |val| batch::decode_expanded(val, |_| unreachable!("inline")).map_err(|_| ()));
-    let core = ls.core_state(members());
-    ls.compact(Slot(0), core, &members(), &members()).unwrap();
+    let core = ls.core_state([3; 16], members());
+    ls.compact(Slot(0), core, &members(), &members(), [3; 16]).unwrap();
 
     assert!(matches!(ls.classify_request(Slot(0), 4, 4), Ok(RequestTarget::Compacted { through: Slot(0) })));
     assert!(matches!(ls.catch_up_proposals(Slot(0)), CatchUpSlots::Compacted { through: Slot(0) }));
@@ -195,8 +204,8 @@ fn compact_past_corrupt_mismatched_slot_keeps_floor_le_held() {
     assert!(out.corrupt);
     assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (0, 1, 0, 1));
 
-    let core = ls.core_state(members());
-    ls.compact(Slot(0), core, &members(), &members()).unwrap();
+    let core = ls.core_state([3; 16], members());
+    ls.compact(Slot(0), core, &members(), &members(), [3; 16]).unwrap();
     assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (1, 1, 1, 1));
     ls.check_invariants(NodeId(0)).unwrap();
 }

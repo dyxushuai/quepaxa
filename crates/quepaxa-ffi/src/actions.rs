@@ -65,6 +65,7 @@ pub unsafe extern "C" fn qpx_poll(h: *mut qpx_replica, out: *mut qpx_action) -> 
         return invalid();
     }
     with(h, |h| {
+        h.scratch.clear();
         h.current = h.queue.pop_front();
         let Some(a) = &h.current else {
             h.drained = true;
@@ -87,12 +88,20 @@ pub unsafe extern "C" fn qpx_poll(h: *mut qpx_replica, out: *mut qpx_action) -> 
                 v.count = records.len();
                 v.then_count = then.len();
                 v.flags = if *replace { QPX_PERSIST_REPLACE } else { 0 };
+                h.scratch.reserve(records.len() + then.len());
+                for r in records {
+                    h.scratch.push(r.to_bytes());
+                }
+                for t in then {
+                    h.scratch.push(t.frame.to_bytes());
+                }
             }
             Action::Send(o) => {
                 v.kind = QPX_ACTION_SEND;
                 v.flags = outbound_class(o.class());
                 v.peer = o.to.0;
-                v.bytes = qpx_bytes::of(&o.bytes);
+                h.scratch.push(o.frame.to_bytes());
+                v.bytes = qpx_bytes::of(&h.scratch[0]);
             }
             Action::Commit { slot, entries } => {
                 v.kind = QPX_ACTION_COMMIT;
@@ -154,7 +163,7 @@ pub unsafe extern "C" fn qpx_action_record(h: *mut qpx_replica, i: usize, out: *
     with(h, |h| match &h.current {
         Some(Action::Persist { records, .. }) if i < records.len() => {
             // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-            unsafe { out.write(qpx_bytes::of(&records[i])) };
+            unsafe { out.write(qpx_bytes::of(&h.scratch[i])) };
             QPX_OK
         }
         _ => QPX_ERR_INVALID_ARGUMENT,
@@ -176,11 +185,11 @@ pub unsafe extern "C" fn qpx_action_then(
         return invalid();
     }
     with(h, |h| match &h.current {
-        Some(Action::Persist { then, .. }) if i < then.len() => {
+        Some(Action::Persist { records, then, .. }) if i < then.len() => {
             // SAFETY: checked non-null and aligned; the caller guarantees both are writable.
             unsafe {
                 to.write(then[i].to.0);
-                out.write(qpx_bytes::of(&then[i].bytes));
+                out.write(qpx_bytes::of(&h.scratch[records.len() + i]));
             }
             QPX_OK
         }

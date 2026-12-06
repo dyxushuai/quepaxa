@@ -10,8 +10,9 @@ use alloc::vec::Vec;
 use bytes::Bytes;
 
 use crate::api::{Action, Config, Input, Outbound};
-use crate::codec::{Body, Message, WireCtx};
+use crate::codec::{Body, Packet, WireCtx};
 use crate::durable::Record;
+use crate::frame::Frame;
 use crate::replica::Replica;
 use crate::rng::ChaCha20;
 use crate::types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
@@ -42,7 +43,7 @@ pub(super) struct NetFaults {
 #[derive(Clone)]
 pub(super) struct PendingWrite {
     pub id: PersistId,
-    pub records: Vec<Bytes>,
+    pub records: Vec<Frame>,
     pub then: Vec<Outbound>,
     pub replace: bool,
 }
@@ -70,7 +71,7 @@ pub(super) trait TraceHook {
     fn on_pre_persist(
         &mut self,
         _n: usize,
-        _rec: &[Bytes],
+        _rec: &[Frame],
         _rep: bool,
         _dk: &[Bytes],
         _r: &[Option<Replica>],
@@ -176,17 +177,35 @@ impl Cluster {
         if self.cut.contains(&from) != self.cut.contains(&to) {
             return;
         }
-        let msg = Message::decode(&out.bytes, &self.wire).expect("replica sends valid msg");
-        if matches!(msg.body, Body::Data { .. }) && self.faults.drop_data_to == Some(to) {
+        let raw = out.frame.to_bytes();
+        let pkt = Packet::decode(&raw, &self.wire).expect("replica sends valid packet");
+        if pkt.bodies.len() == 1 {
+            let body = pkt.bodies.into_iter().next().expect("1 body");
+            if matches!(body, Body::Data { .. }) && self.faults.drop_data_to == Some(to) {
+                return;
+            }
+            if self.chance(self.faults.drop) {
+                return;
+            }
+            if self.chance(self.faults.dup) {
+                self.net.push(PendingMsg { from, to, bytes: raw.clone(), body: body.clone() });
+            }
+            self.net.push(PendingMsg { from, to, bytes: raw, body });
             return;
         }
-        if self.chance(self.faults.drop) {
-            return;
+        for body in pkt.bodies {
+            if matches!(body, Body::Data { .. }) && self.faults.drop_data_to == Some(to) {
+                continue;
+            }
+            if self.chance(self.faults.drop) {
+                continue;
+            }
+            let bytes = crate::codec::Message { env: pkt.env, body: body.clone() }.encode();
+            if self.chance(self.faults.dup) {
+                self.net.push(PendingMsg { from, to, bytes: bytes.clone(), body: body.clone() });
+            }
+            self.net.push(PendingMsg { from, to, bytes, body });
         }
-        if self.chance(self.faults.dup) {
-            self.net.push(PendingMsg { from, to, bytes: out.bytes.clone(), body: msg.body.clone() });
-        }
-        self.net.push(PendingMsg { from, to, bytes: out.bytes, body: msg.body });
     }
 
     fn collect_actions(&mut self, i: usize) -> Vec<Action> {
@@ -355,9 +374,9 @@ impl Cluster {
             return;
         }
         if w.replace {
-            self.disks[i] = w.records.clone();
+            self.disks[i] = w.records.iter().map(Frame::to_bytes).collect();
         } else {
-            self.disks[i].extend(w.records.clone());
+            self.disks[i].extend(w.records.iter().map(Frame::to_bytes));
         }
         hook.on_pre_persist(i, &w.records, w.replace, &self.disks[i], &self.replicas);
         for out in w.then {
@@ -393,13 +412,13 @@ impl Cluster {
         if allow_torn && let Some(first) = pending.into_iter().next() {
             if first.replace {
                 if self.chance(500) {
-                    self.disks[i] = first.records;
+                    self.disks[i] = first.records.into_iter().map(Frame::into_bytes).collect();
                     torn = true;
                 }
             } else {
                 let keep = self.pick(first.records.len() + 1);
                 if keep > 0 {
-                    self.disks[i].extend(first.records.into_iter().take(keep));
+                    self.disks[i].extend(first.records.into_iter().take(keep).map(Frame::into_bytes));
                     torn = true;
                 }
             }

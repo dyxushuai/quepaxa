@@ -254,6 +254,7 @@ impl Replica {
         if self.gate.issued() > before {
             self.watch.disk_issued(before, self.now);
         }
+        coalesce_send_runs(&mut self.actions, self.cfg.max_message_bytes as usize);
     }
 
     fn on_persisted(&mut self, id: PersistId) -> Result<(), Error> {
@@ -298,6 +299,64 @@ impl Replica {
         self.inbox.clear();
         self.gate.fence();
     }
+}
+
+fn any_run_can_coalesce(actions: &[Action]) -> bool {
+    if actions.len() <= 1 {
+        return false;
+    }
+    let mut start = 0;
+    while start < actions.len() {
+        while start < actions.len() && !matches!(actions[start], Action::Send(_)) {
+            start += 1;
+        }
+        let mut end = start;
+        while end < actions.len() && matches!(actions[end], Action::Send(_)) {
+            end += 1;
+        }
+        for i in start..end {
+            let Action::Send(oi) = &actions[i] else { continue };
+            for action_j in &actions[i + 1..end] {
+                let Action::Send(oj) = action_j else { continue };
+                if oi.to == oj.to
+                    && oi.class() == oj.class()
+                    && oi.frame.tail().is_empty()
+                    && oj.frame.tail().is_empty()
+                {
+                    return true;
+                }
+            }
+        }
+        start = end;
+    }
+    false
+}
+
+fn coalesce_send_runs(actions: &mut Vec<Action>, max_packet_bytes: usize) {
+    if !any_run_can_coalesce(actions) {
+        return;
+    }
+    let mut out = Vec::with_capacity(actions.len());
+    let mut run = Vec::new();
+    for action in actions.drain(..) {
+        match action {
+            Action::Send(item) => run.push(item),
+            other => {
+                if !run.is_empty() {
+                    out.extend(
+                        crate::codec::coalesce_outbound(core::mem::take(&mut run), max_packet_bytes)
+                            .into_iter()
+                            .map(Action::Send),
+                    );
+                }
+                out.push(other);
+            }
+        }
+    }
+    if !run.is_empty() {
+        out.extend(crate::codec::coalesce_outbound(run, max_packet_bytes).into_iter().map(Action::Send));
+    }
+    *actions = out;
 }
 
 #[cfg(feature = "model")]
@@ -360,6 +419,8 @@ mod content_tests;
 mod decided_tests;
 #[cfg(test)]
 mod egress_tests;
+#[cfg(test)]
+mod messages_tests;
 #[cfg(test)]
 mod mutant_kill_tests;
 #[cfg(test)]

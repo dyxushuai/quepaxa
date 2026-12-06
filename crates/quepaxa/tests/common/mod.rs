@@ -3,9 +3,13 @@
 #![allow(dead_code, reason = "each test binary uses a different part")]
 
 use bytes::Bytes;
-use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};
+use quepaxa::{Action, Config, Frame, Input, NodeId, Outbound, Replica, Timestamp};
 
 pub const T0: Timestamp = Timestamp(0);
+
+pub fn msg(o: Outbound) -> (usize, Input) {
+    (o.to.0 as usize, Input::Message(o.frame.into_bytes()))
+}
 
 pub fn config(members: &[u32]) -> Config {
     Config::new([9; 16], NodeId(members[0]), members.iter().copied().map(NodeId).collect(), [1; 32])
@@ -30,7 +34,7 @@ pub fn settle(r: &mut Replica, durable: &mut Vec<Bytes>) -> Vec<Action> {
                     if replace {
                         durable.clear();
                     }
-                    durable.extend(records);
+                    durable.extend(records.into_iter().map(Frame::into_bytes));
                     acks.push(id);
                 }
                 other => seen.push(other),

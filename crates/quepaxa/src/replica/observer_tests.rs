@@ -10,7 +10,7 @@ use bytes::Bytes;
 use super::tests::r_wire;
 use super::*;
 use crate::api::{Action, Config, Input};
-use crate::codec::{Body, Message};
+use crate::codec::Body;
 use crate::types::{NodeId, Slot, Timestamp};
 
 const MS: u64 = 1_000_000;
@@ -64,38 +64,39 @@ impl MiniCluster {
                 for a in out {
                     match a {
                         Action::Send(o) => {
-                            if matches!(
-                                Message::decode(&o.bytes, &r_wire()),
-                                Ok(Message { body: Body::CatchUp { .. }, .. })
-                            ) {
-                                self.catch_ups_sent[i] += 1;
+                            let raw = o.frame.to_bytes();
+                            if let Ok(pkt) = crate::codec::Packet::decode(&raw, &r_wire()) {
+                                self.catch_ups_sent[i] +=
+                                    pkt.bodies.iter().filter(|b| matches!(b, Body::CatchUp { .. })).count();
                             }
                             let to = o.to.0 as usize;
                             if to < self.replicas.len()
                                 && self.replicas[to].is_some()
                                 && !self.blocked.contains(&(i, to))
                             {
-                                queue.push_back((to, Input::Message(o.bytes)));
+                                queue.push_back((to, Input::Message(raw)));
                             }
                         }
                         Action::Persist { id, records, then, replace } => {
                             if replace {
                                 self.disks[i].clear();
                             }
-                            self.disks[i].extend(records);
+                            self.disks[i].extend(records.into_iter().map(crate::frame::Frame::into_bytes));
                             for o in then {
-                                if matches!(
-                                    Message::decode(&o.bytes, &r_wire()),
-                                    Ok(Message { body: Body::CatchUp { .. }, .. })
-                                ) {
-                                    self.catch_ups_sent[i] += 1;
+                                let raw = o.frame.to_bytes();
+                                if let Ok(pkt) = crate::codec::Packet::decode(&raw, &r_wire()) {
+                                    self.catch_ups_sent[i] += pkt
+                                        .bodies
+                                        .iter()
+                                        .filter(|b| matches!(b, Body::CatchUp { .. }))
+                                        .count();
                                 }
                                 let to = o.to.0 as usize;
                                 if to < self.replicas.len()
                                     && self.replicas[to].is_some()
                                     && !self.blocked.contains(&(i, to))
                                 {
-                                    queue.push_back((to, Input::Message(o.bytes)));
+                                    queue.push_back((to, Input::Message(raw)));
                                 }
                             }
                             queue.push_back((i, Input::Persisted(id)));
@@ -353,7 +354,8 @@ fn observer_read_barrier_completes_on_empty_cluster() {
         })
         .flatten()
         .filter(|o| {
-            matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::CatchUp { .. }, .. }))
+            crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                .is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::CatchUp { .. })))
         })
         .count();
     assert_eq!(catchups, 3, "initial follow probes every voting member behind Incarnation persist");

@@ -5,7 +5,7 @@ use std::hint::black_box;
 
 use bytes::Bytes;
 use criterion::{BatchSize, Criterion, SamplingMode, Throughput, criterion_group, criterion_main};
-use quepaxa::{Action, Config, Input, NodeId, Replica, Slot, Timestamp};
+use quepaxa::{Action, Config, Input, NodeId, Outbound, Replica, Slot, Timestamp, peek_header};
 
 fn replica(id: u32, n: u32) -> Replica {
     let cfg = Config::new([5; 16], NodeId(id), (0..n).map(NodeId).collect(), [id as u8 + 1; 32]);
@@ -28,9 +28,13 @@ fn deliver(rs: &mut [Replica], queue: &mut VecDeque<(usize, Input)>, acked: usiz
             r.poll_actions(&mut out);
             for a in out.drain(..) {
                 match a {
-                    Action::Send(o) => queue.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                    Action::Send(o) => {
+                        queue.push_back((o.to.0 as usize, Input::Message(o.frame.into_bytes())))
+                    }
                     Action::Persist { id, then, .. } => {
-                        queue.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        queue.extend(
+                            then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.frame.into_bytes()))),
+                        );
                         queue.push_back((i, Input::Persisted(id)));
                     }
                     Action::Commit { entries, .. } if i == 0 => committed += entries.len(),
@@ -108,9 +112,13 @@ fn bench(c: &mut Criterion) {
             let mut held = VecDeque::new();
             for a in out.drain(..) {
                 match a {
-                    Action::Send(o) => held.push_back((o.to.0 as usize, Input::Message(o.bytes))),
+                    Action::Send(o) => {
+                        held.push_back((o.to.0 as usize, Input::Message(o.frame.into_bytes())))
+                    }
                     Action::Persist { id, then, .. } => {
-                        held.extend(then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.bytes))));
+                        held.extend(
+                            then.into_iter().map(|o| (o.to.0 as usize, Input::Message(o.frame.into_bytes()))),
+                        );
                         held.push_back((0, Input::Persisted(id)));
                     }
                     _ => {}
@@ -173,6 +181,140 @@ fn bench(c: &mut Criterion) {
             },
             BatchSize::LargeInput,
         )
+    });
+    g.finish();
+
+    bench_phase2_broadcast_and_coalesce(c);
+}
+
+fn verify_five_member_broadcast_zero_copy(payload_len: usize) {
+    let mut rs: Vec<Replica> = (0..5).map(|id| replica(id, 5)).collect();
+    let mut q = VecDeque::new();
+    settle(&mut rs, &mut q);
+    let payload = Bytes::from(vec![0x42; payload_len]);
+    rs[1].propose(Timestamp(1), payload).unwrap();
+
+    let mut out = Vec::new();
+    rs[1].poll_actions(&mut out);
+    let data_sends: Vec<Outbound> = out
+        .drain(..)
+        .flat_map(|a| match a {
+            Action::Send(o) => vec![o],
+            Action::Persist { then, .. } => then,
+            _ => vec![],
+        })
+        .filter(|o| !o.frame.tail().is_empty())
+        .collect();
+    assert_eq!(data_sends.len(), 4, "expected 4 zero-copy Data broadcast frames");
+    let data_tail_ptr = data_sends[0].frame.tail_bytes().as_ptr();
+    for o in &data_sends {
+        assert!(peek_header(o.frame.head()).unwrap().is_broadcast());
+        assert_eq!(o.frame.tail_bytes().as_ptr(), data_tail_ptr);
+    }
+}
+
+fn verify_multi_slot_coalesce_and_fence() {
+    let mut cfg = Config::new([5; 16], NodeId(0), (0..5).map(NodeId).collect(), [1; 32]);
+    cfg.max_in_flight_slots = 16;
+    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    for a in out.drain(..) {
+        if let Action::Persist { id, .. } = a {
+            r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
+        }
+    }
+    r.poll_actions(&mut out);
+    out.clear();
+
+    for i in 0..8u32 {
+        r.propose(Timestamp(1), Bytes::from(format!("PUT k{i} v{i}"))).unwrap();
+        r.poll_actions(&mut out);
+        if i == 0 {
+            assert!(
+                out.iter().any(|a| matches!(a, Action::Persist { then, .. } if then.len() == 4)),
+                "initial slot must gate RecordRequests behind Reservation Persist fence: {out:?}"
+            );
+            assert!(
+                out.iter().all(|a| !matches!(a, Action::Send(_))),
+                "gated sends must not bypass Persist fence: {out:?}"
+            );
+        }
+        for a in out.drain(..) {
+            if let Action::Persist { id, .. } = a {
+                r.handle(Timestamp(1), Input::Persisted(id)).unwrap();
+            }
+        }
+        r.poll_actions(&mut out);
+        out.clear();
+    }
+
+    r.handle_timeout(Timestamp(2_000_000_000)).unwrap();
+    r.poll_actions(&mut out);
+    let sends: Vec<&Outbound> =
+        out.iter().filter_map(|a| if let Action::Send(o) = a { Some(o) } else { None }).collect();
+    assert_eq!(sends.len(), 4, "8 slots x 4 peers should coalesce to 4 packets: {sends:?}");
+    for o in sends {
+        assert_eq!(peek_header(o.frame.head()).unwrap().msg_count, 8);
+    }
+}
+
+fn bench_phase2_broadcast_and_coalesce(c: &mut Criterion) {
+    verify_five_member_broadcast_zero_copy(4 << 10);
+    verify_five_member_broadcast_zero_copy(64 << 10);
+    verify_multi_slot_coalesce_and_fence();
+
+    let mut g = c.benchmark_group("broadcast");
+    g.throughput(Throughput::Elements(1));
+    g.sampling_mode(SamplingMode::Flat);
+    let p4k = Bytes::from(vec![0x42; 4 << 10]);
+    g.bench_function("five_members_follower_4k", |b| {
+        b.iter_custom(|iters| run_propose_to_commit(5, 1, &p4k, iters))
+    });
+    let p64k = Bytes::from(vec![0x42; 64 << 10]);
+    g.bench_function("five_members_follower_64k", |b| {
+        b.iter_custom(|iters| run_propose_to_commit(5, 1, &p64k, iters))
+    });
+    g.finish();
+
+    let mut g = c.benchmark_group("coalesce");
+    g.throughput(Throughput::Elements(8));
+    g.bench_function("multi_slot_small_message_flush", |b| {
+        b.iter_custom(|iters| {
+            let mut r = replica(0, 5);
+            let mut out = Vec::new();
+            r.poll_actions(&mut out);
+            for a in out.drain(..) {
+                if let Action::Persist { id, .. } = a {
+                    r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
+                }
+            }
+            r.poll_actions(&mut out);
+            out.clear();
+
+            for i in 0..8u32 {
+                r.propose(Timestamp(1), Bytes::from(format!("PUT k{i} v{i}"))).unwrap();
+                r.poll_actions(&mut out);
+                for a in out.drain(..) {
+                    if let Action::Persist { id, .. } = a {
+                        r.handle(Timestamp(1), Input::Persisted(id)).unwrap();
+                    }
+                }
+                r.poll_actions(&mut out);
+                out.clear();
+            }
+
+            let mut now = 2_000_000_000u64;
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                r.handle_timeout(Timestamp(now)).unwrap();
+                r.poll_actions(&mut out);
+                black_box(out.len());
+                out.clear();
+                now += 2_000_000_000;
+            }
+            start.elapsed()
+        })
     });
     g.finish();
 }

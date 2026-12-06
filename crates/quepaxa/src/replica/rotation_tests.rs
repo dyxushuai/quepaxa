@@ -67,12 +67,14 @@ impl Loopback {
     }
 
     fn send(&mut self, from: usize, o: Outbound) {
-        self.egress_bytes[from] += o.bytes.len() as u64;
-        if let Ok(Message { body: Body::RecordRequest { .. }, .. }) = Message::decode(&o.bytes, &wire()) {
-            self.record_reqs[from] += 1;
+        let raw = o.frame.to_bytes();
+        self.egress_bytes[from] += raw.len() as u64;
+        if let Ok(pkt) = crate::codec::Packet::decode(&raw, &wire()) {
+            self.record_reqs[from] +=
+                pkt.bodies.iter().filter(|b| matches!(b, Body::RecordRequest { .. })).count() as u64;
         }
         let deliver = self.now + self.rtt_half_us * US;
-        self.push(deliver, Ev::Msg { to: o.to.0 as usize, bytes: o.bytes.to_vec() });
+        self.push(deliver, Ev::Msg { to: o.to.0 as usize, bytes: raw.to_vec() });
     }
 
     fn drain(&mut self, i: usize) {
@@ -82,7 +84,8 @@ impl Loopback {
             match a {
                 Action::Send(o) => self.send(i, o),
                 Action::Persist { id, then, .. } => {
-                    let gated = then.into_iter().map(|o| (o.to.0 as usize, o.bytes.to_vec())).collect();
+                    let gated =
+                        then.into_iter().map(|o| (o.to.0 as usize, o.frame.to_bytes().to_vec())).collect();
                     let done = self.now + self.persist_us * US;
                     self.push(done, Ev::Persist { node: i, id: id.0, then: gated });
                 }
@@ -119,7 +122,13 @@ impl Loopback {
                 }
                 Ev::Persist { node, id, then } => {
                     for (to, bytes) in then {
-                        self.send(node, Outbound { to: NodeId(to as u32), bytes: Bytes::from(bytes) });
+                        self.send(
+                            node,
+                            Outbound {
+                                to: NodeId(to as u32),
+                                frame: crate::frame::Frame::from_bytes(Bytes::from(bytes)),
+                            },
+                        );
                     }
                     self.rs[node].handle(Timestamp(at), Input::Persisted(PersistId(id))).unwrap();
                     self.drain(node);
@@ -188,8 +197,13 @@ fn lagging_leader_skips_slots_already_decided_by_peers() {
         drain_persisting(&mut r, Timestamp(2 * MS));
     }
     let make_msg = |body: Body| {
-        let env =
-            Envelope { cluster_id: r_wire().cluster_id, from: NodeId(1), to: NodeId(0), commit_index: 100 };
+        let env = Envelope {
+            cluster_id: r_wire().cluster_id,
+            from: NodeId(1),
+            to: NodeId(0),
+            commit_index: 100,
+            broadcast: false,
+        };
         Input::Message(Message { env, body }.encode())
     };
     let mut req_msgs = 0usize;
@@ -199,10 +213,12 @@ fn lagging_leader_skips_slots_already_decided_by_peers() {
         let body = Body::Entries { first: Slot(slot), proposals: alloc::vec![p], content: Vec::new() };
         r.handle(Timestamp(3 * MS + slot), make_msg(body)).unwrap();
         for o in drain_persisting(&mut r, Timestamp(3 * MS + slot)) {
-            match Message::decode(&o.bytes, &r_wire()).unwrap().body {
-                Body::RecordRequest { .. } => req_msgs += 1,
-                Body::Forward { .. } => forwarded += 1,
-                _ => {}
+            for b in crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire()).unwrap().bodies {
+                match b {
+                    Body::RecordRequest { .. } => req_msgs += 1,
+                    Body::Forward { .. } => forwarded += 1,
+                    _ => {}
+                }
             }
         }
     }
@@ -291,10 +307,10 @@ fn outgoing_leader_hands_on_forwards_from_lagging_follower_during_pending_rotati
         let p = proposal(1, 1, slot);
         let env = Envelope {
             cluster_id: r_wire().cluster_id,
-
             from: NodeId(1),
             to: NodeId(0),
             commit_index: slot + 1,
+            broadcast: false,
         };
         let body = Body::Entries { first: Slot(slot), proposals: alloc::vec![p], content: Vec::new() };
         r.handle(Timestamp(2 * MS + slot), Input::Message(Message { env, body }.encode())).unwrap();
@@ -313,13 +329,20 @@ fn outgoing_leader_hands_on_forwards_from_lagging_follower_during_pending_rotati
         },
         kind: Kind::App,
     };
-    let env = Envelope { cluster_id: r_wire().cluster_id, from: NodeId(2), to: NodeId(0), commit_index: 5 };
+    let env = Envelope {
+        cluster_id: r_wire().cluster_id,
+        from: NodeId(2),
+        to: NodeId(0),
+        commit_index: 5,
+        broadcast: false,
+    };
     let body = Body::Forward { seq: 0, batch: batch::encode(&[item]) };
     r.handle(Timestamp(3 * MS), Input::Message(Message { env, body }.encode())).unwrap();
     let sent = drain_persisting(&mut r, Timestamp(3 * MS));
     let forwarded_to_1 = sent.iter().any(|o| {
         o.to == NodeId(1)
-            && matches!(Message::decode(&o.bytes, &r_wire()), Ok(Message { body: Body::Forward { .. }, .. }))
+            && crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire())
+                .is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::Forward { .. })))
     });
     assert!(forwarded_to_1, "outgoing leader must hand lagging follower's forward on to node 1");
     assert!(r.proposers.is_empty(), "outgoing leader must not propose the entry itself");

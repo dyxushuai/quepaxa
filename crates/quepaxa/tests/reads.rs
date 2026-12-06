@@ -67,11 +67,14 @@ impl Net {
             for (i, r) in self.rs.iter_mut().enumerate() {
                 for a in drain(r) {
                     match a {
-                        Action::Send(o) => queue.push_back((i, o.to.0 as usize, Input::Message(o.bytes))),
+                        Action::Send(o) => {
+                            queue.push_back((i, o.to.0 as usize, Input::Message(o.frame.into_bytes())));
+                        }
                         Action::Persist { id, then, .. } => {
                             self.persists += 1;
                             queue.extend(
-                                then.into_iter().map(|o| (i, o.to.0 as usize, Input::Message(o.bytes))),
+                                then.into_iter()
+                                    .map(|o| (i, o.to.0 as usize, Input::Message(o.frame.into_bytes()))),
                             );
                             queue.push_back((i, i, Input::Persisted(id)));
                         }

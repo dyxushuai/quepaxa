@@ -98,11 +98,7 @@ impl Replica {
             return;
         };
         if !refs.is_empty() {
-            let pin = {
-                let (custody, entries) = (&mut self.custody, &self.entries);
-                custody.pin_for_proposer(slot, &refs, |id| entries.contains_ref(id))
-            };
-            match pin {
+            match self.custody.pin_for_proposer(slot, &refs, |id| self.entries.contains_ref(id)) {
                 Err(()) => {
                     if let Some(a) = self.proposers.remove(&slot) {
                         self.lost_slot(a.batch, self.me, a.started);
@@ -119,27 +115,41 @@ impl Replica {
                 Ok(_) => {}
             }
         } else {
-            let (custody, entries) = (&mut self.custody, &self.entries);
-            custody.drop_proposer(slot, |id| entries.contains_ref(id));
+            self.custody.drop_proposer(slot, |id| self.entries.contains_ref(id));
         }
-        let (me, now) = (self.me, self.now);
-        let h_ready = self.reservation.covers(slot);
-        let Some(a) = self.proposers.get_mut(&slot) else { return };
-        let resent = resend.then(|| a.prop.resent());
+        let (me, now, h_ready) = (self.me, self.now, self.reservation.covers(slot));
+        let resent = resend.then(|| self.proposers.get_mut(&slot).map(|a| a.prop.resent())).flatten();
         let wait = self.resend_wait(resent);
         let Some(a) = self.proposers.get_mut(&slot) else { return };
         a.phase = ProposerPhase::Requesting { sent_at: now, resend_at: now.after(wait) };
         let step = a.prop.step();
-        let reqs: Vec<(NodeId, Proposal)> =
+        let mut reqs: Vec<(NodeId, Proposal)> =
             a.prop.requests().filter(|(j, _)| !(resend && *j == me)).map(|(j, p)| (j, p.clone())).collect();
+        let same = (!step.is_multiple_of(4)
+            || reqs.iter().all(|(j, p)| *j == me || (step == 4 && p.priority == LEADER_PRIORITY)))
+            && reqs.windows(2).all(|w| w[0].1.priority == w[1].1.priority && w[0].1.key == w[1].1.key);
+        if same && let Some((last_j, proposal)) = reqs.pop() {
+            let gate = step == 4 && proposal.priority == LEADER_PRIORITY && !h_ready;
+            let has_me = last_j == me || reqs.iter().any(|(j, _)| *j == me);
+            let body = Body::RecordRequest { slot, step, proposal };
+            let peers = reqs.into_iter().map(|(j, _)| j).chain(core::iter::once(last_j));
+            if gate {
+                self.hold_broadcast(peers.filter(|&j| j != me), &body);
+                if has_me {
+                    self.send(me, body);
+                }
+            } else {
+                self.broadcast(peers, body);
+            }
+            return;
+        }
         for (j, proposal) in reqs {
             // The leader's own top-priority proposal (only ever sent at the first step) may
             // leave only once its reservation is durable; later phases may forward it freely.
             let gate = step == 4 && proposal.priority == LEADER_PRIORITY && !h_ready && j != me;
             let body = Body::RecordRequest { slot, step, proposal };
             if gate {
-                let out = self.encode(j, body);
-                self.gate.hold(out);
+                self.gate.hold(self.encode(j, body));
             } else {
                 self.send(j, body);
             }
@@ -307,13 +317,8 @@ impl Replica {
         if pieces.is_empty() {
             return;
         }
-        let routed_refs: Vec<_> = pieces
-            .iter()
-            .filter_map(|p| match *p {
-                Piece::Ref(r) => Some(r.id),
-                Piece::Entry(_) => None,
-            })
-            .collect();
+        let routed_refs: Vec<_> =
+            pieces.iter().filter_map(|p| if let Piece::Ref(r) = *p { Some(r.id) } else { None }).collect();
         let leader = self.target();
         self.watch.note_forwarded(leader, self.now);
         let (me, inc, max) = (self.me, self.incarnation, self.cfg.max_batch_bytes as usize);

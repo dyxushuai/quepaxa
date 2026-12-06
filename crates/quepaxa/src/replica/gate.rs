@@ -8,10 +8,11 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use bytes::Bytes;
 use core::mem;
 
 use crate::api::{Action, Error, Outbound};
+use crate::codec::coalesce_outbound;
+use crate::frame::Frame;
 use crate::types::PersistId;
 
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
@@ -25,7 +26,8 @@ struct InFlight<E> {
 pub(super) struct Gate<E> {
     next_persist: u64,
     acked: Option<u64>,
-    writes: Vec<Bytes>,
+    max_packet_bytes: usize,
+    writes: Vec<Frame>,
     /// The next `Persist` replaces all earlier records.
     replace: bool,
     gated: Vec<Outbound>,
@@ -35,10 +37,11 @@ pub(super) struct Gate<E> {
 
 impl<E> Gate<E> {
     /// A gate for a new incarnation whose first durable record is `incarnation`.
-    pub fn new(incarnation: Bytes) -> Self {
+    pub fn new(incarnation: Frame, max_packet_bytes: usize) -> Self {
         Self {
             next_persist: 0,
             acked: None,
+            max_packet_bytes,
             writes: alloc::vec![incarnation],
             replace: false,
             gated: Vec::new(),
@@ -62,12 +65,12 @@ impl<E> Gate<E> {
         self.ready() && self.writes.is_empty() && self.in_flight.is_empty()
     }
 
-    pub fn write(&mut self, record: Bytes) {
+    pub fn write(&mut self, record: Frame) {
         self.writes.push(record);
     }
 
     /// Replaces every earlier record with `records`, which must reflect all writes so far.
-    pub fn checkpoint(&mut self, records: Vec<Bytes>) {
+    pub fn checkpoint(&mut self, records: Vec<Frame>) {
         self.writes = records;
         self.replace = true;
     }
@@ -117,10 +120,12 @@ impl<E> Gate<E> {
         }
         let id = self.next_persist;
         self.next_persist += 1;
+        let gated = mem::take(&mut self.gated);
+        let then = if gated.len() > 1 { coalesce_outbound(gated, self.max_packet_bytes) } else { gated };
         actions.push(Action::Persist {
             id: PersistId(id),
             records: mem::take(&mut self.writes),
-            then: mem::take(&mut self.gated),
+            then,
             replace: mem::take(&mut self.replace),
         });
         self.in_flight.push_back(InFlight { id, effects: mem::take(&mut self.effects), parked: Vec::new() });
@@ -151,7 +156,12 @@ impl<E> Gate<E> {
         let mut effects = Vec::new();
         while self.in_flight.front().is_some_and(|f| f.id <= id) {
             let Some(mut done) = self.in_flight.pop_front() else { break };
-            actions.extend(done.parked.into_iter().map(Action::Send));
+            let coalesced = if done.parked.len() > 1 {
+                coalesce_outbound(done.parked, self.max_packet_bytes)
+            } else {
+                done.parked
+            };
+            actions.extend(coalesced.into_iter().map(Action::Send));
             effects.append(&mut done.effects);
         }
         Ok(effects)
@@ -169,13 +179,21 @@ impl<E> Gate<E> {
 mod tests {
     use super::*;
     use crate::types::NodeId;
+    use bytes::Bytes;
+
+    fn frame(b: &'static [u8]) -> Frame {
+        Frame::from_bytes(Bytes::from_static(b))
+    }
 
     fn out(n: u8) -> Outbound {
-        Outbound { to: NodeId(1), bytes: Bytes::from(alloc::vec![n]) }
+        Outbound { to: NodeId(1), frame: Frame::from_bytes(Bytes::from(alloc::vec![n])) }
     }
 
     fn sent(actions: &[Action]) -> Vec<u8> {
-        actions.iter().filter_map(|a| if let Action::Send(o) = a { Some(o.bytes[0]) } else { None }).collect()
+        actions
+            .iter()
+            .filter_map(|a| if let Action::Send(o) = a { Some(o.frame.head()[0]) } else { None })
+            .collect()
     }
 
     fn persists(actions: &[Action]) -> Vec<(u64, usize, Vec<u8>)> {
@@ -183,7 +201,7 @@ mod tests {
             .iter()
             .filter_map(|a| match a {
                 Action::Persist { id, records, then, .. } => {
-                    Some((id.0, records.len(), then.iter().map(|o| o.bytes[0]).collect()))
+                    Some((id.0, records.len(), then.iter().map(|o| o.frame.head()[0]).collect()))
                 }
                 _ => None,
             })
@@ -191,7 +209,7 @@ mod tests {
     }
 
     fn started() -> (Gate<u32>, Vec<Action>) {
-        let mut g = Gate::new(Bytes::from_static(b"inc"));
+        let mut g = Gate::new(frame(b"inc"), 1 << 20);
         let mut a = Vec::new();
         g.flush(&mut a);
         assert_eq!(g.persisted(PersistId(0), &mut a), Ok(Vec::new()));
@@ -201,7 +219,7 @@ mod tests {
 
     #[test]
     fn nothing_leaves_before_the_incarnation_is_durable() {
-        let mut g = Gate::new(Bytes::from_static(b"inc"));
+        let mut g = Gate::new(frame(b"inc"), 1 << 20);
         let mut a = Vec::new();
         g.send(out(1), &mut a);
         assert_eq!(g.after_durable(7), None);
@@ -214,7 +232,7 @@ mod tests {
     #[test]
     fn replies_ride_the_persist_of_the_state_they_report() {
         let (mut g, mut a) = started();
-        g.write(Bytes::from_static(b"reg"));
+        g.write(frame(b"reg"));
         g.send_after_durable(out(2), &mut a);
         g.send(out(3), &mut a);
         g.flush(&mut a);
@@ -225,7 +243,7 @@ mod tests {
     #[test]
     fn work_waiting_only_on_writes_in_flight_is_parked_without_a_new_persist() {
         let (mut g, mut a) = started();
-        g.write(Bytes::from_static(b"reg"));
+        g.write(frame(b"reg"));
         g.flush(&mut a);
         a.clear();
         g.send_after_durable(out(4), &mut a);
@@ -255,7 +273,7 @@ mod tests {
     fn one_acknowledgement_covers_every_earlier_persist() {
         let (mut g, mut a) = started();
         for n in 0..2 {
-            g.write(Bytes::from_static(b"reg"));
+            g.write(frame(b"reg"));
             g.send_after_durable(out(n), &mut a);
             assert_eq!(g.after_durable(u32::from(n)), None);
             g.flush(&mut a);
@@ -267,10 +285,10 @@ mod tests {
     #[test]
     fn a_checkpoint_replaces_pending_writes() {
         let (mut g, mut a) = started();
-        g.write(Bytes::from_static(b"reg"));
-        g.checkpoint(alloc::vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
+        g.write(frame(b"reg"));
+        g.checkpoint(alloc::vec![frame(b"a"), frame(b"b")]);
         g.flush(&mut a);
-        g.write(Bytes::from_static(b"reg"));
+        g.write(frame(b"reg"));
         g.flush(&mut a);
         let replace: Vec<_> = a
             .iter()
@@ -283,12 +301,57 @@ mod tests {
     #[test]
     fn fencing_drops_waiting_work() {
         let (mut g, mut a) = started();
-        g.write(Bytes::from_static(b"reg"));
+        g.write(frame(b"reg"));
         g.send_after_durable(out(6), &mut a);
         assert_eq!(g.after_durable(3), None);
         g.fence();
         g.flush(&mut a);
         assert!(a.is_empty());
+    }
+
+    #[test]
+    fn coalesces_within_then_and_parked_without_crossing_fences() {
+        use crate::codec::{Body, Envelope, Message, Packet, WireCtx};
+        use crate::types::Slot;
+
+        let wire = WireCtx { cluster_id: [5; 16], max_message_bytes: 1 << 16, max_value_bytes: 1 << 15 };
+        let msg = |slot| {
+            let env = Envelope {
+                cluster_id: wire.cluster_id,
+                from: NodeId(0),
+                to: NodeId(1),
+                commit_index: slot,
+                broadcast: false,
+            };
+            Outbound {
+                to: NodeId(1),
+                frame: Message { env, body: Body::CatchUp { from: Slot(slot) } }.encode_frame(),
+            }
+        };
+
+        let (mut g, mut a) = started();
+        g.write(frame(b"r1"));
+        g.send_after_durable(msg(1), &mut a);
+        g.send_after_durable(msg(2), &mut a);
+        g.flush(&mut a);
+
+        let Action::Persist { id, then, .. } = &a[0] else { panic!("expected Persist") };
+        assert_eq!(then.len(), 1);
+        let pkt = Packet::decode(&then[0].frame.to_bytes(), &wire).unwrap();
+        assert_eq!(pkt.bodies.len(), 2);
+
+        let id = *id;
+        a.clear();
+        g.send_after_durable(msg(3), &mut a);
+        g.send_after_durable(msg(4), &mut a);
+        g.flush(&mut a);
+        assert!(a.is_empty());
+
+        g.persisted(id, &mut a).unwrap();
+        assert_eq!(a.len(), 1);
+        let Action::Send(o) = &a[0] else { panic!("expected Send") };
+        let pkt = Packet::decode(&o.frame.to_bytes(), &wire).unwrap();
+        assert_eq!(pkt.bodies.len(), 2);
     }
 
     proptest::proptest! {
@@ -305,7 +368,7 @@ mod tests {
             let (mut tag, mut deferred, mut ran) = (0u8, 0u32, Vec::new());
             for op in ops {
                 match op {
-                    0 => { g.write(Bytes::new()); writes += 1; }
+                    0 => { g.write(Frame::new()); writes += 1; }
                     1 => { g.send_after_durable(out(tag), &mut a); written_at.push((tag, writes)); tag = tag.wrapping_add(1); }
                     2 => { if let Some(e) = g.after_durable(deferred) { ran.push(e); } deferred += 1; }
                     3 => {

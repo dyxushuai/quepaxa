@@ -36,7 +36,7 @@ Pass every durable record, in write order, to [`Replica::new`](crate::Replica::n
 
 ```
 use bytes::Bytes;
-use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};
+use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 
 /// Runs a single-member replica until it is quiet; returns its payload commits.
 fn settle(r: &mut Replica, disk: &mut Vec<Bytes>) -> Vec<Bytes> {
@@ -48,7 +48,7 @@ fn settle(r: &mut Replica, disk: &mut Vec<Bytes>) -> Vec<Bytes> {
             match action {
                 Action::Persist { id, records, replace, .. } => {
                     if replace { disk.clear(); }
-                    disk.extend(records);
+                    disk.extend(records.into_iter().map(Frame::into_bytes));
                     r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
                 }
                 Action::Commit { entries, .. } => committed.extend(entries.into_iter().map(|e| e.payload)),

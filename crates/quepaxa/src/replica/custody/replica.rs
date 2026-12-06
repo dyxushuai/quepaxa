@@ -81,14 +81,10 @@ impl Replica {
         {
             Disseminated::Inline(pieces) => pieces,
             Disseminated::Remote { piece, id, bytes } => {
-                let n_peers = self.log_state.schedule().everyone().len();
-                for i in 0..n_peers {
-                    let peer = self.log_state.schedule().everyone()[i];
-                    if peer != self.me {
-                        self.metrics.data_sent += 1;
-                        self.send(peer, Body::Data { id, bytes: bytes.clone() });
-                    }
-                }
+                let peers: Vec<NodeId> =
+                    self.log_state.schedule().everyone().iter().copied().filter(|&p| p != self.me).collect();
+                self.metrics.data_sent += peers.len() as u64;
+                self.broadcast(peers, Body::Data { id, bytes });
                 alloc::vec![piece]
             }
         }

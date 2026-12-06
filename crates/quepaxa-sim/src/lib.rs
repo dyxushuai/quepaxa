@@ -18,7 +18,7 @@ mod trace;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use bytes::Bytes;
-use quepaxa::{Config, Input, NodeId, Outbound, PersistId, ProposalId, Replica, Slot, Timestamp};
+use quepaxa::{Config, Frame, Input, NodeId, Outbound, PersistId, ProposalId, Replica, Slot, Timestamp};
 
 pub use config::{Report, SimConfig, WriteWeights};
 pub use rng::SplitMix64;
@@ -58,7 +58,7 @@ enum Event {
 
 struct PendingPersist {
     id: u64,
-    records: Vec<Bytes>,
+    records: Vec<Frame>,
     then: Vec<Outbound>,
     replace: bool,
 }
@@ -430,13 +430,13 @@ impl Sim {
             if first.replace {
                 // Replacement is atomic (write-new-then-rename): all or nothing.
                 if self.rng.below(2) == 0 {
-                    self.nodes[i].durable = first.records;
+                    self.nodes[i].durable = first.records.into_iter().map(Frame::into_bytes).collect();
                     self.custody.on_replace(i, &self.nodes[i].durable).map_err(|e| self.fail(&e))?;
                 }
             } else {
                 let keep = self.rng.below(first.records.len() as u64 + 1) as usize;
                 let prev = self.nodes[i].durable.len();
-                self.nodes[i].durable.extend(first.records.into_iter().take(keep));
+                self.nodes[i].durable.extend(first.records.into_iter().take(keep).map(Frame::into_bytes));
                 self.custody.on_append(i, &self.nodes[i].durable[prev..]).map_err(|e| self.fail(&e))?;
             }
         }
@@ -532,12 +532,13 @@ impl Sim {
                 let n = &mut self.nodes[node];
                 let pos = n.pending.iter().position(|p| p.id == id).expect("persist completes once");
                 let p = n.pending.remove(pos);
+                let records = p.records.into_iter().map(Frame::into_bytes);
                 let custody_check = if p.replace {
-                    n.durable = p.records;
+                    n.durable = records.collect();
                     self.custody.on_replace(node, &n.durable)
                 } else {
                     let prev = n.durable.len();
-                    n.durable.extend(p.records);
+                    n.durable.extend(records);
                     self.custody.on_append(node, &n.durable[prev..])
                 };
                 if let Err(e) = custody_check {
