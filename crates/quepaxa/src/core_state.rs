@@ -11,7 +11,7 @@ use crate::types::NodeId;
 
 /// Only this version is read; earlier ones are rejected (no compatibility before 1.0).
 const VERSION: u8 = 6;
-const FLAG_HAS_EXT: u8 = 1 << 0;
+const FLAG_HAS_EXT: u8 = 0x01;
 const CRITICAL_MASK: u8 = 0xF0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,6 +218,30 @@ mod tests {
         };
         let others: Vec<NodeId> = (5..8).map(NodeId).collect();
         assert!(CoreState::decode(&state.encode(), &others, CLUSTER).is_err());
+    }
+
+    #[test]
+    fn decode_for_recovery_checks_leader_count_bounds() {
+        let mut hdr = Vec::new();
+        hdr.push(VERSION);
+        hdr.push(0);
+        hdr.extend_from_slice(&CLUSTER);
+        hdr.extend_from_slice(&1u64.to_le_bytes());
+
+        let mut zero = hdr.clone();
+        zero.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(zero)), Err(DecodeError::BadTag));
+
+        let mut max_ok = hdr.clone();
+        max_ok.extend_from_slice(&(MAX_MEMBERS as u32).to_le_bytes());
+        for i in 0..MAX_MEMBERS as u32 {
+            max_ok.extend_from_slice(&i.to_le_bytes());
+        }
+        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(max_ok)), Err(DecodeError::Truncated));
+
+        let mut over = hdr;
+        over.extend_from_slice(&((MAX_MEMBERS as u32) + 1).to_le_bytes());
+        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(over)), Err(DecodeError::BadTag));
     }
 
     #[test]

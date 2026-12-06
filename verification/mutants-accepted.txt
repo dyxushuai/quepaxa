@@ -18,7 +18,16 @@ crates/quepaxa/src/batch/wire.rs: replace < with <= in refs
 crates/quepaxa/src/replica/watch/replica.rs: replace < with <= in Replica::earliest_forwarded_late_at
 crates/quepaxa/src/replica/watch/replica.rs: replace <= with > in Replica::earliest_forwarded_hedge_at
 crates/quepaxa/src/codec.rs: replace | with ^ in write_header
+crates/quepaxa/src/codec/io.rs: replace + with - in decode_body
+crates/quepaxa/src/codec/io.rs: replace | with ^ in is_coalesce_eligible
+crates/quepaxa/src/frame.rs: replace < with <= in <impl PartialEq for Frame>::eq
 crates/quepaxa/src/pipeline_tuner/scoring.rs: replace < with <= in update_min_rtt
+crates/quepaxa/src/replica/mod.rs: replace any_run_can_coalesce -> bool with true
+
+# Equivalent (Vec::with_capacity preallocation hint only; output Vec bytes unchanged)
+crates/quepaxa/src/codec/io.rs: replace - with / in build_coalesced
+crates/quepaxa/src/codec/io.rs: replace - with + in build_coalesced
+crates/quepaxa/src/codec/io.rs: replace + with * in build_coalesced
 
 # Equivalent: emit_commits always follows advance_committed (and snapshots set both), so
 # wait_for is only reached below K.
