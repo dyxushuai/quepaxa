@@ -1,13 +1,13 @@
-diff --git a/examples/kv-tokio/src/peer_io.rs b/examples/kv-tokio/src/peer_io.rs
+diff --git a/examples/kv-tokio/src/peer_io/tcp.rs b/examples/kv-tokio/src/peer_io/tcp.rs
 index 0000000..0000000 100644
---- a/examples/kv-tokio/src/peer_io.rs
-+++ b/examples/kv-tokio/src/peer_io.rs
-@@ -215,7 +215,7 @@ async fn send_frame(w: &mut (impl AsyncWrite + Unpin), frame: &[u8], pacing: Fra
-         }
-         return true;
-     }
--    for chunk in frame.chunks(BULK_CHUNK) {
-+    for chunk in frame.chunks(BULK_CHUNK.max(frame.len())) {
+--- a/examples/kv-tokio/src/peer_io/tcp.rs
++++ b/examples/kv-tokio/src/peer_io/tcp.rs
+@@ -90,7 +90,7 @@ async fn send_hello(w: &mut (impl AsyncWrite + Unpin), me: u32) -> bool {
+ }
+ 
+ async fn send_paced_slice(w: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> bool {
+-    for chunk in bytes.chunks(BULK_CHUNK) {
++    for chunk in bytes.chunks(BULK_CHUNK.max(bytes.len())) {
          let started = tokio::time::Instant::now();
          if !within_stall(async {
              w.write_all(chunk).await?;

@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0 any minor version may be breaking.
 
+## 0.12.0 — 2026-12-06
+
+Offline disaster recovery (`Replica::recover_new_cluster`), C ABI `0.14` with zero-copy
+2-segment borrowed frame exposure, and `examples/kv-tokio` dual-transport (`TCP`/`mTLS`
+and 4-stream `QUIC`) with `QXTP` zero-RTT framing and vectored I/O.
+
+- `quepaxa`: add `Replica::recover_new_cluster` (and `CoreState::decode_for_recovery`)
+  for offline recovery into a new `cluster_id`, preserving `next = through + 1` and
+  `dedup`, resetting `Schedule` to epoch `0`, and issuing `Action::Persist { replace: true }`.
+- `quepaxa-ffi`: bump C ABI to `0.14`; expose borrowed `qpx_bytes head` + `qpx_bytes tail`
+  on `qpx_action`, `qpx_action_record`, and `qpx_action_then`; add `qpx_incarnation`,
+  `qpx_emitted_index`, `qpx_wire_cluster_id`, `qpx_peek_header` (`qpx_packet_header`),
+  `qpx_members_count`, `qpx_member` (`qpx_member_view`), `qpx_propose_leader_order`, and
+  `qpx_recover_new_cluster`.
+- `kv-tokio`: split `peer_io` into `{mod,tcp,quic,tls,tests}`; add vectored TCP batch
+  writes (`write_vectored`), bounded `BytesMut` slab reading (`split_to(len).freeze()`),
+  vectored WAL writes (`Log::{append,replace}(&[Frame])`), optional `tokio-rustls` mTLS
+  (`--tls-ca`/`--tls-cert`/`--tls-key` and deterministic `--tls-self-signed`), QUIC
+  backend (`--transport quic`, `quinn`, 1 connection + 4 unidirectional streams per peer
+  with `write_chunks`), ALPN `quepaxa-transport/1`, and 8-byte unidirectional `QXTP`
+  stream/connection preface.
+
 ## 0.11.0 — 2026-12-06
 
 Zero-copy 2-segment `Frame` API, Format 1.0 (`Wire v4`, `Durable v4` with header CRC-32C,

@@ -6,6 +6,7 @@
 //!          [--peers 3=127.0.0.1:7103] [--etcd 127.0.0.1:2379] [--retransmit-ms 400] [--hedge-max-ms 3000]
 //!          [--placement on] [--placement-periods 30000,120000] [--max-in-flight-slots 10]
 //!          [--hedge-min-ms 3000] [--inline-batch-bytes 1024] [--admission-bytes 16777216] [--follow-ms 50]
+//!          [--transport tcp|quic] [--tls-self-signed | --tls-ca CA --tls-cert CERT --tls-key KEY]
 //! ```
 //!
 //! `--retransmit-ms`, `--hedge-min-ms` and `--hedge-max-ms` set the replica's
@@ -37,9 +38,9 @@
 //! then exits with status 0 (`Action::Retired`); its data directory may then be deleted.
 //! `RECONFIGURE` only names replicas with a known address.
 //!
-//! Trusted networks only: peer connections are not authenticated or encrypted, and the
-//! peer id is whatever the connecting side claims. Put replicas on a private network or
-//! behind mTLS (e.g. a mesh sidecar) before exposing them.
+//! Peer transport defaults to plaintext TCP (`--transport tcp`), or QUIC over TLS 1.3
+//! (`--transport quic`). Pass `--tls-ca`, `--tls-cert`, and `--tls-key` for mTLS (or
+//! `--tls-self-signed` for deterministic dev-CA mTLS across local processes).
 
 mod apply;
 mod client;
@@ -91,6 +92,11 @@ struct Args {
     inline_batch_bytes: Option<u32>,
     admission_bytes: Option<u64>,
     follow_ms: Option<u64>,
+    transport: peer_io::TransportKind,
+    tls_ca: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_self_signed: bool,
 }
 
 const MILLI: u64 = 1_000_000;
@@ -102,6 +108,8 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut placement_periods, mut max_in_flight_slots, mut hedge_min_ms) = (None, None, None);
     let (mut inline_batch_bytes, mut admission_bytes, mut tune_in_flight_slots, mut follow_ms) =
         (None, None, false, None);
+    let mut transport = peer_io::TransportKind::Tcp;
+    let (mut tls_ca, mut tls_cert, mut tls_key, mut tls_self_signed) = (None, None, None, false);
     let addrs = |flag: &str, value: &str| -> Result<Vec<(u32, SocketAddr)>, String> {
         value
             .split(',')
@@ -115,6 +123,10 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             .collect()
     };
     while let Some(flag) = it.next() {
+        if flag == "--tls-self-signed" {
+            tls_self_signed = true;
+            continue;
+        }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--id" => id = Some(value.parse().map_err(|e| format!("--id: {e}"))?),
@@ -168,8 +180,25 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                 admission_bytes = Some(value.parse().map_err(|e| format!("--admission-bytes: {e}"))?)
             }
             "--follow-ms" => follow_ms = Some(value.parse().map_err(|e| format!("--follow-ms: {e}"))?),
+            "--transport" => {
+                transport = match value.as_str() {
+                    "tcp" => peer_io::TransportKind::Tcp,
+                    "quic" => peer_io::TransportKind::Quic,
+                    _ => return Err("--transport: expected tcp or quic".to_owned()),
+                }
+            }
+            "--tls-ca" => tls_ca = Some(PathBuf::from(value)),
+            "--tls-cert" => tls_cert = Some(PathBuf::from(value)),
+            "--tls-key" => tls_key = Some(PathBuf::from(value)),
             other => return Err(format!("unknown flag {other}")),
         }
+    }
+    let tls_custom_any = tls_ca.is_some() || tls_cert.is_some() || tls_key.is_some();
+    if tls_custom_any && (tls_ca.is_none() || tls_cert.is_none() || tls_key.is_none()) {
+        return Err("--tls-ca, --tls-cert, and --tls-key must all be set together".to_owned());
+    }
+    if tls_self_signed && tls_custom_any {
+        return Err("--tls-self-signed cannot be combined with --tls-ca/--tls-cert/--tls-key".to_owned());
     }
     let mut ids: Vec<u32> = members.iter().chain(&peers).map(|(i, _)| *i).collect();
     ids.sort_unstable();
@@ -195,7 +224,22 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         inline_batch_bytes,
         admission_bytes,
         follow_ms,
+        transport,
+        tls_ca,
+        tls_cert,
+        tls_key,
+        tls_self_signed,
     })
+}
+
+fn tls_mode(args: &Args) -> peer_io::tls::TlsMode {
+    if args.tls_self_signed {
+        peer_io::tls::TlsMode::SelfSigned
+    } else if let (Some(ca), Some(cert), Some(key)) = (&args.tls_ca, &args.tls_cert, &args.tls_key) {
+        peer_io::tls::TlsMode::Custom { ca: ca.clone(), cert: cert.clone(), key: key.clone() }
+    } else {
+        peer_io::tls::TlsMode::Disabled
+    }
 }
 
 /// The replica's configuration: what the flags set, `Config::new`'s defaults otherwise.
@@ -265,10 +309,39 @@ async fn main() {
     let (disk, records) = Disk::open(&args.data).expect("open data directory");
     let replica = Replica::new(cfg, records, Timestamp(0)).expect("recover replica");
 
-    let (peers, listen) = peer_io::tcp_peers(args.id, args.members.iter().chain(&args.peers).copied());
-    let listen = listen.expect("--members or --peers must include --id");
+    let all_addrs: Vec<(u32, SocketAddr)> = args.members.iter().chain(&args.peers).copied().collect();
+    let listen = all_addrs
+        .iter()
+        .find_map(|&(id, addr)| (id == args.id).then_some(addr))
+        .expect("--members or --peers must include --id");
     // Bounded: a busy replica thread holds peers and clients back; their tasks await room.
     let (events, rx) = tmpsc::channel(65_536);
+    let tls_mode = tls_mode(&args);
+    let peers = match args.transport {
+        peer_io::TransportKind::Tcp => {
+            let tls = peer_io::tls::build_tls_config(&tls_mode).unwrap_or_else(|e| {
+                eprintln!("kv-tokio: {e}");
+                std::process::exit(2);
+            });
+            let (peers, _) = peer_io::tcp_peers(args.id, all_addrs, tls.as_ref());
+            let peer_listener = TcpListener::bind(listen).await.expect("bind peer address");
+            peer_io::spawn_tcp_inbound(peer_listener, events.clone(), tls.as_ref());
+            peers
+        }
+        peer_io::TransportKind::Quic => {
+            let tls = peer_io::tls::quic_tls_config(&tls_mode).unwrap_or_else(|e| {
+                eprintln!("kv-tokio: {e}");
+                std::process::exit(2);
+            });
+            let (endpoint, client_cfg) = peer_io::quic::bind_endpoint(listen, &tls).unwrap_or_else(|e| {
+                eprintln!("kv-tokio: {e}");
+                std::process::exit(2);
+            });
+            let peers = peer_io::quic::quic_peers(args.id, &endpoint, &client_cfg, &tls, all_addrs);
+            peer_io::quic::spawn_quic_inbound(endpoint, events.clone());
+            peers
+        }
+    };
     let mut node = Node::new(replica, disk, peers, args.snapshot_every, events.clone());
     node.admit_up_to(admit);
     if let Err(e) = node.restore() {
@@ -277,9 +350,8 @@ async fn main() {
     }
     sync::thread::spawn(move || node.run(rx));
 
-    let peer_listener = TcpListener::bind(listen).await.expect("bind peer address");
     let client_listener = TcpListener::bind(args.client).await.expect("bind client address");
-    eprintln!("kv-tokio {}: peers on {listen}, clients on {}", args.id, args.client);
+    eprintln!("kv-tokio {}: peers on {listen} ({:?}), clients on {}", args.id, args.transport, args.client);
     if let Some(addr) = args.etcd {
         let service = grpc::KvServer::new(grpc::EtcdKv::new(events.clone(), cluster_id, args.id));
         eprintln!("kv-tokio {}: etcd v3 KV API on {addr}", args.id);
@@ -297,7 +369,6 @@ async fn main() {
             }
         });
     }
-    peer_io::spawn_tcp_inbound(peer_listener, events.clone());
     while let Ok((s, _)) = client_listener.accept().await {
         let _ = s.set_nodelay(true);
         let (r, w) = s.into_split();
@@ -369,5 +440,14 @@ mod tests {
         assert!(Replica::new(zero, [], Timestamp(0)).is_err(), "the replica's own validation refuses it");
         let bad = args(&format!("{base} --retransmit-ms soon")).err().unwrap();
         assert!(bad.starts_with("--retransmit-ms"), "{bad}");
+        assert_eq!(args(base).unwrap().transport, peer_io::TransportKind::Tcp);
+        assert_eq!(
+            args(&format!("{base} --transport quic")).unwrap().transport,
+            peer_io::TransportKind::Quic
+        );
+        assert!(args(&format!("{base} --transport sctp")).is_err());
+        assert!(args(&format!("{base} --tls-self-signed")).unwrap().tls_self_signed);
+        assert!(args(&format!("{base} --tls-ca ca.pem")).is_err());
+        assert!(args(&format!("{base} --tls-self-signed --tls-ca a --tls-cert b --tls-key c")).is_err());
     }
 }

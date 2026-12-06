@@ -2,8 +2,7 @@
 //! onto the dedicated writer thread with bounded unwritten backpressure, gates `then`
 //! outbound messages until durable, and fences permanently on any storage failure.
 
-use bytes::Bytes;
-use quepaxa::PersistId;
+use quepaxa::{Frame, PersistId};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
@@ -72,7 +71,7 @@ impl Written {
 #[derive(Debug)]
 struct PendingPersist {
     id: PersistId,
-    records: Vec<Bytes>,
+    records: Vec<Frame>,
     then: Vec<quepaxa::Outbound>,
     replace: bool,
 }
@@ -119,7 +118,7 @@ impl Persister {
     }
 
     /// Buffers a persist action until `flush()`; ignored once fenced.
-    pub fn queue(&mut self, id: PersistId, records: Vec<Bytes>, then: Vec<quepaxa::Outbound>, replace: bool) {
+    pub fn queue(&mut self, id: PersistId, records: Vec<Frame>, then: Vec<quepaxa::Outbound>, replace: bool) {
         if matches!(self.phase, WriterPhase::Fenced) {
             return;
         }
@@ -251,7 +250,7 @@ fn write_persists(
             batch.extend(more);
         }
         total += batch_bytes(&batch);
-        let mut appends: Vec<Bytes> = Vec::new();
+        let mut appends: Vec<Frame> = Vec::new();
         let (mut last, mut then, mut ok) = (None, Vec::new(), true);
         for p in batch {
             if p.replace {
@@ -306,9 +305,9 @@ mod tests {
         let mut p = Persister::new();
         let msg = quepaxa::Outbound {
             to: quepaxa::NodeId(1),
-            frame: quepaxa::Frame::from_bytes(Bytes::from_static(b"gated")),
+            frame: Frame::from_bytes(bytes::Bytes::from_static(b"gated")),
         };
-        p.queue(PersistId(1), vec![Bytes::from_static(b"r1")], vec![msg], false);
+        p.queue(PersistId(1), vec![Frame::from_bytes(bytes::Bytes::from_static(b"r1"))], vec![msg], false);
         p.push_test_report(PersistId(1), false);
         let outcomes = p.drain_outcomes();
         assert_eq!(outcomes.len(), 1);

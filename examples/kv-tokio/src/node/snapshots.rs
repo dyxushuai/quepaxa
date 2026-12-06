@@ -1,10 +1,16 @@
 //! Snapshot lifecycle coordination for `Node`: periodic local snapshot triggers,
 //! inbound peer snapshot fetch/install state, and latest durable snapshot cache.
 
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
 
 use crate::apply::Job;
 use crate::storage::SnapshotWriter;
+
+/// Minimum interval between snapshot requests so repeated `Action::SnapshotNeeded` events
+/// from multiple peers do not flip the expected sender mid-transfer.
+const SNAPSHOT_REQUEST_COOLDOWN: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotSave {
@@ -15,7 +21,7 @@ enum SnapshotSave {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotFetch {
     Idle,
-    Requested { from: u32 },
+    Requested { from: u32, requested_at: Instant },
 }
 
 pub struct Snapshots {
@@ -47,12 +53,19 @@ impl Snapshots {
         self.own = Some((through, bytes));
     }
 
-    pub fn request_from(&mut self, from: u32) {
-        self.fetch = SnapshotFetch::Requested { from };
+    /// Records `from` and returns `true` if no snapshot request is within cooldown.
+    pub fn should_request(&mut self, from: u32, now: Instant) -> bool {
+        if let SnapshotFetch::Requested { requested_at, .. } = self.fetch
+            && now.saturating_duration_since(requested_at) < SNAPSHOT_REQUEST_COOLDOWN
+        {
+            return false;
+        }
+        self.fetch = SnapshotFetch::Requested { from, requested_at: now };
+        true
     }
 
     pub fn expects_from(&self, from: u32) -> bool {
-        self.fetch == (SnapshotFetch::Requested { from })
+        matches!(self.fetch, SnapshotFetch::Requested { from: expected, .. } if expected == from)
     }
 
     pub fn mark_installed(&mut self, through: u64) {
@@ -97,5 +110,35 @@ impl Snapshots {
     #[cfg(all(test, not(feature = "shuttle")))]
     pub fn own_through(&self) -> Option<u64> {
         self.own.as_ref().map(|(t, _)| *t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooldown_prevents_overwriting_expected_sender_and_allows_retry_after_expiry() {
+        let mut snaps = Snapshots::new(SnapshotWriter::new(std::path::Path::new(".")), 100);
+        let t0 = Instant::now();
+
+        assert!(snaps.should_request(1, t0));
+        assert!(snaps.expects_from(1));
+        assert!(!snaps.expects_from(2));
+
+        // Repeated requests from another peer during cooldown must not flip `from`.
+        assert!(!snaps.should_request(2, t0 + Duration::from_millis(500)));
+        assert!(snaps.expects_from(1));
+        assert!(!snaps.expects_from(2));
+
+        // Once the cooldown expires, re-requesting from peer 2 is allowed and updates `from`.
+        assert!(snaps.should_request(2, t0 + SNAPSHOT_REQUEST_COOLDOWN));
+        assert!(!snaps.expects_from(1));
+        assert!(snaps.expects_from(2));
+
+        // Installing clears the in-flight fetch so a subsequent request succeeds immediately.
+        snaps.mark_installed(10);
+        assert!(snaps.should_request(1, t0 + SNAPSHOT_REQUEST_COOLDOWN + Duration::from_millis(10)));
+        assert!(snaps.expects_from(1));
     }
 }

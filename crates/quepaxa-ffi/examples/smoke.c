@@ -17,6 +17,9 @@ static msg net[CAP];
 static size_t net_len;
 static uint64_t committed[N];
 static int saw_payload[N];
+static int saw_large[N];
+static int saw_tail;
+static uint8_t expected_wire_id[16];
 
 static void check(int32_t rc, const char *what) {
   if (rc < 0) {
@@ -28,12 +31,21 @@ static void check(int32_t rc, const char *what) {
   }
 }
 
-static void enqueue(uint32_t to, qpx_bytes b) {
+static void enqueue(uint32_t to, qpx_bytes head, qpx_bytes tail) {
   assert(net_len < CAP);
+  if (tail.len > 0) saw_tail = 1;
+  size_t total = head.len + tail.len;
   net[net_len].to = to;
-  net[net_len].data = malloc(b.len);
-  memcpy(net[net_len].data, b.ptr, b.len);
-  net[net_len].len = b.len;
+  net[net_len].data = total > 0 ? malloc(total) : NULL;
+  if (head.len > 0) memcpy(net[net_len].data, head.ptr, head.len);
+  if (tail.len > 0) memcpy(net[net_len].data + head.len, tail.ptr, tail.len);
+  net[net_len].len = total;
+  qpx_packet_header hdr;
+  assert(qpx_peek_header(net[net_len].data, total, &hdr) == QPX_OK);
+  assert(hdr.version == 4);
+  assert(memcmp(hdr.cluster_id, expected_wire_id, 16) == 0);
+  assert(hdr.msg_count >= 1);
+  assert(hdr.outbound_class >= QPX_OUTBOUND_CONTROL && hdr.outbound_class <= QPX_OUTBOUND_BULK);
   net_len++;
 }
 
@@ -49,19 +61,19 @@ static void drain(qpx_replica **r, int i) {
     if (rc == QPX_EMPTY) break;
     switch (a.kind) {
     case QPX_ACTION_SEND:
-      enqueue(a.peer, a.bytes);
+      enqueue(a.peer, a.head, a.tail);
       break;
     case QPX_ACTION_PERSIST:
       for (size_t k = 0; k < a.count; k++) {
-        qpx_bytes rec;
-        check(qpx_action_record(r[i], k, &rec), "qpx_action_record");
-        assert(rec.len > 0); /* a real host appends rec to its log and fsyncs */
+        qpx_bytes head, tail;
+        check(qpx_action_record(r[i], k, &head, &tail), "qpx_action_record");
+        assert(head.len + tail.len > 0); /* a real host appends head+tail to its log and fsyncs */
       }
       for (size_t k = 0; k < a.then_count; k++) {
         uint32_t to;
-        qpx_bytes b;
-        check(qpx_action_then(r[i], k, &to, &b), "qpx_action_then");
-        enqueue(to, b);
+        qpx_bytes head, tail;
+        check(qpx_action_then(r[i], k, &to, &head, &tail), "qpx_action_then");
+        enqueue(to, head, tail);
       }
       assert(n_persisted < 64);
       persisted[n_persisted++] = a.id;
@@ -71,6 +83,7 @@ static void drain(qpx_replica **r, int i) {
         qpx_entry e;
         check(qpx_action_entry(r[i], k, &e), "qpx_action_entry");
         if (e.payload.len == 5 && memcmp(e.payload.ptr, "hello", 5) == 0) saw_payload[i] = 1;
+        if (e.payload.len == 2048 && e.payload.ptr[0] == 0x5A) saw_large[i] = 1;
       }
       committed[i] = a.slot + 1;
       break;
@@ -98,10 +111,25 @@ int main(void) {
     check(qpx_config_set(cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 16), "qpx_config_set");
     check(qpx_replica_new(cfg, NULL, 0, 0, &r[i]), "qpx_replica_new");
     qpx_config_free(cfg); /* the replica keeps its own copy */
+    uint8_t wire_id[16];
+    check(qpx_wire_cluster_id(r[i], wire_id), "qpx_wire_cluster_id");
+    if (i == 0) memcpy(expected_wire_id, wire_id, 16);
+    assert(memcmp(wire_id, expected_wire_id, 16) == 0);
+    uint64_t inc = 0;
+    check(qpx_incarnation(r[i], &inc), "qpx_incarnation");
+    assert(inc == 1);
     drain(r, i);
   }
+  qpx_packet_header bad_hdr;
+  const uint8_t bogus[4] = {'B', 'A', 'D', 0};
+  assert(qpx_peek_header(bogus, sizeof bogus, &bad_hdr) == QPX_EMPTY);
+
   uint64_t id;
   check(qpx_propose(r[1], 0, (const uint8_t *)"hello", 5, &id), "qpx_propose");
+  drain(r, 1);
+  uint8_t large[2048];
+  memset(large, 0x5A, sizeof large);
+  check(qpx_propose(r[1], 0, large, sizeof large, &id), "qpx_propose large");
   drain(r, 1);
   for (int round = 0; round < 10000 && net_len > 0; round++) {
     msg m = net[0];
@@ -111,11 +139,21 @@ int main(void) {
     free(m.data);
     drain(r, (int)m.to);
   }
+  assert(saw_tail == 1);
   for (int i = 0; i < N; i++) {
-    if (!saw_payload[i] || committed[i] == 0) {
+    if (!saw_payload[i] || !saw_large[i] || committed[i] == 0) {
       fprintf(stderr, "replica %d did not commit (committed=%llu)\n", i, (unsigned long long)committed[i]);
       return 1;
     }
+    uint64_t emitted = 0;
+    check(qpx_emitted_index(r[i], &emitted), "qpx_emitted_index");
+    assert(emitted == committed[i]);
+    size_t mcount = 0;
+    check(qpx_members_count(r[i], &mcount), "qpx_members_count");
+    assert(mcount == N);
+    qpx_member_view mv;
+    check(qpx_member(r[i], 0, &mv), "qpx_member");
+    assert(mv.id == 0);
     uint64_t decided;
     check(qpx_metric(r[i], QPX_METRIC_SLOTS_DECIDED, &decided), "qpx_metric");
     if (decided == 0) {

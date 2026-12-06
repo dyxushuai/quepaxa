@@ -3,11 +3,12 @@
 use std::ptr;
 use std::slice;
 
-use quepaxa::{NodeId, PersistId, Slot, Timestamp};
+use quepaxa::{NodeId, PersistId, Replica, Slot, Timestamp};
 
 use crate::{
     QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_IGNORED, QPX_OK, bytes_from, code,
-    invalid, max_slice_len, mutate, mutate_with, qpx_replica, set_last_error, valid_const, valid_mut, with,
+    ffi_guard, invalid, max_slice_len, mutate, mutate_with, qpx_config, qpx_replica, set_last_error,
+    valid_const, valid_mut, with,
 };
 
 /// Network messages rejected (malformed, foreign or from non-members).
@@ -120,6 +121,36 @@ pub unsafe extern "C" fn qpx_propose_reconfiguration(
         || Some((unsafe { ids_from(members, members_len) }?, unsafe { ids_from(leader_order, order_len) }?)),
         |r, (members, order)| {
             let id = r.propose_reconfiguration(Timestamp(now_ns), members, order)?;
+            // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
+            unsafe { out_id.write(id.0) };
+            Ok(())
+        },
+    )
+}
+
+/// Proposes a new leader order for the members in force: `leader_order` lists each of them
+/// once, the preferred leader first (ABI 0.14).
+///
+/// # Safety
+/// `h` must be a live handle; `leader_order` must point to `order_len` ids (or be null when
+/// `order_len` is 0); `out_id` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_propose_leader_order(
+    h: *mut qpx_replica,
+    now_ns: u64,
+    leader_order: *const u32,
+    order_len: usize,
+    out_id: *mut u64,
+) -> i32 {
+    if !valid_mut(out_id) {
+        return invalid();
+    }
+    mutate_with(
+        h,
+        // SAFETY: guaranteed by the caller.
+        || unsafe { ids_from(leader_order, order_len) },
+        |r, order| {
+            let id = r.propose_leader_order(Timestamp(now_ns), order)?;
             // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
             unsafe { out_id.write(id.0) };
             Ok(())
@@ -307,6 +338,43 @@ pub unsafe extern "C" fn qpx_install_snapshot(
         },
     );
     if rc == QPX_OK && !adopted { QPX_IGNORED } else { rc }
+}
+
+/// Initializes a replica in a new cluster from a surviving snapshot's `old_core_state`
+/// covering slots `0..=through` (ABI 0.14).
+///
+/// # Safety
+/// `cfg` must come from `qpx_config_new`; `old_core_state` must point to `old_core_state_len`
+/// readable bytes (or be null when `old_core_state_len` is 0); `out` must be writable. On
+/// success `*out` owns a handle to release with `qpx_replica_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_recover_new_cluster(
+    cfg: *const qpx_config,
+    through: u64,
+    old_core_state: *const u8,
+    old_core_state_len: usize,
+    now_ns: u64,
+    out: *mut *mut qpx_replica,
+) -> i32 {
+    ffi_guard(|| {
+        if !valid_mut(out) || !valid_const(cfg) {
+            return invalid();
+        }
+        // SAFETY: checked non-null and aligned; guaranteed live by the caller.
+        let Some(cfg) = (unsafe { cfg.as_ref() }) else { return invalid() };
+        // SAFETY: guaranteed by the caller.
+        let Some(old_state) = (unsafe { bytes_from(old_core_state, old_core_state_len) }) else {
+            return invalid();
+        };
+        match Replica::recover_new_cluster(cfg.config.clone(), Slot(through), old_state, Timestamp(now_ns)) {
+            Ok(replica) => {
+                // SAFETY: checked non-null and aligned above; caller guarantees it is writable.
+                unsafe { out.write(qpx_replica::from_replica(replica)) };
+                QPX_OK
+            }
+            Err(e) => code(e),
+        }
+    })
 }
 
 /// Sets how many slots this replica drives concurrently, within `1..=max_in_flight_slots`

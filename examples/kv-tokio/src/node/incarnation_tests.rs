@@ -23,10 +23,9 @@ fn request(node: &mut Node, req: Request) -> oneshot::Receiver<Reply> {
     rx
 }
 
-fn deliver(node: &mut Node, inbox: &mut tokio::sync::mpsc::Receiver<Vec<u8>>) -> bool {
+fn deliver(node: &mut Node, inbox: &mut tokio::sync::mpsc::Receiver<PeerFrame>) -> bool {
     let mut delivered = false;
-    while let Ok(bytes) = inbox.try_recv() {
-        let frame = PeerFrame::decode(Bytes::from(bytes)).unwrap();
+    while let Ok(frame) = inbox.try_recv() {
         node.on_event(Ev::Peer { from: 0, frame });
         persist(node);
         delivered = true;
