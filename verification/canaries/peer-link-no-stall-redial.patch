@@ -1,13 +1,13 @@
-diff --git a/examples/kv-tokio/src/peer_io.rs b/examples/kv-tokio/src/peer_io.rs
+diff --git a/examples/kv-tokio/src/peer_io/tcp.rs b/examples/kv-tokio/src/peer_io/tcp.rs
 index 0000000..0000000 100644
---- a/examples/kv-tokio/src/peer_io.rs
-+++ b/examples/kv-tokio/src/peer_io.rs
-@@ -198,7 +198,7 @@ pub async fn read_frame(s: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Byt
+--- a/examples/kv-tokio/src/peer_io/tcp.rs
++++ b/examples/kv-tokio/src/peer_io/tcp.rs
+@@ -48,7 +48,7 @@
  
- /// Whether `io` finished, successfully, within `STALL`.
- async fn within_stall(io: impl Future<Output = std::io::Result<()>>) -> bool {
--    matches!(tokio::time::timeout(STALL, io).await, Ok(Ok(())))
-+    io.await.is_ok()
+ /// Returns `Some(v)` if `io` finished, successfully, within `STALL`.
+ async fn within_stall_val<T>(io: impl Future<Output = io::Result<T>>) -> Option<T> {
+-    tokio::time::timeout(STALL, io).await.ok().and_then(Result::ok)
++    io.await.ok()
  }
  
- /// Writes one length-prefixed frame, giving up if the socket stops taking bytes for `STALL`.
+ /// Whether `io` finished, successfully, within `STALL`.

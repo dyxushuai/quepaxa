@@ -13,8 +13,9 @@ mod watermarks;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use bytes::Bytes;
+use core::num::NonZeroU64;
 
-use self::watermarks::Watermarks;
+use self::watermarks::{SnapshotFloor, Watermarks};
 use crate::batch::{self, Kind};
 use crate::dedup::Dedup;
 use crate::durable::Record;
@@ -120,6 +121,26 @@ pub(super) struct LogState {
 }
 
 impl LogState {
+    pub(super) fn from_compacted(
+        next: NonZeroU64,
+        core_state: Bytes,
+        schedule: Schedule,
+        dedup: Dedup,
+        was_member: bool,
+    ) -> Self {
+        Self {
+            registers: BTreeMap::new(),
+            log: BTreeMap::new(),
+            watermarks: Watermarks::at_floor(SnapshotFloor::Compacted { next, core_state }),
+            schedule: schedule.clone(),
+            applied_schedule: schedule,
+            dedup,
+            was_member,
+            #[cfg(feature = "model")]
+            decided_steps: BTreeMap::new(),
+        }
+    }
+
     #[inline]
     pub(super) fn floor(&self) -> u64 {
         self.watermarks.floor()

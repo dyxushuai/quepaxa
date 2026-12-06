@@ -99,6 +99,14 @@ impl Dedup {
         }
         true
     }
+
+    /// Smallest incarnation greater than every incarnation recorded for `origin` (1 if none).
+    pub(crate) fn next_incarnation(&self, origin: NodeId) -> Option<u64> {
+        self.origins
+            .get(&origin)
+            .and_then(|incs| incs.keys().next_back())
+            .map_or(Some(1), |&max| max.checked_add(1))
+    }
 }
 
 #[cfg(test)]
@@ -175,5 +183,18 @@ mod tests {
         let at = bytes.len() - 8;
         bytes[at..].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(Dedup::decode(&mut Reader::new(&bytes::Bytes::from(bytes))), Err(DecodeError::BadTag));
+    }
+
+    #[test]
+    fn next_incarnation_advances_past_recorded_max_and_guards_overflow() {
+        let mut d = Dedup::default();
+        assert_eq!(d.next_incarnation(NodeId(0)), Some(1));
+        for inc in 1..=5 {
+            d.first_time(NodeId(0), inc, ProposalId(0));
+        }
+        assert_eq!(d.next_incarnation(NodeId(0)), Some(6));
+        assert_eq!(d.next_incarnation(NodeId(1)), Some(1));
+        d.first_time(NodeId(2), u64::MAX, ProposalId(0));
+        assert_eq!(d.next_incarnation(NodeId(2)), None);
     }
 }

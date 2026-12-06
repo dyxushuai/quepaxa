@@ -45,7 +45,11 @@
 // 0.13: `QPX_CONFIG_CONTENT_CACHE_BYTES`, `QPX_OUTBOUND_*`, `qpx_action_then_class`,
 // `qpx_set_in_flight_slots`, `QPX_METRIC_HEDGES_AT_BOUND`, `QPX_METRIC_FORWARD_RESENDS`,
 // `QPX_METRIC_FORWARD_RESENT_BYTES`.
-#define QPX_ABI_VERSION_MINOR 13
+// 0.14: 2-segment borrowed frames (`qpx_action.{head,tail}`, `qpx_action_record`,
+// `qpx_action_then`), `qpx_incarnation`, `qpx_emitted_index`, `qpx_wire_cluster_id`,
+// `qpx_peek_header`, `qpx_members_count`, `qpx_member`, `qpx_propose_leader_order`,
+// `qpx_recover_new_cluster`.
+#define QPX_ABI_VERSION_MINOR 14
 
 // Success.
 #define QPX_OK 0
@@ -305,8 +309,10 @@ typedef struct {
   uint64_t slot;
   // Destination of a send, or the peer holding a needed snapshot.
   uint32_t peer;
-  // Message of a send.
-  qpx_bytes bytes;
+  // First segment of a send message.
+  qpx_bytes head;
+  // Second segment of a send message (empty when contiguous).
+  qpx_bytes tail;
   // Records of a persist, or entries of a commit.
   size_t count;
   // Messages gated on a persist.
@@ -324,6 +330,50 @@ typedef struct {
   // Application bytes.
   qpx_bytes payload;
 } qpx_entry;
+
+// Decoded fixed Wire v4 packet header, for multi-group routing without decoding the body.
+typedef struct {
+  // Cluster identifier (with any custom `leader_order` mixed in).
+  uint8_t cluster_id[16];
+  // Sender's held commit index.
+  uint64_t commit_index;
+  // Sender replica id.
+  uint32_t from;
+  // Destination replica id (`u32::MAX` when broadcast).
+  uint32_t to;
+  // Number of sub-messages carried in this packet (`1..=256`).
+  uint16_t msg_count;
+  // Wire protocol version (`4`).
+  uint8_t version;
+  // Raw header flags byte (`bit 0 = broadcast`, `bit 1 = has_ext`, `bits 2..3 = outbound class`).
+  uint8_t flags;
+  // `1` if the broadcast flag is set, else `0`.
+  uint8_t is_broadcast;
+  // Outbound priority class (`QPX_OUTBOUND_CONTROL`, `QPX_OUTBOUND_CONSENSUS`, or `QPX_OUTBOUND_BULK`).
+  uint8_t outbound_class;
+  // Reserved alignment padding (zeroed).
+  uint8_t reserved[2];
+} qpx_packet_header;
+
+// One member of the epoch in force as this replica sees it, from [`qpx_member`].
+typedef struct {
+  // Member replica id.
+  uint32_t id;
+  // `1` if `round_trip_ns` is populated, else `0`.
+  uint8_t has_round_trip;
+  // `1` if `committed` is populated, else `0`.
+  uint8_t has_committed;
+  // `1` if `last_heard_ns` is populated, else `0`.
+  uint8_t has_last_heard;
+  // Reserved alignment padding (zeroed).
+  uint8_t reserved;
+  // Smoothed round trip from this replica, in nanoseconds (when `has_round_trip == 1`).
+  uint64_t round_trip_ns;
+  // Latest commit index seen from this member (when `has_committed == 1`).
+  uint64_t committed;
+  // Timestamp when a message from this member last arrived, in nanoseconds (when `has_last_heard == 1`).
+  uint64_t last_heard_ns;
+} qpx_member_view;
 
 #ifdef __cplusplus
 extern "C" {
@@ -368,17 +418,22 @@ int32_t qpx_last_error(char *buf, size_t cap, size_t *out_len);
 // `h` must be a live handle; `out` writable.
 int32_t qpx_poll(qpx_replica *h, qpx_action *out);
 
-// Record `i` of the current persist action.
+// Record `index` of the current persist action as two borrowed segments (`head` then `tail`).
 //
 // # Safety
-// `h` must be a live handle; `out` writable.
-int32_t qpx_action_record(qpx_replica *h, size_t i, qpx_bytes *out);
+// `h` must be a live handle; `out_head` and `out_tail` writable.
+int32_t qpx_action_record(qpx_replica *h, size_t index, qpx_bytes *out_head, qpx_bytes *out_tail);
 
-// Message `i` gated on the current persist action, and its destination.
+// Message `index` gated on the current persist action as two borrowed segments (`head` then
+// `tail`), and its destination.
 //
 // # Safety
-// `h` must be a live handle; `to` and `out` writable.
-int32_t qpx_action_then(qpx_replica *h, size_t i, uint32_t *to, qpx_bytes *out);
+// `h` must be a live handle; `out_peer`, `out_head`, and `out_tail` writable.
+int32_t qpx_action_then(qpx_replica *h,
+                        size_t index,
+                        uint32_t *out_peer,
+                        qpx_bytes *out_head,
+                        qpx_bytes *out_tail);
 
 // Outbound priority class (`QPX_OUTBOUND_*`) of message `i` gated on the current persist
 // action (ABI 0.13).
@@ -467,6 +522,18 @@ int32_t qpx_propose_reconfiguration(qpx_replica *h,
                                     size_t order_len,
                                     uint64_t *out_id);
 
+// Proposes a new leader order for the members in force: `leader_order` lists each of them
+// once, the preferred leader first (ABI 0.14).
+//
+// # Safety
+// `h` must be a live handle; `leader_order` must point to `order_len` ids (or be null when
+// `order_len` is 0); `out_id` writable.
+int32_t qpx_propose_leader_order(qpx_replica *h,
+                                 uint64_t now_ns,
+                                 const uint32_t *leader_order,
+                                 size_t order_len,
+                                 uint64_t *out_id);
+
 // Requests a linearizable read point; its id is written to `out_id`.
 // Ids are opaque unsigned 64-bit values; read ids use the high bit (ABI 0.8).
 //
@@ -539,6 +606,20 @@ int32_t qpx_install_snapshot(qpx_replica *h,
                              const uint8_t *state,
                              size_t len);
 
+// Initializes a replica in a new cluster from a surviving snapshot's `old_core_state`
+// covering slots `0..=through` (ABI 0.14).
+//
+// # Safety
+// `cfg` must come from `qpx_config_new`; `old_core_state` must point to `old_core_state_len`
+// readable bytes (or be null when `old_core_state_len` is 0); `out` must be writable. On
+// success `*out` owns a handle to release with `qpx_replica_free`.
+int32_t qpx_recover_new_cluster(const qpx_config *cfg,
+                                uint64_t through,
+                                const uint8_t *old_core_state,
+                                size_t old_core_state_len,
+                                uint64_t now_ns,
+                                qpx_replica **out);
+
 // Sets how many slots this replica drives concurrently, within `1..=max_in_flight_slots`
 // (ABI 0.13).
 //
@@ -552,6 +633,48 @@ int32_t qpx_set_in_flight_slots(qpx_replica *h, uint32_t slots);
 // # Safety
 // `h` must be a live handle; `out` writable.
 int32_t qpx_metric(qpx_replica *h, uint32_t metric, uint64_t *out);
+
+// This replica's current incarnation number (ABI 0.14).
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_incarnation(qpx_replica *h, uint64_t *out);
+
+// Number of slots already emitted as `QPX_ACTION_COMMIT` or covered by an installed snapshot
+// (ABI 0.14).
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_emitted_index(qpx_replica *h, uint64_t *out);
+
+// Copies this replica's 16-byte wire `cluster_id` (including any custom `leader_order`) into
+// `out_id` (ABI 0.14).
+//
+// # Safety
+// `h` must be a live handle; `out_id` must be writable for 16 bytes.
+int32_t qpx_wire_cluster_id(qpx_replica *h, uint8_t *out_id);
+
+// Inspects a Wire v4 packet prefix without allocating or decoding sub-messages (ABI 0.14).
+//
+// Returns `QPX_OK` on a valid Wire v4 header, `QPX_EMPTY` on a short, non-Wire-v4, or
+// malformed prefix, or `QPX_ERR_INVALID_ARGUMENT` on invalid pointers/length.
+//
+// # Safety
+// `bytes` must point to `len` readable bytes (or be null when `len` is 0); `out` writable.
+int32_t qpx_peek_header(const uint8_t *bytes, size_t len, qpx_packet_header *out);
+
+// Number of voting members in the epoch in force at the committed prefix (ABI 0.14).
+//
+// # Safety
+// `h` must be a live handle; `out_count` writable.
+int32_t qpx_members_count(qpx_replica *h, size_t *out_count);
+
+// Reads member `index` of the epoch in force at the committed prefix (in leader order) into
+// `out` (ABI 0.14).
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_member(qpx_replica *h, size_t index, qpx_member_view *out);
 
 #ifdef __cplusplus
 }  // extern "C"

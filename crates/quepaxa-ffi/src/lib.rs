@@ -37,10 +37,10 @@
 //!   int32_t rc = qpx_poll(r, &a);
 //!   if (rc == QPX_EMPTY) break;
 //!   switch (a.kind) {
-//!   case QPX_ACTION_PERSIST:   /* qpx_action_record(r, k, ...) for k < a.count: append + fsync,  */
-//!                              /* then send qpx_action_then(r, k, ...) for k < a.then_count,     */
-//!                              /* then, after draining, qpx_persisted(r, now, a.id)              */
-//!   case QPX_ACTION_SEND:      /* send a.bytes to a.peer                                         */
+//!   case QPX_ACTION_PERSIST:   /* qpx_action_record(r, k, &head, &tail) for k < a.count, */
+//!                              /* then send qpx_action_then(r, k, &to, &head, &tail),      */
+//!                              /* then, after draining, qpx_persisted(r, now, a.id)        */
+//!   case QPX_ACTION_SEND:      /* send a.head + a.tail to a.peer                           */
 //!   case QPX_ACTION_COMMIT:    /* apply qpx_action_entry(r, k, ...) for k < a.count, slot a.slot */
 //!   case QPX_ACTION_COMMITTED: /* answer the client of proposal a.id                             */
 //!   default: break;            /* new kinds may appear in minor versions                         */
@@ -83,8 +83,8 @@
 //! ([`qpx_config_set`]) and metrics are read one by one ([`qpx_metric`]), so a new one is a
 //! new constant, and an option or metric the library does not know is an explicit
 //! `QPX_ERR_INVALID_ARGUMENT`. The only structs are outputs with a fixed layout (`qpx_bytes`,
-//! `qpx_action`, `qpx_entry`). Before 1.0 a minor ABI bump may be incompatible; the
-//! changelog says when.
+//! `qpx_action`, `qpx_entry`, `qpx_packet_header`, `qpx_member_view`). Before 1.0 a minor
+//! ABI bump may be incompatible; the changelog says when.
 #![expect(non_camel_case_types, reason = "C naming for exported types")]
 // Panics across the C ABI are caught, but production code should not rely on that.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
@@ -100,11 +100,13 @@ use quepaxa::{Action, Error, Replica, Timestamp};
 mod actions;
 mod config;
 mod ops;
+mod query;
 mod status;
 
 pub use actions::*;
 pub use config::*;
 pub use ops::*;
+pub use query::*;
 pub(crate) use status::code;
 
 /// ABI major version: incompatible changes bump it. While it is 0 the ABI is unstable and
@@ -133,7 +135,11 @@ pub const QPX_ABI_VERSION_MAJOR: u32 = 0;
 /// 0.13: `QPX_CONFIG_CONTENT_CACHE_BYTES`, `QPX_OUTBOUND_*`, `qpx_action_then_class`,
 /// `qpx_set_in_flight_slots`, `QPX_METRIC_HEDGES_AT_BOUND`, `QPX_METRIC_FORWARD_RESENDS`,
 /// `QPX_METRIC_FORWARD_RESENT_BYTES`.
-pub const QPX_ABI_VERSION_MINOR: u32 = 13;
+/// 0.14: 2-segment borrowed frames (`qpx_action.{head,tail}`, `qpx_action_record`,
+/// `qpx_action_then`), `qpx_incarnation`, `qpx_emitted_index`, `qpx_wire_cluster_id`,
+/// `qpx_peek_header`, `qpx_members_count`, `qpx_member`, `qpx_propose_leader_order`,
+/// `qpx_recover_new_cluster`.
+pub const QPX_ABI_VERSION_MINOR: u32 = 14;
 
 /// Success.
 pub const QPX_OK: i32 = 0;
@@ -240,8 +246,6 @@ pub struct qpx_replica {
     replica: Replica,
     queue: VecDeque<Action>,
     current: Option<Action>,
-    /// Temporary contiguous copies of 2-segment `Frame`s for the current polled action (0.11.0).
-    scratch: Vec<Bytes>,
     /// `qpx_poll` returned `QPX_EMPTY` since the last mutating call.
     drained: bool,
     poisoned: bool,
@@ -307,6 +311,19 @@ fn note(rc: i32) -> i32 {
 }
 
 impl qpx_replica {
+    pub(crate) fn from_replica(replica: Replica) -> *mut Self {
+        let mut h = Box::new(Self {
+            replica,
+            queue: VecDeque::new(),
+            current: None,
+            drained: false,
+            poisoned: false,
+        });
+        h.pull();
+        h.drained = h.queue.is_empty();
+        Box::into_raw(h)
+    }
+
     fn pull(&mut self) {
         let mut out = Vec::new();
         self.replica.poll_actions(&mut out);
@@ -360,7 +377,6 @@ pub(crate) fn mutate_with<T>(
             return invalid();
         };
         h.current = None;
-        h.scratch.clear();
         let rc = match f(&mut h.replica, input) {
             Ok(()) => QPX_OK,
             Err(e) => code(e),
@@ -436,18 +452,8 @@ pub unsafe extern "C" fn qpx_replica_new(
         }
         match Replica::new(config, durable, Timestamp(now_ns)) {
             Ok(replica) => {
-                let mut h = Box::new(qpx_replica {
-                    replica,
-                    queue: VecDeque::new(),
-                    current: None,
-                    scratch: Vec::new(),
-                    drained: false,
-                    poisoned: false,
-                });
-                h.pull();
-                h.drained = h.queue.is_empty();
                 // SAFETY: checked non-null and aligned above; caller guarantees it is writable.
-                unsafe { out.write(Box::into_raw(h)) };
+                unsafe { out.write(qpx_replica::from_replica(replica)) };
                 QPX_OK
             }
             Err(e) => code(e),
@@ -518,7 +524,6 @@ mod tests {
             replica,
             queue: VecDeque::new(),
             current: None,
-            scratch: Vec::new(),
             drained: false,
             poisoned: false,
         }));
@@ -537,7 +542,6 @@ mod tests {
             replica,
             queue: VecDeque::new(),
             current: None,
-            scratch: Vec::new(),
             drained: true,
             poisoned: false,
         }));

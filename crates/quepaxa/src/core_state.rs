@@ -88,7 +88,6 @@ impl CoreState {
         Ok(Self { cluster_id, next, leaders, schedule, dedup })
     }
 
-    #[allow(dead_code, reason = "used in Milestone 2 recover_new_cluster")]
     pub fn decode_for_recovery(buf: &Bytes) -> Result<Self, DecodeError> {
         let mut r = Reader::new(buf);
         let version = r.u8()?;

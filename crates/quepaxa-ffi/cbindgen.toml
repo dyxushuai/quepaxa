@@ -17,7 +17,7 @@ usize_is_size_t = true
 style = "type"
 
 [export]
-include = ["qpx_action", "qpx_entry"]
+include = ["qpx_action", "qpx_entry", "qpx_packet_header", "qpx_member_view"]
 
 [enum]
 prefix_with_name = true

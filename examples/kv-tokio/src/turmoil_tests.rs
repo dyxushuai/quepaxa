@@ -60,7 +60,7 @@ impl AsyncWrite for SendBuffer {
 }
 
 /// Runs `outbound` from "sender" to "receiver", fed by the returned queue.
-fn sender(sim: &mut turmoil::Sim<'_>, cap: usize, pacing: FramePacing) -> tmpsc::Sender<Vec<u8>> {
+fn sender(sim: &mut turmoil::Sim<'_>, cap: usize, pacing: FramePacing) -> tmpsc::Sender<PeerFrame> {
     let (tx, rx) = tmpsc::channel(cap);
     let rx = RefCell::new(Some(rx));
     sim.host("sender", move || {
@@ -98,7 +98,10 @@ fn a_held_link_is_redialed() -> turmoil::Result {
     let tx = sender(&mut sim, 4096, FramePacing::Unpaced);
     let accepted = draining_receiver(&mut sim);
     sim.client("driver", async move {
-        tokio::spawn(async move { while tx.send(vec![0; 64 << 10]).await.is_ok() {} });
+        tokio::spawn(async move {
+            let frame = PeerFrame::Msg(quepaxa::Frame::from_bytes(Bytes::from(vec![0; 64 << 10])));
+            while tx.send(frame.clone()).await.is_ok() {}
+        });
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(accepted.borrow().len(), 1, "frames flow on one connection");
         let held = now();
@@ -134,7 +137,7 @@ fn frames_flow_again_soon_after_a_partition_heals() -> turmoil::Result {
             loop {
                 while let Ok(ev) = rx.try_recv() {
                     if let Ev::Peer { frame: PeerFrame::Msg(m), .. } = ev
-                        && m == marker
+                        && m == quepaxa::Frame::from_bytes(Bytes::from_static(marker))
                     {
                         log.borrow_mut().get_or_insert(now());
                     }
@@ -148,7 +151,7 @@ fn frames_flow_again_soon_after_a_partition_heals() -> turmoil::Result {
         let feed = tx.clone();
         tokio::spawn(async move {
             loop {
-                let _ = feed.try_send(PeerFrame::Msg(vec![1; 512].into()).encode());
+                let _ = feed.try_send(PeerFrame::Msg(quepaxa::Frame::from_bytes(vec![1; 512].into())));
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         });
@@ -157,7 +160,7 @@ fn frames_flow_again_soon_after_a_partition_heals() -> turmoil::Result {
         tokio::time::sleep(Duration::from_secs(10)).await;
         turmoil::repair("sender", "receiver");
         let repaired = now();
-        tx.send(PeerFrame::Msg(marker.into()).encode()).await?;
+        tx.send(PeerFrame::Msg(quepaxa::Frame::from_bytes(marker.into()))).await?;
         tokio::time::sleep(Duration::from_secs(3)).await;
         let after = arrived.borrow().map(|t| t - repaired);
         assert!(
@@ -177,13 +180,13 @@ fn a_large_frame_on_a_slow_draining_link_is_not_cut_off() -> turmoil::Result {
     let tx = sender(&mut sim, 4, FramePacing::Paced);
     sim.client("receiver", async move {
         let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
-        tx.send(vec![7; LEN]).await?;
+        tx.send(PeerFrame::Snapshot(vec![7; LEN].into())).await?;
         let (mut s, _) = listener.accept().await?;
         let redials = tokio::spawn(async move { listener.accept().await.is_ok() });
         let started = now();
         // About 3 MiB/s: the frame takes far longer than `STALL`, but bytes keep moving.
         let (mut got, mut buf) = (0, vec![0; CHUNK]);
-        while got < 4 + 4 + LEN {
+        while got < crate::peer_io::QXTP_LEN + 4 + 4 + 4 + 1 + LEN {
             // A given-up connection may never show EOF here: turmoil queues the FIN behind
             // a full receive queue until another segment arrives. Silence counts as EOF.
             let n = tokio::time::timeout(STALL, s.read(&mut buf)).await.unwrap_or(Ok(0))?;
@@ -334,7 +337,7 @@ fn replica_host(sim: &mut turmoil::Sim<'_>, id: u32, seen: Arc<Mutex<Seen>>) {
                 while let Ok(ev) = rx.try_recv() {
                     match ev {
                         Ev::Peer { frame: PeerFrame::Msg(m), .. } => {
-                            let _ = replica.handle(ts(), Input::Message(m));
+                            let _ = replica.handle(ts(), Input::Message(m.into_bytes()));
                         }
                         Ev::Peer { frame: PeerFrame::Snapshot(_), .. } => {
                             seen.lock().unwrap().snapshot_at.get_or_insert(now());
@@ -371,10 +374,10 @@ fn drive(replica: &mut Replica, peers: &HashMap<u32, PeerLink>, seen: &Mutex<See
         }
         for a in actions.drain(..) {
             match a {
-                Action::Send(o) => peers[&o.to.0].send(PeerFrame::Msg(o.frame.into_bytes())),
+                Action::Send(o) => peers[&o.to.0].send_outbound(o),
                 Action::Persist { id: p, then, .. } => {
                     for o in then {
-                        peers[&o.to.0].send(PeerFrame::Msg(o.frame.into_bytes()));
+                        peers[&o.to.0].send_outbound(o);
                     }
                     persisted.push(p);
                 }
@@ -430,6 +433,46 @@ fn snapshot_on_a_slow_link(latency: Duration) -> turmoil::Result {
         eprintln!("snapshot took {took:?}; (suspicions, hedged) grew by {grew:?}; {committed} committed");
         assert!(committed > 100, "replica 1's writes kept committing: {committed}");
         assert_eq!(grew, [(0, 0); 3], "no replica suspected the leader or hedged during the transfer");
+        Ok(())
+    });
+    sim.run()
+}
+
+#[test]
+fn two_segment_frames_and_bad_qxtp_preface_on_turmoil() -> turmoil::Result {
+    let mut sim = sim(Some(Duration::from_millis(5)), 64);
+    let received: Rc<RefCell<Vec<PeerFrame>>> = Rc::new(RefCell::new(Vec::new()));
+    let got = received.clone();
+    sim.host("receiver", move || {
+        let got = got.clone();
+        async move {
+            let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
+            let (events, mut rx) = tmpsc::channel(64);
+            spawn_turmoil_inbound(listener, events);
+            while let Some(Ev::Peer { from, frame }) = rx.recv().await {
+                assert_eq!(from, 7);
+                got.borrow_mut().push(frame);
+            }
+            Ok(())
+        }
+    });
+    sim.client("driver", async move {
+        // 1. Invalid QXTP preface is rejected without emitting Ev::Peer.
+        let mut bad = TcpStream::connect(("receiver", PORT)).await?;
+        bad.write_all(b"NOPE0000").await?;
+        bad.flush().await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(received.borrow().is_empty());
+
+        // 2. Vectored 2-segment Frame batch arrives intact.
+        let link = peer_link(7, || TcpStream::connect(("receiver", PORT)));
+        let f1 = quepaxa::Frame::from_parts(Bytes::from_static(b"QP\x04\x00"), Bytes::from(vec![0xAB; 2048]));
+        let f2 = quepaxa::Frame::from_parts(Bytes::from_static(b"QP\x04\x04"), Bytes::from(vec![0xCD; 4096]));
+        link.send(PeerFrame::Msg(f1.clone()));
+        link.send(PeerFrame::Msg(f2.clone()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let frames = received.borrow();
+        assert_eq!(frames.as_slice(), &[PeerFrame::Msg(f1), PeerFrame::Msg(f2)]);
         Ok(())
     });
     sim.run()

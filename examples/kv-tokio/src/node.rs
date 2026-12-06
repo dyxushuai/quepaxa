@@ -255,8 +255,8 @@ impl Node {
     fn on_event(&mut self, ev: Ev) {
         let now = self.now();
         match ev {
-            Ev::Peer { frame: PeerFrame::Msg(b), .. } => {
-                let _ = self.replica.handle(now, Input::Message(b));
+            Ev::Peer { frame: PeerFrame::Msg(f), .. } => {
+                let _ = self.replica.handle(now, Input::Message(f.into_bytes()));
             }
             Ev::Peer { from, frame: PeerFrame::SnapshotRequest } => {
                 if let Some(s) = self.snapshots.own_bytes() {
@@ -407,7 +407,6 @@ impl Node {
             match a {
                 Action::Send(o) => self.peers.send_outbound(o),
                 Action::Persist { id, records, then, replace } => {
-                    let records = records.into_iter().map(quepaxa::Frame::into_bytes).collect();
                     self.persist.queue(id, records, then, replace);
                 }
                 Action::Commit { slot, entries } => {
@@ -427,8 +426,9 @@ impl Node {
                     }
                 }
                 Action::SnapshotNeeded { peer, .. } => {
-                    self.snapshots.request_from(peer.0);
-                    self.peers.send(peer.0, PeerFrame::SnapshotRequest);
+                    if self.snapshots.should_request(peer.0, Instant::now()) {
+                        self.peers.send(peer.0, PeerFrame::SnapshotRequest);
+                    }
                 }
                 Action::Reconfigured { epoch, from, members } => {
                     eprintln!("kv-tokio: epoch {epoch} from slot {}: members {members:?}", from.0);

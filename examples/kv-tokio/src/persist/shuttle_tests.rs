@@ -4,7 +4,7 @@
 use std::io;
 
 use bytes::Bytes;
-use quepaxa::PersistId;
+use quepaxa::{Frame, PersistId};
 use tokio::sync::mpsc as tmpsc;
 
 use super::{PersistOutcome, Persister};
@@ -31,18 +31,18 @@ pub struct MemLog {
 }
 
 impl Log for MemLog {
-    fn append(&mut self, records: &[Bytes]) -> io::Result<()> {
+    fn append(&mut self, records: &[Frame]) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         state.1 += 1;
         if self.fail_at == Some(state.1) {
             return Err(io::Error::other("the disk failed"));
         }
-        state.0.extend_from_slice(records);
+        state.0.extend(records.iter().map(Frame::to_bytes));
         Ok(())
     }
 
-    fn replace(&mut self, records: &[Bytes]) -> io::Result<()> {
-        self.state.lock().unwrap().0 = records.to_vec();
+    fn replace(&mut self, records: &[Frame]) -> io::Result<()> {
+        self.state.lock().unwrap().0 = records.iter().map(Frame::to_bytes).collect();
         Ok(())
     }
 }
@@ -58,7 +58,12 @@ fn handoff(persists: u64, max_unwritten: u64, log: MemLog) -> (Vec<(u64, bool)>,
     let mut persister = Persister::new();
     persister.start(log, events, max_unwritten);
     for id in 0..persists {
-        persister.queue(PersistId(id), vec![Bytes::from_static(&[0; 10])], Vec::new(), false);
+        persister.queue(
+            PersistId(id),
+            vec![Frame::from_bytes(Bytes::from_static(&[0; 10]))],
+            Vec::new(),
+            false,
+        );
         persister.flush();
     }
     let mut reports: Vec<(u64, bool)> = Vec::new();

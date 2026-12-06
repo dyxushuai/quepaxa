@@ -1410,6 +1410,117 @@ Inside the core event-loop thread, `Replica::pump` and `Replica::handle` each ac
 under a tenth of process samples, leaving Tokio network I/O and KV `BTreeMap` apply/memcmp
 as the primary consumers at high throughput.
 
+## Dual-transport benchmarks (`0.12.0`, 2026-12-06)
+
+Measurements of the `examples/kv-tokio` dual-transport backends described in
+[the transport reference](transport.md) after zero-copy 2-segment `Frame`s, Wire v4 /
+Durable v4, `write_vectored` TCP + `tokio-rustls` mTLS, `quinn` QUIC (4 unidirectional
+streams + `write_chunks`), `FrameSlab`, and vectored WAL writes. All runs executed serially
+under `./scripts/heavy` on the 16-vCPU host (`Linux 7.0.14-30-pve`, ext4 disk).
+
+### Pass criteria
+
+1. Zero client errors, corrupt batches, or rejected messages across all runs.
+2. Zero unanswered requests on sustainable LAN, WAN, and placement-enabled soak workloads.
+3. Bounded RSS under steady state (with no unbounded slab retention across >256 KiB frames).
+4. TCP vectored I/O matches the `0.10.0` CPU-bound LAN baseline within 5% noise (`~0.58 ms`
+   p50 at `100,000/s`), and QUIC isolates 4 KiB traffic from TCP head-of-line stalls under
+   `1%` packet loss.
+
+### LAN (3 replicas on loopback, interleaved `3` runs per mode)
+
+Replicas pinned to CPUs `0-1`, `2-3`, `4-5`; `kv-bench` on `6-9`, 24 connections, `8 s` per
+run. Reproducible via `examples/kv-tokio/run-local.sh` with `KV_FLAGS=""` (TCP plain),
+`KV_FLAGS="--tls-self-signed"` (TCP mTLS), and `KV_FLAGS="--transport quic --tls-self-signed"`
+(QUIC).
+
+#### On ext4 disk (`target/kv-data`, with `fsync`)
+
+| Mode | Payload / load | Achieved (median) | Errors / unanswered | p50 median (range) | p99 median (range) | Replica RSS |
+|---|---|---|---|---|---|---|
+| TCP plain | 17 B (`20,000/s`, 50% GET) | 20,038/s | 0 / 0 | 7.93 ms (7.40–9.07) | 28.24 ms (15.56–38.07) | 35.3–46.6 MiB |
+| TCP mTLS | 17 B (`20,000/s`, 50% GET) | 20,038/s | 0 / 0 | 7.60 ms (7.00–8.51) | 15.44 ms (13.53–285.43) | 40.5–50.7 MiB |
+| QUIC | 17 B (`20,000/s`, 50% GET) | 20,038/s | 0 / 0 | 8.01 ms (7.54–8.16) | 16.50 ms (16.16–56.92) | 45.6–56.2 MiB |
+| TCP plain | 4 KiB (`2,000/s`, 100% PUT) | 1,998/s | 0 / 0 | 5.51 ms (5.47–5.54) | 20.69 ms (15.69–321.10) | 234.5–250.0 MiB |
+| TCP mTLS | 4 KiB (`2,000/s`, 100% PUT) | 1,998/s | 0 / 0 | 5.54 ms (5.47–6.29) | 21.86 ms (21.73–44.24) | 189.5–249.5 MiB |
+| QUIC | 4 KiB (`2,000/s`, 100% PUT) | 1,998/s | 0 / 0 | 5.66 ms (5.20–5.75) | 23.05 ms (19.86–33.14) | 238.1–262.2 MiB |
+
+Limiter on ext4 is virtual-disk `fsync` latency (~1.7 ms mean per 512 B append, ~3 fsyncs
+per commit path), so transport encryption and framing differences sit below disk variance.
+
+#### On tmpfs (`KV_DATA_ROOT=/dev/shm/...`, CPU-bound, `100,000/s`, 17 B, 50% GET, `6 s`)
+
+| Mode | Achieved (range) | Errors / unanswered | p50 median (range) | p99 median (range) |
+|---|---|---|---|---|
+| TCP plain | 99,827/s (99,825–99,827) | 0 / 0 | 0.58 ms (0.57–0.65) | 2.79 ms (2.03–3.11) |
+| TCP mTLS | 99,827/s (99,820–99,828) | 0 / 0 | 0.61 ms (0.57–3.10) | 2.78 ms (2.04–10.23) |
+| QUIC | 99,827/s (99,810–99,827) | 0 / 0 | 0.73 ms (0.68–0.86) | 2.34 ms (2.05–7.68) |
+
+All three transports sustain `99,827/s` with zero errors (`0.58 ms` TCP plain p50, `0.61 ms`
+TCP mTLS, `0.73 ms` QUIC, bound by event-loop + Tokio/crypto workers).
+
+### WAN (50 ms RTT / 1% packet loss, 3 nodes, interleaved `3` runs per mode)
+
+Three `qpx-bench:local` Docker containers (`--cap-add=NET_ADMIN`, CPUs `0-1`, `2-3`, `4-5`)
+on bridge network `172.30.50.0/24` with `tc` HTB + `netem delay 25ms loss 1% rate 10gbit`
+applied strictly on peer-to-peer destination IPs (measured peer RTT `50.19 ms`, generator-to-replica
+RTT `0.055 ms`), `--retransmit-ms 400 --hedge-max-ms 3000`, `15 s` per run.
+
+| Mode | Payload / load | Achieved (range) | Errors | Unanswered (runs) | p50 median (range) | p99 median (range) | Replica RSS |
+|---|---|---|---|---|---|---|---|
+| TCP plain | 17 B (`1,000/s`, 50% GET, 16 conns) | 995/s | 0 | 0 (0, 0, 0) | 118.65 ms (118.03–119.09) | 235.61 ms (233.42–250.86) | 16.6–21.7 MiB |
+| QUIC | 17 B (`1,000/s`, 50% GET, 16 conns) | 995/s | 0 | 0 (0, 0, 0) | 115.14 ms (115.14–116.26) | 232.71 ms (229.18–240.20) | 25.8–27.9 MiB |
+| TCP plain | 4 KiB (`200/s`, 100% PUT, 8 conns) | 183/s (173–197) | 0 | 203 (203, 0, 353) | 169.45 ms (152.95–200.71) | 4,961.21 ms (1,701.83–7,804.46) | 53.2–105.0 MiB |
+| QUIC | 4 KiB (`200/s`, 100% PUT, 8 conns) | 197/s (197–197) | 0 | 0 (0, 0, 0) | 131.78 ms (119.67–191.34) | 1,226.98 ms (492.07–3,959.80) | 60.4–103.8 MiB |
+
+Under `1%` packet loss with 4 KiB payloads, TCP connections experience multi-second head-of-line
+stalls (`p99` median `4.96 s`, up to `353` unanswered requests in `15 s`), whereas QUIC's four
+unidirectional streams sustain full offered throughput with zero unanswered requests and a `4.0×`
+lower median `p99` (`1.23 s`).
+
+### Five-region WAN (`examples/kv-tokio/bench/etcd/wan.sh --smoke calm slow jitter`)
+
+Run with `BUILD=0 SYSTEMS=quepaxa` across `us-east`, `us-west`, `eu-west`, `ap-ne`, and
+`sa-east` (`70–300 ms` RTT matrix, `1,000/s`, `17 B`, `8 s`, fast disk regime `2.5–3.3 ms`
+fsync p50), comparing TCP (`QUEPAXA_FLAGS=""`) vs QUIC (`QUEPAXA_FLAGS="--transport quic --tls-self-signed"`):
+
+| Scenario | Mode | Completed/s | Errors / unanswered | p50 | p99 | Longest gap |
+|---|---|---|---|---|---|---|
+| `calm` (leader `ap-ne`) | TCP | 996/s | 0 / 0 | 425.1 ms | 636.5 ms | 172 ms |
+| `calm` (leader `ap-ne`) | QUIC | 996/s | 0 / 0 | 416.4 ms | 620.1 ms | 159 ms |
+| `calm-best` (leader `us-east`) | TCP | 996/s | 0 / 0 | 184.1 ms | 314.5 ms | 65 ms |
+| `calm-best` (leader `us-east`) | QUIC | 996/s | 0 / 0 | 180.2 ms | 310.1 ms | 53 ms |
+| `jitter` (`50 ms` normal + `1%` loss) | TCP | 996/s | 0 / 0 | 444.0 ms | 936.0 ms | 507 ms |
+| `jitter` (`50 ms` normal + `1%` loss) | QUIC | 996/s | 0 / 0 | 443.4 ms | 772.9 ms | 436 ms |
+| `slow` (`+100 ms` leader) | TCP | 996/s | 0 / 0 | 456.8 ms | 841.0 ms | 206 ms |
+| `slow` (`+100 ms` leader) | QUIC | 996/s | 0 / 0 | 490.9 ms | 879.7 ms | 252 ms |
+
+### Degraded-leader soak (`45 s`, 3 nodes, 50 ms base RTT / 1% loss)
+
+Baseline `50 ms` RTT / `1%` loss; at `t = 10 s`, leader `n0`'s peer links are degraded in place
+to `200 ms` one-way (`400 ms` RTT) and `5%` loss; at `t = 25 s`, links heal back to `50 ms` RTT
+/ `1%` loss. Workload: `500/s`, `17 B`, `50%` GET, `--placement on --placement-periods 5000,15000 --retransmit-ms 400 --hedge-max-ms 3000`.
+
+| Mode | Completed / offered | Errors / unanswered | p50 | p99 | `slots_decided` (all 3 nodes) | Final epoch / leaders | RSS (`t = 10s -> 40s`) |
+|---|---|---|---|---|---|---|---|
+| TCP plain | 22,423 (`498/s`) | 0 / 0 | 127.85 ms | 877.45 ms | 5,297 / 5,297 / 5,297 | `epoch=3`, `0,2,1` | 18.0–20.1 -> 22.0–24.0 MiB |
+| QUIC | 22,423 (`498/s`) | 0 / 0 | 137.58 ms | 4,138.21 ms | 4,792 / 4,792 / 4,792 | `epoch=2`, `1,2,0` | 26.0–27.9 -> 31.8–34.9 MiB |
+
+Both transports completed all `22,423` operations with zero errors, zero corrupt batches, zero
+stuck slots, and flat bounded RSS (`~24 MiB` TCP, `~35 MiB` QUIC).
+
+Aggressive snapshot-interval stress (`--snapshot-every 250`, `4 KiB`, `80/s`, `50%` GET, `45 s`,
+QUIC, same degradation at `t = 10..25 s`): with `2 s` `SNAPSHOT_REQUEST_COOLDOWN`
+(`examples/kv-tokio/src/node/snapshots.rs`), bounded `Bulk` queues (`DATA_QUEUE = 64` in
+`examples/kv-tokio/src/peer_io/mod.rs`), and isolated stream resets on `QuicBulk` and
+`QuicSnapshot` (`examples/kv-tokio/src/peer_io/quic.rs`), all `3,615` requests completed
+(`80/s`, `errors = 0`, `unanswered = 0`, `p50 = 111.97 ms`, `p99 = 17.44 s`), all three
+nodes converged at `slots_decided = 1,376` (`retained_slots = 117–126`, `corrupt_batches = 0`,
+`messages_rejected = 0`, `LEADERS 1,2,0`, `n0` `catch_up_retries = 50`), peer egress stayed
+at `EGRESS 0 = 7.86 MB` / `9.52 MB`, and RSS plateaued across compactions (`53.3–62.4 MiB`
+at `t = 25 s`, peaking at `73.9 / 67.6 / 82.5 MiB` at `t = 30 s`, settling to
+`72.0 / 64.6 / 79.0 MiB` at `t = 40 s`, down from `822.8 MiB` before the transport fixes).
+
 ## Not measured
 
 - No comparison against the Go reference implementation: running the Go code was out of
