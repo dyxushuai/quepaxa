@@ -12,6 +12,11 @@ use quepaxa_sim::multi::{MultiSim, MultiSimConfig};
 
 const MS: u64 = 1_000_000;
 
+/// `QPX_SIM_SEEDS`, or `default`.
+fn seed_count(default: u64) -> u64 {
+    std::env::var("QPX_SIM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
 fn drain_to_wal(shard: &mut MultiShard, wal: &mut Vec<Bytes>, now: Timestamp) -> Vec<MultiAction> {
     let mut all = Vec::new();
     let mut out = Vec::new();
@@ -287,19 +292,25 @@ fn turn_bounded_hot_group_isolation_and_multi_sim_features() {
     assert!(g2_ops >= 1, "co-located normal group must make progress in turn 1: {turn_one:?}");
 
     // Exercise MultiSim with hot_group + enable_split_merge + absent_node compaction/snapshots.
-    let mut sim_cfg = MultiSimConfig::calm(91);
-    sim_cfg.nodes = 3;
-    sim_cfg.shards_per_node = 2;
-    sim_cfg.groups = 4;
-    sim_cfg.straggler_retained_slots = 4;
-    sim_cfg.hot_group = Some(GroupId(2));
-    sim_cfg.enable_split_merge = true;
-    sim_cfg.absent_node = Some(2);
-    sim_cfg.fault_phase_ms = 2_000;
-    sim_cfg.settle_phase_ms = 3_000;
-    let report = MultiSim::new(sim_cfg).run().unwrap();
-    assert!(report.compact_recommendations > 0);
-    assert!(report.snapshots_installed > 0, "absent node must install peer snapshots after heal");
-    assert!(report.splits_completed >= 1, "online split must complete in MultiSim");
-    assert!(report.merges_completed >= 1, "3-phase merge must complete in MultiSim");
+    for i in 0..seed_count(1) {
+        let seed = 91 + i;
+        let mut sim_cfg = MultiSimConfig::calm(seed);
+        sim_cfg.nodes = 3;
+        sim_cfg.shards_per_node = 2;
+        sim_cfg.groups = 4;
+        sim_cfg.straggler_retained_slots = 4;
+        sim_cfg.hot_group = Some(GroupId(2));
+        sim_cfg.enable_split_merge = true;
+        sim_cfg.absent_node = Some(2);
+        sim_cfg.fault_phase_ms = 2_000;
+        sim_cfg.settle_phase_ms = 3_000;
+        let report = MultiSim::new(sim_cfg).run().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert!(report.compact_recommendations > 0, "seed {seed}: expected compact recommendations");
+        assert!(
+            report.snapshots_installed > 0,
+            "seed {seed}: absent node must install peer snapshots after heal"
+        );
+        assert!(report.splits_completed >= 1, "seed {seed}: online split must complete in MultiSim");
+        assert!(report.merges_completed >= 1, "seed {seed}: 3-phase merge must complete in MultiSim");
+    }
 }

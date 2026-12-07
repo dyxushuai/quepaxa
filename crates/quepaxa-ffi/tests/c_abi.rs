@@ -1369,3 +1369,175 @@ fn note_peer_rtt_updates_member_rtt_without_requiring_drain() {
 
     unsafe { qpx_replica_free(h) };
 }
+
+unsafe fn read_core_state(h: *mut qpx_replica) -> Vec<u8> {
+    let mut len = 0usize;
+    assert_eq!(unsafe { qpx_core_state(h, ptr::null_mut(), 0, &mut len) }, QPX_BUFFER_TOO_SMALL);
+    assert!(len > 0);
+    let mut buf = vec![0u8; len];
+    assert_eq!(unsafe { qpx_core_state(h, buf.as_mut_ptr(), buf.len(), &mut len) }, QPX_OK);
+    buf.truncate(len);
+    buf
+}
+
+#[test]
+fn install_snapshot_adopts_on_lagging_replica_and_continues_committing() {
+    let members = [0u32, 1, 2];
+    let r: Vec<_> = (0..N as u32).map(|i| unsafe { new_replica(i, &members) }).collect();
+    let mut net = Vec::new();
+    let mut commits = vec![Vec::new(); N];
+    for (i, c) in commits.iter_mut().enumerate() {
+        unsafe { drain(&r, i, &mut net, c) };
+    }
+
+    // Advance nodes 0 and 1 through two commits while withholding messages to lagging replica 2.
+    let mut id = 0u64;
+    assert_eq!(unsafe { qpx_propose(r[0], 0, b"snap-one".as_ptr(), 8, &mut id) }, QPX_OK);
+    unsafe { drain(&r, 0, &mut net, &mut commits[0]) };
+    while !net.is_empty() {
+        let (to, msg) = net.remove(0);
+        if to == 2 {
+            continue;
+        }
+        assert_eq!(unsafe { qpx_handle_message(r[to as usize], 0, msg.as_ptr(), msg.len()) }, QPX_OK);
+        unsafe { drain(&r, to as usize, &mut net, &mut commits[to as usize]) };
+    }
+    let early_cs = unsafe { read_core_state(r[0]) };
+
+    assert_eq!(unsafe { qpx_propose(r[0], 0, b"snap-two".as_ptr(), 8, &mut id) }, QPX_OK);
+    unsafe { drain(&r, 0, &mut net, &mut commits[0]) };
+    while !net.is_empty() {
+        let (to, msg) = net.remove(0);
+        if to == 2 {
+            continue;
+        }
+        assert_eq!(unsafe { qpx_handle_message(r[to as usize], 0, msg.as_ptr(), msg.len()) }, QPX_OK);
+        unsafe { drain(&r, to as usize, &mut net, &mut commits[to as usize]) };
+    }
+
+    let (mut ci0, mut em0, mut ci2) = (0u64, 0u64, 99u64);
+    assert_eq!(unsafe { qpx_commit_index(r[0], &mut ci0) }, QPX_OK);
+    assert_eq!(unsafe { qpx_emitted_index(r[0], &mut em0) }, QPX_OK);
+    assert_eq!(ci0, 2);
+    assert_eq!(em0, 2);
+    assert_eq!(unsafe { qpx_commit_index(r[2], &mut ci2) }, QPX_OK);
+    assert_eq!(ci2, 0);
+
+    let cs = unsafe { read_core_state(r[0]) };
+    let through = em0 - 1;
+    assert_eq!(unsafe { qpx_install_snapshot(r[2], 0, through, cs.as_ptr(), cs.len()) }, QPX_OK);
+
+    // Draining after snapshot installation must emit a replace-checkpoint persist and clear queue.
+    let mut saw_replace_persist = false;
+    let mut last_persist = None;
+    loop {
+        let mut act = empty_action();
+        let rc = unsafe { qpx_poll(r[2], &mut act) };
+        if rc == QPX_EMPTY {
+            break;
+        }
+        assert_eq!(rc, QPX_OK);
+        match act.kind {
+            QPX_ACTION_PERSIST => {
+                if act.flags & QPX_PERSIST_REPLACE != 0 {
+                    saw_replace_persist = true;
+                }
+                for k in 0..act.then_count {
+                    let (mut to, mut head, mut tail) = (0, empty_bytes(), empty_bytes());
+                    assert_eq!(unsafe { qpx_action_then(r[2], k, &mut to, &mut head, &mut tail) }, QPX_OK);
+                    net.push((to, copy_frame(head, tail)));
+                }
+                last_persist = Some(act.id);
+            }
+            QPX_ACTION_SEND => net.push((act.peer, copy_frame(act.head, act.tail))),
+            _ => {}
+        }
+    }
+    assert!(saw_replace_persist, "qpx_install_snapshot must emit QPX_PERSIST_REPLACE");
+    if let Some(pid) = last_persist {
+        assert_eq!(unsafe { qpx_persisted(r[2], 0, pid) }, QPX_OK);
+        unsafe { drain(&r, 2, &mut net, &mut commits[2]) };
+    }
+
+    let mut em2 = 0u64;
+    assert_eq!(unsafe { qpx_commit_index(r[2], &mut ci2) }, QPX_OK);
+    assert_eq!(unsafe { qpx_emitted_index(r[2], &mut em2) }, QPX_OK);
+    assert_eq!(ci2, em0);
+    assert_eq!(em2, em0);
+
+    // Stale or already-covered snapshots return QPX_IGNORED without error.
+    assert_eq!(unsafe { qpx_install_snapshot(r[2], 0, through, cs.as_ptr(), cs.len()) }, QPX_IGNORED);
+    assert_eq!(unsafe { qpx_install_snapshot(r[2], 0, 0, early_cs.as_ptr(), early_cs.len()) }, QPX_IGNORED);
+    assert_eq!(unsafe { qpx_install_snapshot(r[0], 0, through, cs.as_ptr(), cs.len()) }, QPX_IGNORED);
+
+    // Confirm the cluster (including the snapshot-installed replica) continues committing.
+    assert_eq!(unsafe { qpx_propose(r[2], 0, b"after-snap".as_ptr(), 10, &mut id) }, QPX_OK);
+    unsafe { drain(&r, 2, &mut net, &mut commits[2]) };
+    while !net.is_empty() {
+        let (to, msg) = net.remove(0);
+        assert_eq!(unsafe { qpx_handle_message(r[to as usize], 0, msg.as_ptr(), msg.len()) }, QPX_OK);
+        unsafe { drain(&r, to as usize, &mut net, &mut commits[to as usize]) };
+    }
+    for (i, &h) in r.iter().enumerate() {
+        let mut ci = 0u64;
+        assert_eq!(unsafe { qpx_commit_index(h, &mut ci) }, QPX_OK);
+        assert_eq!(ci, 3, "replica {i} commit index");
+        assert!(commits[i].iter().any(|p| p == b"after-snap"), "replica {i} missing post-snapshot commit");
+        unsafe { qpx_replica_free(h) };
+    }
+}
+
+#[test]
+fn install_snapshot_rejects_invalid_arguments_and_corrupt_state() {
+    let (rc, h) = replica_from(config(0, &[0]), &[]);
+    assert_eq!(rc, QPX_OK);
+
+    // Startup persist is still undrained.
+    assert_eq!(unsafe { qpx_install_snapshot(h, 0, 0, b"x".as_ptr(), 1) }, QPX_ERR_NOT_DRAINED);
+
+    let (mut net, mut commits) = (Vec::new(), Vec::new());
+    unsafe { drain(&[h], 0, &mut net, &mut commits) };
+
+    let mut id = 0u64;
+    assert_eq!(unsafe { qpx_propose(h, 0, b"seed".as_ptr(), 4, &mut id) }, QPX_OK);
+    unsafe { drain(&[h], 0, &mut net, &mut commits) };
+    let cs = unsafe { read_core_state(h) };
+
+    let mut backing = [0u64; 2];
+    let unaligned_rep = (backing.as_mut_ptr() as *mut u8).wrapping_add(1).cast::<qpx_replica>();
+
+    assert_eq!(
+        unsafe { qpx_install_snapshot(ptr::null_mut(), 0, 0, cs.as_ptr(), cs.len()) },
+        QPX_ERR_INVALID_ARGUMENT
+    );
+    assert!(!last_error().is_empty());
+
+    assert_eq!(
+        unsafe { qpx_install_snapshot(unaligned_rep, 0, 0, cs.as_ptr(), cs.len()) },
+        QPX_ERR_INVALID_ARGUMENT
+    );
+    assert!(!last_error().is_empty());
+
+    assert_eq!(unsafe { qpx_install_snapshot(h, 0, 0, ptr::null(), 4) }, QPX_ERR_INVALID_ARGUMENT);
+    assert!(!last_error().is_empty());
+
+    assert_eq!(unsafe { qpx_install_snapshot(h, 0, 0, b"x".as_ptr(), usize::MAX) }, QPX_ERR_INVALID_ARGUMENT);
+    assert!(!last_error().is_empty());
+
+    assert_eq!(unsafe { qpx_install_snapshot(h, 0, 0, b"corrupt".as_ptr(), 7) }, QPX_ERR_INVALID_CORE_STATE);
+    assert!(!last_error().is_empty());
+
+    assert_eq!(unsafe { qpx_install_snapshot(h, 0, 0, ptr::null(), 0) }, QPX_ERR_INVALID_CORE_STATE);
+    assert!(!last_error().is_empty());
+
+    // Valid core state covering slot 0 passed with mismatched through=1 is invalid.
+    assert_eq!(unsafe { qpx_install_snapshot(h, 0, 1, cs.as_ptr(), cs.len()) }, QPX_ERR_INVALID_CORE_STATE);
+    assert!(!last_error().is_empty());
+
+    // Undrained handle after propose rejects with QPX_ERR_NOT_DRAINED.
+    assert_eq!(unsafe { qpx_propose(h, 0, b"next".as_ptr(), 4, &mut id) }, QPX_OK);
+    assert_eq!(unsafe { qpx_install_snapshot(h, 0, 0, cs.as_ptr(), cs.len()) }, QPX_ERR_NOT_DRAINED);
+    unsafe { drain(&[h], 0, &mut net, &mut commits) };
+
+    unsafe { qpx_replica_free(h) };
+}

@@ -19,6 +19,12 @@
 //   everything before it is the caller's contract, not proved here.
 // After `fence` (storage failed) the replica still calls `send` and `flush` in the same
 // step, and nothing else; the same rules hold for them, and nothing waiting is released.
+// Outbound coalescing (`coalesce_outbound` in `flush` and `persisted`) repacks `Outbound`
+// frames within a single `Persist::then` or `InFlight::parked` batch without crossing persist
+// boundaries; because coalescing preserves the persist-before-send ordering of every
+// contained message, `then` and `parked` are modeled here as uncoalesced `Vec<Out>`.
+// `checkpoint` requires `records@.len() > 0` (every caller includes at least the checkpoint
+// header frame).
 //
 // Departures from the original's code, forced by what vstd specifies, are marked DEV;
 // VERIFICATION.md lists them. When gate.rs changes, port the change here.
@@ -48,11 +54,83 @@ pub struct InFlight {
     pub parked: Vec<Out>,
 }
 
+#[derive(Clone, Copy)]
+pub enum IncarnationDurability {
+    Pending,
+    Durable { last_acked: u64 },
+}
+
+pub enum PendingWrites {
+    Empty,
+    Append(Vec<u64>),
+    Replace(Vec<u64>),
+}
+
+impl PendingWrites {
+    pub open spec fn view(self) -> Seq<u64> {
+        match self {
+            PendingWrites::Empty => Seq::empty(),
+            PendingWrites::Append(w) => w@,
+            PendingWrites::Replace(w) => w@,
+        }
+    }
+
+    pub open spec fn is_replace(self) -> bool {
+        match self {
+            PendingWrites::Replace(_) => true,
+            _ => false,
+        }
+    }
+
+    fn is_empty(&self) -> (r: bool)
+        ensures r == (self.view().len() == 0),
+    {
+        match self {
+            PendingWrites::Empty => true,
+            PendingWrites::Append(w) | PendingWrites::Replace(w) => w.len() == 0,
+        }
+    }
+
+    fn push(&mut self, record: u64)
+        ensures
+            final(self).view() == old(self).view().push(record),
+            final(self).is_replace() == old(self).is_replace(),
+    {
+        let mut prev = PendingWrites::Empty;
+        std::mem::swap(&mut prev, self);
+        *self = match prev {
+            PendingWrites::Empty => PendingWrites::Append(vec![record]),
+            PendingWrites::Append(mut w) => {
+                w.push(record);
+                PendingWrites::Append(w)
+            }
+            PendingWrites::Replace(mut w) => {
+                w.push(record);
+                PendingWrites::Replace(w)
+            }
+        };
+    }
+
+    fn take_with_replace(&mut self) -> (r: (Vec<u64>, bool))
+        ensures
+            r.0@ == old(self).view(),
+            r.1 == old(self).is_replace(),
+            *final(self) == PendingWrites::Empty,
+    {
+        let mut prev = PendingWrites::Empty;
+        std::mem::swap(&mut prev, self);
+        match prev {
+            PendingWrites::Empty => (Vec::new(), false),
+            PendingWrites::Append(w) => (w, false),
+            PendingWrites::Replace(w) => (w, true),
+        }
+    }
+}
+
 pub(crate) struct Gate {
     next_persist: u64,
-    acked: Option<u64>,
-    writes: Vec<u64>,
-    replace: bool,
+    durability: IncarnationDurability,
+    writes: PendingWrites,
     gated: Vec<Out>,
     effects: Vec<Eff>,
     in_flight: VecDeque<InFlight>,
@@ -114,14 +192,20 @@ proof fn store_prefix(recs: Seq<(Seq<u64>, bool)>, pre: Seq<(Seq<u64>, bool)>, n
 
 impl Gate {
     spec fn base(self) -> nat {
-        match self.acked { Some(a) => a as nat + 1, None => 0 }
+        match self.durability {
+            IncarnationDurability::Pending => 0,
+            IncarnationDurability::Durable { last_acked } => last_acked as nat + 1,
+        }
     }
 
     spec fn durable(self) -> nat {
-        match self.acked { Some(a) => self.cover@[a as int], None => 0 }
+        match self.durability {
+            IncarnationDurability::Pending => 0,
+            IncarnationDurability::Durable { last_acked } => self.cover@[last_acked as int],
+        }
     }
 
-    spec fn issued(self) -> nat {
+    spec fn issued_writes(self) -> nat {
         if self.next_persist == 0 { 0 } else { self.cover@[self.next_persist - 1] }
     }
 
@@ -132,26 +216,29 @@ impl Gate {
         &&& self.w@ >= 1
         &&& forall|i: int| 0 <= i < self.cover@.len() ==> 1 <= #[trigger] self.cover@[i] <= self.w@
         &&& forall|i: int, j: int| 0 <= i <= j < self.cover@.len() ==> self.cover@[i] <= self.cover@[j]
-        &&& match self.acked { Some(a) => a < self.next_persist, None => true }
+        &&& match self.durability {
+                IncarnationDurability::Durable { last_acked } => last_acked < self.next_persist,
+                IncarnationDurability::Pending => true,
+            }
         &&& self.in_flight@.len() == self.next_persist - self.base()
         &&& forall|k: int| 0 <= k < self.in_flight@.len() ==> {
                 &&& (#[trigger] self.in_flight@[k]).id == self.base() + k
                 &&& outs_le(self.in_flight@[k].parked@, self.cover@[self.base() + k])
                 &&& effs_le(self.in_flight@[k].effects@, self.cover@[self.base() + k])
             }
-        &&& self.w@ >= self.issued()
+        &&& self.w@ >= self.issued_writes()
         &&& if self.fenced@ {
                 // Fenced: nothing waits for a write, and only plain sends wait for the
                 // incarnation.
-                &&& self.writes@.len() == 0 && self.effects@.len() == 0
+                &&& self.writes.view().len() == 0 && self.effects@.len() == 0
                 &&& outs_le(self.gated@, 1)
             } else {
-                &&& (self.writes@.len() == 0) == (self.w@ == self.issued())
+                &&& (self.writes.view().len() == 0) == (self.w@ == self.issued_writes())
                 &&& outs_le(self.gated@, self.w@)
                 &&& effs_le(self.effects@, self.w@)
-                &&& self.replace ==> self.writes@.len() > 0
-                &&& self.log@ == if self.replace { self.writes@ }
-                        else { store(self.recs@, self.next_persist as nat) + self.writes@ }
+                &&& self.writes.is_replace() ==> self.writes.view().len() > 0
+                &&& self.log@ == if self.writes.is_replace() { self.writes.view() }
+                        else { store(self.recs@, self.next_persist as nat) + self.writes.view() }
             }
     }
 
@@ -160,9 +247,8 @@ impl Gate {
     {
         let g = Gate {
             next_persist: 0,
-            acked: None,
-            writes: vec![0],
-            replace: false,
+            durability: IncarnationDurability::Pending,
+            writes: PendingWrites::Append(vec![0]),
             gated: Vec::new(),
             effects: Vec::new(),
             in_flight: VecDeque::new(),
@@ -172,23 +258,32 @@ impl Gate {
             recs: Ghost(Seq::empty()),
             fenced: Ghost(false),
         };
-        assert(g.log@ =~= store(g.recs@, 0) + g.writes@);
+        assert(g.log@ =~= store(g.recs@, 0) + g.writes.view());
         g
+    }
+
+    pub(crate) fn issued(&self) -> (r: u64)
+        ensures r == self.next_persist,
+    {
+        self.next_persist
     }
 
     fn ready(&self) -> (r: bool)
         requires self.inv(),
         ensures r ==> self.durable() >= 1,
     {
-        self.acked.is_some()
+        match self.durability {
+            IncarnationDurability::Durable { .. } => true,
+            IncarnationDurability::Pending => false,
+        }
     }
 
     fn idle(&self) -> (r: bool)
         requires self.inv(), !self.fenced@,
-        ensures r ==> self.durable() == self.w@,
+        ensures r ==> self.durable() == self.w@ && self.gated@.len() == 0,
     {
-        // DEV: `is_empty()` has no vstd spec on Vec or VecDeque.
-        self.ready() && self.writes.len() == 0 && self.in_flight.len() == 0
+        // DEV: `is_empty()` has no vstd spec on VecDeque.
+        self.ready() && self.writes.is_empty() && self.in_flight.len() == 0 && self.gated.len() == 0
     }
 
     pub(crate) fn write(&mut self, record: u64)
@@ -197,9 +292,10 @@ impl Gate {
             final(self).durable() == old(self).durable(), final(self).cover@ == old(self).cover@,
             final(self).recs@ == old(self).recs@, final(self).log@ == old(self).log@.push(record),
     {
+        let was_empty = self.writes.is_empty();
         self.log = Ghost(self.log@.push(record));
         self.writes.push(record);
-        if self.writes.len() == 1 {
+        if was_empty {
             self.w = Ghost(self.w@ + 1);
         }
     }
@@ -211,9 +307,12 @@ impl Gate {
             final(self).recs@ == old(self).recs@, final(self).log@ == records@,
     {
         self.log = Ghost(records@);
-        self.writes = records;
-        self.replace = true;
-        self.w = Ghost(if old(self).w@ == old(self).issued() { old(self).w@ + 1 } else { old(self).w@ });
+        self.writes = if records.len() == 0 {
+            PendingWrites::Empty
+        } else {
+            PendingWrites::Replace(records)
+        };
+        self.w = Ghost(if old(self).w@ == old(self).issued_writes() { old(self).w@ + 1 } else { old(self).w@ });
         assert(effs_le(self.effects@, self.w@));
         assert(outs_le(self.gated@, self.w@));
     }
@@ -281,7 +380,7 @@ impl Gate {
             final(self).durable() == old(self).durable(),
             actions_ok(final(actions)@, 0, final(self).cover@, final(self).recs@, final(self).durable()),
     {
-        if self.writes.len() == 0 {
+        if self.writes.is_empty() {
             // DEV: the original's `debug_assert!` that no work waits without a write is left
             // out (debug-only).
             self.park();
@@ -290,14 +389,11 @@ impl Gate {
         let id = self.next_persist;
         self.next_persist = self.next_persist + 1;
         self.cover = Ghost(self.cover@.push(self.w@));
-        self.recs = Ghost(self.recs@.push((self.writes@, self.replace)));
+        self.recs = Ghost(self.recs@.push((self.writes.view(), self.writes.is_replace())));
         // DEV: `mem::take` has no vstd spec; `mem::swap` does.
-        let mut records = Vec::new();
-        std::mem::swap(&mut records, &mut self.writes);
+        let (records, replace) = self.writes.take_with_replace();
         let mut then = Vec::new();
         std::mem::swap(&mut then, &mut self.gated);
-        let replace = self.replace;
-        self.replace = false;
         let mut effects = Vec::new();
         std::mem::swap(&mut effects, &mut self.effects);
         assert(actions_ok(actions@, 0, self.cover@, self.recs@, self.durable())) by {
@@ -311,7 +407,7 @@ impl Gate {
             assert(old(self).recs@ =~= self.recs@.subrange(0, old(self).next_persist as int));
             store_prefix(self.recs@, old(self).recs@, old(self).next_persist as nat);
         }
-        assert(self.log@ == store(self.recs@, self.next_persist as nat) + self.writes@);
+        assert(self.log@ == store(self.recs@, self.next_persist as nat) + self.writes.view());
         actions.push(Action::Persist { id, records, then, replace });
         self.in_flight.push_back(InFlight { id, effects, parked: Vec::new() });
         assert(self.in_flight@.last().id == self.base() + (self.in_flight@.len() - 1));
@@ -321,21 +417,21 @@ impl Gate {
         requires old(self).inv(),
         ensures final(self).inv(), final(self).fenced@ == old(self).fenced@,
             final(self).recs@ == old(self).recs@, final(self).log@ == old(self).log@,
-            final(self).writes@ == old(self).writes@, final(self).replace == old(self).replace,
+            final(self).writes == old(self).writes,
             final(self).w@ == old(self).w@,
             final(self).durable() == old(self).durable(), final(self).cover@ == old(self).cover@,
-            final(self).acked == old(self).acked, final(self).next_persist == old(self).next_persist,
+            final(self).durability == old(self).durability, final(self).next_persist == old(self).next_persist,
     {
         // DEV: `back_mut()` has no vstd spec; index the last element instead.
         let n = self.in_flight.len();
-        if self.writes.len() == 0 && n > 0 {
+        if self.writes.is_empty() && n > 0 {
             let mut effects = Vec::new();
             std::mem::swap(&mut effects, &mut self.effects);
             let mut gated = Vec::new();
             std::mem::swap(&mut gated, &mut self.gated);
             let ghost k = n - 1;
             assert(self.in_flight@[k].id == self.base() + k);
-            // Unfenced, w == issued == cover[last]; fenced, what waits needs only write 1. So
+            // Unfenced, w == issued_writes == cover[last]; fenced, what waits needs only write 1. So
             // the moved work fits the last persist either way.
             assert(self.cover@[k + self.base()] >= 1);
             self.in_flight[n - 1].effects.append(&mut effects);
@@ -353,18 +449,21 @@ impl Gate {
             actions_ok(final(actions)@, 0, final(self).cover@, final(self).recs@, final(self).durable()),
             r matches Ok(es) ==> effs_le(es@, final(self).durable()),
     {
-        let stale = match self.acked { Some(a) => id <= a, None => false };
+        let stale = match self.durability {
+            IncarnationDurability::Durable { last_acked } => id <= last_acked,
+            IncarnationDurability::Pending => false,
+        };
         if id >= self.next_persist || stale {
             return Err(());
         }
-        // DEV: park before recording the ack (park reads neither `acked` nor the ids), so
+        // DEV: park before recording the ack (park reads neither `durability` nor the ids), so
         // that it runs on a state satisfying the invariant.
         self.park();
         let ghost b0 = self.base();
         let ghost q0 = self.in_flight@;
         let ghost d = self.cover@[id as int];
         let ghost d0 = self.durable();
-        self.acked = Some(id);
+        self.durability = IncarnationDurability::Durable { last_acked: id };
         proof {
             assert forall|i: int| 0 <= i < actions@.len() implies
                 action_ok(#[trigger] actions@[i], self.cover@, self.recs@, d) by {
@@ -377,19 +476,19 @@ impl Gate {
         // (no vstd spec for `front` or iterator adapters).
         loop
             invariant
-                self.acked == Some(id),
+                self.durability == (IncarnationDurability::Durable { last_acked: id }),
                 self.next_persist == old(self).next_persist,
                 self.cover@ == old(self).cover@,
                 self.recs@ == old(self).recs@,
                 self.log@ == old(self).log@,
                 self.w@ == old(self).w@,
                 !self.fenced@,
-                (self.writes@.len() == 0) == (self.w@ == self.issued()),
+                (self.writes.view().len() == 0) == (self.w@ == self.issued_writes()),
                 outs_le(self.gated@, self.w@),
                 effs_le(self.effects@, self.w@),
-                self.replace ==> self.writes@.len() > 0,
-                self.log@ == if self.replace { self.writes@ }
-                    else { store(self.recs@, self.next_persist as nat) + self.writes@ },
+                self.writes.is_replace() ==> self.writes.view().len() > 0,
+                self.log@ == if self.writes.is_replace() { self.writes.view() }
+                    else { store(self.recs@, self.next_persist as nat) + self.writes.view() },
                 old(self).inv(),
                 b0 <= id < self.next_persist,
                 q0.len() == self.next_persist - b0,
@@ -450,7 +549,7 @@ impl Gate {
             final(self).cover@ == old(self).cover@, final(self).recs@ == old(self).recs@,
             final(self).durable() == old(self).durable(),
     {
-        self.writes.clear();
+        self.writes = PendingWrites::Empty;
         self.gated.clear();
         self.effects.clear();
         self.fenced = Ghost(true);

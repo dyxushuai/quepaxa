@@ -282,6 +282,53 @@ impl Store {
         self.trim();
     }
 
+    /// Adds a received batch already kept (`insert_kept_with_crc`), without inflating
+    /// `loose` or evicting anything. Returns `true` when newly inserted.
+    pub fn insert_kept(&mut self, id: u64, len: u64) -> (r: bool)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).floor == old(self).floor,
+            r == forall|i: int| 0 <= i < old(self).batches.len() ==> old(self).batches@[i].id != id,
+            has_pinned(final(self).batches@, id, final(self).floor),
+            forall|pid: u64| has_pinned(old(self).batches@, pid, old(self).floor)
+                ==> has_pinned(final(self).batches@, pid, final(self).floor),
+    {
+        if let Some(idx) = self.find(id) {
+            let mut h = self.batches[idx];
+            let ghost old_seq = self.batches@;
+            if !h.pinned_exec(self.floor) {
+                proof { lemma_sum_loose_entry_le(old_seq, idx as int, self.floor); }
+                self.loose = self.loose - h.len;
+            }
+            h.kept = true;
+            self.batches.set(idx, h);
+            proof {
+                lemma_sum_loose_update(old_seq, idx as int, h, self.floor);
+                assert(self.batches@[idx as int].pinned(self.floor));
+                assert forall|pid: u64| has_pinned(old_seq, pid, self.floor)
+                    implies has_pinned(self.batches@, pid, self.floor) by {
+                    let k = choose|k: int| 0 <= k < old_seq.len() && old_seq[k].id == pid && old_seq[k].pinned(self.floor);
+                    assert(self.batches@[k].id == old_seq[k].id && self.batches@[k].pinned(self.floor));
+                }
+            }
+            return false;
+        }
+        let h = Held { id, len, has_slot: false, slot: 0, kept: true, written: false };
+        let ghost old_seq = self.batches@;
+        self.batches.push(h);
+        proof {
+            lemma_sum_loose_push(old_seq, h, self.floor);
+            assert(self.batches@[old_seq.len() as int].pinned(self.floor));
+            assert forall|pid: u64| has_pinned(old_seq, pid, self.floor)
+                implies has_pinned(self.batches@, pid, self.floor) by {
+                let k = choose|k: int| 0 <= k < old_seq.len() && old_seq[k].id == pid && old_seq[k].pinned(self.floor);
+                assert(self.batches@[k] == old_seq[k]);
+            }
+        }
+        true
+    }
+
     pub fn keep(&mut self, id: u64) -> (r: bool)
         requires old(self).inv(),
         ensures

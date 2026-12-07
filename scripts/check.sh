@@ -30,6 +30,17 @@ lint() {
     }
     git apply --check "$patch"
   done
+  while IFS=$'\t' read -r name _; do
+    [[ -z "$name" || "$name" == \#* ]] && continue
+    [ -f "verification/canaries/$name.patch" ] || {
+      echo "missing canary patch: verification/canaries/$name.patch (listed in verification/canaries.tsv)"
+      return 1
+    }
+  done < verification/canaries.tsv
+  for patch in verification/kani*canary*.patch; do
+    [ -e "$patch" ] || continue
+    git apply --check "$patch"
+  done
 }
 
 tests() {
@@ -40,6 +51,9 @@ tests() {
   # Simulations and model checking run optimized with debug assertions kept ([profile.sim]).
   cargo nextest run --cargo-profile sim -p quepaxa-sim --no-fail-fast
   cargo nextest run -p kv-tokio --features shuttle --bin kv-tokio --no-fail-fast
+  if [ "$(uname -s)" = "Linux" ]; then
+    cargo nextest run -p kv-tokio --features io-uring --bin kv-tokio --no-fail-fast -E 'test(io_uring)'
+  fi
 }
 
 no_std() {

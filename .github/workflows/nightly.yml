@@ -97,6 +97,10 @@ jobs:
         env:
           QPX_SIM_SEEDS: "10"
         run: cargo nextest run --release -p quepaxa-sim --test placement --no-fail-fast
+      - name: 10 seeds per compound gray-fault and order-change scenario
+        env:
+          QPX_SIM_SEEDS: "10"
+        run: cargo nextest run --release -p quepaxa-sim --test compound_gray_faults --test order_change --no-fail-fast
 
   multi-sim:
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai')) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
@@ -209,8 +213,31 @@ jobs:
       - name: The seeded bug must fail them
         run: |
           git apply verification/kani-canary.patch
-          if cargo kani -p quepaxa > kani.log 2>&1; then echo "::error::the Kani canary was not caught"; exit 1; fi
-          grep -q "VERIFICATION:- FAILED" kani.log
+          if cargo kani -p quepaxa > kani.log 2>&1; then
+            cat kani.log
+            echo "::error::the Kani canary was not caught"
+            exit 1
+          fi
+          if ! grep -q "VERIFICATION:- FAILED" kani.log; then
+            cat kani.log
+            echo "::error::the Kani canary failed without VERIFICATION:- FAILED"
+            exit 1
+          fi
+          git checkout -- .
+          if [ -f verification/kani-multi-canary.patch ]; then
+            git apply verification/kani-multi-canary.patch
+            if cargo kani -p quepaxa-multi --harness shard_for_ignores_leader_order_bits > kani-multi.log 2>&1; then
+              cat kani-multi.log
+              echo "::error::the Kani multi canary was not caught"
+              exit 1
+            fi
+            if ! grep -q "VERIFICATION:- FAILED" kani-multi.log; then
+              cat kani-multi.log
+              echo "::error::the Kani multi canary failed without VERIFICATION:- FAILED"
+              exit 1
+            fi
+            git checkout -- .
+          fi
 
   bench:
     runs-on: ubuntu-24.04
@@ -332,13 +359,42 @@ jobs:
               echo "- $f: $(wc -l < mutants.out/$f.txt 2>/dev/null || echo 0)"; done; } >> "$GITHUB_STEP_SUMMARY"
       - name: No missed mutant beyond the accepted list
         if: steps.diff.outputs.has_mutants == 'true'
-        run: verification/mutants-check.sh mutants.out/missed.txt
+        run: verification/mutants-check.sh --timeouts mutants.out/timeout.txt mutants.out/missed.txt
       - uses: actions/upload-artifact@v4
         if: always() && steps.diff.outputs.has_mutants == 'true'
         with:
           name: mutants-diff-${{ matrix.shard }}
           path: mutants.out/
           if-no-files-found: ignore
+
+  mutants-diff-check:
+    needs: mutants-diff
+    if: github.event_name == 'workflow_dispatch' && !inputs.full_mutants
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-diff-*
+          path: artifacts
+      - name: Aggregate diff-scoped mutant check across shards
+        run: |
+          shopt -s nullglob
+          missed_files=()
+          timeout_args=()
+          for d in artifacts/mutants-diff-*; do
+            [ -d "$d" ] || continue
+            [ -f "$d/missed.txt" ] && missed_files+=("$d/missed.txt")
+            [ -f "$d/timeout.txt" ] && timeout_args+=(--timeouts "$d/timeout.txt")
+          done
+          if [ ${#missed_files[@]} -eq 0 ] && [ ${#timeout_args[@]} -eq 0 ]; then
+            echo "no mutant artifacts produced across shards"
+            exit 0
+          fi
+          if [ ${#missed_files[@]} -eq 0 ]; then
+            missed_files=(/dev/null)
+          fi
+          verification/mutants-check.sh "${timeout_args[@]}" "${missed_files[@]}"
 
   mutants:
     if: github.event_name == 'schedule' || inputs.full_mutants
@@ -372,12 +428,42 @@ jobs:
           { echo "### Mutants shard ${{ matrix.shard }}"; for f in caught missed timeout unviable; do
               echo "- $f: $(wc -l < mutants.out/$f.txt 2>/dev/null || echo 0)"; done; } >> "$GITHUB_STEP_SUMMARY"
       - name: No missed mutant beyond the accepted list
-        run: verification/mutants-check.sh mutants.out/missed.txt
+        run: verification/mutants-check.sh --timeouts mutants.out/timeout.txt mutants.out/missed.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mutants-${{ matrix.shard }}
           path: mutants.out/
+
+  mutants-check:
+    needs: mutants
+    if: github.event_name == 'schedule' || inputs.full_mutants
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-*
+          path: artifacts
+      - name: Aggregate mutant check across shards
+        run: |
+          shopt -s nullglob
+          shard_dirs=(artifacts/mutants-[0-9]*)
+          if [ ${#shard_dirs[@]} -eq 0 ]; then
+            echo "::error::no mutant artifacts found across shards"
+            exit 1
+          fi
+          missed_files=()
+          timeout_args=()
+          for d in "${shard_dirs[@]}"; do
+            [ -d "$d" ] || continue
+            [ -f "$d/missed.txt" ] && missed_files+=("$d/missed.txt")
+            [ -f "$d/timeout.txt" ] && timeout_args+=(--timeouts "$d/timeout.txt")
+          done
+          if [ ${#missed_files[@]} -eq 0 ]; then
+            missed_files=(/dev/null)
+          fi
+          verification/mutants-check.sh --report-stale "${timeout_args[@]}" "${missed_files[@]}"
 
   mutants-multi:
     if: github.event_name == 'schedule' || inputs.full_mutants
@@ -405,9 +491,39 @@ jobs:
           { echo "### Multi mutants shard ${{ matrix.shard }}"; for f in caught missed timeout unviable; do
               echo "- $f: $(wc -l < mutants.out/$f.txt 2>/dev/null || echo 0)"; done; } >> "$GITHUB_STEP_SUMMARY"
       - name: No missed mutant beyond the accepted list
-        run: verification/mutants-check.sh mutants.out/missed.txt
+        run: verification/mutants-check.sh --timeouts mutants.out/timeout.txt mutants.out/missed.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mutants-multi-${{ matrix.shard }}
           path: mutants.out/
+
+  mutants-multi-check:
+    needs: mutants-multi
+    if: github.event_name == 'schedule' || inputs.full_mutants
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-multi-*
+          path: artifacts
+      - name: Aggregate multi-mutant check across shards
+        run: |
+          shopt -s nullglob
+          shard_dirs=(artifacts/mutants-multi-*)
+          if [ ${#shard_dirs[@]} -eq 0 ]; then
+            echo "::error::no mutant artifacts found across shards"
+            exit 1
+          fi
+          missed_files=()
+          timeout_args=()
+          for d in "${shard_dirs[@]}"; do
+            [ -d "$d" ] || continue
+            [ -f "$d/missed.txt" ] && missed_files+=("$d/missed.txt")
+            [ -f "$d/timeout.txt" ] && timeout_args+=(--timeouts "$d/timeout.txt")
+          done
+          if [ ${#missed_files[@]} -eq 0 ]; then
+            missed_files=(/dev/null)
+          fi
+          verification/mutants-check.sh "${timeout_args[@]}" "${missed_files[@]}"
