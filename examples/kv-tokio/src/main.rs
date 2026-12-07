@@ -46,6 +46,10 @@ mod apply;
 mod client;
 mod grpc;
 mod kv;
+mod multi_apply;
+mod multi_node;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod multi_turmoil_tests;
 mod node;
 mod ops;
 mod pb;
@@ -55,6 +59,7 @@ mod storage;
 mod sync;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod turmoil_tests;
+mod wal;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -97,6 +102,9 @@ struct Args {
     tls_cert: Option<PathBuf>,
     tls_key: Option<PathBuf>,
     tls_self_signed: bool,
+    shards: usize,
+    groups: Option<u64>,
+    io_uring: bool,
 }
 
 const MILLI: u64 = 1_000_000;
@@ -110,6 +118,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         (None, None, false, None);
     let mut transport = peer_io::TransportKind::Tcp;
     let (mut tls_ca, mut tls_cert, mut tls_key, mut tls_self_signed) = (None, None, None, false);
+    let (mut shards, mut groups, mut io_uring) = (1usize, None, true);
     let addrs = |flag: &str, value: &str| -> Result<Vec<(u32, SocketAddr)>, String> {
         value
             .split(',')
@@ -190,6 +199,15 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
             "--tls-ca" => tls_ca = Some(PathBuf::from(value)),
             "--tls-cert" => tls_cert = Some(PathBuf::from(value)),
             "--tls-key" => tls_key = Some(PathBuf::from(value)),
+            "--shards" => shards = value.parse::<usize>().map_err(|e| format!("--shards: {e}"))?.max(1),
+            "--groups" => groups = Some(value.parse().map_err(|e| format!("--groups: {e}"))?),
+            "--io-uring" => {
+                io_uring = match value.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err("--io-uring: expected on or off".to_owned()),
+                }
+            }
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -229,6 +247,9 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         tls_cert,
         tls_key,
         tls_self_signed,
+        shards,
+        groups,
+        io_uring,
     })
 }
 
@@ -306,17 +327,34 @@ async fn main() {
         u64::from(cfg.max_batch_bytes).saturating_mul(u64::from(cfg.max_in_flight_slots).saturating_mul(2));
     cfg.content_cache_bytes = Some(admit.saturating_mul(2).max(min_cache).min(u64::from(u32::MAX)) as u32);
     let cluster_id = cfg.cluster_id;
-    let (disk, records) = Disk::open(&args.data).expect("open data directory");
-    let replica = Replica::new(cfg, records, Timestamp(0)).expect("recover replica");
-
     let all_addrs: Vec<(u32, SocketAddr)> = args.members.iter().chain(&args.peers).copied().collect();
     let listen = all_addrs
         .iter()
         .find_map(|&(id, addr)| (id == args.id).then_some(addr))
         .expect("--members or --peers must include --id");
+    let tls_mode = tls_mode(&args);
+    if args.groups.is_some() || args.shards > 1 {
+        multi_node::run_cli(
+            cfg,
+            args.data,
+            args.shards,
+            args.groups.unwrap_or(1),
+            args.io_uring,
+            listen,
+            args.client,
+            all_addrs,
+            args.transport,
+            tls_mode,
+        )
+        .await;
+        return;
+    }
+
+    let (disk, records) = Disk::open(&args.data).expect("open data directory");
+    let replica = Replica::new(cfg, records, Timestamp(0)).expect("recover replica");
+
     // Bounded: a busy replica thread holds peers and clients back; their tasks await room.
     let (events, rx) = tmpsc::channel(65_536);
-    let tls_mode = tls_mode(&args);
     let peers = match args.transport {
         peer_io::TransportKind::Tcp => {
             let tls = peer_io::tls::build_tls_config(&tls_mode).unwrap_or_else(|e| {

@@ -268,6 +268,10 @@ impl Node {
                     self.install(bytes);
                 }
             }
+            Ev::Peer {
+                frame: PeerFrame::GroupSnapshotRequest { .. } | PeerFrame::GroupSnapshot { .. },
+                ..
+            } => {}
             Ev::Client { cmd, reply } => self.on_client(now, cmd, reply),
             Ev::Written => {} // taken by `on_written`
             Ev::SnapshotSaved { through, core, bytes, saved } => {

@@ -1,0 +1,115 @@
+//! Regression tests for pre-allocated WAL segment torn-tail recovery.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use quepaxa::{Frame, PersistId};
+use quepaxa_multi::{BatchPersistId, GroupId, GroupPersist, PersistBatch, ShardId};
+
+use super::format::{BatchGroupRef, EncodedBatch, SECTOR_SIZE, recover_dir, segment_file_name};
+use super::vectored::VectoredSyncBackend;
+use super::{WalConfig, WalWriter};
+
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("qpx-wal-reg-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn make_encoded_batch(batch_id: u64, payload: &[u8]) -> Vec<u8> {
+    let recs = vec![Frame::from_bytes(Bytes::copy_from_slice(payload))];
+    let enc = EncodedBatch::encode(
+        ShardId(0),
+        batch_id,
+        0,
+        vec![BatchGroupRef {
+            group: GroupId(1),
+            persist_id: PersistId(batch_id),
+            replace: false,
+            removed: false,
+            records: &recs,
+        }],
+    )
+    .unwrap();
+    let mut out = Vec::with_capacity(enc.aligned_len());
+    for s in enc.io_slices() {
+        out.extend_from_slice(&s);
+    }
+    out
+}
+
+fn seed_one_batch(dir: &Path) -> (PathBuf, usize) {
+    let mut cfg = WalConfig::new(dir);
+    cfg.segment_size = 16 * 1024;
+    cfg.prefer_io_uring = false;
+    {
+        let (mut w, _) = WalWriter::open_with_backend(cfg, VectoredSyncBackend::new()).unwrap();
+        w.write_coalesced(&[(
+            ShardId(0),
+            PersistBatch {
+                id: BatchPersistId(1),
+                groups: vec![GroupPersist {
+                    group: GroupId(1),
+                    persist_id: PersistId(1),
+                    replace: false,
+                    records: vec![Frame::from_bytes(Bytes::from_static(b"committed"))],
+                }],
+            },
+        )])
+        .unwrap();
+    }
+    let seg_path = dir.join(segment_file_name(0));
+    let clean = recover_dir(dir).unwrap();
+    (seg_path, clean.tail_valid_offset as usize)
+}
+
+#[test]
+fn torn_header_inside_preallocated_segment_recovers() {
+    let dir = TempDir::new("torn-hdr-prealloc");
+    let (seg_path, valid_end) = seed_one_batch(dir.path());
+    let batch_bytes = make_encoded_batch(2, b"unflushed");
+
+    let mut raw = fs::read(&seg_path).unwrap();
+    raw[valid_end..valid_end + 16].copy_from_slice(&batch_bytes[..16]);
+    fs::write(&seg_path, &raw).unwrap();
+
+    let rec = recover_dir(dir.path()).expect("preallocated segment with 16B torn header must recover");
+    assert_eq!(rec.tail_valid_offset, valid_end as u64);
+    assert_eq!(rec.groups[&GroupId(1)], vec![Bytes::from_static(b"committed")]);
+}
+
+#[test]
+fn torn_single_sector_payload_inside_preallocated_segment_recovers() {
+    let dir = TempDir::new("torn-1sec-prealloc");
+    let (seg_path, valid_end) = seed_one_batch(dir.path());
+    let batch_bytes = make_encoded_batch(2, &[0x5Au8; 100]);
+    assert_eq!(batch_bytes.len(), SECTOR_SIZE);
+
+    let mut raw = fs::read(&seg_path).unwrap();
+    raw[valid_end..valid_end + 80].copy_from_slice(&batch_bytes[..80]);
+    fs::write(&seg_path, &raw).unwrap();
+
+    let rec = recover_dir(dir.path()).expect("preallocated segment with torn 1-sector batch must recover");
+    assert_eq!(rec.tail_valid_offset, valid_end as u64);
+    assert_eq!(rec.groups[&GroupId(1)], vec![Bytes::from_static(b"committed")]);
+}

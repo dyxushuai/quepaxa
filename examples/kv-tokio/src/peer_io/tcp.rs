@@ -14,10 +14,12 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 #[cfg(all(test, not(feature = "shuttle")))]
 use super::MAX_FRAME;
+use super::router::InboundRouter;
 use super::tls::{TlsConfig, tls_server_name};
 use super::{
     BULK_CHUNK, BULK_QUEUE, Backoff, DATA_QUEUE, DialMode, FramePacing, FrameSlab, MSG_QUEUE, PeerFrame,
-    PeerLink, Peers, Prefaced, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_preface,
+    PeerLink, Peers, Prefaced, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface,
+    encode_group_snapshot_req, encode_preface,
 };
 use crate::node::Ev;
 
@@ -57,18 +59,38 @@ impl<W: AsyncWrite + Unpin> OutboundStream<W, Unprefaced> {
     }
 }
 
+struct WireFrameMeta {
+    hdr: [u8; 5],
+    req: [u8; 24],
+}
+
 impl<W: AsyncWrite + Unpin> OutboundStream<W, Prefaced> {
     async fn send_unpaced_batch(&mut self, batch: &[PeerFrame]) -> bool {
-        let headers: Vec<[u8; 5]> = batch.iter().map(PeerFrame::wire_header).collect();
+        let metas: Vec<WireFrameMeta> = batch
+            .iter()
+            .map(|frame| {
+                let req = match frame {
+                    PeerFrame::GroupSnapshotRequest { cluster_id, slot } => {
+                        encode_group_snapshot_req(*cluster_id, *slot)
+                    }
+                    _ => [0u8; 24],
+                };
+                WireFrameMeta { hdr: frame.wire_header(), req }
+            })
+            .collect();
         let mut slices = Vec::with_capacity(batch.len() * 3);
-        for (hdr, frame) in headers.iter().zip(batch) {
-            slices.push(IoSlice::new(hdr));
-            let (head, tail) = frame.as_slices();
-            if !head.is_empty() {
-                slices.push(IoSlice::new(head));
-            }
-            if !tail.is_empty() {
-                slices.push(IoSlice::new(tail));
+        for (meta, frame) in metas.iter().zip(batch) {
+            slices.push(IoSlice::new(&meta.hdr));
+            if matches!(frame, PeerFrame::GroupSnapshotRequest { .. }) {
+                slices.push(IoSlice::new(&meta.req));
+            } else {
+                let (head, tail) = frame.as_slices();
+                if !head.is_empty() {
+                    slices.push(IoSlice::new(head));
+                }
+                if !tail.is_empty() {
+                    slices.push(IoSlice::new(tail));
+                }
             }
         }
         write_all_vectored_stalled(&mut self.writer, &mut slices).await
@@ -210,6 +232,10 @@ async fn send_paced_frame(w: &mut (impl AsyncWrite + Unpin), frame: &PeerFrame) 
     if !within_stall(w.write_all(&hdr)).await {
         return false;
     }
+    if let PeerFrame::GroupSnapshotRequest { cluster_id, slot } = frame {
+        let req = encode_group_snapshot_req(*cluster_id, *slot);
+        return send_paced_slice(w, &req).await;
+    }
     let (head, tail) = frame.as_slices();
     send_paced_slice(w, head).await && send_paced_slice(w, tail).await
 }
@@ -302,13 +328,19 @@ where
     PeerLink::new(ctrl, msgs, data, bulk)
 }
 
+#[cfg(all(test, not(feature = "shuttle")))]
 pub async fn inbound(s: impl AsyncRead + Unpin, events: Sender<Ev>) {
+    inbound_routed(s, InboundRouter::Single(events)).await;
+}
+
+/// Reads inbound frames from `s` and dispatches them via `router`.
+pub async fn inbound_routed(s: impl AsyncRead + Unpin, router: InboundRouter) {
     let Some((from, mut stream)) = InboundStream::new(s).read_hello().await else {
         return;
     };
     while let Ok(frame) = stream.read_frame().await {
         if let Some(frame) = PeerFrame::decode(frame)
-            && events.send(Ev::Peer { from, frame }).await.is_err()
+            && !router.dispatch(from, frame).await
         {
             return;
         }
@@ -360,21 +392,26 @@ pub fn tcp_peers(
 
 /// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `events`.
 pub fn spawn_tcp_inbound(listener: TcpListener, events: Sender<Ev>, tls: Option<&TlsConfig>) {
+    spawn_tcp_inbound_routed(listener, InboundRouter::Single(events), tls);
+}
+
+/// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `router`.
+pub fn spawn_tcp_inbound_routed(listener: TcpListener, router: InboundRouter, tls: Option<&TlsConfig>) {
     let acceptor = tls.map(|t| TlsAcceptor::from(t.server.clone()));
     tokio::spawn(async move {
         while let Ok((s, _)) = listener.accept().await {
             let _ = s.set_nodelay(true);
-            let events = events.clone();
+            let router = router.clone();
             if let Some(acc) = acceptor.clone() {
                 tokio::spawn(async move {
                     if let Ok(tls_stream) = tokio::time::timeout(STALL, acc.accept(s)).await
                         && let Ok(tls_stream) = tls_stream
                     {
-                        inbound(tls_stream, events).await;
+                        inbound_routed(tls_stream, router).await;
                     }
                 });
             } else {
-                tokio::spawn(inbound(s, events));
+                tokio::spawn(inbound_routed(s, router));
             }
         }
     });
@@ -383,9 +420,15 @@ pub fn spawn_tcp_inbound(listener: TcpListener, events: Sender<Ev>, tls: Option<
 /// Accepts incoming `turmoil` peer connections and feeds decoded frames into `events`.
 #[cfg(all(test, not(feature = "shuttle")))]
 pub fn spawn_turmoil_inbound(listener: turmoil::net::TcpListener, events: Sender<Ev>) {
+    spawn_turmoil_inbound_routed(listener, InboundRouter::Single(events));
+}
+
+/// Accepts incoming `turmoil` peer connections and feeds decoded frames into `router`.
+#[cfg(all(test, not(feature = "shuttle")))]
+pub fn spawn_turmoil_inbound_routed(listener: turmoil::net::TcpListener, router: InboundRouter) {
     tokio::spawn(async move {
         while let Ok((s, _)) = listener.accept().await {
-            tokio::spawn(inbound(s, events.clone()));
+            tokio::spawn(inbound_routed(s, router.clone()));
         }
     });
 }

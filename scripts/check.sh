@@ -17,6 +17,9 @@ lint() {
   cargo clippy -p quepaxa-multi --tests -- -D warnings
   # kv-tokio's shuttle build swaps std::sync for shuttle's.
   cargo clippy -p kv-tokio --all-targets --features shuttle -- -D warnings
+  if [ "$(uname -s)" = "Linux" ]; then
+    cargo clippy -p kv-tokio --all-targets --features io-uring -- -D warnings
+  fi
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   # Keep canary patches synchronized and applicable cleanly on every PR.
   for patch in verification/canaries/*.patch; do

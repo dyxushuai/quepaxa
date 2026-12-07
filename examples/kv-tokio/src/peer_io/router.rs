@@ -1,0 +1,91 @@
+//! Zero-copy inbound shard routing via `quepaxa::peek_header` and 4-level QoS outbound batching.
+
+use std::sync::Arc;
+
+use tokio::sync::mpsc as tmpsc;
+
+use super::{PeerFrame, Peers};
+use crate::multi_node::ShardEv;
+use crate::node::Ev;
+
+/// Zero-copy router dispatching inbound peer frames straight to their owning shard worker.
+#[derive(Clone, Debug)]
+pub struct ShardRouter {
+    shards: Arc<Vec<tmpsc::Sender<ShardEv>>>,
+}
+
+impl ShardRouter {
+    /// Builds a [`ShardRouter`] targeting `shards` (`shards.len() >= 1`).
+    #[must_use]
+    pub fn new(shards: Vec<tmpsc::Sender<ShardEv>>) -> Self {
+        Self { shards: Arc::new(shards) }
+    }
+
+    /// Computes the owning shard index for `frame` without decoding packet bodies.
+    #[must_use]
+    pub fn target_shard(frame: &PeerFrame, num_shards: usize) -> Option<usize> {
+        if num_shards == 0 {
+            return None;
+        }
+        match frame {
+            PeerFrame::Msg(f) => {
+                let hdr = if f.tail().is_empty() {
+                    quepaxa::peek_header(f.head())
+                } else {
+                    quepaxa::peek_header(&f.to_bytes())
+                }?;
+                Some(quepaxa_multi::shard_for(hdr.cluster_id, num_shards))
+            }
+            PeerFrame::GroupSnapshotRequest { cluster_id, .. }
+            | PeerFrame::GroupSnapshot { cluster_id, .. } => {
+                Some(quepaxa_multi::shard_for(*cluster_id, num_shards))
+            }
+            PeerFrame::SnapshotRequest | PeerFrame::Snapshot(_) => None,
+        }
+    }
+
+    /// Dispatches `frame` from `from` directly to the owning shard's bounded channel.
+    ///
+    /// Returns `false` if the target shard channel has shut down.
+    pub async fn dispatch(&self, from: u32, frame: PeerFrame) -> bool {
+        let Some(idx) = Self::target_shard(&frame, self.shards.len()) else {
+            return true;
+        };
+        let Some(tx) = self.shards.get(idx) else {
+            return true;
+        };
+        tx.send(ShardEv::Peer { from, frame }).await.is_ok()
+    }
+}
+
+/// Inbound frame dispatch target supporting both legacy single-group `Node` and multi-shard pools.
+#[derive(Clone, Debug)]
+pub enum InboundRouter {
+    /// Single-group `Node` event channel.
+    Single(tmpsc::Sender<Ev>),
+    /// Multi-shard lock-free `ShardRouter`.
+    Multi(ShardRouter),
+}
+
+impl InboundRouter {
+    /// Routes a decoded [`PeerFrame`] from `from`; returns `false` if the receiver closed.
+    pub async fn dispatch(&self, from: u32, frame: PeerFrame) -> bool {
+        match self {
+            Self::Single(tx) => tx.send(Ev::Peer { from, frame }).await.is_ok(),
+            Self::Multi(router) => router.dispatch(from, frame).await,
+        }
+    }
+}
+
+/// Routes a multi-group [`quepaxa_multi::OutboundBatch`] into the peer's 4-level QoS queues
+/// (`Control` -> `ctrl`, `Consensus` -> `msgs`, `Bulk` -> `data`).
+pub fn send_outbound_batch(peers: &Peers, batch: quepaxa_multi::OutboundBatch) {
+    let Some(link) = peers.get(batch.to.0) else {
+        return;
+    };
+    let class = batch.class;
+    let _high_priority = batch.high_priority;
+    for frame in batch.frames {
+        link.send_on(PeerFrame::Msg(frame), class);
+    }
+}

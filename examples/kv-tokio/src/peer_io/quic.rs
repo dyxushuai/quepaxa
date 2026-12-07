@@ -14,6 +14,7 @@ use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerCo
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self as tmpsc, Receiver, Sender};
 
+use super::router::InboundRouter;
 use super::tls::{TlsConfig, tls_server_name};
 use super::{
     BULK_CHUNK, BULK_QUEUE, Backoff, DATA_QUEUE, FramePacing, FrameSlab, MSG_QUEUE, PeerFrame, PeerLink,
@@ -276,7 +277,7 @@ pub fn quic_peers(
     peers
 }
 
-async fn handle_uni_stream(conn: Connection, mut recv: RecvStream, events: Sender<Ev>) {
+async fn handle_uni_stream(conn: Connection, mut recv: RecvStream, router: InboundRouter) {
     let mut hdr = [0u8; QXTP_LEN + 4];
     let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut hdr)).await else {
         return;
@@ -294,7 +295,7 @@ async fn handle_uni_stream(conn: Connection, mut recv: RecvStream, events: Sende
     let mut slab = FrameSlab::new();
     while let Ok(frame) = slab.read_frame(&mut recv).await {
         if let Some(frame) = PeerFrame::decode(frame)
-            && events.send(Ev::Peer { from, frame }).await.is_err()
+            && !router.dispatch(from, frame).await
         {
             return;
         }
@@ -303,13 +304,18 @@ async fn handle_uni_stream(conn: Connection, mut recv: RecvStream, events: Sende
 
 /// Accepts incoming QUIC peer connections and unidirectional streams into `events`.
 pub fn spawn_quic_inbound(endpoint: Endpoint, events: Sender<Ev>) {
+    spawn_quic_inbound_routed(endpoint, InboundRouter::Single(events));
+}
+
+/// Accepts incoming QUIC peer connections and unidirectional streams into `router`.
+pub fn spawn_quic_inbound_routed(endpoint: Endpoint, router: InboundRouter) {
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
-            let events = events.clone();
+            let router = router.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
                 while let Ok(recv) = conn.accept_uni().await {
-                    tokio::spawn(handle_uni_stream(conn.clone(), recv, events.clone()));
+                    tokio::spawn(handle_uni_stream(conn.clone(), recv, router.clone()));
                 }
             });
         }
