@@ -135,6 +135,14 @@ impl MultiShard {
         Ok(())
     }
 
+    /// Permanently marks `group` as tombstoned on this shard if not currently hosted, preventing
+    /// zombie resurrection or unknown-group actions after WAL recovery.
+    pub fn tombstone_group(&mut self, group: GroupId) {
+        if !self.slots.contains_key(&group) {
+            self.router.retire(group, group.to_cluster_id());
+        }
+    }
+
     /// Removes `group` from this shard and records permanent tombstones preventing resurrection.
     ///
     /// # Errors
@@ -247,6 +255,7 @@ impl MultiShard {
                 .last_acked_persist
                 .map_or(quepaxa::PersistId(0), |p| quepaxa::PersistId(p.0.saturating_add(1)));
             let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed(pid));
+            self.persist_table.remove_pending_for(group);
             self.drain_group_actions(group);
             self.abort_lifecycle_on_fence(group);
         }

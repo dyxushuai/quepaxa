@@ -83,6 +83,10 @@ pub struct Pending {
 }
 
 impl Pending {
+    pub fn has_writes(&self) -> bool {
+        !self.writes.is_empty()
+    }
+
     pub fn write(&mut self, id: ProposalId, payload: Vec<u8>, reply: oneshot::Sender<Reply>) {
         self.writes.insert(id, (payload, reply));
     }

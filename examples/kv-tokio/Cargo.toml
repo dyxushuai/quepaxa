@@ -10,10 +10,13 @@ publish = false
 
 [dependencies]
 bytes = "1.12"
+crc32c = "0.6.9"
 crc32fast = "1.5"
 getrandom = "0.4"
+io-uring = { version = "0.7.17", optional = true }
 mimalloc = { version = "0.1.52", default-features = false }
 quepaxa = { path = "../../crates/quepaxa" }
+quepaxa-multi = { path = "../../crates/quepaxa-multi" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "std", "tls12", "ring"] }
@@ -29,7 +32,11 @@ tonic-prost = "0.14.6"
 shuttle = { version = "=0.9.8", optional = true }
 
 [features]
+io-uring = ["dep:io-uring"]
 shuttle = ["dep:shuttle"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 # Simulated network and clock for the peer link and client pipeline tests (src/turmoil_tests.rs).
