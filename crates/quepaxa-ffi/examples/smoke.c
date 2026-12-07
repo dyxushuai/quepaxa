@@ -199,6 +199,51 @@ int main(void) {
     assert(idle == 1);
     uint64_t dl = 0;
     assert(qpx_next_deadline(r[i], &dl) == QPX_EMPTY);
+  }
+
+  /* Snapshot capture and installation across the C boundary. */
+  uint64_t snap_ci = 0;
+  check(qpx_commit_index(r[0], &snap_ci), "qpx_commit_index");
+  assert(snap_ci >= 1);
+  uint64_t snap_emitted = 0;
+  check(qpx_emitted_index(r[0], &snap_emitted), "qpx_emitted_index snap");
+  assert(snap_emitted == snap_ci);
+
+  size_t cs_len = 0;
+  assert(qpx_core_state(r[0], NULL, 0, &cs_len) == QPX_BUFFER_TOO_SMALL);
+  assert(cs_len > 0);
+  uint8_t *cs = malloc(cs_len);
+  assert(cs != NULL);
+  check(qpx_core_state(r[0], cs, cs_len, &cs_len), "qpx_core_state");
+  assert(qpx_install_snapshot(r[0], 0, snap_emitted - 1, cs, cs_len) == QPX_IGNORED);
+
+  uint8_t snap_seed[32];
+  for (int k = 0; k < 32; k++) snap_seed[k] = (uint8_t)(200 + k);
+  qpx_config *snap_cfg = NULL;
+  check(qpx_config_new((const uint8_t *)"c-smoke-cluster!", 2, members, N, snap_seed, &snap_cfg),
+        "qpx_config_new snap");
+  check(qpx_config_set(snap_cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 16), "qpx_config_set snap");
+  qpx_replica *r_snap = NULL;
+  check(qpx_replica_new(snap_cfg, NULL, 0, 0, &r_snap), "qpx_replica_new snap");
+  qpx_config_free(snap_cfg);
+  drain(&r_snap, 0);
+
+  uint64_t fresh_ci = 99;
+  check(qpx_commit_index(r_snap, &fresh_ci), "qpx_commit_index fresh");
+  assert(fresh_ci == 0);
+  assert(qpx_install_snapshot(r_snap, 0, snap_emitted - 1, cs, cs_len) == QPX_OK);
+  drain(&r_snap, 0);
+
+  uint64_t installed_ci = 0;
+  check(qpx_commit_index(r_snap, &installed_ci), "qpx_commit_index installed");
+  assert(installed_ci == snap_emitted);
+  assert(qpx_install_snapshot(r_snap, 0, snap_emitted - 1, cs, cs_len) == QPX_IGNORED);
+
+  for (size_t k = 0; k < net_len; k++) free(net[k].data);
+  net_len = 0;
+  free(cs);
+  qpx_replica_free(r_snap);
+  for (int i = 0; i < N; i++) {
     qpx_replica_free(r[i]);
   }
   printf("c smoke ok: all %d replicas committed\n", N);
