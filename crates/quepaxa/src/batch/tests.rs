@@ -245,3 +245,112 @@ fn batch_flag_mismatch_and_all_content_keys_rejected() {
     let barrier = encode(&[Item { kind: Kind::Barrier, ..entry(1, 1, b"") }]);
     assert!(!all_content_keys(&barrier, |_, _, _| true));
 }
+
+proptest::proptest! {
+    #[test]
+    fn piece_builder_first_always_fits_and_bounds_hold(
+        max in 0usize..=4096,
+        first_is_entry in proptest::bool::ANY,
+        first_tag in 0u8..6,
+        first_origin in 0u32..16,
+        first_inc in 0u64..16,
+        first_id in 0u64..1024,
+        first_ref_len in 0u32..2048,
+        first_ref_crc in 0u32..=u32::MAX,
+        second_tag in 0u8..6,
+        second_origin in 0u32..16,
+        second_inc in 0u64..16,
+        second_id in 0u64..1024,
+    ) {
+        let mk_entry = |tag: u8, origin: u32, inc: u64, seq: u64| {
+            let payload: &'static [u8] = match tag % 3 {
+                0 => b"",
+                1 => b"ab",
+                _ => b"payload",
+            };
+            let kind = match tag % 3 {
+                0 => Kind::App,
+                1 => Kind::Barrier,
+                _ => Kind::Reconfigure,
+            };
+            Piece::Entry(Item {
+                entry: Entry {
+                    origin: NodeId(origin),
+                    incarnation: inc,
+                    id: ProposalId(seq),
+                    payload: Bytes::from_static(payload),
+                },
+                kind,
+            })
+        };
+        let mut builder = PieceBuilder::new(max);
+        proptest::prop_assert!(builder.is_empty());
+
+        let p0 = if first_is_entry {
+            mk_entry(first_tag, first_origin, first_inc, first_id)
+        } else {
+            Piece::Ref(Ref {
+                id: DataId { origin: NodeId(first_origin), incarnation: first_inc, seq: first_id },
+                len: first_ref_len,
+                crc: first_ref_crc,
+            })
+        };
+        proptest::prop_assert!(builder.fits(&p0));
+        builder.push(p0);
+        proptest::prop_assert!(!builder.is_empty());
+
+        let p1 = mk_entry(second_tag, second_origin, second_inc, second_id);
+        let w1 = piece_weight(&p1);
+        if builder.size().saturating_add(w1) <= max {
+            proptest::prop_assert!(builder.fits(&p1));
+            builder.push(p1);
+        } else {
+            proptest::prop_assert!(!builder.fits(&p1));
+        }
+
+        let taken = builder.take();
+        proptest::prop_assert!(!taken.is_empty() && taken.len() <= 2);
+        proptest::prop_assert!(builder.is_empty());
+        proptest::prop_assert_eq!(builder.size(), HEADER);
+    }
+
+    #[test]
+    fn parse_ref_and_hedge_header_invariants(
+        len_val in proptest::num::u32::ANY,
+        crc_val in proptest::num::u32::ANY,
+        origin in proptest::num::u32::ANY,
+        incarnation in proptest::num::u64::ANY,
+        seq in proptest::num::u64::ANY,
+        bad_len in 0usize..8,
+        n in 0u32..(1 << 29),
+        hedge in proptest::bool::ANY,
+        has_refs in proptest::bool::ANY,
+        has_changes in proptest::bool::ANY,
+    ) {
+        let mut ref_bytes = [0u8; 8];
+        ref_bytes[..4].copy_from_slice(&len_val.to_le_bytes());
+        ref_bytes[4..8].copy_from_slice(&crc_val.to_le_bytes());
+
+        let id = DataId { origin: NodeId(origin), incarnation, seq };
+        let parsed = parse_ref(id, &ref_bytes).expect("8-byte ref payload must parse");
+        proptest::prop_assert_eq!(parsed, Ref { id, len: len_val, crc: crc_val });
+        proptest::prop_assert!(parse_ref(id, &ref_bytes[..bad_len]).is_none());
+
+        let raw = n
+            | if hedge { HEDGE_FLAG } else { 0 }
+            | if has_refs { HAS_REFS_FLAG } else { 0 }
+            | if has_changes { HAS_CHANGES_FLAG } else { 0 };
+        proptest::prop_assert_eq!(raw & !HEADER_FLAGS, n);
+        proptest::prop_assert_eq!((raw & HEDGE_FLAG) != 0, hedge);
+        proptest::prop_assert_eq!((raw & HAS_REFS_FLAG) != 0, has_refs);
+        proptest::prop_assert_eq!((raw & HAS_CHANGES_FLAG) != 0, has_changes);
+
+        let buf = Bytes::copy_from_slice(&raw.to_le_bytes());
+        let mut reader = crate::codec::Reader::new(&buf);
+        let (count, flags) = read_header(&mut reader).expect("4-byte header parses");
+        proptest::prop_assert_eq!(count, n as usize);
+        proptest::prop_assert_eq!((flags & HEDGE_FLAG) != 0, hedge);
+        proptest::prop_assert_eq!((flags & HAS_REFS_FLAG) != 0, has_refs);
+        proptest::prop_assert_eq!((flags & HAS_CHANGES_FLAG) != 0, has_changes);
+    }
+}

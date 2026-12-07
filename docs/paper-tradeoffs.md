@@ -14,7 +14,7 @@ The 4-phase single-slot consensus core ([`proposer.rs`](../crates/quepaxa/src/pr
 | Batching, decisions, pipelining | §6.1 batch dissemination; §8 complementary auto-tuning | Inline `≤ inline_batch_bytes` (1024 B), out-of-line `Data`/`Ref` above it; key-only `Decided`; opt-in `in_flight_slots` tuner | Refinement & extension |
 | Reads and observers | Not covered | Slot-free `read_barrier` + pull-based observers; zero-RTT quorum leases rejected | Production extension & non-goal |
 | Membership, snapshots, DR | "Standard practices" (§6) and log compaction (§7.1) | Log-embedded epochs at `slot + 64` with generation check; app snapshots + `core_state`; `recover_new_cluster` | Production extension |
-| Fast-path quorums & verification | Flexible quorums (fn. 6); Promela/SPIN (App. D) | Standard majorities only; TLA+/TLAPS, Verus, Kani, and Rust model checker + DST | Non-goal & substitution |
+| Fast-path quorums & verification | Flexible quorums (fn. 6); Promela/SPIN (App. D) | Standard majorities only; TLA+/TLAPS, Verus, property tests (`proptest`), and Rust model checker + DST | Non-goal & substitution |
 
 ---
 
@@ -92,4 +92,4 @@ The 4-phase single-slot consensus core ([`proposer.rs`](../crates/quepaxa/src/pr
 
 - **Flexible fast-path quorums (paper fn. 6).** Not planned; this crate uses standard majorities (`⌊n / 2⌋ + 1`) so fast-path, slow-path, and read-barrier quorums share one intersection rule.
 - **Byzantine faults and vote-only witnesses.** Out of scope (see [`README.md`](../README.md)).
-- **Promela/SPIN (paper App. D).** Replaced by independent TLA+/TLAPS machine-checked safety proofs ([`QuePaxaProof.tla`](../verification/tla/QuePaxaProof.tla)), Verus deductive proofs, Kani bounded model checking, and a deterministic simulator + delay-bounded model checker running directly over production Rust code ([`verification/README.md`](../verification/README.md)).
+- **Promela/SPIN (paper App. D).** Replaced by independent TLA+/TLAPS machine-checked safety proofs ([`QuePaxaProof.tla`](../verification/tla/QuePaxaProof.tla)), Verus deductive proofs, property-based tests (`proptest`), and a deterministic simulator + delay-bounded model checker running directly over production Rust code ([`verification/README.md`](../verification/README.md)).

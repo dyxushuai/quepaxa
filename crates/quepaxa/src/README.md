@@ -7,7 +7,6 @@ Core `no_std + alloc` sans-IO QuePaxa implementation: public types and guide cha
 - `[lib.rs]`: `#![no_std]` crate root re-exporting `Action`, `Config`, `DropReason`, `Error`, `Input`, `MemberView`, `Metrics`, `Outbound`, `OutboundClass`, `Entry`, `PacketHeader`, `peek_header`, `Frame`, `Replica`, `NodeId`, `PersistId`, `ProposalId`, `Slot`, `Timestamp`, `pub mod guide`, and `#[cfg(feature = "model")] pub mod inspect`, plus compile-time `Send + Sync` checks.
 - `[api.rs:Input]`, `[api.rs:OutboundClass]`, `[api.rs:Outbound]`, `[api.rs:DropReason]`, `[api.rs:Action]`, `[api.rs:Metrics]`, `[api.rs:MemberView]`, `[api.rs:Error]`, `[api.rs:Config]`, `[api.rs:ValidatedConfig]`: External event, action, metric, error, and validated configuration types.
 - `[batch.rs:Entry]`, `[batch.rs:Kind]`, `[batch.rs:Item]`, `[batch.rs:DataId]`, `[batch.rs:Ref]`, `[batch.rs:Piece]`, `[batch.rs:Builder]`, `[batch.rs:PieceBuilder]`, `[batch.rs:piece_weight]`, `[batch.rs:fits_alone]`: Batch entry structures, byte-budget builders, and wire codec re-exports.
-- `[batch_proofs.rs:piece_builder_first_always_fits_and_bounds_hold]`, `[batch_proofs.rs:parse_ref_and_hedge_header_invariants]`: `#[cfg(kani)]` formal proof harnesses for batch framing.
 - `[codec.rs:PacketHeader]`, `[codec.rs:peek_header]`, `[codec.rs:Envelope]`, `[codec.rs:WireProposal]`, `[codec.rs:Body]`, `[codec.rs:Message]`, `[codec.rs:Packet]`, `[codec.rs:DecodedPacket]`, `[codec.rs:WireCtx]`, `[codec.rs:DecodeError]`, `[codec.rs:decode_fast]`, `[codec.rs:reply_proposal]`, `[codec.rs:outbound_class]`, `[codec.rs:encode_class]`: Wire v4 zero-alloc header inspection, packet types, fast decoder, and `pub(crate)` framing constants (`MAGIC`, `WIRE_VERSION`, `HEADER_LEN`, `FLAG_BROADCAST`, `FLAG_HAS_EXT`, `CRITICAL_MASK`, `SUB_FLAG_CRITICAL`, `MAX_BATCH_MESSAGES`, `COALESCE_MAX_FRAME_BYTES`, `COALESCE_MAX_PACKET_BYTES`).
 - `[content.rs:PinError]`, `[content.rs:Store]`: Bounded per-origin data-batch cache with slot pinning, retention leases, eviction watermarks, and durability tracking.
 - `[core_state.rs:CoreState]`: Snapshot metadata (`cluster_id`, `next`, `leaders`, `schedule`, `dedup`) v6 encoder and recovery/adoption decoders.
@@ -20,7 +19,7 @@ Core `no_std + alloc` sans-IO QuePaxa implementation: public types and guide cha
 - `[pipeline_tuner.rs:PipelineTuner]`: Bounded-memory online `in_flight_slots` ladder controller (`new`, `current`, `reset`, `note_decided`, `on_saturated`, `on_distress`, `on_peer_commit`, `on_slot_committed`, `check_invariants`).
 - `[proposal.rs:LEADER_PRIORITY]`, `[proposal.rs:ValueKey]`, `[proposal.rs:Proposal]`: Priority-ordered proposal identity and values (`LEADER_PRIORITY = u64::MAX`).
 - `[proposer.rs:Reply]`, `[proposer.rs:Progress]`, `[proposer.rs:ProposerRole]`, `[proposer.rs:SlotProposer]`: Per-slot QuePaxa proposer state machine (Alg. 4).
-- `[recorder.rs:Register]`, `[recorder.rs:Summary]`: Per-slot interval summary recorder register (Alg. 3) with `would_change` and `#[cfg(kani)]` proofs (`record_upholds_recorder_invariants`, `would_change_predicts_record`).
+- `[recorder.rs:Register]`, `[recorder.rs:Summary]`: Per-slot interval summary recorder register (Alg. 3) with `would_change` and `proptest` suites (`register_upholds_recorder_invariants`, `would_change_predicts_record`, `arbitrary_register_step_upholds_invariants_and_would_change`).
 - `[rng.rs:ChaCha20]`: Deterministic RFC 8439 ChaCha20 priority generator (`1..u64::MAX`).
 - `[schedule.rs:LAG]`, `[schedule.rs:MAX_MEMBERS]`, `[schedule.rs:BatchKind]`, `[schedule.rs:encode_change]`, `[schedule.rs:decode_change]`, `[schedule.rs:Schedule]`: Deterministic log-derived leader/epoch schedule (`LAG = 64`, `ROTATE_AFTER = 8`).
 - `[types.rs:NodeId]`, `[types.rs:Slot]`, `[types.rs:Timestamp]`, `[types.rs:ProposalId]`, `[types.rs:PersistId]`, `[types.rs:Step]`, `[types.rs:MAX_STEP]`, `[types.rs:MAX_SLOT]`, `[types.rs:READ_ID_BASE]`: Core identity, slot, time, and bound definitions.
@@ -28,7 +27,7 @@ Core `no_std + alloc` sans-IO QuePaxa implementation: public types and guide cha
   - `./api/README.md`: `Config` and `ValidatedConfig` validation.
   - `./batch/README.md`: Batch piece wire serialization and zero-copy scanners.
   - `./codec/README.md`: Wire v4 `Reader`, sub-message IO, and packet coalescing.
-  - `./pipeline_tuner/README.md`: Ladder scoring math, `TailWindow`, `PeerTracker`, and Kani proofs.
+  - `./pipeline_tuner/README.md`: Ladder scoring math, `TailWindow`, `PeerTracker`, and `proptest` suites.
   - `./replica/README.md`: Sans-IO `Replica` state machine and all replica subsystems.
 
 ## Invariants

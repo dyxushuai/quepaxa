@@ -244,7 +244,7 @@ impl PeerTracker {
         }
     }
 
-    #[cfg(kani)]
+    #[cfg(test)]
     pub(super) fn peer_state(&self, peer: NodeId) -> Option<(u64, u64, u8)> {
         self.peer_index(peer).map(|idx| {
             let p = &self.peers[idx].1;

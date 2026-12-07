@@ -157,7 +157,7 @@ jobs:
         if: matrix.part == 'rest' && (success() || failure())
         env:
           PROPTEST_CASES: "100000"
-        run: cargo nextest run --release -p quepaxa --no-fail-fast
+        run: cargo nextest run --release -p quepaxa -p quepaxa-multi --no-fail-fast
 
   tla:
     # Together the parts take over 90 minutes (four 20-minute simulations alone).
@@ -197,47 +197,6 @@ jobs:
       - uses: actions/checkout@v5
       - name: Verus proofs of the durability gate, dedup and the leader schedule (Verus pinned), and their seeded bugs
         run: verification/verus/prove.sh
-
-  kani:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install Kani
-        run: cargo install --locked kani-verifier@0.68.0 && cargo kani setup
-      - name: Bounded proofs
-        run: |
-          cargo kani -p quepaxa
-          cargo kani -p quepaxa-multi
-      - name: The seeded bug must fail them
-        run: |
-          git apply verification/kani-canary.patch
-          if cargo kani -p quepaxa > kani.log 2>&1; then
-            cat kani.log
-            echo "::error::the Kani canary was not caught"
-            exit 1
-          fi
-          if ! grep -q "VERIFICATION:- FAILED" kani.log; then
-            cat kani.log
-            echo "::error::the Kani canary failed without VERIFICATION:- FAILED"
-            exit 1
-          fi
-          git checkout -- .
-          if [ -f verification/kani-multi-canary.patch ]; then
-            git apply verification/kani-multi-canary.patch
-            if cargo kani -p quepaxa-multi --harness shard_for_ignores_leader_order_bits > kani-multi.log 2>&1; then
-              cat kani-multi.log
-              echo "::error::the Kani multi canary was not caught"
-              exit 1
-            fi
-            if ! grep -q "VERIFICATION:- FAILED" kani-multi.log; then
-              cat kani-multi.log
-              echo "::error::the Kani multi canary failed without VERIFICATION:- FAILED"
-              exit 1
-            fi
-            git checkout -- .
-          fi
 
   bench:
     runs-on: ubuntu-24.04

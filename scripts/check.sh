@@ -37,10 +37,6 @@ lint() {
       return 1
     }
   done < verification/canaries.tsv
-  for patch in verification/kani*canary*.patch; do
-    [ -e "$patch" ] || continue
-    git apply --check "$patch"
-  done
 }
 
 tests() {

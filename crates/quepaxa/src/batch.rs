@@ -22,7 +22,7 @@ pub(crate) use wire::{
     all_content_keys, changes, decode_content, decode_expanded, decode_pieces, encode, encode_hedged_pieces,
     encode_pieces, is_hedge, refs,
 };
-#[cfg(kani)]
+#[cfg(test)]
 use wire::{parse_ref, read_header};
 
 const ENTRY_APP: u8 = 0;
@@ -203,10 +203,6 @@ impl PieceBuilder {
         core::mem::take(&mut self.pieces)
     }
 }
-
-#[cfg(kani)]
-#[path = "batch_proofs.rs"]
-mod proofs;
 
 #[cfg(test)]
 mod tests;

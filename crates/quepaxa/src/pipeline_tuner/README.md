@@ -1,7 +1,7 @@
 # pipeline_tuner
 
 ## Overview
-Window scoring math, power-of-two ladder helpers, bounded p90 sample windows, live peer commit-lag tracking, and Kani formal proof harnesses for `crates/quepaxa/src/pipeline_tuner.rs`.
+Window scoring math, power-of-two ladder helpers, bounded p90 sample windows, live peer commit-lag tracking, and `proptest` suites for `crates/quepaxa/src/pipeline_tuner.rs`.
 
 ## Interface
 - `[scoring.rs:Mode]`: `pub(super)` tuner state enum (`Warmup`, `Exploit`, `DrainProbe`, `Probe`).
@@ -9,7 +9,7 @@ Window scoring math, power-of-two ladder helpers, bounded p90 sample windows, li
 - `[window.rs:TailWindow]`: `pub(super)` fixed-memory stride-2 decimated p90 latency reservoir (`new`, `reset`, `push`, `is_empty`, `p90`).
 - `[window.rs:PeerReport]`, `[window.rs:PeerTracker]`: `pub(super)` `DECIDED_RING` (64-slot) timestamp ring and sorted per-peer lag/stall tracker (`new`, `clear_peers`, `note_decided`, `observe`, `max_lag_ns`, `prune`, `reset_window`).
 - `[window.rs:smooth_u64]`, `[window.rs:smooth_u128]`: `pub(super)` EWMA smoothing functions.
-- `[proofs.rs:build_ladder_and_bounds_hold]`, `[proofs.rs:finish_window_probe_never_panics_and_stays_bounded]`, `[proofs.rs:state_transitions_preserve_window_bounds]`, `[proofs.rs:peer_tracker_ignores_out_of_order_commits]`: `#[cfg(kani)]` formal proof harnesses.
+- `[prop_tests.rs:build_ladder_and_bounds_hold]`, `[prop_tests.rs:finish_window_probe_never_panics_and_stays_bounded]`, `[prop_tests.rs:state_transitions_preserve_window_bounds]`, `[prop_tests.rs:peer_tracker_ignores_out_of_order_commits]`: `proptest` property suites for ladder, window, and peer-tracker invariants.
 
 ## Invariants
 - `[scoring.rs:build_ladder]`: For `1 <= max_w <= 128`, builds a strictly ascending rung array starting at `1`, ending at `max_w`, with `len <= MAX_LADDER` (8); returns `len == 0` if `max_w == 0` and stops at `128` if `max_w > 128`.
