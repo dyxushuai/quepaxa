@@ -197,3 +197,25 @@ pub unsafe extern "C" fn qpx_member(h: *mut qpx_replica, index: usize, out: *mut
         QPX_OK
     })
 }
+
+/// Whether this replica has no pending work, undrained actions, in-flight durability writes,
+/// active timers, or unemitted commits, and can sleep until the next external call (ABI 1.1).
+///
+/// Writes `1` to `out_idle` when `qpx_poll` has been drained (`QPX_EMPTY`) and
+/// `Replica::is_idle` is true (in which case `qpx_next_deadline` returns `QPX_EMPTY`), or `0`
+/// otherwise (including when fenced).
+///
+/// # Safety
+/// `h` must be a live handle; `out_idle` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_is_idle(h: *mut qpx_replica, out_idle: *mut u8) -> i32 {
+    if !valid_mut(out_idle) {
+        return invalid();
+    }
+    with(h, |h| {
+        let idle = u8::from(h.drained && h.replica.is_idle());
+        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
+        unsafe { out_idle.write(idle) };
+        QPX_OK
+    })
+}

@@ -696,10 +696,10 @@ fn misaligned_pointers_and_overflowing_lengths_are_rejected_without_ub() {
 }
 
 #[test]
-fn abi_version_reflects_v1_0_freeze() {
+fn abi_version_reflects_v1_1() {
     assert_eq!(QPX_ABI_VERSION_MAJOR, 1);
-    assert_eq!(QPX_ABI_VERSION_MINOR, 0);
-    assert_eq!(qpx_abi_version(), 0x0001_0000);
+    assert_eq!(QPX_ABI_VERSION_MINOR, 1);
+    assert_eq!(qpx_abi_version(), 0x0001_0001);
 }
 
 #[test]
@@ -1210,4 +1210,162 @@ fn two_segment_borrowed_frames_peek_classes_and_recovery_errors() {
     for h in r {
         unsafe { qpx_replica_free(h) };
     }
+}
+
+#[test]
+fn is_idle_tracks_quiescence_undrained_actions_timers_and_fencing() {
+    let (rc, h) = replica_from(config(0, &[0]), &[]);
+    assert_eq!(rc, QPX_OK);
+
+    let mut idle = 99u8;
+    let mut backing = [0u64; 2];
+    let unaligned_rep = (backing.as_mut_ptr() as *mut u8).wrapping_add(1).cast::<qpx_replica>();
+    assert_eq!(unsafe { qpx_is_idle(h, ptr::null_mut()) }, QPX_ERR_INVALID_ARGUMENT);
+    assert!(last_error().contains("invalid argument"), "{}", last_error());
+    assert_eq!(unsafe { qpx_is_idle(ptr::null_mut(), &mut idle) }, QPX_ERR_INVALID_ARGUMENT);
+    assert_eq!(unsafe { qpx_is_idle(unaligned_rep, &mut idle) }, QPX_ERR_INVALID_ARGUMENT);
+
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 0, "undrained startup Persist must keep qpx_is_idle == 0");
+
+    let mut act = empty_action();
+    assert_eq!(unsafe { qpx_poll(h, &mut act) }, QPX_OK);
+    assert_eq!(act.kind, QPX_ACTION_PERSIST);
+    let startup_pid = act.id;
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 0);
+    assert_eq!(unsafe { qpx_poll(h, &mut act) }, QPX_EMPTY);
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 0, "unacked startup Persist in gate must keep qpx_is_idle == 0");
+
+    assert_eq!(unsafe { qpx_persisted(h, 0, startup_pid) }, QPX_OK);
+    assert_eq!(unsafe { qpx_poll(h, &mut act) }, QPX_EMPTY);
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 1);
+    let mut deadline = 0u64;
+    assert_eq!(unsafe { qpx_next_deadline(h, &mut deadline) }, QPX_EMPTY);
+
+    let mut write_id = 0u64;
+    assert_eq!(unsafe { qpx_propose(h, 5, b"x".as_ptr(), 1, &mut write_id) }, QPX_OK);
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 0);
+    let (mut net, mut commits) = (Vec::new(), Vec::new());
+    unsafe { drain(&[h], 0, &mut net, &mut commits) };
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 1);
+
+    let mut read_id = 0u64;
+    assert_eq!(unsafe { qpx_read_barrier(h, 10, &mut read_id) }, QPX_OK);
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 0, "undrained ReadReady in queue must keep qpx_is_idle == 0");
+    assert_eq!(unsafe { qpx_poll(h, &mut act) }, QPX_OK);
+    assert_eq!((act.kind, act.id), (QPX_ACTION_READ_READY, read_id));
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 0, "must stay non-idle until qpx_poll returns QPX_EMPTY");
+    assert_eq!(unsafe { qpx_poll(h, &mut act) }, QPX_EMPTY);
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 1);
+
+    let mut prop_id = 0u64;
+    assert_eq!(unsafe { qpx_propose(h, 20, b"fail".as_ptr(), 4, &mut prop_id) }, QPX_OK);
+    assert_eq!(unsafe { qpx_poll(h, &mut act) }, QPX_OK);
+    assert_eq!(act.kind, QPX_ACTION_PERSIST);
+    let fail_pid = act.id;
+    assert_eq!(unsafe { qpx_poll(h, &mut act) }, QPX_EMPTY);
+    assert_eq!(unsafe { qpx_storage_failed(h, 21, fail_pid) }, QPX_OK);
+    while unsafe { qpx_poll(h, &mut act) } == QPX_OK {}
+    assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+    assert_eq!(idle, 0, "fenced replica must remain non-idle");
+    assert_eq!(unsafe { qpx_next_deadline(h, &mut deadline) }, QPX_EMPTY);
+    unsafe { qpx_replica_free(h) };
+
+    let members = [0u32, 1, 2];
+    let r: Vec<_> = members
+        .iter()
+        .map(|&id| {
+            let cfg = config(id, &members);
+            assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_PLACEMENT, 1) }, QPX_OK);
+            let (rc, h) = replica_from(cfg, &[]);
+            assert_eq!(rc, QPX_OK);
+            h
+        })
+        .collect();
+    let mut net = Vec::new();
+    let mut commits = vec![Vec::new(); 3];
+    for (i, c) in commits.iter_mut().enumerate() {
+        unsafe { drain(&r, i, &mut net, c) };
+    }
+    let mut id = 0u64;
+    assert_eq!(unsafe { qpx_propose(r[0], 1_000_000_000, b"place".as_ptr(), 5, &mut id) }, QPX_OK);
+    unsafe { drain(&r, 0, &mut net, &mut commits[0]) };
+    while !net.is_empty() {
+        let (to, msg) = net.remove(0);
+        assert_eq!(
+            unsafe { qpx_handle_message(r[to as usize], 1_000_000_000, msg.as_ptr(), msg.len()) },
+            QPX_OK
+        );
+        unsafe { drain(&r, to as usize, &mut net, &mut commits[to as usize]) };
+    }
+    for &h in &r {
+        assert_eq!(unsafe { qpx_next_deadline(h, &mut deadline) }, QPX_OK);
+        assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
+        assert_eq!(idle, 0, "active placement timer must keep qpx_is_idle == 0");
+        unsafe { qpx_replica_free(h) };
+    }
+}
+
+#[test]
+fn note_peer_rtt_updates_member_rtt_without_requiring_drain() {
+    let members = [0u32, 1, 2];
+    let cfg = config(0, &members);
+    assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_PLACEMENT, 1) }, QPX_OK);
+    let (rc, h) = replica_from(cfg, &[]);
+    assert_eq!(rc, QPX_OK);
+
+    let mut backing = [0u64; 2];
+    let unaligned_rep = (backing.as_mut_ptr() as *mut u8).wrapping_add(1).cast::<qpx_replica>();
+    assert_eq!(unsafe { qpx_note_peer_rtt(ptr::null_mut(), 0, 1, 100) }, QPX_ERR_INVALID_ARGUMENT);
+    assert!(last_error().contains("invalid argument"), "{}", last_error());
+    assert_eq!(unsafe { qpx_note_peer_rtt(unaligned_rep, 0, 1, 100) }, QPX_ERR_INVALID_ARGUMENT);
+
+    let (mut net, mut commits) = (Vec::new(), Vec::new());
+    unsafe { drain(&[h], 0, &mut net, &mut commits) };
+
+    let mut id = 0u64;
+    assert_eq!(unsafe { qpx_propose(h, 10_000_000_000, b"undrained".as_ptr(), 9, &mut id) }, QPX_OK);
+    assert_eq!(unsafe { qpx_note_peer_rtt(h, 10_000_000_000, 1, 15_000_000) }, QPX_OK);
+    assert_eq!(unsafe { qpx_note_peer_rtt(h, 9_000_000_000, 1, 999_000_000) }, QPX_OK);
+    assert_eq!(unsafe { qpx_note_peer_rtt(h, 10_000_000_000, 0, 5_000_000) }, QPX_OK);
+
+    let mut mv = qpx_member_view {
+        id: 0,
+        has_round_trip: 0,
+        has_committed: 0,
+        has_last_heard: 0,
+        reserved: 0,
+        round_trip_ns: 0,
+        committed: 0,
+        last_heard_ns: 0,
+    };
+    assert_eq!(unsafe { qpx_member(h, 0, &mut mv) }, QPX_OK);
+    assert_eq!((mv.id, mv.has_round_trip), (0, 0));
+    assert_eq!(unsafe { qpx_member(h, 1, &mut mv) }, QPX_OK);
+    assert_eq!((mv.id, mv.has_round_trip, mv.round_trip_ns), (1, 1, 15_000_000));
+    assert_eq!(unsafe { qpx_member(h, 2, &mut mv) }, QPX_OK);
+    assert_eq!((mv.id, mv.has_round_trip), (2, 0));
+
+    let mut act = empty_action();
+    let mut fail_pid = None;
+    while unsafe { qpx_poll(h, &mut act) } == QPX_OK {
+        if act.kind == QPX_ACTION_PERSIST {
+            fail_pid = Some(act.id);
+        }
+    }
+    assert_eq!(unsafe { qpx_storage_failed(h, 10_000_000_001, fail_pid.unwrap()) }, QPX_OK);
+    while unsafe { qpx_poll(h, &mut act) } == QPX_OK {}
+    assert_eq!(unsafe { qpx_note_peer_rtt(h, 11_000_000_000, 2, 12_000_000) }, QPX_OK);
+    assert_eq!(unsafe { qpx_member(h, 2, &mut mv) }, QPX_OK);
+    assert_eq!((mv.id, mv.has_round_trip), (2, 0));
+
+    unsafe { qpx_replica_free(h) };
 }
