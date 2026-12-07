@@ -252,11 +252,13 @@ pub struct MemberView {
 /// | Storage | [`CorruptRecord`](Error::CorruptRecord), [`Fenced`](Error::Fenced) | Repair or restore the data; restart. |
 /// | Identity exhaustion | [`RequestIdExhausted`](Error::RequestIdExhausted) | Restart from durable records. |
 /// | Driver bug | [`NotDrained`](Error::NotDrained), [`UnknownPersistId`](Error::UnknownPersistId) | Fix the event loop ([`guide::driving`](crate::guide::driving)). |
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[must_use]
 #[non_exhaustive]
 pub enum Error {
     /// The configuration (or a proposed membership) breaks a documented rule; the message
-    /// names it.
+    /// names it. This diagnostic string is informational only and is not part of the
+    /// stability contract.
     InvalidConfig(&'static str),
     /// A durable record handed to [`crate::Replica::new`] is corrupt; `index` is its position.
     CorruptRecord {
@@ -302,6 +304,26 @@ impl fmt::Display for Error {
                 f.write_str("request id space exhausted; restart from durable records")
             }
         }
+    }
+}
+
+impl Error {
+    /// Whether retrying later may succeed without restarting or changing arguments.
+    #[must_use]
+    pub const fn is_retryable(&self) -> bool {
+        matches!(self, Self::Busy | Self::ReconfigurationPending)
+    }
+
+    /// Whether recovery requires repairing or restarting from durable records.
+    #[must_use]
+    pub const fn requires_restart(&self) -> bool {
+        matches!(self, Self::CorruptRecord { .. } | Self::Fenced | Self::RequestIdExhausted)
+    }
+
+    /// Whether the failure indicates a caller event-loop contract violation.
+    #[must_use]
+    pub const fn is_driver_bug(&self) -> bool {
+        matches!(self, Self::NotDrained | Self::UnknownPersistId)
     }
 }
 
