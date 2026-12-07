@@ -167,10 +167,52 @@ Android (emulator) and iOS (simulator); the core builds for `wasm32-unknown-unkn
 
 ## Status
 
-`1.0.0-rc.1` (1.0 release candidate). Wire v4, Durable v4, CoreState v6, and C ABI 1.0 are
+`1.0.0-rc.2` (1.0 release candidate). Wire v4, Durable v4, CoreState v6, and C ABI 1.0 are
 frozen; additive, backwards-compatible changes bump minor versions, and the
 [changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) records every
 release. Not supported: Byzantine faults, witnesses (vote-only members).
+
+## System Overview
+
+QuePaxa separates timing-free consensus safety (`crates/quepaxa`, `crates/quepaxa-multi`) from caller-owned networking, timers, and durability (`crates/quepaxa-ffi`, `examples/kv-tokio`), verified continuously by deterministic simulation (`crates/quepaxa-sim`), formal specs/proofs (`verification`), and automated workspace checks (`scripts`).
+
+```mermaid
+flowchart LR
+  Host["Host Runtime (examples/kv-tokio or C FFI caller)"] -->|"propose / handle / handle_timeout"| Core["Sans-IO Consensus Core (crates/quepaxa, crates/quepaxa-multi)"]
+  Core -->|"poll_actions: Persist(id, records, then)"| WAL["Durable Storage (records.log / QWAL / snapshot.bin)"]
+  WAL -->|"Input::Persisted(id) then release then[]"| Net["Peer Transport (Wire v4 over TCP/mTLS or QUIC)"]
+  Core -->|"poll_actions: Send / Commit / ReadReady"| Host
+  Sim["Deterministic Sim & Model Checker (crates/quepaxa-sim)"] -.->|"faults & G1-G6/linearizability oracles"| Core
+  Formal["TLA+/TLAPS & Verus Proofs (verification)"] -.->|"machine-checked safety & traces"| Core
+```
+
+## Subdirectories & System Boundaries
+
+| Directory | Contract | Boundary & Role |
+|---|---|---|
+| `crates` | [crates/README.md](https://github.com/dyxushuai/quepaxa/blob/main/crates/README.md) | Core `#![no_std]` consensus (`quepaxa`), multi-group coordinator (`quepaxa-multi`), C ABI v1.0 (`quepaxa-ffi`), and deterministic simulator/model checker (`quepaxa-sim`). |
+| `examples` | [examples/README.md](https://github.com/dyxushuai/quepaxa/blob/main/examples/README.md) | Reference `kv-tokio` Tokio KV runtime with TCP/mTLS/QUIC peer I/O, group-commit `fsync` / `io_uring` WAL, etcd v3 KV gRPC API, and LAN/WAN benchmarks. |
+| `scripts` | [scripts/README.md](https://github.com/dyxushuai/quepaxa/blob/main/scripts/README.md) | Fast-lane CI gate (`check.sh`), release/tag automation, and machine-wide lock wrapper (`heavy`). |
+| `verification` | [verification/README.md](https://github.com/dyxushuai/quepaxa/blob/main/verification/README.md) | Independent TLA+/TLAPS/TLC specs and traces, Verus deductive proofs, working-tree bug canaries, and `cargo-mutants` ratcheting. |
+
+## Global Invariants
+
+- **Sans-IO & timing-free safety (`[crates/quepaxa/src/recorder.rs:Register]`, `[crates/quepaxa-multi/src/types.rs]`)**: Core safety state (`FR1`-`FR4`) performs no disk, network, or wall-clock reads; clocks enter only as caller-supplied monotonic `Timestamp` values for liveness hedging, pipeline tuning, and placement.
+- **Persist-before-send durability gating (`[crates/quepaxa/src/replica/gate.rs:Gate]`, `[crates/quepaxa-multi/src/shard/drain.rs:MultiShard::poll_actions]`, `[crates/quepaxa-ffi/include/quepaxa.h:QPX_ACTION_PERSIST]`)**: Gated `then` peer frames and `Input::Persisted` acknowledgements must not be released until preceding `Action::Persist` / `MultiAction::Persist` records are durable.
+- **Action drain & single-owner serialization (`[crates/quepaxa/src/replica/api.rs:Replica::begin]`, `[crates/quepaxa-ffi/src/handle.rs:mutate_with]`, `[crates/quepaxa-multi/src/shard/mod.rs:MultiShard]`, `[examples/kv-tokio/src/multi_node/worker.rs:ShardWorker]`)**: Callers must drain `poll_actions` (`qpx_poll` to `QPX_EMPTY`) before the next mutating call, and `MultiShard` / `ShardWorker` partitions run lock-free with exclusive shard ownership (`shard_for_group`).
+- **Frozen protocol & ABI boundaries (`[crates/quepaxa/Cargo.toml]`, `[crates/quepaxa-ffi/include/quepaxa.h:QPX_ABI_VERSION_MAJOR]`, `[crates/quepaxa/src/durable.rs:Record::decode]`)**: Wire v4, Durable v4, `CoreState` v6, and C ABI 1.0 evolve only via backwards-compatible additive minor changes.
+
+## Global Side Effects
+
+- **Consensus crates (`crates/quepaxa`, `crates/quepaxa-multi`, `crates/quepaxa-ffi`)**: In-memory consensus state mutations, caller-managed `Action` / `MultiAction` queues, x86_64 SSE4.2 CPUID detection cache (`AtomicU8`), and thread-local `LAST_ERROR` + heap handles across the C ABI.
+- **Runtime & tooling (`examples/kv-tokio`, `verification`, `scripts`)**: Disk WAL/snapshot persistence (`records.log`, `wal-*.seg`, `snapshot.bin`), TCP/mTLS/QUIC sockets, OS worker/writer threads, temporary `mktemp -d` worktrees/tool caches under `target/`, and `origin` git operations on explicit release/tag runs.
+
+## System Verification
+
+```sh
+cargo test
+./scripts/check.sh
+```
 
 ## License
 
