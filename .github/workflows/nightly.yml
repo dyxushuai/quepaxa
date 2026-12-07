@@ -170,12 +170,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v4
+        if: matrix.part == 'entries' || matrix.part == 'content'
         with:
           distribution: temurin
           java-version: "21"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: TLC on the independent models (one slot simulated, membership, entries and content exhaustive), their seeded bugs, and trace validation (${{ matrix.part }})
+      - name: everystate (safety/simulation/bugs/traces) & TLC (liveness) over the TLA+ models (${{ matrix.part }})
         env:
           TLA_SECONDS: "1200"
           TLA_BUG_SECONDS: "300"
