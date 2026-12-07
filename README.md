@@ -33,6 +33,14 @@ cargo add quepaxa bytes
 
 On `no_std` targets, use `cargo add bytes --no-default-features` for `bytes`.
 
+For multi-group coordination over `quepaxa::Replica`:
+
+```sh
+cargo add quepaxa-multi quepaxa bytes
+```
+
+See [docs.rs/quepaxa-multi](https://docs.rs/quepaxa-multi) for the multi-group API reference.
+
 From C, C++, Go, Swift or another FFI language: download the prebuilt library for your
 platform from the [releases](https://github.com/dyxushuai/quepaxa/releases) and read
 [docs.rs/quepaxa-ffi](https://docs.rs/quepaxa-ffi).
@@ -117,6 +125,7 @@ readable in [`crates/quepaxa/docs`](https://github.com/dyxushuai/quepaxa/tree/ma
 | [Linearizable reads](https://docs.rs/quepaxa/latest/quepaxa/guide/reads/index.html) | Quorum reads on any replica, without a log slot |
 | [Membership and leaders](https://docs.rs/quepaxa/latest/quepaxa/guide/membership/index.html) | Adding and removing members, choosing the leader order |
 | [Tuning](https://docs.rs/quepaxa/latest/quepaxa/guide/tuning/index.html) | Every `Config` field, WAN settings, metrics |
+| [Operating a cluster](https://docs.rs/quepaxa/latest/quepaxa/guide/operations/index.html) | Terms, LAN/WAN timers, membership, observers, metrics |
 | [How the protocol works](https://docs.rs/quepaxa/latest/quepaxa/guide/protocol/index.html) | QuePaxa in a few pages, and a glossary |
 
 ## Examples
@@ -126,7 +135,7 @@ readable in [`crates/quepaxa/docs`](https://github.com/dyxushuai/quepaxa/tree/ma
 | `cargo run -p quepaxa --example cluster` | Three replicas, writes and a linearizable read |
 | `cargo run -p quepaxa --example restart` | Crash recovery, compaction, catching up from a snapshot |
 | `cargo run -p quepaxa --example membership` | Replacing a member and the leader |
-| [`examples/kv-tokio`](https://github.com/dyxushuai/quepaxa/tree/main/examples/kv-tokio) | A networked key-value store: TCP/mTLS and QUIC ([transport reference](docs/transport.md)), vectored fsync'd storage, snapshots, membership changes, a load generator |
+| [`examples/kv-tokio`](https://github.com/dyxushuai/quepaxa/tree/main/examples/kv-tokio) | A networked key-value store: TCP/mTLS and QUIC ([transport reference](https://github.com/dyxushuai/quepaxa/blob/main/docs/transport.md)), vectored fsync'd storage, snapshots, membership changes, a load generator |
 | [`crates/quepaxa-ffi/examples/smoke.c`](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-ffi/examples/smoke.c) | The same loop in C |
 
 The first three share a small in-memory driver,

@@ -13,7 +13,7 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
         .map(|r| r.expect("dir entry").path())
@@ -21,8 +21,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     entries.sort();
     for path in entries {
         if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            if path.file_name().is_some_and(|n| n == "target" || n == ".git") {
+                continue;
+            }
+            collect_files(&path, ext, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some(ext) {
             out.push(path);
         }
     }
@@ -252,7 +255,7 @@ fn production_source_files_respect_500_loc_budget() {
     for rel in
         ["crates/quepaxa/src", "crates/quepaxa-multi/src", "crates/quepaxa-ffi/src", "examples/kv-tokio/src"]
     {
-        collect_rs_files(&root.join(rel), &mut files);
+        collect_files(&root.join(rel), "rs", &mut files);
     }
 
     for path in files {
@@ -287,7 +290,7 @@ fn test_files_respect_shrinking_loc_ratchet() {
     ] {
         let dir = root.join(rel);
         if dir.exists() {
-            collect_rs_files(&dir, &mut files);
+            collect_files(&dir, "rs", &mut files);
         }
     }
 
@@ -347,8 +350,8 @@ fn core_crate_stays_no_std_sans_io_single_dep() {
     );
 
     let mut core_files = Vec::new();
-    collect_rs_files(&root.join("crates/quepaxa/src"), &mut core_files);
-    collect_rs_files(&root.join("crates/quepaxa-multi/src"), &mut core_files);
+    collect_files(&root.join("crates/quepaxa/src"), "rs", &mut core_files);
+    collect_files(&root.join("crates/quepaxa-multi/src"), "rs", &mut core_files);
     for path in core_files {
         if is_test_only_file(&path) {
             continue;
@@ -398,7 +401,7 @@ fn public_api_avoids_confusing_raft_glossary_terms() {
     .into_iter()
     .map(|rel| root.join(rel))
     .collect();
-    collect_rs_files(&root.join("crates/quepaxa-multi/src"), &mut api_files);
+    collect_files(&root.join("crates/quepaxa-multi/src"), "rs", &mut api_files);
 
     for path in api_files {
         if is_test_only_file(&path) {
@@ -426,18 +429,6 @@ fn public_api_avoids_confusing_raft_glossary_terms() {
     }
 }
 
-fn collect_md_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|r| r.expect("dir entry").path()).collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect_md_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            out.push(path);
-        }
-    }
-}
-
 #[test]
 fn markdown_local_links_resolve() {
     let root = repo_root();
@@ -448,8 +439,11 @@ fn markdown_local_links_resolve() {
             md_files.push(p);
         }
     }
-    if root.join("docs").exists() {
-        collect_md_files(&root.join("docs"), &mut md_files);
+    for rel in ["docs", "crates", "examples", "scripts", "verification"] {
+        let dir = root.join(rel);
+        if dir.exists() {
+            collect_files(&dir, "md", &mut md_files);
+        }
     }
     md_files.sort();
 
@@ -479,6 +473,7 @@ fn markdown_local_links_resolve() {
                     || target.starts_with("https://")
                     || target.starts_with("mailto:")
                     || target.starts_with('#')
+                    || (target.contains("::") && !target.contains('/'))
                 {
                     continue;
                 }
