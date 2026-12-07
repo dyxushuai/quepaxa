@@ -12,6 +12,8 @@ pub mod custody;
 pub mod invariants;
 mod kv;
 pub mod model;
+pub mod multi;
+pub mod multi_invariants;
 mod rng;
 mod trace;
 

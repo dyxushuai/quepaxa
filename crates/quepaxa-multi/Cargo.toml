@@ -1,0 +1,23 @@
+[package]
+name = "quepaxa-multi"
+description = "Multi-group Sans-IO QuePaxa coordinator: zero-copy routing, cross-group persist batching, active-only timing wheel, and split/merge orchestration"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+documentation = "https://docs.rs/quepaxa-multi"
+categories = ["algorithms", "database-implementations", "no-std"]
+keywords = ["consensus", "paxos", "multi-group", "replication", "no-std"]
+
+[lints]
+workspace = true
+
+[features]
+# Test support only: enables deterministic state fingerprinting for multi-group simulation.
+model = ["quepaxa/model"]
+
+[dependencies]
+bytes = { version = "1.12", default-features = false }
+quepaxa = { path = "../quepaxa", version = "1.0.0-rc.2" }

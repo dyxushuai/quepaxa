@@ -1,0 +1,71 @@
+//! Group split/merge lifecycle state machines and deterministic `leader_order` balancing
+//! (`FR-M10`, `FR-M11`, `FR-M12`).
+
+use alloc::vec::Vec;
+use bytes::Bytes;
+use quepaxa::{NodeId, ProposalId, Slot};
+
+use crate::types::GroupId;
+
+/// Per-parent online split state machine (`FR-M11`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+pub enum SplitState {
+    /// Split barrier command has been proposed in the parent log; waiting to commit/apply.
+    Proposed {
+        /// Child group being split out.
+        child: GroupId,
+        /// Proposal id of the parent split command.
+        barrier_id: ProposalId,
+    },
+    /// Split command committed and applied at `split_slot`; ready for `complete_split`.
+    Ready {
+        /// Child group to initialize.
+        child: GroupId,
+        /// Parent log slot at which the split command applied.
+        split_slot: Slot,
+        /// Parent `core_state` at `split_slot` iff `emitted_index == split_slot + 1`.
+        core_state: Option<Bytes>,
+    },
+}
+
+/// Three-phase per-source merge drain state machine (`FR-M12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+pub enum MergeState {
+    /// Phase 1: new proposals rejected (`GroupMerging`); draining prior in-flight proposals.
+    DrainingProposals {
+        /// Target group absorbing the source range.
+        target: GroupId,
+    },
+    /// Phase 2: all prior proposals settled; waiting for `read_barrier` (`Action::ReadReady`).
+    DrainingBarrier {
+        /// Target group absorbing the source range.
+        target: GroupId,
+        /// Read barrier id issued after proposals drained.
+        barrier_id: ProposalId,
+    },
+    /// Phase 3: read barrier settled at `barrier_slot`; ready for `complete_merge_remove`.
+    DrainReady {
+        /// Target group absorbing the source range.
+        target: GroupId,
+        /// Applied slot returned by `Action::ReadReady`.
+        barrier_slot: Slot,
+    },
+}
+
+/// Computes a deterministic balanced `leader_order` for `group` over `members` (`FR-M10`).
+///
+/// Sorts `members` by [`NodeId`] and rotates left by `(group.0 as usize) % members.len()`
+/// so initial preferred leaders spread evenly across nodes.
+#[must_use]
+pub fn balanced_leader_order(group: GroupId, members: &[NodeId]) -> Vec<NodeId> {
+    if members.is_empty() {
+        return Vec::new();
+    }
+    let mut order = members.to_vec();
+    order.sort_unstable();
+    let shift = (group.0 as usize) % order.len();
+    order.rotate_left(shift);
+    order
+}

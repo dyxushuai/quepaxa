@@ -12,8 +12,9 @@ cd "$(dirname "$0")/.."
 lint() {
   cargo fmt --all --check
   cargo clippy --workspace --all-targets -- -D warnings
-  # Check quepaxa standalone (without workspace feature unification enabling `model`).
+  # Check quepaxa and quepaxa-multi standalone (without workspace feature unification enabling `model`).
   cargo clippy -p quepaxa --tests -- -D warnings
+  cargo clippy -p quepaxa-multi --tests -- -D warnings
   # kv-tokio's shuttle build swaps std::sync for shuttle's.
   cargo clippy -p kv-tokio --all-targets --features shuttle -- -D warnings
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
@@ -38,7 +39,10 @@ tests() {
   cargo nextest run -p kv-tokio --features shuttle --bin kv-tokio --no-fail-fast
 }
 
-no_std() { cargo build -p quepaxa --target thumbv7em-none-eabihf; }
+no_std() {
+  cargo build -p quepaxa --target thumbv7em-none-eabihf
+  cargo build -p quepaxa-multi --target thumbv7em-none-eabihf
+}
 
 deny() { cargo deny check; }
 

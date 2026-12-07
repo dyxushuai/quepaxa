@@ -214,6 +214,12 @@ fn safety_modules_never_read_clock_or_timing_params() {
         "crates/quepaxa/src/replica/log_state/watermarks.rs",
         "crates/quepaxa/src/rng.rs",
         "crates/quepaxa/src/schedule.rs",
+        "crates/quepaxa-multi/src/types.rs",
+        "crates/quepaxa-multi/src/routing.rs",
+        "crates/quepaxa-multi/src/metrics.rs",
+        "crates/quepaxa-multi/src/persist.rs",
+        "crates/quepaxa-multi/src/outbound.rs",
+        "crates/quepaxa-multi/src/budget.rs",
     ];
     let forbidden = [
         "Timestamp",
@@ -243,7 +249,9 @@ fn rel_path(root: &Path, path: &Path) -> String {
 fn production_source_files_respect_500_loc_budget() {
     let root = repo_root();
     let mut files = Vec::new();
-    for rel in ["crates/quepaxa/src", "crates/quepaxa-ffi/src", "examples/kv-tokio/src"] {
+    for rel in
+        ["crates/quepaxa/src", "crates/quepaxa-multi/src", "crates/quepaxa-ffi/src", "examples/kv-tokio/src"]
+    {
         collect_rs_files(&root.join(rel), &mut files);
     }
 
@@ -271,8 +279,16 @@ fn test_files_respect_shrinking_loc_ratchet() {
     ]);
 
     let mut files = Vec::new();
-    for rel in ["crates/quepaxa/src", "crates/quepaxa/tests"] {
-        collect_rs_files(&root.join(rel), &mut files);
+    for rel in [
+        "crates/quepaxa/src",
+        "crates/quepaxa/tests",
+        "crates/quepaxa-multi/src",
+        "crates/quepaxa-multi/tests",
+    ] {
+        let dir = root.join(rel);
+        if dir.exists() {
+            collect_rs_files(&dir, &mut files);
+        }
     }
 
     for path in files {
@@ -291,13 +307,7 @@ fn test_files_respect_shrinking_loc_ratchet() {
     }
 }
 
-#[test]
-fn core_crate_stays_no_std_sans_io_single_dep() {
-    let root = repo_root();
-    let lib_rs = fs::read_to_string(root.join("crates/quepaxa/src/lib.rs")).unwrap();
-    assert!(lib_rs.contains("#![no_std]"), "crates/quepaxa/src/lib.rs must retain #![no_std]");
-
-    let cargo_toml = fs::read_to_string(root.join("crates/quepaxa/Cargo.toml")).unwrap();
+fn parse_deps_section(cargo_toml: &str) -> Vec<String> {
     let mut in_deps = false;
     let mut deps = Vec::new();
     for raw in cargo_toml.lines() {
@@ -313,10 +323,32 @@ fn core_crate_stays_no_std_sans_io_single_dep() {
             deps.push(k.trim().to_string());
         }
     }
+    deps
+}
+
+#[test]
+fn core_crate_stays_no_std_sans_io_single_dep() {
+    let root = repo_root();
+    let lib_rs = fs::read_to_string(root.join("crates/quepaxa/src/lib.rs")).unwrap();
+    assert!(lib_rs.contains("#![no_std]"), "crates/quepaxa/src/lib.rs must retain #![no_std]");
+
+    let deps = parse_deps_section(&fs::read_to_string(root.join("crates/quepaxa/Cargo.toml")).unwrap());
     assert_eq!(deps, vec!["bytes".to_string()], "crates/quepaxa [dependencies] must contain only `bytes`");
+
+    let multi_lib_rs = fs::read_to_string(root.join("crates/quepaxa-multi/src/lib.rs")).unwrap();
+    assert!(multi_lib_rs.contains("#![no_std]"), "crates/quepaxa-multi/src/lib.rs must retain #![no_std]");
+    let mut multi_deps =
+        parse_deps_section(&fs::read_to_string(root.join("crates/quepaxa-multi/Cargo.toml")).unwrap());
+    multi_deps.sort();
+    assert_eq!(
+        multi_deps,
+        vec!["bytes".to_string(), "quepaxa".to_string()],
+        "crates/quepaxa-multi [dependencies] must contain only `bytes` and `quepaxa`"
+    );
 
     let mut core_files = Vec::new();
     collect_rs_files(&root.join("crates/quepaxa/src"), &mut core_files);
+    collect_rs_files(&root.join("crates/quepaxa-multi/src"), &mut core_files);
     for path in core_files {
         if is_test_only_file(&path) {
             continue;
@@ -348,7 +380,7 @@ fn no_published_tokio_adapter_crate() {
         })
         .collect();
     let expected: BTreeSet<String> =
-        ["quepaxa", "quepaxa-ffi", "quepaxa-sim"].into_iter().map(str::to_owned).collect();
+        ["quepaxa", "quepaxa-ffi", "quepaxa-multi", "quepaxa-sim"].into_iter().map(str::to_owned).collect();
     assert_eq!(crates, expected, "unexpected crate added under crates/");
 }
 
@@ -356,16 +388,24 @@ fn no_published_tokio_adapter_crate() {
 fn public_api_avoids_confusing_raft_glossary_terms() {
     let root = repo_root();
     let banned = ["lease_read", "read_index", "raft_term", "journal", "wal"];
-    let api_files = [
+    let mut api_files: Vec<PathBuf> = [
         "crates/quepaxa/src/lib.rs",
         "crates/quepaxa/src/api.rs",
         "crates/quepaxa/src/api/config.rs",
         "crates/quepaxa/src/inspect.rs",
         "crates/quepaxa/src/replica/api.rs",
-    ];
+    ]
+    .into_iter()
+    .map(|rel| root.join(rel))
+    .collect();
+    collect_rs_files(&root.join("crates/quepaxa-multi/src"), &mut api_files);
 
-    for rel in api_files {
-        let src = fs::read_to_string(root.join(rel)).unwrap();
+    for path in api_files {
+        if is_test_only_file(&path) {
+            continue;
+        }
+        let rel = rel_path(&root, &path);
+        let src = fs::read_to_string(&path).unwrap();
         for (idx, line) in src.lines().enumerate() {
             let trimmed = line.trim();
             if !(trimmed.starts_with("pub fn ")

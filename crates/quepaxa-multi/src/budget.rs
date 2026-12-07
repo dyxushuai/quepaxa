@@ -1,0 +1,152 @@
+//! Global snapshot concurrency and in-flight byte throttling with fair FIFO queuing (`FR-M7`).
+//!
+//! This module is strictly timing-free (FR1–FR4 isolation).
+
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+use quepaxa::{NodeId, Slot};
+
+use crate::types::{GroupId, SnapshotPermitId};
+
+/// Bounds on concurrent snapshot transfers across a shard or node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+pub struct SnapshotBudgetConfig {
+    /// Maximum concurrent active snapshot transfers.
+    pub max_concurrent: usize,
+    /// Maximum aggregate in-flight snapshot bytes across active transfers.
+    pub max_inflight_bytes: u64,
+}
+
+impl Default for SnapshotBudgetConfig {
+    fn default() -> Self {
+        Self { max_concurrent: 4, max_inflight_bytes: 256 * 1024 * 1024 }
+    }
+}
+
+/// Request to acquire a [`SnapshotPermit`] for transferring a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+pub struct SnapshotRequest {
+    /// Group requesting or serving the snapshot.
+    pub group: GroupId,
+    /// Peer involved in the snapshot transfer.
+    pub peer: NodeId,
+    /// Snapshot slot watermark.
+    pub through: Slot,
+    /// Estimated transfer byte size charged against `max_inflight_bytes`.
+    pub estimated_bytes: u64,
+}
+
+/// Granted snapshot transfer permit; must be returned to [`SnapshotBudget::release`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+pub struct SnapshotPermit {
+    /// Unique permit token.
+    pub id: SnapshotPermitId,
+    /// Group holding the permit.
+    pub group: GroupId,
+    /// Peer involved in the transfer.
+    pub peer: NodeId,
+    /// Snapshot slot watermark.
+    pub through: Slot,
+    /// Bytes reserved against `max_inflight_bytes`.
+    pub reserved_bytes: u64,
+}
+
+/// Pure `#![no_std]` fair FIFO concurrency and byte budget for neighbor snapshot transfers.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "model", derive(Hash))]
+pub struct SnapshotBudget {
+    cfg: SnapshotBudgetConfig,
+    next_id: u64,
+    active: BTreeMap<SnapshotPermitId, SnapshotPermit>,
+    waiters: VecDeque<SnapshotRequest>,
+    inflight_bytes: u64,
+}
+
+impl SnapshotBudget {
+    /// Creates a new [`SnapshotBudget`] with the given limits.
+    #[must_use]
+    pub fn new(cfg: SnapshotBudgetConfig) -> Self {
+        Self { cfg, next_id: 0, active: BTreeMap::new(), waiters: VecDeque::new(), inflight_bytes: 0 }
+    }
+
+    /// Requests a snapshot permit.
+    ///
+    /// Grants immediately if no waiter is queued ahead and both `max_concurrent` and
+    /// `max_inflight_bytes` permit; otherwise queues the request in FIFO order and returns
+    /// `None`.
+    pub fn request(&mut self, req: SnapshotRequest) -> Option<SnapshotPermit> {
+        if self.waiters.is_empty() && self.can_admit(req.estimated_bytes) {
+            return Some(self.grant(req));
+        }
+        self.waiters.push_back(req);
+        None
+    }
+
+    /// Releases an active permit and returns all queued waiters that can now be admitted
+    /// in strict FIFO order.
+    pub fn release(&mut self, id: SnapshotPermitId) -> Vec<SnapshotPermit> {
+        if let Some(permit) = self.active.remove(&id) {
+            self.inflight_bytes = self.inflight_bytes.saturating_sub(permit.reserved_bytes);
+        }
+        self.drain_waiters()
+    }
+
+    /// Cancels any queued (not yet active) waiter requests for `group`.
+    pub fn cancel_group_waiters(&mut self, group: GroupId) {
+        self.waiters.retain(|w| w.group != group);
+    }
+
+    /// Number of currently active snapshot permits.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    /// Aggregate bytes currently reserved by active permits.
+    #[must_use]
+    pub fn inflight_bytes(&self) -> u64 {
+        self.inflight_bytes
+    }
+
+    /// Number of requests waiting in the FIFO queue.
+    #[must_use]
+    pub fn queued_len(&self) -> usize {
+        self.waiters.len()
+    }
+
+    fn can_admit(&self, bytes: u64) -> bool {
+        self.active.len() < self.cfg.max_concurrent
+            && (self.active.is_empty()
+                || self.inflight_bytes.saturating_add(bytes) <= self.cfg.max_inflight_bytes)
+    }
+
+    fn grant(&mut self, req: SnapshotRequest) -> SnapshotPermit {
+        let id = SnapshotPermitId(self.next_id);
+        self.next_id += 1;
+        let permit = SnapshotPermit {
+            id,
+            group: req.group,
+            peer: req.peer,
+            through: req.through,
+            reserved_bytes: req.estimated_bytes,
+        };
+        self.inflight_bytes = self.inflight_bytes.saturating_add(req.estimated_bytes);
+        self.active.insert(id, permit);
+        permit
+    }
+
+    fn drain_waiters(&mut self) -> Vec<SnapshotPermit> {
+        let mut granted = Vec::new();
+        while let Some(front) = self.waiters.front().copied() {
+            if !self.can_admit(front.estimated_bytes) {
+                break;
+            }
+            let _ = self.waiters.pop_front();
+            granted.push(self.grant(front));
+        }
+        granted
+    }
+}

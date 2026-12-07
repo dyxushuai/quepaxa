@@ -1,0 +1,273 @@
+//! Group registration, recovery, removal, compaction, snapshot install, and fencing (`FR-M9`).
+
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::vec::Vec;
+use bytes::Bytes;
+use quepaxa::{Replica, Slot, Timestamp};
+
+use super::{GroupSlot, MultiShard};
+use crate::routing::shard_for_group;
+use crate::types::{GroupId, GroupRole, GroupSpec, MultiError};
+
+impl MultiShard {
+    /// Creates a fresh group on this shard (`Replica::new(spec.config, [], now)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::Fenced`], [`MultiError::InvalidConfig`],
+    /// [`MultiError::ClusterIdMismatch`], [`MultiError::Tombstoned`],
+    /// [`MultiError::GroupAlreadyExists`], or [`MultiError::Replica`].
+    pub fn create_group(&mut self, now: Timestamp, spec: GroupSpec) -> Result<(), MultiError> {
+        self.register_group(now, spec, |cfg, ts| Replica::new(cfg, [], ts), false)
+    }
+
+    /// Recovers an existing group from its durable records (`Replica::new(spec.config, durable, now)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::Fenced`], [`MultiError::InvalidConfig`],
+    /// [`MultiError::ClusterIdMismatch`], [`MultiError::Tombstoned`],
+    /// [`MultiError::GroupAlreadyExists`], or [`MultiError::Replica`].
+    pub fn recover_group(
+        &mut self,
+        now: Timestamp,
+        spec: GroupSpec,
+        durable: impl IntoIterator<Item = Bytes>,
+    ) -> Result<(), MultiError> {
+        self.register_group(now, spec, |cfg, ts| Replica::new(cfg, durable, ts), true)
+    }
+
+    /// Initializes a group in a new cluster from a surviving snapshot (`Replica::recover_new_cluster`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::Fenced`], [`MultiError::InvalidConfig`],
+    /// [`MultiError::ClusterIdMismatch`], [`MultiError::Tombstoned`],
+    /// [`MultiError::GroupAlreadyExists`], or [`MultiError::Replica`].
+    pub fn recover_group_cluster(
+        &mut self,
+        now: Timestamp,
+        spec: GroupSpec,
+        through: Slot,
+        old_core_state: Bytes,
+    ) -> Result<(), MultiError> {
+        self.register_group(
+            now,
+            spec,
+            |cfg, ts| Replica::recover_new_cluster(cfg, through, old_core_state, ts),
+            true,
+        )
+    }
+
+    fn register_group(
+        &mut self,
+        now: Timestamp,
+        mut spec: GroupSpec,
+        build: impl FnOnce(quepaxa::Config, Timestamp) -> Result<Replica, quepaxa::Error>,
+        recovered: bool,
+    ) -> Result<(), MultiError> {
+        if self.fenced {
+            return Err(MultiError::Fenced);
+        }
+        self.now = self.now.max(now);
+        if spec.config.cluster_id[0..8] != spec.id.0.to_le_bytes() {
+            return Err(MultiError::ClusterIdMismatch);
+        }
+        let target_shard = shard_for_group(spec.id, self.cfg.num_shards);
+        if target_shard != self.cfg.shard_id.0 as usize {
+            return Err(MultiError::InvalidConfig("group does not hash to this shard"));
+        }
+        if self.slots.contains_key(&spec.id) {
+            return Err(MultiError::GroupAlreadyExists(spec.id));
+        }
+
+        // Stagger observer `follow_interval` across 16 deterministic buckets (`FR-M10`).
+        let is_observer = spec.role == GroupRole::Observer || !spec.config.members.contains(&spec.config.id);
+        if is_observer && spec.config.follow_interval > 0 {
+            let base = spec.config.follow_interval;
+            spec.config.follow_interval = base.saturating_add((spec.id.0 % 16).saturating_mul(base / 16));
+        }
+
+        let max_in_flight_slots = spec.config.max_in_flight_slots;
+        let mut replica = build(spec.config, now)?;
+        let wire_cluster_id = replica.wire_cluster_id();
+        if self.router.is_tombstoned(spec.id, wire_cluster_id) {
+            return Err(MultiError::Tombstoned(spec.id));
+        }
+
+        for (peer, ts, rtt_ns) in self.rtt_cache.iter() {
+            replica.note_peer_rtt(ts, peer, rtt_ns);
+        }
+
+        let slot = GroupSlot {
+            id: spec.id,
+            wire_cluster_id,
+            replica,
+            role: spec.role,
+            priority: spec.priority,
+            max_in_flight_slots,
+            fenced: false,
+            active: false,
+            has_timer: false,
+            scheduled_deadline: None,
+            deferred_poll_at: None,
+            in_dirty: false,
+            staged_actions: VecDeque::new(),
+            last_acked_persist: None,
+            in_flight_props: BTreeMap::new(),
+            outstanding_bytes: 0,
+            pending_reads: BTreeSet::new(),
+            max_peer_commit: 0,
+            durable_bytes_since_compact: 0,
+            last_compact_rec_at: None,
+            split: None,
+            merge: None,
+        };
+        self.router.register(spec.id, wire_cluster_id);
+        self.slots.insert(spec.id, slot);
+        if recovered {
+            self.metrics.groups_recovered += 1;
+        } else {
+            self.metrics.groups_created += 1;
+        }
+        self.metrics.total_groups = self.slots.len() as u64;
+        self.drain_group_actions(spec.id);
+        Ok(())
+    }
+
+    /// Removes `group` from this shard and records permanent tombstones preventing resurrection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::UnknownGroup`] if `group` is not hosted on this shard.
+    pub fn remove_group(&mut self, group: GroupId) -> Result<(), MultiError> {
+        let Some(mut slot) = self.slots.remove(&group) else {
+            return Err(MultiError::UnknownGroup(group));
+        };
+        self.router.retire(group, slot.wire_cluster_id);
+        self.persist_table.remove_pending_for(group);
+
+        if slot.active {
+            self.active_groups = self.active_groups.saturating_sub(1);
+            self.metrics.active_groups = self.active_groups as u64;
+        }
+        if let Some(dl) = slot.scheduled_deadline.take() {
+            self.timers.remove(&(dl, group));
+        }
+        if slot.has_timer {
+            self.active_timers = self.active_timers.saturating_sub(1);
+        }
+        if slot.in_dirty {
+            self.dirty.retain(|&g| g != group);
+        }
+        self.staged_total = self.staged_total.saturating_sub(slot.staged_actions.len());
+        self.shard_outstanding_proposals =
+            self.shard_outstanding_proposals.saturating_sub(slot.in_flight_props.len());
+        self.shard_outstanding_bytes = self.shard_outstanding_bytes.saturating_sub(slot.outstanding_bytes);
+        self.metrics.groups_removed += 1;
+        self.metrics.total_groups = self.slots.len() as u64;
+        Ok(())
+    }
+
+    /// Compacts `group` through `through` using `core_state`, resetting its durable-byte tracker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::UnknownGroup`], [`MultiError::Fenced`], or [`MultiError::Replica`].
+    pub fn compact_group(
+        &mut self,
+        now: Timestamp,
+        group: GroupId,
+        through: Slot,
+        core_state: Bytes,
+    ) -> Result<(), MultiError> {
+        if self.fenced {
+            return Err(MultiError::Fenced);
+        }
+        self.now = self.now.max(now);
+        let Some(slot) = self.slots.get_mut(&group) else {
+            return Err(MultiError::UnknownGroup(group));
+        };
+        if slot.fenced {
+            return Err(MultiError::Fenced);
+        }
+        slot.replica.compact(now, through, core_state)?;
+        slot.deferred_poll_at = None;
+        slot.durable_bytes_since_compact = 0;
+        self.drain_group_actions(group);
+        Ok(())
+    }
+
+    /// Installs an application snapshot on `group`, returning `true` if adopted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::UnknownGroup`], [`MultiError::Fenced`], or [`MultiError::Replica`].
+    pub fn install_snapshot(
+        &mut self,
+        now: Timestamp,
+        group: GroupId,
+        through: Slot,
+        core_state: Bytes,
+    ) -> Result<bool, MultiError> {
+        if self.fenced {
+            return Err(MultiError::Fenced);
+        }
+        self.now = self.now.max(now);
+        let Some(slot) = self.slots.get_mut(&group) else {
+            return Err(MultiError::UnknownGroup(group));
+        };
+        if slot.fenced {
+            return Err(MultiError::Fenced);
+        }
+        let adopted = slot.replica.install_snapshot(now, through, core_state)?;
+        slot.deferred_poll_at = None;
+        if adopted {
+            slot.durable_bytes_since_compact = 0;
+        }
+        self.drain_group_actions(group);
+        Ok(adopted)
+    }
+
+    /// Fences only `group` without affecting other co-located groups (e.g. if persisting an
+    /// installed snapshot failed on disk).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::UnknownGroup`] if `group` is not hosted on this shard.
+    pub fn fence_group(&mut self, now: Timestamp, group: GroupId) -> Result<(), MultiError> {
+        self.now = self.now.max(now);
+        let Some(slot) = self.slots.get_mut(&group) else {
+            return Err(MultiError::UnknownGroup(group));
+        };
+        if !slot.fenced {
+            slot.fenced = true;
+            slot.deferred_poll_at = None;
+            let pid = slot
+                .last_acked_persist
+                .map_or(quepaxa::PersistId(0), |p| quepaxa::PersistId(p.0.saturating_add(1)));
+            let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed(pid));
+            self.drain_group_actions(group);
+            self.abort_lifecycle_on_fence(group);
+        }
+        Ok(())
+    }
+
+    /// Fences every live group on this shard and marks the shard fenced (`FR-M4`).
+    pub fn fence_all(&mut self, now: Timestamp) {
+        self.now = self.now.max(now);
+        self.fenced = true;
+        let ids: Vec<GroupId> = self.slots.keys().copied().collect();
+        for gid in ids {
+            if let Some(slot) = self.slots.get_mut(&gid)
+                && !slot.fenced
+            {
+                slot.fenced = true;
+                slot.deferred_poll_at = None;
+                let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed(quepaxa::PersistId(0)));
+            }
+            self.drain_group_actions(gid);
+            self.abort_lifecycle_on_fence(gid);
+        }
+    }
+}
