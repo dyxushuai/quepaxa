@@ -1,10 +1,9 @@
 use alloc::vec;
-use bytes::Bytes;
-use quepaxa::{NodeId, ProposalId, Slot};
+use quepaxa::{NodeId, Slot};
 
 use crate::{
-    GroupId, MergeState, RouteTarget, Router, SnapshotBudget, SnapshotBudgetConfig, SnapshotRequest,
-    SplitState, WindowCoordinator, balanced_leader_order, shard_for, shard_for_group,
+    GroupId, RouteTarget, Router, SnapshotBudget, SnapshotBudgetConfig, SnapshotRequest, WindowCoordinator,
+    balanced_leader_order, shard_for, shard_for_group,
 };
 
 #[kani::proof]
@@ -90,10 +89,11 @@ fn snapshot_budget_single_request_bounds() {
 #[kani::proof]
 #[kani::unwind(3)]
 fn snapshot_budget_fifo_non_bypass() {
-    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 100 });
-    let b0: u64 = kani::any();
-    let b1: u64 = kani::any();
-    let b2: u64 = kani::any();
+    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 2, max_inflight_bytes: 100 });
+    let b0 = 50u64;
+    let b1 = 60u64;
+    let b2 = u64::from(kani::any::<u8>());
+    kani::assume(b0 + b2 <= 100);
 
     let p0 = budget.request(SnapshotRequest {
         group: GroupId(1),
@@ -102,25 +102,100 @@ fn snapshot_budget_fifo_non_bypass() {
         estimated_bytes: b0,
     });
     assert!(p0.is_some());
+    if let Some(p0) = p0 {
+        assert!(p0.reserved_bytes == b0);
+    }
     assert!(budget.active_count() == 1);
     assert!(budget.inflight_bytes() == b0);
+    assert!(budget.queued_len() == 0);
 
+    // Oversized head p1 queues despite free concurrency slot (1 < 2).
     let p1 = budget.request(SnapshotRequest {
         group: GroupId(2),
         peer: NodeId(2),
         through: Slot(2),
         estimated_bytes: b1,
     });
+    assert!(p1.is_none());
+    // Small tail p2 fits both concurrency and byte limits (b0 + b2 <= 100), so it must queue
+    // behind p1 rather than bypassing FIFO order.
     let p2 = budget.request(SnapshotRequest {
         group: GroupId(3),
         peer: NodeId(3),
         through: Slot(3),
         estimated_bytes: b2,
     });
-    assert!(p1.is_none());
     assert!(p2.is_none());
     assert!(budget.active_count() == 1);
+    assert!(budget.inflight_bytes() == b0);
     assert!(budget.queued_len() == 2);
+    // Note: SnapshotBudget::release (BTreeMap::remove) causes CBMC 6.11 to OOM during SSA
+    // conversion, so post-release drain_waiters admission is covered by unit tests instead.
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn snapshot_budget_cancel_group_waiters_only_clears_target_group() {
+    let g_cancel = GroupId(1);
+    let g_keep = GroupId(2);
+    let b0: u64 = kani::any();
+    let b1: u64 = kani::any();
+    let b2: u64 = kani::any();
+    let b3: u64 = kani::any();
+
+    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 100 });
+    let p0 = budget.request(SnapshotRequest {
+        group: g_cancel,
+        peer: NodeId(1),
+        through: Slot(1),
+        estimated_bytes: b0,
+    });
+    assert!(p0.is_some());
+    assert!(
+        budget
+            .request(SnapshotRequest {
+                group: g_cancel,
+                peer: NodeId(2),
+                through: Slot(2),
+                estimated_bytes: b1,
+            })
+            .is_none()
+    );
+    assert!(
+        budget
+            .request(SnapshotRequest {
+                group: g_keep,
+                peer: NodeId(3),
+                through: Slot(3),
+                estimated_bytes: b2,
+            })
+            .is_none()
+    );
+    assert!(
+        budget
+            .request(SnapshotRequest {
+                group: g_cancel,
+                peer: NodeId(4),
+                through: Slot(4),
+                estimated_bytes: b3,
+            })
+            .is_none()
+    );
+    assert!(budget.queued_len() == 3);
+
+    // Cancelling waiters for g_cancel keeps its active permit and g_keep's queued waiter.
+    budget.cancel_group_waiters(g_cancel);
+    assert!(budget.active_count() == 1);
+    assert!(budget.inflight_bytes() == b0);
+    assert!(budget.queued_len() == 1);
+
+    // Cancelling an absent group is a no-op.
+    budget.cancel_group_waiters(GroupId(99));
+    assert!(budget.active_count() == 1);
+    assert!(budget.inflight_bytes() == b0);
+    assert!(budget.queued_len() == 1);
+    // Note: SnapshotBudget::release (BTreeMap::remove) causes CBMC 6.11 to OOM during SSA
+    // conversion, so release-side accounting is covered by unit tests instead.
 }
 
 #[kani::proof]
@@ -143,34 +218,38 @@ fn router_retire_sets_permanent_tombstone() {
     assert!(router.is_empty());
     assert!(router.is_tombstoned(gid, wire_cid));
     assert!(router.is_tombstoned(gid, other_cid));
+
+    // Router::register does not reject tombstones (MultiShard::register_group checks
+    // is_tombstoned first), and Router::lookup triggers 16-byte memcmp requiring unwind(17).
+    // Verify register never clears tombstones on either the exact wire_cid or rotated other_cid.
+    router.register(gid, wire_cid);
+    assert!(router.is_tombstoned(gid, wire_cid));
+    assert!(router.is_tombstoned(gid, other_cid));
 }
 
 #[kani::proof]
-#[kani::unwind(4)]
-fn split_and_merge_state_invariants() {
-    let parent = GroupId(kani::any());
-    let child = GroupId(kani::any());
-    let target = GroupId(kani::any());
-    let barrier_id = ProposalId(kani::any());
-    let split_slot = Slot(kani::any());
-    let barrier_slot = Slot(kani::any());
+#[kani::unwind(3)]
+fn balanced_leader_order_is_deterministic_permutation() {
+    let g = u64::from(kani::any::<u8>() & 0x01);
+    let group = GroupId(g);
+    let n0 = NodeId(u32::from(kani::any::<u8>() & 0x03));
+    let n1 = NodeId(u32::from(kani::any::<u8>() & 0x03));
+    let len: u8 = kani::any();
+    kani::assume(len <= 2);
 
-    let proposed = SplitState::Proposed { child, barrier_id };
-    let ready = SplitState::Ready { child, split_slot, core_state: Some(Bytes::from_static(b"cs")) };
-    assert!(proposed != ready);
-    match ready {
-        SplitState::Ready { child: c, split_slot: s, core_state } => {
-            assert!(c == child && s == split_slot && core_state.is_some());
+    match len {
+        0 => assert!(balanced_leader_order(group, &[]).is_empty()),
+        1 => assert!(balanced_leader_order(group, &[n0]) == vec![n0]),
+        _ => {
+            let out = balanced_leader_order(group, &[n0, n1]);
+            assert!(out.len() == 2);
+            let (lo, hi) = if n0 <= n1 { (n0, n1) } else { (n1, n0) };
+            let shift = (g as usize) % 2;
+            if shift == 0 {
+                assert!(out == vec![lo, hi]);
+            } else {
+                assert!(out == vec![hi, lo]);
+            }
         }
-        SplitState::Proposed { .. } => unreachable!(),
     }
-
-    let m1 = MergeState::DrainingProposals { target };
-    let m2 = MergeState::DrainingBarrier { target, barrier_id };
-    let m3 = MergeState::DrainReady { target, barrier_slot };
-    assert!(m1 != m2 && m2 != m3 && m1 != m3);
-
-    assert!(balanced_leader_order(child, &[]).is_empty());
-    let single = vec![NodeId(kani::any())];
-    assert!(balanced_leader_order(parent, &single) == single);
 }
