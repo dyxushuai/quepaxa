@@ -23,15 +23,95 @@
 # never lets a restarted replica propose at the top priority in a slot it may have reserved
 # before the crash, rejects a recovered reservation through u64::MAX rather than saturate
 # it, leaves Recovering only once a majority answered, and stops catching up
-# only once caught up with its peers and its read mark. Uses
-# Verus, fetched (pinned, checksum verified) into target/verus-<digest>, and the Rust
-# toolchain that
-# release requires (installed with rustup if missing). Linux x86_64 only.
+# only once caught up with its peers and its read mark.
 #
-# Usage: verification/verus/prove.sh
+# Verifies source-baseline sync against verification/verus/sources.tsv, checks every Verus
+# proof (fetching pinned Verus into target/verus-<digest>, Linux x86_64 only), then plants
+# known bugs that the proofs must reject.
+#
+# Usage: verification/verus/prove.sh [--strict-drift]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+
+strict_drift=0
+for arg in "$@"; do
+  case "$arg" in
+    --strict-drift) strict_drift=1 ;;
+    *) echo "Unknown argument: $arg" >&2; echo "Usage: verification/verus/prove.sh [--strict-drift]" >&2; exit 2 ;;
+  esac
+done
+
+check_sources_sync() {
+  local manifest="$here/sources.tsv"
+  [[ -f "$manifest" ]] || { echo "Missing manifest: $manifest" >&2; exit 1; }
+
+  local -A seen_files=()
+  local sync_status=0
+  local header=1
+  while IFS=$'\t' read -r verus_file audited_commit upstream_paths notes; do
+    if (( header )); then
+      header=0
+      if [[ "$verus_file" != "verus_file" || "$audited_commit" != "audited_commit" || "$upstream_paths" != "upstream_paths" || "$notes" != "notes" ]]; then
+        echo "Invalid sources.tsv header" >&2
+        exit 1
+      fi
+      continue
+    fi
+    [[ -n "${verus_file:-}" ]] || continue
+    if [[ -z "${audited_commit:-}" || -z "${upstream_paths:-}" || -z "${notes:-}" ]]; then
+      echo "Incomplete sources.tsv row for $verus_file" >&2
+      exit 1
+    fi
+    if [[ -n "${seen_files[$verus_file]:-}" ]]; then
+      echo "Duplicate sources.tsv row for $verus_file" >&2
+      exit 1
+    fi
+    if [[ ! -f "$here/$verus_file" ]]; then
+      echo "Missing Verus file listed in sources.tsv: $verus_file" >&2
+      exit 1
+    fi
+    seen_files["$verus_file"]=1
+
+    if ! git -C "$root" rev-parse --verify "${audited_commit}^{commit}" >/dev/null 2>&1; then
+      echo "Invalid audited_commit for $verus_file: $audited_commit" >&2
+      exit 1
+    fi
+
+    local -a paths=()
+    IFS=',' read -r -a paths <<< "$upstream_paths"
+    for p in "${paths[@]}"; do
+      if [[ -z "$p" || ! -f "$root/$p" ]]; then
+        echo "Missing upstream path for $verus_file: $p" >&2
+        exit 1
+      fi
+    done
+
+    local drift
+    drift=$(git -C "$root" rev-list --count "${audited_commit}..HEAD" -- "${paths[@]}")
+    if [[ "$drift" -eq 0 ]]; then
+      printf 'SYNC    %-16s OK (%s)\n' "$verus_file" "${audited_commit:0:12}"
+    else
+      printf 'SYNC    %-16s DRIFT %s commits since %s\n' "$verus_file" "$drift" "${audited_commit:0:12}"
+      if (( strict_drift )); then
+        sync_status=1
+      fi
+    fi
+  done < "$manifest"
+
+  for f in "$here"/*.rs; do
+    local base
+    base=$(basename "$f")
+    if [[ -z "${seen_files[$base]:-}" ]]; then
+      echo "Verus file missing from sources.tsv: $base" >&2
+      sync_status=1
+    fi
+  done
+
+  return "$sync_status"
+}
+
+check_sources_sync
 version=0.2026.10.04.426d8b0
 sha256=624018662868563a7bec0dd07be5e4dd0c3d61124b4b55105765884bf2d4d1a0
 toolchain=1.98.1-x86_64-unknown-linux-gnu
@@ -73,11 +153,13 @@ bugs=(
   gate  park-behind-oldest-persist       's/self\.in_flight\[n - 1\]\./self.in_flight[0]./g'
   gate  release-one-persist-too-many     's/self\.in_flight\[0\]\.id > id \{/self.in_flight[0].id > id + 1 {/'
   gate  persist-drops-its-records        's/actions\.push\(Action::Persist \{ id, records,/actions.push(Action::Persist { id, records: Vec::new(),/'
-  gate  checkpoint-appends               's/        self\.replace = true;/        self.replace = false;/'
+  gate  checkpoint-appends               's/PendingWrites::Replace\(records\)/PendingWrites::Append(records)/'
   dedup evicted-incarnation-reapplied    's/            if min_key_gt\(incs, incarnation\) \{/            if false \&\& min_key_gt(incs, incarnation) {/'
   dedup id-below-window-reapplied        's/let fresh = id >= w\.below \&\& /let fresh = /'
   dedup window-skips-an-id               's/w\.below = w\.below \+ 1;/w.below = w.below + 2;/'
   dedup contains-forgets-evictions       's/None => incs\.len\(\) >= INCARNATIONS_KEPT \&\& min_key_gt\(incs, incarnation\),/None => false,/'
+  dedup next-incarnation-saturates-at-max 's/if max < u64::MAX \{ Some\(max \+ 1\) \} else \{ None \}/if max < u64::MAX { Some(max + 1) } else { Some(max) }/'
+  dedup next-incarnation-reuses-max      's/if max < u64::MAX \{ Some\(max \+ 1\) \} else \{ None \}/if max < u64::MAX { Some(max) } else { None }/'
   schedule rotation-takes-effect-early   '0,/let from = slot \+ LAG;/s//let from = slot + LAG - 1;/'
   schedule change-takes-effect-early     '/fn reconfigure/,$ s/let from = slot \+ LAG;/let from = slot + LAG - 1;/'
   schedule prune-drops-the-window        's/let keep_from = self\.order_index\(slot\);/let keep_from = self.order_index(slot + LAG);/'
@@ -94,6 +176,7 @@ bugs=(
   disk_health busy-counted-from-the-forward       's/let from = if busy_now \&\& acked \{ progressed \} else \{ at \};/let from = at;/'
   disk_health progress-before-the-ack             's/if busy_now \&\& acked \{/if busy_now {/'
   disk_health no-hard-bound                       's/let late = if unbounded <= bound \{ unbounded \} else \{ bound \};/let late = unbounded;/'
+  disk_health non-member-holds-on-stall           's/let held = !aside && is_member && match/let held = !aside \&\& match/'
   placement excluded-member-placed-first  's/&& !self\.excluded_at\(order\[i\], now\),/\&\& true,/'
   placement demoted-member-explored       's/&& !self\.demoted_at\(order\[i\], now, hold\),/\&\& true,/'
   placement leader-measured-by-span-only  's/if !mine\.measured\(now, sustain, stale\) \{/if !mine.spans(sustain) {/'
@@ -146,6 +229,7 @@ bugs=(
   follow   keeps-removed-peer-on-timeout       '/pub fn fire/,/^    \}/ s/if contains_exec\(peers, p\)/if true/'
   content  raise-floor-drops-active-fetch      's/fetches\.set\(i, Fetch \{ id: f\.id, slot: ws \}\);/if f.slot < floor { fetches.remove(i); continue; } fetches.set(i, Fetch { id: f.id, slot: ws });/'
   content  evict-pinned-batch                  's/if !h\.pinned_exec\(self\.floor\) && h\.len > 0 \{/if h.len > 0 {/'
+  content  insert-kept-forgets-unloose           '/pub fn insert_kept/,/^    \}/ s/self\.loose = self\.loose - h\.len;//'
 )
 mkdir -p "$work"
 status=0

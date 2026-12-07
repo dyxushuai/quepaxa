@@ -12,13 +12,13 @@
 //     been for δ (at least four usual write times), and no write completed in that span;
 //     `SharedStall` exactly when, besides, no decision arrived after the oldest write in
 //     flight was due (four usual write times after it was issued);
-// (b) `late_at` holds an entry (no wake-up time) only while the disk is in a shared stall at
-//     that moment, never on a forecast; time alone never ends a shared stall, and the write
-//     completion that ends one records it (`resumed`), after which (δ above zero) every
-//     entry has a wake-up time again, no earlier than the completion; that wake-up time is
-//     δ after the forward or, once the target decided a slot itself since, 4δ after the
-//     last slot it decided if the target acknowledged the forward, after the forward if
-//     not, and never more than 4 · hedge_max after the forward;
+// (b) `late` holds an entry (no wake-up time) only while the disk is in a shared stall at
+//     that moment for a voting member (`is_member`), never on a forecast; time alone never
+//     ends a shared stall, and the write completion that ends one records it (`resumed`),
+//     after which (δ above zero) every entry has a wake-up time again, no earlier than the
+//     completion; that wake-up time is δ after the forward or, once the target decided a
+//     slot itself since, 4δ after the last slot it decided if the target acknowledged the
+//     forward, after the forward if not, and never more than 4 · hedge_max after the forward;
 // (c) the step-aside latch alternates: every step aside is followed by a return before the
 //     next, and it steps aside only while the disk is stuck alone (another replica decided
 //     since the oldest write was issued) and that write has waited long enough.
@@ -357,11 +357,11 @@ pub open spec fn unbounded_late(resumed: u64, at: u64, progressed: u64, acked: b
 /// `Replica::late` for an entry forwarded at `at`: `unbounded_late`, but never past
 /// 4 · `hedge_max` after the forward (the flag: that bound set the time); `aside` the latch.
 pub fn late(
-    disk: &Disk, at: u64, progressed: u64, acked: bool, now: u64, d: u64, busy: u64, hedge_max: u64, aside: bool,
+    disk: &Disk, at: u64, progressed: u64, acked: bool, now: u64, d: u64, busy: u64, hedge_max: u64, aside: bool, is_member: bool,
 ) -> (r: Option<(u64, bool)>)
     requires disk.inv(),
     ensures
-        r is None ==> !aside && disk.shared_stall(now, d),
+        r is None ==> !aside && is_member && disk.shared_stall(now, d),
         r matches Some((t, bounded)) ==> {
             let unbounded = unbounded_late(disk.resumed, at, progressed, acked, d, busy);
             let bound = after(max(at, disk.resumed), times4(hedge_max));
@@ -377,7 +377,7 @@ pub fn late(
     let unbounded = after_exec(max_exec(from, disk.resumed), wait);
     let bound = after_exec(max_exec(at, disk.resumed), times4_exec(hedge_max));
     let late = if unbounded <= bound { unbounded } else { bound };
-    let held = !aside && match disk.health(now, d) {
+    let held = !aside && is_member && match disk.health(now, d) {
         Health::SharedStall { since } => since <= late,
         _ => false,
     };

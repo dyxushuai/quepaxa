@@ -133,6 +133,31 @@ impl Dedup {
         r
     }
 
+    /// Smallest incarnation greater than every incarnation recorded for `origin` (1 if none).
+    pub fn next_incarnation(&self, origin: u32) -> (r: Option<u64>)
+        requires self.inv(),
+        ensures
+            (!self.view().contains_key(origin) || self.view()[origin].dom().len() == 0) ==> r == Some(1u64),
+            (self.view().contains_key(origin) && self.view()[origin].dom().len() > 0) ==> (
+                if self.view()[origin].contains_key(u64::MAX) {
+                    r is None
+                } else {
+                    r matches Some(next)
+                        && (forall|k: u64| self.view()[origin].contains_key(k) ==> k < next)
+                        && (exists|m: u64| self.view()[origin].contains_key(m) && next == (m + 1) as u64)
+                }
+            ),
+    {
+        let Some(incs) = self.origins.get(&origin) else {
+            return Some(1);
+        };
+        if incs.len() == 0 {
+            return Some(1);
+        }
+        let max = max_key(incs);
+        if max < u64::MAX { Some(max + 1) } else { None }
+    }
+
     fn first_time_in(incs: &mut BTreeMap<u64, Window>, incarnation: u64, id: u64) -> (r: bool)
         requires id < u64::MAX,
             forall|k: u64| #[trigger] incs_view(*old(incs)).contains_key(k) ==> window_ok(incs_view(*old(incs))[k]),
@@ -318,6 +343,96 @@ fn min_key_gt(incs: &BTreeMap<u64, Window>, inc: u64) -> (r: bool)
         return false;
     }
     inc < min_key(incs)
+}
+
+/// The largest incarnation kept. DEV: `keys().next_back()`, with the forward iterator's spec.
+fn max_key(incs: &BTreeMap<u64, Window>) -> (k: u64)
+    requires incs@.dom().len() > 0,
+    ensures incs@.contains_key(k), forall|j: u64| incs@.contains_key(j) ==> j <= k,
+{
+    proof {
+        broadcast use vstd::std_specs::btree::axiom_key_obeys_cmp_spec_meaning,
+            vstd::std_specs::btree::axiom_increasing_seq_meaning,
+            vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+        assert(vstd::std_specs::btree::key_obeys_cmp_spec::<u64>());
+        assert(vstd::laws_cmp::obeys_cmp::<&u64>());
+    }
+    let mut keys = incs.keys();
+    let ghost r0 = keys.remaining();
+    assert(r0.unref().to_set() == incs@.dom());
+    assert(r0.len() > 0) by {
+        if r0.len() == 0 {
+            assert(r0.unref() =~= Seq::<u64>::empty());
+            assert(r0.unref().to_set() =~= Set::<u64>::empty());
+        }
+    }
+    assert(vstd::std_specs::btree::increasing_seq(r0));
+    proof {
+        vstd::std_specs::btree::axiom_increasing_seq_meaning(r0);
+        assert(r0.unref().no_duplicates()) by {
+            assert forall|i: int, j: int| 0 <= i < j < r0.unref().len() implies r0.unref()[i] != r0.unref()[j] by {
+                assert(<&u64 as OrdSpec>::cmp_spec(&r0[i], &r0[j]) is Less);
+            }
+        }
+        r0.unref().unique_seq_to_set();
+        assert(r0.len() == incs@.dom().len());
+    }
+    let mut max: u64 = match keys.next() {
+        Some(k) => *k,
+        None => 0,
+    };
+    let ghost mut idx: int = 1;
+    assert(max == *r0[0]);
+    assert(incs@.contains_key(max)) by {
+        assert(r0.unref()[0] == *r0[0]);
+        assert(r0.unref().contains(*r0[0]));
+    }
+    loop
+        invariant
+            1 <= idx <= r0.len(),
+            r0.len() == incs@.dom().len(),
+            r0.unref().to_set() == incs@.dom(),
+            keys.remaining() =~= r0.subrange(idx, r0.len() as int),
+            max == *r0[idx - 1],
+            incs@.contains_key(max),
+            vstd::std_specs::btree::increasing_seq(r0),
+            forall|p: int| 0 <= p < idx ==> *r0[p] <= max,
+        ensures
+            idx == r0.len(),
+        decreases incs@.dom().len() - idx,
+    {
+        match keys.next() {
+            Some(k) => {
+                proof {
+                    assert(keys.remaining() =~= r0.subrange(idx + 1, r0.len() as int));
+                    assert(*k == *r0[idx]);
+                    assert(r0.unref()[idx] == *r0[idx]);
+                    assert(r0.unref().contains(*r0[idx]));
+                    vstd::std_specs::btree::axiom_increasing_seq_meaning(r0);
+                    assert(<&u64 as OrdSpec>::cmp_spec(&r0[idx - 1], &r0[idx]) is Less);
+                    assert(*r0[idx - 1] < *r0[idx]);
+                    idx = idx + 1;
+                }
+                max = *k;
+                assert(r0.unref().contains(max));
+                assert(r0.unref().to_set().contains(max));
+            },
+            None => {
+                assert(keys.remaining().len() == 0);
+                assert(idx == r0.len());
+                break;
+            },
+        }
+    }
+    proof {
+        assert forall|j: u64| incs@.contains_key(j) implies j <= max by {
+            assert(r0.unref().to_set().contains(j));
+            assert(r0.unref().contains(j));
+            let p = choose|p: int| 0 <= p < r0.unref().len() && r0.unref()[p] == j;
+            assert(*r0[p] == j);
+        }
+    }
+    max
 }
 
 } // verus!
