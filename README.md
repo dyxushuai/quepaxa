@@ -128,7 +128,32 @@ readable in [`crates/quepaxa/docs`](https://github.com/dyxushuai/quepaxa/tree/ma
 | [Tuning](https://docs.rs/quepaxa/latest/quepaxa/guide/tuning/index.html) | Every `Config` field, WAN settings, metrics |
 | [Operating a cluster](https://docs.rs/quepaxa/latest/quepaxa/guide/operations/index.html) | Terms, LAN/WAN timers, membership, observers, metrics |
 | [How the protocol works](https://docs.rs/quepaxa/latest/quepaxa/guide/protocol/index.html) | QuePaxa in a few pages, and a glossary |
-| [Paper tradeoffs](https://github.com/dyxushuai/quepaxa/blob/main/docs/paper-tradeoffs.md) | Deviations, extensions, and boundaries against the SOSP'23 paper |
+
+### Multi-group guide (`quepaxa-multi`)
+
+Multi-group API reference on [docs.rs/quepaxa-multi](https://docs.rs/quepaxa-multi) and guide chapters in [`crates/quepaxa-multi/docs`](https://github.com/dyxushuai/quepaxa/tree/main/crates/quepaxa-multi/docs):
+
+| Chapter | What it covers |
+|---|---|
+| [Driving MultiShard](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/driving.md) | Single-owner event loop, `cluster_id[0..8]` routing, `PersistBatch`, `UnknownGroupMessage` |
+| [Snapshots and compaction](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/snapshots.md) | `SnapshotBudget` throttling, straggler compaction, window rebalancing |
+| [Group lifecycle](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/lifecycle.md) | Online split and three-phase merge drains without zombie resurrection |
+
+### Specifications, architecture, and project references
+
+| Document | What it covers |
+|---|---|
+| [Paper tradeoffs](https://github.com/dyxushuai/quepaxa/blob/main/docs/paper-tradeoffs.md) | Design tradeoffs, deviations, and boundaries against the SOSP'23 paper |
+| [Binary formats](https://github.com/dyxushuai/quepaxa/blob/main/docs/formats.md) | Wire v4, Durable v4, CoreState v6, and QWAL v1 specifications |
+| [ADR 0002: Persist-before-send](https://github.com/dyxushuai/quepaxa/blob/main/docs/adr/0002-persist-before-send.md) | Structural durability gating contract (`Gate` and `Action::Persist`) |
+| [Transport and storage](https://github.com/dyxushuai/quepaxa/blob/main/docs/transport.md) | Reference `examples/kv-tokio` TCP/mTLS/QUIC wire and vectored WAL design |
+| [Benchmarks](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md) | LAN/WAN throughput, latency, degraded-leader, and etcd/OpenRaft comparisons |
+| [Unsafe & FFI audit](https://github.com/dyxushuai/quepaxa/blob/main/docs/reviews/ffi-unsafe-audit.md) | Workspace `unsafe` inventory and C ABI safety audit |
+| [Verification suite](https://github.com/dyxushuai/quepaxa/blob/main/verification/README.md) | TLA+/TLAPS specs, Verus proofs, Kani, bug canaries, and mutation ratchets |
+| [Glossary](https://github.com/dyxushuai/quepaxa/blob/main/GLOSSARY.md) | Canonical QuePaxa terminology and banned Raft-family API terms |
+| [Security](https://github.com/dyxushuai/quepaxa/blob/main/SECURITY.md) | Threat model, durability/crypto boundaries, and vulnerability reporting |
+| [Contributing](https://github.com/dyxushuai/quepaxa/blob/main/CONTRIBUTING.md) | Local setup, `./scripts/check.sh` lanes, and PR/canary workflow |
+| [Changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) | Release history and format/ABI compatibility notes |
 
 ## Examples
 
