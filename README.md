@@ -12,7 +12,8 @@ An open-source Rust implementation of [QuePaxa](https://bford.info/pub/os/quepax
 on timeouts. Any replica can drive any slot; a leader is only a fast path (one round trip),
 and hedged, randomized proposers keep the replicated log moving when the leader is slow,
 partitioned or gone. QuePaxa is the algorithm behind Cloudflare Research's
-[Meerkat](https://blog.cloudflare.com/meerkat-introduction/) global consensus service.
+[Meerkat](https://blog.cloudflare.com/meerkat-introduction/) global consensus service
+([why they chose QuePaxa](https://blog.cloudflare.com/choosing-quepaxa/)).
 
 - **No timeout tuning for availability.** A slow or dead leader costs latency, never a
   stall; there are no elections.
@@ -127,6 +128,7 @@ readable in [`crates/quepaxa/docs`](https://github.com/dyxushuai/quepaxa/tree/ma
 | [Tuning](https://docs.rs/quepaxa/latest/quepaxa/guide/tuning/index.html) | Every `Config` field, WAN settings, metrics |
 | [Operating a cluster](https://docs.rs/quepaxa/latest/quepaxa/guide/operations/index.html) | Terms, LAN/WAN timers, membership, observers, metrics |
 | [How the protocol works](https://docs.rs/quepaxa/latest/quepaxa/guide/protocol/index.html) | QuePaxa in a few pages, and a glossary |
+| [Paper tradeoffs](https://github.com/dyxushuai/quepaxa/blob/main/docs/paper-tradeoffs.md) | Deviations, extensions, and boundaries against the SOSP'23 paper |
 
 ## Examples
 
