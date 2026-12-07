@@ -7,6 +7,7 @@ use bytes::Bytes;
 use core::fmt;
 
 pub use config::Config;
+pub(crate) use config::ValidatedConfig;
 
 use crate::batch::Entry;
 use crate::types::{NodeId, PersistId, ProposalId, Slot, Timestamp};

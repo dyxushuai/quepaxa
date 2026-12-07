@@ -3,6 +3,7 @@
 //! bounded `BytesMut` slab reading.
 
 use std::io;
+use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +16,8 @@ use tokio::sync::mpsc::{self as tmpsc, Receiver, Sender};
 
 use super::tls::{TlsConfig, tls_server_name};
 use super::{
-    BULK_CHUNK, BULK_QUEUE, DATA_QUEUE, FramePacing, FrameSlab, MAX_BACKOFF, MIN_BACKOFF, MSG_QUEUE,
-    PeerFrame, PeerLink, Peers, QXTP_LEN, STALL, StreamRole, decode_preface, encode_preface,
+    BULK_CHUNK, BULK_QUEUE, Backoff, DATA_QUEUE, FramePacing, FrameSlab, MSG_QUEUE, PeerFrame, PeerLink,
+    Peers, Prefaced, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_preface,
 };
 use crate::node::Ev;
 
@@ -93,16 +94,46 @@ impl PeerConn {
     }
 }
 
-async fn open_role_stream(conn: &Connection, role: StreamRole, me: u32) -> io::Result<SendStream> {
-    let mut send = conn.open_uni().await.map_err(|e| io::Error::other(format!("open_uni: {e}")))?;
-    let mut header = [0u8; QXTP_LEN + 4];
-    header[..QXTP_LEN].copy_from_slice(&encode_preface(role));
-    header[QXTP_LEN..].copy_from_slice(&me.to_le_bytes());
-    tokio::time::timeout(STALL, send.write_chunk(Bytes::copy_from_slice(&header)))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "QUIC preface stall"))?
-        .map_err(|e| io::Error::other(format!("QUIC preface write: {e}")))?;
-    Ok(send)
+/// Unidirectional QUIC role writer enforcing `QXTP` role preface + node id before any frame.
+struct QuicRoleWriter<S = Unprefaced> {
+    stream: SendStream,
+    role: StreamRole,
+    _state: PhantomData<S>,
+}
+
+impl QuicRoleWriter<Unprefaced> {
+    async fn open(conn: &Connection, role: StreamRole) -> Option<Self> {
+        let stream = conn.open_uni().await.ok()?;
+        Some(Self { stream, role, _state: PhantomData })
+    }
+
+    async fn send_preface(mut self, me: u32) -> Option<QuicRoleWriter<Prefaced>> {
+        let mut header = [0u8; QXTP_LEN + 4];
+        header[..QXTP_LEN].copy_from_slice(&encode_preface(self.role));
+        header[QXTP_LEN..].copy_from_slice(&me.to_le_bytes());
+        let ok = tokio::time::timeout(STALL, self.stream.write_chunk(Bytes::copy_from_slice(&header)))
+            .await
+            .is_ok_and(|r| r.is_ok());
+        ok.then_some(QuicRoleWriter { stream: self.stream, role: self.role, _state: PhantomData })
+    }
+}
+
+impl QuicRoleWriter<Prefaced> {
+    async fn send_frame(&mut self, frame: &PeerFrame, pacing: FramePacing) -> bool {
+        send_quic_frame(&mut self.stream, frame, pacing).await
+    }
+
+    fn finish(mut self) {
+        let _ = self.stream.finish();
+    }
+
+    async fn abandon(mut self, peer: &PeerConn, gen_id: u64) {
+        if matches!(self.role, StreamRole::QuicSnapshot | StreamRole::QuicBulk) {
+            let _ = self.stream.reset(0u32.into());
+        } else {
+            peer.invalidate(gen_id).await;
+        }
+    }
 }
 
 async fn write_chunks_stalled(send: &mut SendStream, mut chunks: &mut [Bytes]) -> bool {
@@ -155,7 +186,7 @@ async fn stream_sender(
     mut rx: Receiver<PeerFrame>,
 ) {
     let mut pending: Option<PeerFrame> = None;
-    let mut backoff = MIN_BACKOFF;
+    let mut backoff = Backoff::new();
     loop {
         let first = match pending.take() {
             Some(f) => f,
@@ -169,39 +200,34 @@ async fn stream_sender(
             if rx.is_closed() {
                 return;
             }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+            backoff.sleep_and_step().await;
             continue;
         };
-        let Ok(mut send) = open_role_stream(&conn, role, me).await else {
+        let Some(unprefaced) = QuicRoleWriter::open(&conn, role).await else {
             peer.invalidate(gen_id).await;
             pending = Some(first);
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+            backoff.sleep_and_step().await;
             continue;
         };
-        if !send_quic_frame(&mut send, &first, pacing).await {
-            if matches!(role, StreamRole::QuicSnapshot | StreamRole::QuicBulk) {
-                let _ = send.reset(0u32.into());
-            } else {
-                peer.invalidate(gen_id).await;
-            }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+        let Some(mut writer) = unprefaced.send_preface(me).await else {
+            peer.invalidate(gen_id).await;
+            pending = Some(first);
+            backoff.sleep_and_step().await;
+            continue;
+        };
+        if !writer.send_frame(&first, pacing).await {
+            writer.abandon(&peer, gen_id).await;
+            backoff.sleep_and_step().await;
             continue;
         }
-        backoff = MIN_BACKOFF;
+        backoff.reset();
         loop {
             let Some(frame) = rx.recv().await else {
-                let _ = send.finish();
+                writer.finish();
                 return;
             };
-            if !send_quic_frame(&mut send, &frame, pacing).await {
-                if matches!(role, StreamRole::QuicSnapshot | StreamRole::QuicBulk) {
-                    let _ = send.reset(0u32.into());
-                } else {
-                    peer.invalidate(gen_id).await;
-                }
+            if !writer.send_frame(&frame, pacing).await {
+                writer.abandon(&peer, gen_id).await;
                 break;
             }
         }

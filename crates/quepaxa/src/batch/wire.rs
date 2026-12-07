@@ -230,51 +230,83 @@ pub(super) fn parse_ref(id: DataId, payload: &[u8]) -> Option<Ref> {
     Some(Ref { id, len: u32::from_le_bytes(fields[0]), crc: u32::from_le_bytes(fields[1]) })
 }
 
-/// The pieces (inline items and data-batch references) of an encoded slot value or forward.
-pub(crate) fn decode_pieces(buf: &Bytes) -> Result<Vec<Piece>, DecodeError> {
+struct RawEntry {
+    origin: NodeId,
+    incarnation: u64,
+    id: ProposalId,
+    tag: u8,
+    start: usize,
+    len: usize,
+}
+
+fn decode_raw_entry(r: &mut Reader<'_>) -> Result<RawEntry, DecodeError> {
+    let origin = NodeId(r.u32()?);
+    let incarnation = r.u64()?;
+    // Ids stop below u64::MAX, so a dedup window's watermark never overflows.
+    let id = match r.u64()? {
+        u64::MAX => return Err(DecodeError::BadTag),
+        id => ProposalId(id),
+    };
+    let tag = r.u8()?;
+    let len = r.u32()? as usize;
+    let start = r.pos();
+    let _ = r.take(len)?;
+    Ok(RawEntry { origin, incarnation, id, tag, start, len })
+}
+
+fn for_each_piece(
+    buf: &Bytes,
+    mut on_piece: impl FnMut(Piece) -> Result<(), DecodeError>,
+) -> Result<usize, DecodeError> {
     let mut r = Reader::new(buf);
     let (n, flags) = read_header(&mut r)?;
     let has_refs = (flags & HAS_REFS_FLAG) != 0;
     let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
-    // Each entry takes at least 25 bytes, which bounds the allocation by the input size.
-    let mut pieces = Vec::with_capacity(n.min(buf.len() / 25));
     for _ in 0..n {
-        let origin = NodeId(r.u32()?);
-        let incarnation = r.u64()?;
-        // Ids stop below u64::MAX, so a dedup window's watermark never overflows.
-        let id = match r.u64()? {
-            u64::MAX => return Err(DecodeError::BadTag),
-            id => ProposalId(id),
+        let raw = decode_raw_entry(&mut r)?;
+        let make_entry = || Entry {
+            origin: raw.origin,
+            incarnation: raw.incarnation,
+            id: raw.id,
+            payload: buf.slice(raw.start..raw.start + raw.len),
         };
-        let tag = r.u8()?;
-        let len = r.u32()? as usize;
-        let start = r.pos();
-        let payload = r.take(len)?;
-        match tag {
+        let piece = match raw.tag {
             ENTRY_APP | ENTRY_BARRIER => {
-                let kind = if tag == ENTRY_APP { Kind::App } else { Kind::Barrier };
-                let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
-                pieces.push(Piece::Entry(Item { entry, kind }));
+                let kind = if raw.tag == ENTRY_APP { Kind::App } else { Kind::Barrier };
+                Piece::Entry(Item { entry: make_entry(), kind })
             }
             ENTRY_RECONFIGURE => {
                 if !has_changes {
                     return Err(DecodeError::BadTag);
                 }
-                let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
-                pieces.push(Piece::Entry(Item { entry, kind: Kind::Reconfigure }));
+                Piece::Entry(Item { entry: make_entry(), kind: Kind::Reconfigure })
             }
             ENTRY_REF => {
                 if !has_refs {
                     return Err(DecodeError::BadTag);
                 }
-                let id = DataId { origin, incarnation, seq: id.0 };
-                let reference = parse_ref(id, payload).ok_or(DecodeError::BadTag)?;
-                pieces.push(Piece::Ref(reference));
+                let id = DataId { origin: raw.origin, incarnation: raw.incarnation, seq: raw.id.0 };
+                Piece::Ref(parse_ref(id, &buf[raw.start..raw.start + raw.len]).ok_or(DecodeError::BadTag)?)
             }
             _ => return Err(DecodeError::BadTag),
-        }
+        };
+        on_piece(piece)?;
     }
     r.finish()?;
+    Ok(n)
+}
+
+/// The pieces (inline items and data-batch references) of an encoded slot value or forward.
+pub(crate) fn decode_pieces(buf: &Bytes) -> Result<Vec<Piece>, DecodeError> {
+    // Each entry takes at least 25 bytes, which bounds the allocation by the input size.
+    let mut pieces = Vec::new();
+    for_each_piece(buf, |piece| {
+        if pieces.capacity() == 0 {
+            pieces.reserve((buf.len() / 25).max(1));
+        }
+        pieces.push(piece);
+        Ok(())
+    })?;
     Ok(pieces)
 }
 
@@ -284,47 +316,17 @@ pub(crate) fn decode_expanded(
     buf: &Bytes,
     mut expand: impl FnMut(Ref) -> Result<Vec<Item>, DecodeError>,
 ) -> Result<Vec<Item>, DecodeError> {
-    let mut r = Reader::new(buf);
-    let (n, flags) = read_header(&mut r)?;
-    let has_refs = (flags & HAS_REFS_FLAG) != 0;
-    let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
-    let mut items = Vec::with_capacity(n.min(buf.len() / 25));
-    for _ in 0..n {
-        let origin = NodeId(r.u32()?);
-        let incarnation = r.u64()?;
-        let id = match r.u64()? {
-            u64::MAX => return Err(DecodeError::BadTag),
-            id => ProposalId(id),
-        };
-        let tag = r.u8()?;
-        let len = r.u32()? as usize;
-        let start = r.pos();
-        let payload = r.take(len)?;
-        match tag {
-            ENTRY_APP | ENTRY_BARRIER => {
-                let kind = if tag == ENTRY_APP { Kind::App } else { Kind::Barrier };
-                let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
-                items.push(Item { entry, kind });
-            }
-            ENTRY_RECONFIGURE => {
-                if !has_changes {
-                    return Err(DecodeError::BadTag);
-                }
-                let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
-                items.push(Item { entry, kind: Kind::Reconfigure });
-            }
-            ENTRY_REF => {
-                if !has_refs {
-                    return Err(DecodeError::BadTag);
-                }
-                let id = DataId { origin, incarnation, seq: id.0 };
-                let reference = parse_ref(id, payload).ok_or(DecodeError::BadTag)?;
-                items.extend(expand(reference)?);
-            }
-            _ => return Err(DecodeError::BadTag),
+    let mut items = Vec::new();
+    for_each_piece(buf, |piece| {
+        if items.capacity() == 0 {
+            items.reserve((buf.len() / 25).max(1));
         }
-    }
-    r.finish()?;
+        match piece {
+            Piece::Entry(item) => items.push(item),
+            Piece::Ref(r) => items.extend(expand(r)?),
+        }
+        Ok(())
+    })?;
     Ok(items)
 }
 
@@ -339,20 +341,16 @@ pub(crate) fn decode_content(buf: &Bytes) -> Result<Vec<Item>, DecodeError> {
     let n = header as usize;
     let mut items = Vec::with_capacity(n.min(buf.len() / 25));
     for _ in 0..n {
-        let origin = NodeId(r.u32()?);
-        let incarnation = r.u64()?;
-        let id = match r.u64()? {
-            u64::MAX => return Err(DecodeError::BadTag),
-            id => ProposalId(id),
-        };
-        let tag = r.u8()?;
-        if tag != ENTRY_APP {
+        let raw = decode_raw_entry(&mut r)?;
+        if raw.tag != ENTRY_APP {
             return Err(DecodeError::BadTag);
         }
-        let len = r.u32()? as usize;
-        let start = r.pos();
-        let _ = r.take(len)?;
-        let entry = Entry { origin, incarnation, id, payload: buf.slice(start..start + len) };
+        let entry = Entry {
+            origin: raw.origin,
+            incarnation: raw.incarnation,
+            id: raw.id,
+            payload: buf.slice(raw.start..raw.start + raw.len),
+        };
         items.push(Item { entry, kind: Kind::App });
     }
     r.finish()?;

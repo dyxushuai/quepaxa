@@ -319,6 +319,21 @@ fn prefix(log: &BTreeSet<u64>) -> u64 {
     (0..).find(|n| !log.contains(n)).unwrap_or(0)
 }
 
+fn record_reads_transition(
+    t: &mut ReadsTracker,
+    node: usize,
+    actions: &[Action],
+    replicas: &[Option<Replica>],
+) {
+    t.collect_replies_and_ready(node, actions, replicas, true);
+    if let Some(r) = replicas[node].as_ref() {
+        t.sync_registers(node, r);
+        t.sync_log(node, r);
+        t.sync_drops(node, r);
+    }
+    t.collect_replies_and_ready(node, actions, replicas, false);
+}
+
 impl TraceHook for ReadsTracker {
     fn on_init(&mut self, _replicas: &[Option<Replica>], _disks: &[Vec<Bytes>]) {
         self.push(ReadEvent::Init);
@@ -368,13 +383,7 @@ impl TraceHook for ReadsTracker {
         replicas: &[Option<Replica>],
         _disks: &[Vec<Bytes>],
     ) {
-        self.collect_replies_and_ready(node, actions, replicas, true);
-        if let Some(r) = replicas[node].as_ref() {
-            self.sync_registers(node, r);
-            self.sync_log(node, r);
-            self.sync_drops(node, r);
-        }
-        self.collect_replies_and_ready(node, actions, replicas, false);
+        record_reads_transition(self, node, actions, replicas);
     }
 
     fn on_pre_persist(
@@ -395,13 +404,7 @@ impl TraceHook for ReadsTracker {
         replicas: &[Option<Replica>],
         _disks: &[Vec<Bytes>],
     ) {
-        self.collect_replies_and_ready(node, actions, replicas, true);
-        if let Some(r) = replicas[node].as_ref() {
-            self.sync_registers(node, r);
-            self.sync_log(node, r);
-            self.sync_drops(node, r);
-        }
-        self.collect_replies_and_ready(node, actions, replicas, false);
+        record_reads_transition(self, node, actions, replicas);
     }
 
     fn on_crash(&mut self, node: usize, _torn: bool, disk: &[Bytes], _replicas: &[Option<Replica>]) {

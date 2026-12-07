@@ -13,7 +13,7 @@ use super::canaries::{
 use super::membership::{SlotVal, render_val};
 use super::reads::{RdSt, RdState, ReadEntry, ReadEvent, ReadsTracker};
 use super::std;
-use super::{Cluster, NetFaults, next_seed, sim_config};
+use super::{Cluster, NetFaults, TraceHook, next_seed, sim_config};
 use crate::api::Config;
 use crate::types::NodeId;
 
@@ -104,34 +104,36 @@ fn drive_reads_until(
     assert!(done(c), "{}: did not finish within budget", run.tag);
 }
 
-fn settle_reads(c: &mut Cluster, hook: &mut ReadsTracker, active: &[usize], ticks: usize) {
-    c.cut.clear();
-    for &i in active {
-        if c.replicas[i].is_none() && !c.retired.contains(&i) {
-            c.restart(i, hook);
-        }
-    }
-    for _ in 0..ticks {
-        for _ in 0..120 {
-            let pending_nodes: Vec<usize> =
-                (0..c.replicas.len()).filter(|&i| !c.pending[i].is_empty()).collect();
-            if !pending_nodes.is_empty() {
-                c.persist_one(pending_nodes[0], hook);
-            } else if !c.net.is_empty() {
-                c.deliver_one(0, hook);
-            } else {
-                break;
+impl Cluster {
+    pub(super) fn settle(&mut self, hook: &mut dyn TraceHook, active: &[usize], ticks: usize) {
+        self.cut.clear();
+        for &i in active {
+            if self.replicas[i].is_none() && !self.retired.contains(&i) {
+                self.restart(i, hook);
             }
         }
-        c.advance_time(35);
-        for i in 0..c.replicas.len() {
-            c.tick_node(i, hook);
+        for _ in 0..ticks {
+            for _ in 0..120 {
+                let pending_nodes: Vec<usize> =
+                    (0..self.replicas.len()).filter(|&i| !self.pending[i].is_empty()).collect();
+                if !pending_nodes.is_empty() {
+                    self.persist_one(pending_nodes[0], hook);
+                } else if !self.net.is_empty() {
+                    self.deliver_one(0, hook);
+                } else {
+                    break;
+                }
+            }
+            self.advance_time(35);
+            for i in 0..self.replicas.len() {
+                self.tick_node(i, hook);
+            }
         }
     }
 }
 
 fn compact_aligned(c: &mut Cluster, hook: &mut ReadsTracker, nodes: &[usize]) {
-    settle_reads(c, hook, nodes, 6);
+    c.settle(hook, nodes, 6);
     for step in 0..20_000 {
         let target = nodes
             .iter()
@@ -146,7 +148,7 @@ fn compact_aligned(c: &mut Cluster, hook: &mut ReadsTracker, nodes: &[usize]) {
             for &i in nodes {
                 c.compact_to(i, target - 1, hook);
             }
-            settle_reads(c, hook, nodes, 4);
+            c.settle(hook, nodes, 4);
             return;
         }
         if step % 23 == 7 {
@@ -255,7 +257,7 @@ fn run_reads_grow_and_crash(seed: u64) -> ReadsTracker {
             })
         },
     );
-    settle_reads(&mut c, &mut hook, &[0, 1, 2, 3, 4], 12);
+    c.settle(&mut hook, &[0, 1, 2, 3, 4], 12);
     hook
 }
 
@@ -289,7 +291,7 @@ fn run_reads_rotate_and_compact(seed: u64) -> ReadsTracker {
                 .is_some_and(|r| r.commit_index() >= 10 && r.log_state.schedule().generation() >= 1)
         },
     );
-    settle_reads(&mut c, &mut hook, &[0, 1, 2, 3], 14);
+    c.settle(&mut hook, &[0, 1, 2, 3], 14);
     compact_aligned(&mut c, &mut hook, &[0, 1, 2, 3]);
     let _ = c.read_barrier(3, &mut hook);
     drive_reads_until(

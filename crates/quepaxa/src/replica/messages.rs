@@ -9,6 +9,11 @@ use crate::codec::{Body, DecodedPacket, Envelope, Message, decode_fast};
 use crate::frame::Frame;
 use crate::types::{NodeId, Slot};
 
+enum BroadcastDelivery {
+    Immediate,
+    Gated,
+}
+
 fn is_request(body: &Body) -> bool {
     matches!(
         body,
@@ -56,6 +61,22 @@ impl Replica {
     /// Broadcasts `body` to `peers` without depending on durable state, encoding once with
     /// `FLAG_BROADCAST` for all non-self targets and delivering locally for `self.me` by move.
     pub(super) fn broadcast(&mut self, peers: impl IntoIterator<Item = NodeId>, body: Body) {
+        self.broadcast_with(peers, body, BroadcastDelivery::Immediate);
+    }
+
+    /// Broadcasts `body` to `peers` gated on durability, encoding once with `FLAG_BROADCAST`
+    /// for non-self targets and routing `self.me` through `after_durable(Effect::LocalReply(...))`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "gated broadcast API for multi-peer replies"))]
+    pub(super) fn broadcast_gated(&mut self, peers: impl IntoIterator<Item = NodeId>, body: Body) {
+        self.broadcast_with(peers, body, BroadcastDelivery::Gated);
+    }
+
+    fn broadcast_with(
+        &mut self,
+        peers: impl IntoIterator<Item = NodeId>,
+        body: Body,
+        mode: BroadcastDelivery,
+    ) {
         let mut shared: Option<Frame> = None;
         let mut deliver_self = false;
         for peer in peers {
@@ -64,31 +85,18 @@ impl Replica {
                 deliver_self = true;
             } else {
                 let frame = shared.get_or_insert_with(|| self.encode_broadcast(&body)).clone();
-                self.gate.send(Outbound { to: peer, frame }, &mut self.actions);
+                let out = Outbound { to: peer, frame };
+                match mode {
+                    BroadcastDelivery::Immediate => self.gate.send(out, &mut self.actions),
+                    BroadcastDelivery::Gated => self.gate.send_after_durable(out, &mut self.actions),
+                }
             }
         }
         if deliver_self {
-            self.inbox.push_back((self.me, body));
-        }
-    }
-
-    /// Broadcasts `body` to `peers` gated on durability, encoding once with `FLAG_BROADCAST`
-    /// for non-self targets and routing `self.me` through `after_durable(Effect::LocalReply(...))`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "gated broadcast API for multi-peer replies"))]
-    pub(super) fn broadcast_gated(&mut self, peers: impl IntoIterator<Item = NodeId>, body: Body) {
-        let mut shared: Option<Frame> = None;
-        let mut deliver_self = false;
-        for peer in peers {
-            if peer == self.me {
-                debug_assert!(!deliver_self, "duplicate self in broadcast_gated peers");
-                deliver_self = true;
-            } else {
-                let frame = shared.get_or_insert_with(|| self.encode_broadcast(&body)).clone();
-                self.gate.send_after_durable(Outbound { to: peer, frame }, &mut self.actions);
+            match mode {
+                BroadcastDelivery::Immediate => self.inbox.push_back((self.me, body)),
+                BroadcastDelivery::Gated => self.after_durable(super::Effect::LocalReply(body)),
             }
-        }
-        if deliver_self {
-            self.after_durable(super::Effect::LocalReply(body));
         }
     }
 

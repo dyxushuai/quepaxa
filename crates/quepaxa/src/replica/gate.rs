@@ -22,14 +22,52 @@ struct InFlight<E> {
     parked: Vec<Outbound>,
 }
 
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(feature = "model", derive(Hash))]
+enum IncarnationDurability {
+    Pending,
+    Durable { last_acked: u64 },
+}
+
+#[derive(Default)]
+#[cfg_attr(feature = "model", derive(Clone, Hash))]
+enum PendingWrites {
+    #[default]
+    Empty,
+    Append(Vec<Frame>),
+    Replace(Vec<Frame>),
+}
+
+impl PendingWrites {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Append(w) | Self::Replace(w) => w.is_empty(),
+        }
+    }
+
+    fn push(&mut self, record: Frame) {
+        match self {
+            Self::Empty => *self = Self::Append(alloc::vec![record]),
+            Self::Append(w) | Self::Replace(w) => w.push(record),
+        }
+    }
+
+    fn take_with_replace(&mut self) -> (Vec<Frame>, bool) {
+        match mem::take(self) {
+            Self::Empty => (Vec::new(), false),
+            Self::Append(w) => (w, false),
+            Self::Replace(w) => (w, true),
+        }
+    }
+}
+
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
 pub(super) struct Gate<E> {
     next_persist: u64,
-    acked: Option<u64>,
+    durability: IncarnationDurability,
     max_packet_bytes: usize,
-    writes: Vec<Frame>,
-    /// The next `Persist` replaces all earlier records.
-    replace: bool,
+    writes: PendingWrites,
     gated: Vec<Outbound>,
     effects: Vec<E>,
     in_flight: VecDeque<InFlight<E>>,
@@ -40,10 +78,9 @@ impl<E> Gate<E> {
     pub fn new(incarnation: Frame, max_packet_bytes: usize) -> Self {
         Self {
             next_persist: 0,
-            acked: None,
+            durability: IncarnationDurability::Pending,
             max_packet_bytes,
-            writes: alloc::vec![incarnation],
-            replace: false,
+            writes: PendingWrites::Append(alloc::vec![incarnation]),
             gated: Vec::new(),
             effects: Vec::new(),
             in_flight: VecDeque::new(),
@@ -57,7 +94,7 @@ impl<E> Gate<E> {
 
     /// Whether the incarnation is durable, so sends may leave at all.
     fn ready(&self) -> bool {
-        self.acked.is_some()
+        matches!(self.durability, IncarnationDurability::Durable { .. })
     }
 
     /// Whether everything written so far is durable.
@@ -71,8 +108,7 @@ impl<E> Gate<E> {
 
     /// Replaces every earlier record with `records`, which must reflect all writes so far.
     pub fn checkpoint(&mut self, records: Vec<Frame>) {
-        self.writes = records;
-        self.replace = true;
+        self.writes = if records.is_empty() { PendingWrites::Empty } else { PendingWrites::Replace(records) };
     }
 
     /// A send that does not depend on durable state.
@@ -122,12 +158,8 @@ impl<E> Gate<E> {
         self.next_persist += 1;
         let gated = mem::take(&mut self.gated);
         let then = if gated.len() > 1 { coalesce_outbound(gated, self.max_packet_bytes) } else { gated };
-        actions.push(Action::Persist {
-            id: PersistId(id),
-            records: mem::take(&mut self.writes),
-            then,
-            replace: mem::take(&mut self.replace),
-        });
+        let (records, replace) = self.writes.take_with_replace();
+        actions.push(Action::Persist { id: PersistId(id), records, then, replace });
         self.in_flight.push_back(InFlight { id, effects: mem::take(&mut self.effects), parked: Vec::new() });
     }
 
@@ -148,10 +180,12 @@ impl<E> Gate<E> {
         PersistId(id): PersistId,
         actions: &mut Vec<Action>,
     ) -> Result<Vec<E>, Error> {
-        if id >= self.next_persist || self.acked.is_some_and(|a| id <= a) {
+        let already_acked =
+            matches!(self.durability, IncarnationDurability::Durable { last_acked } if id <= last_acked);
+        if id >= self.next_persist || already_acked {
             return Err(Error::UnknownPersistId);
         }
-        self.acked = Some(id);
+        self.durability = IncarnationDurability::Durable { last_acked: id };
         self.park();
         let mut effects = Vec::new();
         while self.in_flight.front().is_some_and(|f| f.id <= id) {
@@ -169,7 +203,7 @@ impl<E> Gate<E> {
 
     /// Storage failed: waiting work never happens.
     pub fn fence(&mut self) {
-        self.writes.clear();
+        self.writes = PendingWrites::Empty;
         self.gated.clear();
         self.effects.clear();
     }
@@ -378,7 +412,8 @@ mod tests {
                     }
                     _ => {
                         let id = issued - 1;
-                        if g.acked != Some(id) {
+                        let already = matches!(g.durability, IncarnationDurability::Durable { last_acked } if last_acked == id);
+                        if !already {
                             ran.extend(g.persisted(PersistId(id), &mut a).unwrap());
                             durable_writes = persist_writes[id as usize];
                         }
