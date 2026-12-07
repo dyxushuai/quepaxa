@@ -492,7 +492,7 @@ impl PipelineTuner {
     }
 }
 
-#[cfg(kani)]
-mod proofs;
+#[cfg(test)]
+mod prop_tests;
 #[cfg(test)]
 mod tests;

@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
-# Checks the independent TLA+ models with TLC:
-# - QuePaxa.tla, one slot: too large to exhaust, so TLC runs random behaviours (simulation
-#   mode) for TLA_SECONDS and must find no violation; so must QuePaxaProof.tla, the proof's
+# Checks the independent TLA+ models with everystate (safety, simulation, seeded bugs,
+# and traces without Java/Docker) and Java TLC (models with liveness PROPERTIES):
+# - QuePaxa.tla, one slot: too large to exhaust, so random behaviours (simulation mode) run
+#   for TLA_SECONDS and must find no violation; so must QuePaxaProof.tla, the proof's
 #   inductive invariant on the same model (prove.sh checks the proof itself).
 # - Membership.tla, changes across slots (order-only ones and leader rotations included),
 #   durability and retirement: checked exhaustively.
 # - Reads.tla, linearizable reads on top of it: exhaustive with fixed membership, simulated
 #   across membership changes (too large to exhaust).
-# - Entries.tla, where entries wait until they commit (#187): exhaustive, liveness included.
-# - Content.tla, batch content behind references (#172): exhaustive, liveness included.
+# - Entries.tla, where entries wait until they commit (#187): exhaustive, liveness included (TLC).
+# - Content.tla, batch content behind references (#172): exhaustive, liveness included (TLC).
 # Then every seeded bug must be found (within TLA_BUG_SECONDS), so the check cannot
 # silently stop checking anything.
 #
-# Finally, trace validation (traces.sh) checks the Rust implementation against
-# QuePaxa.tla.
+# Finally, trace validation (traces.sh) checks the Rust implementation against the specs.
 #
-# Needs Java 11+ (or Docker) and cargo. Usage: verification/tla/run.sh [part...], where a part
+# Needs cargo (plus Java 11+ or Docker only when checking `entries` or `content` liveness, or
+# with TLA_ENGINE=tlc). Usage: verification/tla/run.sh [part...], where a part
 # is quepaxa, membership, reads, entries, content, bugs or traces (all of them by default); nightly runs
 # them as parallel jobs, since together they outlast one job's time limit. TLA_WORKERS sets
-# TLC's worker count (auto by default).
+# worker count (auto by default); TLA_ENGINE selects auto|everystate|tlc.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
@@ -155,7 +156,8 @@ runs bugs && for ((i = 0; i < ${#bugs[@]}; i += 6)); do
   [[ $spec == QuePaxa || $cfg == Reads || $cfg == ReadsTwoChanges ]] && mode+=("${simulate[@]}")
   mkdir "$work/$name"
   sed -E "${bugs[i + 5]}" "$here/$spec.tla" > "$work/$name/$spec.tla"
-  cp "$here/$cfg.cfg" "$work/$name/"
+  # Every seeded bug checks a safety INVARIANT, so strip PROPERTIES to run via everystate.
+  grep -vE '^[[:space:]]*PROPERTIES([[:space:]]|$)' "$here/$cfg.cfg" > "$work/$name/$cfg.cfg"
   [[ $spec == Reads ]] && cp "$here/Membership.tla" "$work/$name/"
   if cmp -s "$here/$spec.tla" "$work/$name/$spec.tla"; then
     echo "STALE   $name: the sed expression no longer matches $spec.tla"

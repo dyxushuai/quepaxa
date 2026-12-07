@@ -72,8 +72,6 @@ mod budget;
 pub mod guide;
 mod lifecycle;
 mod metrics;
-#[cfg(kani)]
-mod multi_proofs;
 mod outbound;
 mod persist;
 mod routing;

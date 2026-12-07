@@ -1400,6 +1400,7 @@ name = "quepaxa-multi"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "proptest",
  "quepaxa",
 ]
 

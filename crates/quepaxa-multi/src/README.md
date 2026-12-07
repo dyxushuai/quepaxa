@@ -1,12 +1,11 @@
 # src
 
 ## Overview
-Core `#![no_std]` implementation of the `quepaxa-multi` multi-group coordinator: value types and errors, zero-copy `cluster_id` shard routing and tombstone tracking, cross-group `PersistBatch` coalescing, priority-ordered `OutboundBatch` aggregation, FIFO `SnapshotBudget` throttling, split and merge state machines, observability metrics, shared `RttCache` and `WindowCoordinator`, embedded `guide` documentation, `#[cfg(kani)]` proof harnesses, and the `MultiShard` coordinator submodule.
+Core `#![no_std]` implementation of the `quepaxa-multi` multi-group coordinator: value types and errors, zero-copy `cluster_id` shard routing and tombstone tracking, cross-group `PersistBatch` coalescing, priority-ordered `OutboundBatch` aggregation, FIFO `SnapshotBudget` throttling, split and merge state machines, observability metrics, shared `RttCache` and `WindowCoordinator`, embedded `guide` documentation, and the `MultiShard` coordinator submodule.
 
 ## Interface
-- `[lib.rs]`: `#![no_std]` crate root re-exporting public types, exposing `pub mod guide` and `#[cfg(kani)] mod multi_proofs`, and statically asserting `Send + Sync` on `MultiShard`, `MultiShardConfig`, `MultiAction`, `PersistBatch`, `GroupPersist`, `OutboundBatch`, `SnapshotBudget`, `SnapshotPermit`, `SnapshotRequest`, `MultiMetrics`, `GroupStats`, `MultiError`, `Router`, and `RttCache`.
+- `[lib.rs]`: `#![no_std]` crate root re-exporting public types, exposing `pub mod guide`, and statically asserting `Send + Sync` on `MultiShard`, `MultiShardConfig`, `MultiAction`, `PersistBatch`, `GroupPersist`, `OutboundBatch`, `SnapshotBudget`, `SnapshotPermit`, `SnapshotRequest`, `MultiMetrics`, `GroupStats`, `MultiError`, `Router`, and `RttCache`.
 - `[guide.rs]`: Public `guide` documentation modules (`driving`, `snapshots`, `lifecycle`) included from `../docs/*.md`.
-- `[multi_proofs.rs]`: `#[cfg(kani)]` formal proof harnesses (`window_coordinator_bounds_and_conservation`, `shard_for_ignores_leader_order_bits`, `snapshot_budget_single_request_bounds`, `snapshot_budget_fifo_non_bypass`, `router_retire_sets_permanent_tombstone`, `split_and_merge_state_invariants`).
 - `[types.rs]`: `GroupId` (`to_cluster_id`), `ShardId`, `BatchPersistId`, `SnapshotPermitId`, `GroupPriority`, `GroupRole`, `CompactReason`, `SplitInit`, `GroupSpec` (`new`), and `MultiError` (`From<quepaxa::Error>`, `Display`, `core::error::Error`).
 - `[routing.rs]`: `shard_for`, `shard_for_group`, `RouteTarget`, and `Router` (`new`, `is_tombstoned`, `register`, `update_route`, `retire`, `lookup`, `len`, `is_empty`).
 - `[persist.rs]`: `GroupPersist`, `PersistBatch` (`total_records`, `total_bytes`), `pub(crate) PendingEntry`, and `pub(crate) BatchTable` (`push`, `remove_pending_for`, `take_batch`, `complete`, `is_empty`).
@@ -36,4 +35,4 @@ Core `#![no_std]` implementation of the `quepaxa-multi` multi-group coordinator:
 - Subdirectory side effects: see [./shard/README.md](./shard/README.md).
 
 ## Verification
-- Run: `cargo test -p quepaxa-multi`, `cargo test -p quepaxa-multi --doc`, and `cargo kani -p quepaxa-multi`
+- Run: `cargo test -p quepaxa-multi` and `cargo test -p quepaxa-multi --doc`
