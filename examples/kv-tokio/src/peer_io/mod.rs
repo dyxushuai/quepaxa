@@ -332,3 +332,27 @@ impl FrameSlab {
 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests;
+
+/// Exponential reconnect backoff capped at `MAX_BACKOFF`.
+pub(super) struct Backoff(Duration);
+
+impl Backoff {
+    pub(super) fn new() -> Self {
+        Self(MIN_BACKOFF)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.0 = MIN_BACKOFF;
+    }
+
+    pub(super) async fn sleep_and_step(&mut self) {
+        tokio::time::sleep(self.0).await;
+        self.0 = (self.0 * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// Typestate marker for an outbound or inbound peer stream before exchanging its `QXTP` preface.
+pub(super) struct Unprefaced;
+
+/// Typestate marker for a peer stream after its `QXTP` preface and node identity succeeded.
+pub(super) struct Prefaced;

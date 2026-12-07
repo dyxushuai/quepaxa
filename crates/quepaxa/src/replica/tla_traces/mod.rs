@@ -455,7 +455,7 @@ impl Cluster {
         out
     }
 
-    pub fn set_text_raw(s: &BTreeSet<usize>) -> String {
+    pub fn set_text_raw<T: core::fmt::Display>(s: &BTreeSet<T>) -> String {
         let items: Vec<String> = s.iter().map(|x| format!("{x}")).collect();
         format!("{{{}}}", items.join(", "))
     }
@@ -467,8 +467,7 @@ impl Cluster {
     }
 
     pub fn slot_set_text(s: &BTreeSet<u64>) -> String {
-        let items: Vec<String> = s.iter().map(|x| format!("{x}")).collect();
-        format!("{{{}}}", items.join(", "))
+        Self::set_text_raw(s)
     }
 
     pub fn fun_text(items: Vec<String>, base: usize) -> String {

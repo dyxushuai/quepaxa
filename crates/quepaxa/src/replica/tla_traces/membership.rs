@@ -316,32 +316,6 @@ fn step_cluster(c: &mut Cluster, hook: &mut MembershipTracker, active: &[usize],
     }
 }
 
-fn settle(c: &mut Cluster, hook: &mut MembershipTracker, active: &[usize], ticks: usize) {
-    c.cut.clear();
-    for &i in active {
-        if c.replicas[i].is_none() && !c.retired.contains(&i) {
-            c.restart(i, hook);
-        }
-    }
-    for _ in 0..ticks {
-        for _ in 0..120 {
-            let pending_nodes: Vec<usize> =
-                (0..c.replicas.len()).filter(|&i| !c.pending[i].is_empty()).collect();
-            if !pending_nodes.is_empty() {
-                c.persist_one(pending_nodes[0], hook);
-            } else if !c.net.is_empty() {
-                c.deliver_one(0, hook);
-            } else {
-                break;
-            }
-        }
-        c.advance_time(35);
-        for i in 0..c.replicas.len() {
-            c.tick_node(i, hook);
-        }
-    }
-}
-
 fn ids(v: &[usize]) -> Vec<NodeId> {
     v.iter().copied().map(|i| NodeId(i as u32)).collect()
 }
@@ -411,12 +385,12 @@ fn run_grow_shrink_retire(seed: u64) -> MembershipTracker {
             ep >= 1 && r.commit_index() >= from + 2
         })
     });
-    settle(&mut c, &mut hook, &[0, 1, 2, 3], 16);
+    c.settle(&mut hook, &[0, 1, 2, 3], 16);
 
     // Phase 2: shrink {0, 1, 2, 3} -> {1, 2, 3}, then wait for node 0 to retire.
     c.propose_reconfiguration(1, ids(&[1, 2, 3]), ids(&[1, 2, 3]), &mut hook).expect("reconfig 2");
     drive_until(&mut c, &mut hook, &[1, 2, 3], &[0, 1, 2, 3], false, "s", |c| c.retired.contains(&0));
-    settle(&mut c, &mut hook, &[1, 2, 3], 12);
+    c.settle(&mut hook, &[1, 2, 3], 12);
     assert!(c.retired.contains(&0), "seed {seed}: node 0 must retire");
     hook
 }
@@ -441,7 +415,7 @@ fn run_reorder_and_rotation(seed: u64) -> MembershipTracker {
             .as_ref()
             .is_some_and(|r| r.commit_index() >= 10 && r.log_state.schedule().generation() >= 1)
     });
-    settle(&mut c, &mut hook, &[0, 1, 2], 12);
+    c.settle(&mut hook, &[0, 1, 2], 12);
 
     // Propose a leader-order change (same members {0, 1, 2}) and a rival stale/competing change.
     c.propose_leader_order(1, ids(&[2, 0, 1]), &mut hook).expect("leader order 1");
@@ -452,7 +426,7 @@ fn run_reorder_and_rotation(seed: u64) -> MembershipTracker {
             ep >= 1 && r.commit_index() >= from + 2
         })
     });
-    settle(&mut c, &mut hook, &[0, 1, 2], 16);
+    c.settle(&mut hook, &[0, 1, 2], 16);
 
     // Grow to {0, 1, 2, 3} with the updated generation.
     c.propose_reconfiguration(2, ids(&[0, 1, 2, 3]), ids(&[2, 3, 0, 1]), &mut hook).expect("grow");
@@ -462,7 +436,7 @@ fn run_reorder_and_rotation(seed: u64) -> MembershipTracker {
             ep >= 2 && r.commit_index() >= from + 2
         })
     });
-    settle(&mut c, &mut hook, &[0, 1, 2, 3], 12);
+    c.settle(&mut hook, &[0, 1, 2, 3], 12);
     hook
 }
 

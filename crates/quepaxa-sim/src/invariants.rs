@@ -134,6 +134,24 @@ fn check_g3_register(
     Ok(())
 }
 
+fn check_decided(
+    decided: &BTreeMap<u64, Value>,
+    slot: u64,
+    v: ProposalView,
+    needs_mut: &mut bool,
+) -> Result<(), String> {
+    match decided.get(&slot) {
+        Some(d) if *d != v.value() => {
+            Err(format!("G1 agreement: slot {slot} decided {d:?} and {:?}", v.value()))
+        }
+        Some(_) => Ok(()),
+        None => {
+            *needs_mut = true;
+            Ok(())
+        }
+    }
+}
+
 impl History {
     /// Every decided slot and its agreed value `(origin, incarnation, seq, digest)`.
     #[must_use]
@@ -309,24 +327,9 @@ impl History {
         let mut needs_mut = false;
 
         target.observe_state_from(prev_seen, |obs| match obs {
-            Observation::Decided(slot, v) => {
-                match this.decided.get(&slot) {
-                    Some(d) if *d != v.value() => {
-                        return Err(format!("G1 agreement: slot {slot} decided {d:?} and {:?}", v.value()));
-                    }
-                    Some(_) => {}
-                    None => needs_mut = true,
-                }
-                Ok::<_, String>(())
-            }
+            Observation::Decided(slot, v) => check_decided(&this.decided, slot, v, &mut needs_mut),
             Observation::DecidedHere(slot, v, step) => {
-                match this.decided.get(&slot) {
-                    Some(d) if *d != v.value() => {
-                        return Err(format!("G1 agreement: slot {slot} decided {d:?} and {:?}", v.value()));
-                    }
-                    Some(_) => {}
-                    None => needs_mut = true,
-                }
+                check_decided(&this.decided, slot, v, &mut needs_mut)?;
                 let lock = 4 * (step / 4 + 1);
                 if this.lock_step.get(&slot).is_none_or(|&l| lock < l) {
                     needs_mut = true;

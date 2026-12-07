@@ -89,85 +89,126 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+enum PeerProgress {
+    #[default]
+    None,
+    Ahead {
+        index: u64,
+        peer: NodeId,
+    },
+}
+
+impl PeerProgress {
+    fn index(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Ahead { index, .. } => index,
+        }
+    }
+
+    fn peer(self) -> Option<NodeId> {
+        match self {
+            Self::None => None,
+            Self::Ahead { peer, .. } => Some(peer),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+enum CatchUpState {
+    #[default]
+    Idle,
+    Deferred {
+        since: Timestamp,
+    },
+    InFlight {
+        peer: NodeId,
+        sent_at: Timestamp,
+    },
+}
+
 /// How far peers are ahead, and the bulk catch-up request in flight.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(feature = "model", derive(Hash))]
 pub(super) struct CatchUp {
     /// The largest commit index a replica of a known epoch advertised, and who did.
-    ahead: u64,
-    peer: Option<NodeId>,
-    /// The outstanding request: whom it asked, and when.
-    request: Option<(NodeId, Timestamp)>,
-    /// When a deferred stream (`Body::Data`) first revealed peer progress ahead of `committed`
-    /// without an in-flight request; cleared once caught up or when a request is sent.
-    defer_since: Option<Timestamp>,
+    progress: PeerProgress,
+    state: CatchUpState,
 }
 
 impl CatchUp {
     /// `from` advertised `commit_index` in an envelope.
     pub(super) fn heard(&mut self, from: NodeId, commit_index: u64) {
-        if commit_index > self.ahead {
-            self.ahead = commit_index;
-            self.peer = Some(from);
+        if commit_index > self.progress.index() {
+            self.progress = PeerProgress::Ahead { index: commit_index, peer: from };
         }
     }
 
     /// The largest commit index a replica of a known epoch advertised.
     pub(super) fn ahead(&self) -> u64 {
-        self.ahead
+        self.progress.index()
     }
 
     /// A peer decided slots past `committed`.
     pub(super) fn ahead_of(&self, committed: u64) -> bool {
-        self.ahead > committed
+        self.ahead() > committed
     }
 
     /// Worth a bulk catch-up request: for a member, more than the next slot is decided
     /// elsewhere (the next one alone comes with the traffic); for a replica outside the
     /// membership, nobody broadcasts `Decided` to it, so even one slot ahead is behind.
     pub(super) fn behind(&self, committed: u64, outside: bool) -> bool {
-        if outside { self.ahead > committed } else { self.ahead > committed + 1 }
+        if outside { self.ahead() > committed } else { self.ahead() > committed + 1 }
+    }
+
+    fn in_flight_req(&self) -> Option<(NodeId, Timestamp)> {
+        match self.state {
+            CatchUpState::InFlight { peer, sent_at } => Some((peer, sent_at)),
+            CatchUpState::Idle | CatchUpState::Deferred { .. } => None,
+        }
     }
 
     /// Whether a request may be (re)sent now.
     pub(super) fn due(&self, now: Timestamp, interval: u64) -> bool {
-        self.request.is_none_or(|(_, t)| t.after(interval) <= now)
+        self.in_flight_req().is_none_or(|(_, t)| t.after(interval) <= now)
     }
 
     /// Whether a bulk catch-up request is currently in flight.
     pub(super) fn in_flight(&self) -> bool {
-        self.request.is_some()
+        matches!(self.state, CatchUpState::InFlight { .. })
     }
 
     /// Peer whose in-flight bulk catch-up request has timed out at `now`, if any.
     pub(super) fn timed_out_peer(&self, now: Timestamp, interval: u64) -> Option<NodeId> {
-        self.request.filter(|(_, t)| t.after(interval) <= now).map(|(p, _)| p)
+        self.in_flight_req().filter(|(_, t)| t.after(interval) <= now).map(|(p, _)| p)
     }
 
     pub(super) fn requested(&mut self, peer: NodeId, now: Timestamp) {
-        self.request = Some((peer, now));
-        self.defer_since = None;
+        self.state = CatchUpState::InFlight { peer, sent_at: now };
     }
 
     /// Defers timer-driven catch-up by `retransmit_interval` from the first deferred notice
     /// (e.g. `Body::Data` on the bulk stream) while no request is in flight.
     pub(super) fn defer(&mut self, now: Timestamp) {
-        if self.request.is_none() {
-            self.defer_since.get_or_insert(now);
+        if matches!(self.state, CatchUpState::Idle) {
+            self.state = CatchUpState::Deferred { since: now };
         }
     }
 
     /// Clears any deferred catch-up timer once `committed` catches up with `ahead`.
     pub(super) fn advanced(&mut self, committed: u64, outside: bool) {
-        if !self.behind(committed, outside) {
-            self.defer_since = None;
+        if !self.behind(committed, outside) && matches!(self.state, CatchUpState::Deferred { .. }) {
+            self.state = CatchUpState::Idle;
         }
     }
 
     /// Worth a bulk catch-up request when allowing `lag` in-flight slots to arrive via normal
     /// `RecordRequest` / `Decided` traffic.
     pub(super) fn behind_by(&self, committed: u64, lag: u64) -> bool {
-        self.ahead > committed.saturating_add(lag)
+        self.ahead() > committed.saturating_add(lag)
     }
 
     /// A page from `from` was applied, bringing the prefix to `committed`. Only the answer
@@ -181,14 +222,14 @@ impl CatchUp {
         outside: bool,
         now: Timestamp,
     ) -> Option<NodeId> {
-        if !self.request.is_some_and(|(peer, _)| peer == from) {
+        if !matches!(self.state, CatchUpState::InFlight { peer, .. } if peer == from) {
             return None;
         }
         if empty {
-            self.request = Some((from, now));
+            self.state = CatchUpState::InFlight { peer: from, sent_at: now };
             return None;
         }
-        self.request = None;
+        self.state = CatchUpState::Idle;
         self.behind(committed, outside).then_some(from)
     }
 
@@ -206,15 +247,17 @@ impl CatchUp {
         now: Timestamp,
         interval: u64,
     ) -> Option<Timestamp> {
-        if !self.behind(committed, outside) || self.request.or(self.peer.map(|p| (p, now))).is_none() {
+        if !self.behind(committed, outside) || (self.progress.peer().is_none() && !self.in_flight()) {
             return None;
         }
         if outside {
-            return Some(self.request.map_or(now, |(_, t)| t.after(interval)));
+            return Some(self.in_flight_req().map_or(now, |(_, t)| t.after(interval)));
         }
-        let timer = match (self.request, self.defer_since) {
-            (Some((_, t)), _) | (None, Some(t)) => t.after(interval),
-            (None, None) => now,
+        let timer = match self.state {
+            CatchUpState::InFlight { sent_at, .. } | CatchUpState::Deferred { since: sent_at } => {
+                sent_at.after(interval)
+            }
+            CatchUpState::Idle => now,
         };
         if self.behind_by(committed, window) {
             Some(timer)
@@ -241,17 +284,26 @@ impl CatchUp {
         read_from: impl FnOnce() -> Option<NodeId>,
     ) -> Option<NodeId> {
         if let Some(due) = self.deadline_with(committed, outside, window, last_committed, now, interval) {
-            return (due <= now).then(|| self.peer.or(self.request.map(|(p, _)| p))).flatten();
+            return (due <= now)
+                .then(|| self.progress.peer().or_else(|| self.in_flight_req().map(|(p, _)| p)))
+                .flatten();
         }
         self.due(now, interval).then(read_from).flatten()
     }
 
     /// A snapshot answered any request in flight; whom to ask for what was decided after it.
     pub(super) fn installed(&mut self, committed: u64) -> Option<NodeId> {
-        self.request = None;
-        self.defer_since = None;
-        self.peer.filter(|_| self.ahead_of(committed))
+        self.state = CatchUpState::Idle;
+        self.progress.peer().filter(|_| self.ahead_of(committed))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+enum ReservationState {
+    Unreserved,
+    Pending { through: u64 },
+    Durable { through: u64, durable: u64 },
 }
 
 /// The slots this incarnation may propose at the leader priority in.
@@ -265,10 +317,7 @@ impl CatchUp {
 pub(super) struct Reservation {
     /// First slot this incarnation may lead at the top priority.
     floor: u64,
-    /// The latest reservation this incarnation wrote.
-    through: Option<u64>,
-    /// The latest of them known durable.
-    durable: Option<u64>,
+    state: ReservationState,
 }
 
 impl Reservation {
@@ -277,7 +326,7 @@ impl Reservation {
     /// `slot + 4 · window` with `slot` at most `MAX_SLOT`), so its record is corrupt.
     pub(super) fn recovered(through: Option<u64>) -> Option<Self> {
         let floor = through.map_or(Some(0), |r| r.checked_add(1))?;
-        Some(Self { floor, through: None, durable: None })
+        Some(Self { floor, state: ReservationState::Unreserved })
     }
 
     /// Whether `slot` is past every reservation recovered.
@@ -288,28 +337,50 @@ impl Reservation {
     /// Leading `slot` at the top priority: past the latest reservation, a new one through
     /// `slot + span`, to write before any request for it leaves.
     pub(super) fn extend(&mut self, slot: Slot, span: u64) -> Option<u64> {
-        if self.through.is_some_and(|t| slot.0 <= t) {
-            return None;
+        let new_through = slot.0 + span;
+        match &mut self.state {
+            ReservationState::Unreserved => {
+                self.state = ReservationState::Pending { through: new_through };
+                Some(new_through)
+            }
+            ReservationState::Pending { through } | ReservationState::Durable { through, .. } => {
+                if slot.0 <= *through {
+                    return None;
+                }
+                *through = new_through;
+                Some(new_through)
+            }
         }
-        let through = slot.0 + span;
-        self.through = Some(through);
-        Some(through)
     }
 
     /// The reservation through `through` is durable.
-    pub(super) fn made_durable(&mut self, through: u64) {
-        self.durable = self.durable.max(Some(through));
+    pub(super) fn made_durable(&mut self, durable: u64) {
+        self.state = match self.state {
+            ReservationState::Unreserved => ReservationState::Durable { through: durable, durable },
+            ReservationState::Pending { through } => {
+                ReservationState::Durable { through: through.max(durable), durable }
+            }
+            ReservationState::Durable { through, durable: prev } => {
+                let d = prev.max(durable);
+                ReservationState::Durable { through: through.max(d), durable: d }
+            }
+        };
     }
 
     /// Whether a durable reservation covers `slot`.
     pub(super) fn covers(&self, slot: Slot) -> bool {
-        self.durable.is_some_and(|t| slot.0 <= t)
+        matches!(self.state, ReservationState::Durable { durable, .. } if slot.0 <= durable)
     }
 
     /// What a checkpoint must keep: the latest reservation made, by this incarnation or
     /// recovered.
     pub(super) fn checkpoint(&self) -> Option<u64> {
-        self.through.or(self.floor.checked_sub(1))
+        match self.state {
+            ReservationState::Unreserved => self.floor.checked_sub(1),
+            ReservationState::Pending { through } | ReservationState::Durable { through, .. } => {
+                Some(through)
+            }
+        }
     }
 }
 

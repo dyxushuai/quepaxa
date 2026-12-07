@@ -8,7 +8,7 @@ use core::num::NonZeroU64;
 use super::gate::Gate;
 use super::log_state::{LogState, RecoveredLog};
 use super::{Replica, custody, entries, follow, placement, reads, recovery, retire, watch};
-use crate::api::{Config, Error, Metrics};
+use crate::api::{Config, Error, Metrics, ValidatedConfig};
 use crate::batch;
 use crate::codec::WireCtx;
 use crate::content::Store;
@@ -17,6 +17,11 @@ use crate::durable::Record;
 use crate::rng::ChaCha20;
 use crate::schedule::Schedule;
 use crate::types::{MAX_SLOT, Slot, Timestamp};
+
+enum StartupKind {
+    Fresh,
+    Restarted,
+}
 
 impl Replica {
     /// Starts a replica from the durable records of its previous incarnations, in the
@@ -56,12 +61,12 @@ impl Replica {
     /// # Ok::<(), quepaxa::Error>(())
     /// ```
     pub fn new(cfg: Config, durable: impl IntoIterator<Item = Bytes>, now: Timestamp) -> Result<Self, Error> {
-        cfg.validate()?;
+        let cfg = cfg.into_validated()?;
         let RecoveredLog { log_state, content, incarnation, reservation, missing_decided, started_slots } =
-            LogState::recover(&cfg, durable)?;
+            LogState::recover(cfg.as_config(), durable)?;
 
-        let mut r =
-            Self::from_parts(cfg, log_state, content, incarnation, reservation, 0, incarnation > 1, now);
+        let startup = if incarnation > 1 { StartupKind::Restarted } else { StartupKind::Fresh };
+        let mut r = Self::from_parts(cfg, log_state, content, incarnation, reservation, 0, startup, now);
 
         r.advance_committed();
         for slot in missing_decided {
@@ -115,7 +120,7 @@ impl Replica {
         old_core_state: Bytes,
         now: Timestamp,
     ) -> Result<Self, Error> {
-        new_cfg.validate()?;
+        let new_cfg = new_cfg.into_validated()?;
         let next = through
             .0
             .checked_add(1)
@@ -127,28 +132,37 @@ impl Replica {
         if old_state.next != next.get() {
             return Err(Error::InvalidCoreState);
         }
-        if old_state.cluster_id == new_cfg.cluster_id {
+        if old_state.cluster_id == new_cfg.as_config().cluster_id {
             return Err(Error::InvalidConfig("cluster_id must differ from the recovered core_state"));
         }
 
-        let incarnation = old_state.dedup.next_incarnation(new_cfg.id).ok_or(Error::InvalidCoreState)?;
-        let schedule = Schedule::with_order(new_cfg.leaders());
+        let incarnation =
+            old_state.dedup.next_incarnation(new_cfg.as_config().id).ok_or(Error::InvalidCoreState)?;
+        let schedule = Schedule::with_order(new_cfg.as_config().leaders());
         let new_core_state = CoreState {
-            cluster_id: new_cfg.cluster_id,
+            cluster_id: new_cfg.as_config().cluster_id,
             next: next.get(),
-            leaders: new_cfg.leaders(),
+            leaders: new_cfg.as_config().leaders(),
             schedule: schedule.clone(),
             dedup: old_state.dedup.clone(),
         }
         .encode();
-        let was_member = new_cfg.members.contains(&new_cfg.id);
+        let was_member = new_cfg.as_config().members.contains(&new_cfg.as_config().id);
         let log_state =
             LogState::from_compacted(next, new_core_state.clone(), schedule, old_state.dedup, was_member);
         let reservation = recovery::Reservation::recovered(None).ok_or(Error::InvalidCoreState)?;
-        let content = Store::new(new_cfg.content_cache_cap());
+        let content = Store::new(new_cfg.as_config().content_cache_cap());
 
-        let mut r =
-            Self::from_parts(new_cfg, log_state, content, incarnation, reservation, next.get(), false, now);
+        let mut r = Self::from_parts(
+            new_cfg,
+            log_state,
+            content,
+            incarnation,
+            reservation,
+            next.get(),
+            StartupKind::Fresh,
+            now,
+        );
         if r.cfg.placement {
             r.restart_placement_hold();
         }
@@ -168,15 +182,16 @@ impl Replica {
         reason = "private constructor shared by new and recover_new_cluster"
     )]
     fn from_parts(
-        cfg: Config,
+        validated_cfg: ValidatedConfig,
         log_state: LogState,
         content: Store,
         incarnation: u64,
         reservation: recovery::Reservation,
         next_alloc: u64,
-        restarted: bool,
+        startup: StartupKind,
         now: Timestamp,
     ) -> Self {
+        let cfg = validated_cfg.into_inner();
         let wire = WireCtx {
             cluster_id: cfg.wire_cluster_id(),
             max_message_bytes: cfg.max_message_bytes,
@@ -197,7 +212,7 @@ impl Replica {
             cfg,
             incarnation,
             now,
-            phase: recovery::Phase::start(restarted, now),
+            phase: recovery::Phase::start(matches!(startup, StartupKind::Restarted), now),
             metrics,
             gate: Gate::new(Record::Incarnation(incarnation).encode(), wire.max_message_bytes as usize),
             actions: Vec::new(),

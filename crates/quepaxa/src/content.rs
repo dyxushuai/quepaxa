@@ -18,6 +18,19 @@ use crate::batch::{DataId, Ref};
 use crate::crc::crc32c;
 use crate::types::{NodeId, Slot};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "model", derive(Hash))]
+enum Durability {
+    Unwritten,
+    Durable,
+}
+
+impl Durability {
+    fn is_durable(self) -> bool {
+        matches!(self, Self::Durable)
+    }
+}
+
 #[derive(Debug)]
 #[cfg_attr(feature = "model", derive(Clone, Hash))]
 struct Held {
@@ -30,7 +43,7 @@ struct Held {
     /// Whether a `Record::Data` for this batch is already in the durable log of this
     /// incarnation (restored on replay, written through the gate, or rewritten by a
     /// checkpoint).
-    written: bool,
+    durability: Durability,
 }
 
 impl Held {
@@ -108,17 +121,17 @@ impl Store {
 
     /// Whether a `Record::Data` for `id` has been written in this incarnation's durable view.
     pub fn is_written(&self, id: &DataId) -> bool {
-        self.batches.get(id).is_some_and(|h| h.written)
+        self.batches.get(id).is_some_and(|h| h.durability.is_durable())
     }
 
     /// If `id` is held and not yet written to the durable log, marks it written and returns
     /// its bytes so the caller can emit `Record::Data` ahead of the record referencing it.
     pub fn take_unwritten(&mut self, id: &DataId) -> Option<Bytes> {
         let held = self.batches.get_mut(id)?;
-        if held.written {
+        if held.durability.is_durable() {
             return None;
         }
-        held.written = true;
+        held.durability = Durability::Durable;
         Some(held.bytes.clone())
     }
 
@@ -127,7 +140,11 @@ impl Store {
     pub fn mark_checkpointed(&mut self) {
         let floor = self.floor;
         for held in self.batches.values_mut() {
-            held.written = held.slot.is_some_and(|s| s.0 >= floor);
+            held.durability = if held.slot.is_some_and(|s| s.0 >= floor) {
+                Durability::Durable
+            } else {
+                Durability::Unwritten
+            };
         }
     }
 
@@ -143,7 +160,7 @@ impl Store {
     #[cfg(test)]
     pub fn insert_with_crc(&mut self, id: DataId, bytes: Bytes, crc: u32) -> bool {
         if !self.batches.contains_key(&id) {
-            self.insert_raw_with_crc(id, bytes, false, crc);
+            self.insert_raw_with_crc(id, bytes, Durability::Unwritten, crc);
             self.trim(id.origin);
         }
         self.batches.contains_key(&id)
@@ -164,7 +181,8 @@ impl Store {
             held.kept = true;
             return false;
         }
-        self.batches.insert(id, Held { crc, bytes, slot: None, kept: true, written: false });
+        self.batches
+            .insert(id, Held { crc, bytes, slot: None, kept: true, durability: Durability::Unwritten });
         true
     }
 
@@ -172,10 +190,10 @@ impl Store {
     /// records later in the replay may pin it. [`Store::raise_floor`] applies the cap after.
     pub fn restore(&mut self, id: DataId, bytes: Bytes) {
         let crc = crc32c(&bytes);
-        self.insert_raw_with_crc(id, bytes, true, crc);
+        self.insert_raw_with_crc(id, bytes, Durability::Durable, crc);
     }
 
-    fn insert_raw_with_crc(&mut self, id: DataId, bytes: Bytes, written: bool, crc: u32) {
+    fn insert_raw_with_crc(&mut self, id: DataId, bytes: Bytes, durability: Durability, crc: u32) {
         debug_assert_eq!(crc, crc32c(&bytes));
         if let Some(old) = self.batches.get(&id) {
             if old.pinned(self.floor) {
@@ -184,7 +202,7 @@ impl Store {
             unloose(&mut self.loose, id.origin, old.bytes.len());
         }
         *self.loose.entry(id.origin).or_default() += bytes.len();
-        let held = Held { crc, bytes, slot: None, kept: false, written };
+        let held = Held { crc, bytes, slot: None, kept: false, durability };
         self.batches.insert(id, held);
     }
 

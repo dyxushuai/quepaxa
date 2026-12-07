@@ -11,6 +11,19 @@ const MILLI: u64 = 1_000_000;
 /// Envelope and proposal framing budget on top of the values a message carries.
 const MESSAGE_OVERHEAD: u64 = 1024;
 
+/// Validated replica configuration proof token constructed only via [`Config::into_validated`].
+pub(crate) struct ValidatedConfig(Config);
+
+impl ValidatedConfig {
+    pub(crate) fn as_config(&self) -> &Config {
+        &self.0
+    }
+
+    pub(crate) fn into_inner(self) -> Config {
+        self.0
+    }
+}
+
 /// Configuration of one replica, checked by [`crate::Replica::new`].
 ///
 /// Every member must use the same `cluster_id`, `members` (the initial membership),
@@ -189,6 +202,12 @@ impl Config {
             },
             |b| b as usize,
         )
+    }
+
+    /// Validates `self` and wraps it in a [`ValidatedConfig`] proof token.
+    pub(crate) fn into_validated(self) -> Result<ValidatedConfig, Error> {
+        self.validate()?;
+        Ok(ValidatedConfig(self))
     }
 
     /// The leader order in effect: `leader_order`, or the members by id.
