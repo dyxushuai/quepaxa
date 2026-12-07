@@ -640,7 +640,7 @@ impl Sim {
                 self.nodes[i].changes.insert(id);
                 self.trace.line(format!("{} n{i} proposes members {pool:?}", self.now));
             }
-            Err(quepaxa::Error::ReconfigurationPending | quepaxa::Error::Busy) => {}
+            Err(e) if e.is_retryable() => {}
             Err(e) => return Err(self.fail(&format!("propose_reconfiguration failed: {e}"))),
         }
         self.drain(i);

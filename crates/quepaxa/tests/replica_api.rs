@@ -453,3 +453,40 @@ fn online_tuner_reclaims_down_to_one_after_burst_ends() {
     assert_eq!(r.in_flight_slots(), 1, "tuner must reclaim W to 1 after burst ends");
     assert_eq!(r.metrics().in_flight_slots, 1);
 }
+
+#[test]
+fn error_traits_size_and_classification() {
+    use std::collections::HashSet;
+
+    const _: () = {
+        const fn assert_bounds<
+            T: Copy + Eq + std::hash::Hash + Send + Sync + core::error::Error + 'static,
+        >() {
+        }
+        assert_bounds::<Error>();
+        assert!(core::mem::size_of::<Error>() <= 24);
+    };
+
+    let cases = [
+        (Error::InvalidConfig("bad"), false, false, false),
+        (Error::PayloadTooLarge, false, false, false),
+        (Error::InvalidCoreState, false, false, false),
+        (Error::Busy, true, false, false),
+        (Error::ReconfigurationPending, true, false, false),
+        (Error::CorruptRecord { index: 0 }, false, true, false),
+        (Error::Fenced, false, true, false),
+        (Error::RequestIdExhausted, false, true, false),
+        (Error::NotDrained, false, false, true),
+        (Error::UnknownPersistId, false, false, true),
+    ];
+
+    let mut seen = HashSet::new();
+    for (err, retryable, restart, driver_bug) in cases {
+        assert_eq!(err.is_retryable(), retryable, "{err}");
+        assert_eq!(err.requires_restart(), restart, "{err}");
+        assert_eq!(err.is_driver_bug(), driver_bug, "{err}");
+        assert!((retryable as u8) + (restart as u8) + (driver_bug as u8) <= 1, "{err}");
+        assert!(seen.insert(err));
+    }
+    assert_eq!(seen.len(), cases.len());
+}
