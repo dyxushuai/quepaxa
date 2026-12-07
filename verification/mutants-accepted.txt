@@ -91,3 +91,7 @@ crates/quepaxa/src/replica/log_state.rs: replace < with <= in LogState::advance_
 # Equivalent: insert_peer is called only when peer_index(peer) is None, so duplicate NodeIds
 # never exist in self.peers.
 crates/quepaxa/src/pipeline_tuner/window.rs: replace > with >= in PeerTracker::insert_peer
+
+# Equivalent: needed_peers == 0 requires members.contains(&self.me) && members.len() <= 1, so
+# members == [self.me] and peer_rtts is empty (returns None before reaching `needed_peers > 0`).
+crates/quepaxa/src/replica/placement/ranking.rs: replace > with >= in RttView<'_>::quorum_rtt_estimate

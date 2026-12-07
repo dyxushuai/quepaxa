@@ -153,6 +153,10 @@ pub struct MultiNodeConfig {
     pub snapshot_budget: SnapshotBudgetConfig,
     /// Total `in_flight_slots` budget allocated per shard on periodic rebalance.
     pub total_window_budget: u32,
+    /// Optional override for per-shard `straggler_durable_bytes` compaction trigger.
+    pub straggler_durable_bytes: Option<u64>,
+    /// Optional override for per-shard `straggler_cooldown_ns` compaction cooldown.
+    pub straggler_cooldown_ns: Option<u64>,
 }
 
 impl MultiNodeConfig {
@@ -168,6 +172,8 @@ impl MultiNodeConfig {
             wal,
             snapshot_budget: SnapshotBudgetConfig::default(),
             total_window_budget: 1024,
+            straggler_durable_bytes: None,
+            straggler_cooldown_ns: None,
         }
     }
 }
@@ -286,6 +292,27 @@ impl MultiNodeHandle {
         }
     }
 
+    /// Returns whether all shards last observed `MultiShard::is_idle() == true`.
+    #[must_use]
+    pub fn all_idle(&self) -> bool {
+        self.ctrl_mailboxes.iter().all(CtrlMailbox::is_idle)
+    }
+
+    /// Returns total `(bell_wakeups, timeout_wakeups)` summed across all shards.
+    #[must_use]
+    pub fn wakeup_counts(&self) -> (u64, u64) {
+        self.ctrl_mailboxes.iter().fold((0, 0), |(w, t), c| {
+            let (cw, ct) = c.wakeup_counts();
+            (w + cw, t + ct)
+        })
+    }
+
+    /// Returns total completed snapshot installs summed across all shards.
+    #[must_use]
+    pub fn snapshots_installed(&self) -> u64 {
+        self.ctrl_mailboxes.iter().map(CtrlMailbox::snapshots_installed).sum()
+    }
+
     /// Gracefully stops all shard workers and shuts down the shared [`WalEngine`].
     pub fn shutdown(&self) {
         for ctrl in self.ctrl_mailboxes.iter() {
@@ -365,7 +392,16 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
     })?;
 
     let mut shards: Vec<MultiShard> = (0..num_shards)
-        .map(|i| MultiShard::new(MultiShardConfig::new(ShardId(i as u32), num_shards)))
+        .map(|i| {
+            let mut scfg = MultiShardConfig::new(ShardId(i as u32), num_shards);
+            if let Some(b) = cfg.straggler_durable_bytes {
+                scfg.straggler_durable_bytes = b;
+            }
+            if let Some(ns) = cfg.straggler_cooldown_ns {
+                scfg.straggler_cooldown_ns = ns;
+            }
+            MultiShard::new(scfg)
+        })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
     let mut appliers: Vec<MultiApplier> = (0..num_shards).map(|_| MultiApplier::new()).collect();

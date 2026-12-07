@@ -440,3 +440,37 @@ fn custody_has_unready_log_park_step_boundary_and_partial_wake() {
     assert_eq!(w2.ready_parked[0].0, Slot(10));
     assert_eq!(w2.ready_proposers, alloc::vec![Slot(12)]);
 }
+
+#[test]
+fn custody_has_pending_work_checks_every_branch_independently() {
+    let mut c = Custody::new(Store::new(1024));
+    assert!(!c.has_pending_work());
+    let (_id1, _bytes1, ref1) = mk_chunk(0, 201, 0x11);
+
+    c.note_missing_slot(Slot(1), Some(NodeId(1)), alloc::vec![ref1]);
+    assert!(c.has_pending_work());
+
+    let mut c_fetch = Custody::new(Store::new(1024));
+    let timing = FetchTiming { now: Timestamp(10), interval: 50, hedge_max: 200 };
+    let _ = c_fetch.fetch_refs_after(Slot(1), NodeId(1), &[ref1], 0, timing, ring_of);
+    assert!(c_fetch.has_pending_work());
+
+    let mut c_fwd = Custody::new(Store::new(1024));
+    c_fwd.pending_forwards.push(super::PendingForward {
+        from: NodeId(1),
+        seq: 1,
+        target: ForwardTarget::Pending,
+        pieces: alloc::vec![Piece::Ref(ref1)],
+        expires_at: Timestamp(100),
+    });
+    assert!(c_fwd.has_pending_work());
+
+    let mut c_park = Custody::new(Store::new(1024));
+    let prop = Proposal {
+        priority: 1,
+        key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 202 },
+        value: batch::encode_pieces(&[Piece::Ref(ref1)]),
+    };
+    assert!(c_park.park_request(Slot(5), NodeId(1), 1, prop, |_| false));
+    assert!(c_park.has_pending_work());
+}

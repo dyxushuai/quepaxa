@@ -420,3 +420,20 @@ fn replica_and_public_api_type_sizes_stay_bounded() {
     assert!(core::mem::size_of::<Input>() <= 48, "Input size: {}", core::mem::size_of::<Input>());
     assert!(core::mem::size_of::<Outbound>() <= 80, "Outbound size: {}", core::mem::size_of::<Outbound>());
 }
+
+#[test]
+fn non_member_note_peer_rtt_does_not_seed_cold_request_rtt() {
+    let mut cfg = Config::new([11; 16], NodeId(0), vec![NodeId(0), NodeId(1), NodeId(2)], [12; 32]);
+    cfg.placement = false;
+    cfg.retransmit_interval = 100 * MS;
+    cfg.hedge_max = SEC;
+    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut disk = Vec::new();
+    ack_all_persists(&mut r, &mut disk, Timestamp(0));
+
+    // Peer 99 is not a committed member: even an RTT above retransmit_interval must not seed request_rtt.
+    r.note_peer_rtt(Timestamp(MS), NodeId(99), 200 * MS);
+    r.propose(Timestamp(2 * MS), Bytes::from_static(b"non-member-rtt")).unwrap();
+    ack_all_persists(&mut r, &mut disk, Timestamp(2 * MS));
+    assert_eq!(r.next_deadline(), Some(Timestamp(2 * MS + 100 * MS)));
+}

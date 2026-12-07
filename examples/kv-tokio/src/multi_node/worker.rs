@@ -113,20 +113,23 @@ impl ShardWorker {
     /// Runs the exclusive shard loop with a reliable [`CtrlMailbox`], releasing any queued
     /// snapshot permits before exiting.
     pub fn run_with_ctrl(mut self, rx: tmpsc::Receiver<ShardEv>, ctrl: CtrlMailbox) {
-        let mut inbox = ShardInbox::with_ctrl(rx, ctrl);
+        let mut inbox = ShardInbox::with_ctrl(rx, ctrl.clone());
         let mut batch = Vec::with_capacity(SHARD_BATCH_CAP);
         self.drain_wal_and_actions();
+        ctrl.set_idle(self.shard.is_idle());
         loop {
             if self.shard.next_deadline().is_some_and(|t| t <= self.now()) {
                 let _ = self.shard.handle_timeout(self.now());
                 self.drain_wal_and_actions();
             }
+            ctrl.set_idle(self.shard.is_idle());
             let wait = self
                 .shard
                 .next_deadline()
                 .map(|Timestamp(t)| Instant::now() + Duration::from_nanos(t.saturating_sub(self.now().0)));
             match inbox.recv(wait, &mut batch) {
                 RecvStatus::Events => {
+                    ctrl.set_idle(false);
                     let mut stop = false;
                     for ev in batch.drain(..) {
                         if matches!(ev, ShardEv::Shutdown) {
@@ -254,6 +257,9 @@ impl ShardWorker {
                 self.snap_fetches.remove(&group);
                 self.own_snapshots.insert(group, (snap.through, data));
                 remove_fresh_seed(&self.data_dir, group);
+                if let Some(ctrl) = self.ctrl_mailboxes.get(self.shard_id.0 as usize) {
+                    ctrl.note_snapshot_installed();
+                }
             }
             PeerFrame::SnapshotRequest | PeerFrame::Snapshot(_) => {}
         }

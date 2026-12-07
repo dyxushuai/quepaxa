@@ -280,6 +280,10 @@ impl Peers {
         self.links.get(&id)
     }
 
+    pub fn sent_bytes(&self, to: u32) -> u64 {
+        self.links.get(&to).map_or(0, |p| p.sent.load(Ordering::Relaxed))
+    }
+
     pub fn send(&self, to: u32, frame: PeerFrame) {
         if let Some(p) = self.links.get(&to) {
             p.send(frame);

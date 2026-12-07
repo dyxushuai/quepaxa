@@ -55,6 +55,7 @@ mod ops;
 mod pb;
 mod peer_io;
 mod persist;
+mod redline;
 mod storage;
 mod sync;
 #[cfg(all(test, not(feature = "shuttle")))]
@@ -311,6 +312,10 @@ fn seed() -> [u8; 32] {
 
 #[tokio::main]
 async fn main() {
+    if std::env::args().nth(1).as_deref() == Some("redline") {
+        redline::run_cli().await;
+        return;
+    }
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
