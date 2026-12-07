@@ -61,3 +61,7 @@ data-after-register	QPX_SIM_SEEDS=40	cargo nextest run --release -p quepaxa-sim 
 checkpoint-drops-data	QPX_SIM_SEEDS=40	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	G6[ab] content custody|CorruptRecord|did not converge
 fetch-once	-	cargo nextest run --release -p quepaxa-sim --test model_check	liveness:|did not emit|not served|emitted|fetch_retries: 0
 retire-on-committed	-	cargo nextest run --no-fail-fast -p quepaxa content_tests	envelope must report held
+multi-router-tombstone-bypass	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test mutant_kills shard_for_distributes	assertion failed: r\.is_tombstoned
+multi-window-over-budget	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test mutant_kills window_coordinator_and_rtt_cache	left: \(GroupId\(1\), [0-9]+\)|assertion `left == right` failed
+multi-snapshot-budget-fifo-bypass	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test multi_shard snapshot_budget_oversized	budget\.request\(small_tail\)\.is_none\(\)
+multi-shard-idle-deadline-leak	-	cargo nextest run --release -p quepaxa-sim --test multi_group same_seed_multi_sim	violates `is_idle\(\) ==> next_deadline\(\)\.is_none\(\)`

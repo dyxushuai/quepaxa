@@ -1,0 +1,16 @@
+diff --git a/crates/quepaxa-multi/src/window.rs b/crates/quepaxa-multi/src/window.rs
+--- a/crates/quepaxa-multi/src/window.rs
++++ b/crates/quepaxa-multi/src/window.rs
+@@ -71,10 +71,9 @@ impl WindowCoordinator {
+ 
+         if total_weight > 0 && remaining > 0 {
+             let initial_rem = remaining;
+-            for (i, &(_, weight, max_w)) in active.iter().enumerate() {
+-                let cap = max_w.saturating_sub(1);
++            for (i, &(_, weight, _)) in active.iter().enumerate() {
+                 let share = ((u128::from(initial_rem) * u128::from(weight.max(1))) / total_weight) as u32;
+-                let extra = share.min(cap).min(remaining);
++                let extra = share.min(remaining);
+                 allocs[i].1 += extra;
+                 remaining -= extra;
+             }
