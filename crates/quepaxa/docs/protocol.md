@@ -87,6 +87,13 @@ What the paper leaves open, the crate fixes as follows:
   contend with the leader's slots, off its fast path, the moment the disks resume. A disk
   that keeps completing writes is slow, not stuck, and does not hold hedges; nor does
   one that would be stuck by the time a hedge is due, until it is.
+
+  Client boundary: at-most-once deduplication covers a single [`Replica::propose`](crate::Replica::propose)
+  call's [`ProposalId`](crate::ProposalId) on one ingress replica; clients retrying or hedging the same write
+  across different replicas must deduplicate in the application state machine. Topology-aware
+  clients can route directly to `members[0]` via [`Replica::members`](crate::Replica::members) to skip the forward hop,
+  but should avoid layering client-side hedging onto a follower's `propose` without accounting
+  for the follower's own forward and hedge wait.
 - **Retransmission.** A record request left unanswered is sent again after the resend
   floor: `retransmit_interval`, or twice the smoothed time first-step slots take to decide
   if that is longer (a slot never resent updates the estimate both ways; a resent slot's

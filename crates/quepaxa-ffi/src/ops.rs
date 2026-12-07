@@ -390,6 +390,23 @@ pub unsafe extern "C" fn qpx_set_in_flight_slots(h: *mut qpx_replica, slots: u32
     })
 }
 
+/// Injects an externally measured physical round-trip time (`rtt_ns`, in nanoseconds) to
+/// `peer` observed at `now_ns` (ABI 1.1).
+///
+/// Does not require actions to be drained and never emits actions; updates local `self -> peer`
+/// placement RTT (when `QPX_CONFIG_PLACEMENT` is enabled) and seeds cold request RTT before
+/// the first slot completes. Ignores fenced replicas, `peer == self`, and stale timestamps.
+///
+/// # Safety
+/// `h` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_note_peer_rtt(h: *mut qpx_replica, now_ns: u64, peer: u32, rtt_ns: u64) -> i32 {
+    with(h, |h| {
+        h.replica.note_peer_rtt(Timestamp(now_ns), NodeId(peer), rtt_ns);
+        QPX_OK
+    })
+}
+
 /// Reads counter or gauge `metric` (`QPX_METRIC_*`, see the Rust `Metrics`) into `out`; an
 /// unknown metric is `QPX_ERR_INVALID_ARGUMENT`.
 ///

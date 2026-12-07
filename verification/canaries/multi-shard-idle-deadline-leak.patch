@@ -1,0 +1,14 @@
+diff --git a/crates/quepaxa-multi/src/shard/drain.rs b/crates/quepaxa-multi/src/shard/drain.rs
+--- a/crates/quepaxa-multi/src/shard/drain.rs
++++ b/crates/quepaxa-multi/src/shard/drain.rs
+@@ -183,9 +183,7 @@ impl MultiShard {
+     ) {
+         let new_dl = slot.effective_deadline();
+         if new_dl != slot.scheduled_deadline {
+-            if let Some(old_dl) = slot.scheduled_deadline.take() {
+-                timers.remove(&(old_dl, slot.id));
+-            }
++            slot.scheduled_deadline = None;
+             if let Some(dl) = new_dl {
+                 timers.insert((dl, slot.id));
+                 slot.scheduled_deadline = Some(dl);

@@ -7,6 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
+exclude = ["src/**/README.md"]
 documentation = "https://docs.rs/quepaxa-multi"
 categories = ["algorithms", "database-implementations", "no-std"]
 keywords = ["consensus", "paxos", "multi-group", "replication", "no-std"]

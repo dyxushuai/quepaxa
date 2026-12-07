@@ -1,0 +1,12 @@
+diff --git a/crates/quepaxa-multi/src/routing.rs b/crates/quepaxa-multi/src/routing.rs
+--- a/crates/quepaxa-multi/src/routing.rs
++++ b/crates/quepaxa-multi/src/routing.rs
+@@ -72,7 +72,7 @@ impl Router {
+     /// Returns whether `group` or `wire_cluster_id` has been tombstoned.
+     #[must_use]
+     pub fn is_tombstoned(&self, group: GroupId, wire_cluster_id: [u8; 16]) -> bool {
+-        self.tombstone_groups.contains(&group) || self.tombstone_clusters.contains(&wire_cluster_id)
++        self.tombstone_groups.contains(&group) && self.tombstone_clusters.contains(&wire_cluster_id)
+     }
+ 
+     /// Registers an active `(group, wire_cluster_id)` mapping.

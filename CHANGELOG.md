@@ -3,6 +3,52 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 1.0.0-rc.2 (2026-12-07)
+
+1.0 release candidate 2 adds multi-group pre-adaptation in `quepaxa`, the `quepaxa-multi 0.1.0`
+multi-group coordinator crate, multi-shard `kv-tokio` with a segmented `io_uring` group-commit
+WAL, multi-group redlines and comparable LAN/WAN benchmarks, and EGM directory contracts.
+
+- `quepaxa` (#324, #325, #326, #327):
+  - Add `Replica::is_idle` (quiescence check guaranteeing `Replica::next_deadline() == None`
+    when idle), `Replica::note_peer_rtt`, and `Config::probe_peer_rtt` (`true` by default)
+    so multi-group hosts can probe physical peer RTT once per node and seed cold
+    `request_rtt` and local placement RTT without per-group `RttProbe` storms.
+  - Box cold optional `Replica` fields (`tuner: Option<Box<PipelineTuner>>` and
+    `placement: Option<Box<Placement>>`) to shrink per-group footprint when online tuning and
+    placement are disabled, and document `Replica::read_barrier` merge-drain semantics vs
+    `Action::Retired`.
+  - Add `Hash` and `#[must_use]` on `Error` plus recovery predicates (`Error::is_retryable`,
+    `Error::requires_restart`, `Error::is_driver_bug`); deduplicate batch, gate, recovery,
+    and `peer_io` helpers; and expand unit and property tests covering Wire v4, Durable v4,
+    and CoreState v6 mutant gaps.
+- `quepaxa-multi` 0.1.0 (#328):
+  - Add the `#![no_std]` (`alloc`) multi-group coordinator crate (`crates/quepaxa-multi`) with
+    zero-copy `peek_header` and `Router` routing, single-owner lock-free `MultiShard`
+    scheduling, active-only timer management with zero-wakeup quiescence, cross-group
+    `PersistBatch` coalescing, priority-ordered `OutboundBatch` aggregation, `SnapshotBudget`
+    throttling, `WindowCoordinator` and `RttCache`, two-tier backpressure, and apply-site
+    Split and Merge lifecycle state machines (`SplitState`, `MergeState`).
+  - Add `quepaxa-sim` multi-group DST suites (`multi_group`, `multi_recovery`,
+    `multi_edge_cases`, `split_oracle_regression`) and extend `crates/quepaxa/tests/architecture.rs`
+    to enforce `quepaxa-multi` `#![no_std]` and timing-free safety invariants.
+- `examples/kv-tokio` (#329, #330):
+  - Add multi-shard `ShardWorker` pool (`multi_node`), QoS stream routing (`peer_io::router`),
+    segmented `QWAL` v1 group-commit WAL (`wal::WalEngine`, `wal::format`), and Linux
+    `io_uring` WAL backend (`wal::uring::IoUringBackend` and `AutoWalBackend` with automatic
+    fallback to `VectoredSyncBackend` on `EPERM` or `ENOSYS`), backed by Shuttle concurrency
+    and Turmoil multi-group fault-injection tests.
+  - Add `multi-bench`, `examples/kv-tokio/bench/multi-redlines.sh`, and
+    `examples/kv-tokio/bench/compare-lan-wan.sh`, recording multi-group redlines (1,024 idle
+    groups at 0 timer wakeups and `0.0011%` CPU, `148.56x` to `228.40x` commits per `fsync`,
+    and `1.01x` foreground p99 ratio under concurrent neighbor snapshots) and comparable 3-node
+    LAN and 50 ms RTT with 1% loss WAN benchmarks against `openraft` and `etcd` in
+    [docs/benchmarks.md](docs/benchmarks.md).
+- `docs` and `deps` (#331): add 47 Elephant-Goldfish Model (EGM) directory `README.md`
+  contracts across `crates/`, `examples/`, `scripts/`, and `verification/`, update root
+  `README.md` with the system overview and boundary table, and bump `serde_json`
+  (`1.0.154` to `1.0.157`) in `Cargo.lock` for `cargo deny`.
+
 ## 1.0.0-rc.1 — 2026-12-06
 
 1.0 release candidate: C ABI `1.0` freeze, all production source modules within the

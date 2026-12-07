@@ -98,6 +98,23 @@ jobs:
           QPX_SIM_SEEDS: "10"
         run: cargo nextest run --release -p quepaxa-sim --test placement --no-fail-fast
 
+  multi-sim:
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai')) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+      - uses: taiki-e/install-action@v2
+        if: runner.environment != 'self-hosted'
+        with:
+          tool: cargo-nextest
+      - name: Multi-group DST, recovery, edge cases, and split-oracle checks
+        env:
+          QPX_SIM_SEEDS: "100"
+        run: cargo nextest run --release -p quepaxa-sim --test multi_group --test multi_recovery --test multi_edge_cases --test split_oracle_regression --no-fail-fast
+
   deep:
     # With one more deviation the membership scenarios take 30 to 66 minutes each on one
     # core, over two core-hours together: each part holds at most four of them, one per core.
@@ -186,7 +203,9 @@ jobs:
       - name: Install Kani
         run: cargo install --locked kani-verifier@0.68.0 && cargo kani setup
       - name: Bounded proofs
-        run: cargo kani -p quepaxa
+        run: |
+          cargo kani -p quepaxa
+          cargo kani -p quepaxa-multi
       - name: The seeded bug must fail them
         run: |
           git apply verification/kani-canary.patch
@@ -287,10 +306,10 @@ jobs:
         id: diff
         run: |
           base=$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || git rev-parse HEAD~1)
-          git diff "${base}...HEAD" -- crates/quepaxa > /tmp/mutants.diff
+          git diff "${base}...HEAD" -- crates/quepaxa crates/quepaxa-multi > /tmp/mutants.diff
           echo "base=$base"
           if [[ -s /tmp/mutants.diff ]]; then
-            count=$(cargo mutants -p quepaxa --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/16 --list 2>/dev/null | wc -l || echo 0)
+            count=$(cargo mutants -p quepaxa -p quepaxa-multi --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/16 --list 2>/dev/null | wc -l || echo 0)
             echo "shard_mutants=$count"
             if [[ "$count" -gt 0 ]]; then
               echo "has_mutants=true" >> "$GITHUB_OUTPUT"
@@ -306,7 +325,7 @@ jobs:
         run: |
           ulimit -v 4194304
           status=0
-          cargo mutants -p quepaxa --test-tool nextest --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/16 --no-shuffle || status=$?
+          cargo mutants -p quepaxa -p quepaxa-multi --test-tool nextest --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/16 --no-shuffle || status=$?
           case $status in 0|2|3) ;; *) echo "::error::cargo-mutants failed (exit $status)"; exit 1 ;; esac
           test -f mutants.out/outcomes.json
           { echo "### Diff-scoped mutants (shard ${{ matrix.shard }}/16)"; for f in caught missed timeout unviable; do
@@ -358,4 +377,37 @@ jobs:
         if: always()
         with:
           name: mutants-${{ matrix.shard }}
+          path: mutants.out/
+
+  mutants-multi:
+    if: github.event_name == 'schedule' || inputs.full_mutants
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && matrix.shard == 0) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,cargo-nextest
+      - name: Mutation testing of quepaxa-multi (shard ${{ matrix.shard }}/4)
+        run: |
+          ulimit -v 4194304
+          status=0
+          cargo mutants -p quepaxa-multi --test-tool nextest --shard ${{ matrix.shard }}/4 --no-shuffle || status=$?
+          case $status in 0|2|3) ;; *) echo "::error::cargo-mutants failed (exit $status)"; exit 1 ;; esac
+          test -f mutants.out/outcomes.json
+          { echo "### Multi mutants shard ${{ matrix.shard }}"; for f in caught missed timeout unviable; do
+              echo "- $f: $(wc -l < mutants.out/$f.txt 2>/dev/null || echo 0)"; done; } >> "$GITHUB_STEP_SUMMARY"
+      - name: No missed mutant beyond the accepted list
+        run: verification/mutants-check.sh mutants.out/missed.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-multi-${{ matrix.shard }}
           path: mutants.out/

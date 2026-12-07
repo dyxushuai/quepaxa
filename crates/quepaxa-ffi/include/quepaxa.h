@@ -50,7 +50,8 @@
 // `qpx_peek_header`, `qpx_members_count`, `qpx_member`, `qpx_propose_leader_order`,
 // `qpx_recover_new_cluster`.
 // 1.0: C ABI 1.0 freeze (freezes the 0.14 layout, constants, and exported symbols).
-#define QPX_ABI_VERSION_MINOR 0
+// 1.1: `qpx_is_idle`, `qpx_note_peer_rtt`.
+#define QPX_ABI_VERSION_MINOR 1
 
 // Success.
 #define QPX_OK 0
@@ -628,6 +629,17 @@ int32_t qpx_recover_new_cluster(const qpx_config *cfg,
 // `h` must be a live handle.
 int32_t qpx_set_in_flight_slots(qpx_replica *h, uint32_t slots);
 
+// Injects an externally measured physical round-trip time (`rtt_ns`, in nanoseconds) to
+// `peer` observed at `now_ns` (ABI 1.1).
+//
+// Does not require actions to be drained and never emits actions; updates local `self -> peer`
+// placement RTT (when `QPX_CONFIG_PLACEMENT` is enabled) and seeds cold request RTT before
+// the first slot completes. Ignores fenced replicas, `peer == self`, and stale timestamps.
+//
+// # Safety
+// `h` must be a live handle.
+int32_t qpx_note_peer_rtt(qpx_replica *h, uint64_t now_ns, uint32_t peer, uint64_t rtt_ns);
+
 // Reads counter or gauge `metric` (`QPX_METRIC_*`, see the Rust `Metrics`) into `out`; an
 // unknown metric is `QPX_ERR_INVALID_ARGUMENT`.
 //
@@ -676,6 +688,17 @@ int32_t qpx_members_count(qpx_replica *h, size_t *out_count);
 // # Safety
 // `h` must be a live handle; `out` writable.
 int32_t qpx_member(qpx_replica *h, size_t index, qpx_member_view *out);
+
+// Whether this replica has no pending work, undrained actions, in-flight durability writes,
+// active timers, or unemitted commits, and can sleep until the next external call (ABI 1.1).
+//
+// Writes `1` to `out_idle` when `qpx_poll` has been drained (`QPX_EMPTY`) and
+// `Replica::is_idle` is true (in which case `qpx_next_deadline` returns `QPX_EMPTY`), or `0`
+// otherwise (including when fenced).
+//
+// # Safety
+// `h` must be a live handle; `out_idle` writable.
+int32_t qpx_is_idle(qpx_replica *h, uint8_t *out_idle);
 
 #ifdef __cplusplus
 }  // extern "C"

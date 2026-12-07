@@ -1,9 +1,66 @@
 //! Multi-group Sans-IO coordinator over [`quepaxa::Replica`].
 //!
-//! Provides zero-copy packet header routing, single-owner lock-free [`MultiShard`] scheduling,
-//! active-only timer management with zero-heartbeat quiescence, cross-group [`PersistBatch`]
-//! coalescing, priority-ordered [`OutboundBatch`] aggregation, global [`SnapshotBudget`]
-//! throttling, two-tier backpressure, and deterministic apply-site Split / Merge state machines.
+//! Provides zero-copy packet header routing (`cluster_id[0..8]`), single-owner lock-free
+//! [`MultiShard`] scheduling, active-only timer management with zero-heartbeat quiescence,
+//! cross-group [`PersistBatch`] coalescing, priority-ordered [`OutboundBatch`] aggregation,
+//! global [`SnapshotBudget`] throttling, two-tier backpressure, and deterministic apply-site
+//! Split / Merge state machines.
+//!
+//! # Quick start
+//!
+//! ```
+//! use bytes::Bytes;
+//! use quepaxa::{Config, Frame, NodeId, Timestamp};
+//! use quepaxa_multi::{
+//!     GroupId, GroupSpec, MultiAction, MultiShard, MultiShardConfig, ShardId,
+//! };
+//!
+//! let mut shard = MultiShard::new(MultiShardConfig::new(ShardId(0), 1))?;
+//! let gid = GroupId(1);
+//! let cfg = Config::new(gid.to_cluster_id(), NodeId(0), vec![NodeId(0)], [7; 32]);
+//! shard.create_group(Timestamp(0), GroupSpec::new(gid, cfg))?;
+//! let pid = shard.propose(Timestamp(1), gid, Bytes::from_static(b"hello"))?;
+//!
+//! let mut disk = Vec::new();
+//! let mut actions = Vec::new();
+//! let mut committed = Vec::new();
+//! loop {
+//!     actions.clear();
+//!     shard.poll_actions(&mut actions);
+//!     if actions.is_empty() {
+//!         break;
+//!     }
+//!     for action in actions.drain(..) {
+//!         match action {
+//!             MultiAction::Persist(batch) => {
+//!                 for gp in batch.groups {
+//!                     if gp.replace {
+//!                         disk.clear();
+//!                     }
+//!                     disk.extend(gp.records.into_iter().map(Frame::into_bytes));
+//!                 }
+//!                 shard.handle_persisted(Timestamp(2), batch.id)?;
+//!             }
+//!             MultiAction::Commit { entries, .. } => {
+//!                 committed.extend(entries.into_iter().map(|e| e.payload));
+//!             }
+//!             MultiAction::Committed { id, .. } => assert_eq!(id, pid),
+//!             _ => {}
+//!         }
+//!     }
+//! }
+//! assert_eq!(committed, [Bytes::from_static(b"hello")]);
+//! assert!(shard.is_idle());
+//! assert_eq!(shard.next_deadline(), None);
+//! # Ok::<(), quepaxa_multi::MultiError>(())
+//! ```
+//!
+//! # Guide
+//!
+//! Read [`guide::driving`] for the single-owner loop, `cluster_id[0..8]` routing,
+//! [`PersistBatch`] coalescing, and [`MultiAction::UnknownGroupMessage`];
+//! [`guide::snapshots`] for [`SnapshotBudget`] permits, straggler compaction, and
+//! [`WindowCoordinator`]; and [`guide::lifecycle`] for online Split and Merge drains.
 
 #![no_std]
 #![warn(clippy::missing_errors_doc, clippy::missing_panics_doc)]
@@ -12,8 +69,11 @@
 extern crate alloc;
 
 mod budget;
+pub mod guide;
 mod lifecycle;
 mod metrics;
+#[cfg(kani)]
+mod multi_proofs;
 mod outbound;
 mod persist;
 mod routing;

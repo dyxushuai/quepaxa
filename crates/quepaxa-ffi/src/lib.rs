@@ -145,7 +145,8 @@ pub const QPX_ABI_VERSION_MAJOR: u32 = 1;
 /// `qpx_peek_header`, `qpx_members_count`, `qpx_member`, `qpx_propose_leader_order`,
 /// `qpx_recover_new_cluster`.
 /// 1.0: C ABI 1.0 freeze (freezes the 0.14 layout, constants, and exported symbols).
-pub const QPX_ABI_VERSION_MINOR: u32 = 0;
+/// 1.1: `qpx_is_idle`, `qpx_note_peer_rtt`.
+pub const QPX_ABI_VERSION_MINOR: u32 = 1;
 
 /// Success.
 pub const QPX_OK: i32 = 0;

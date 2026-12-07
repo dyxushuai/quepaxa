@@ -12,7 +12,8 @@ An open-source Rust implementation of [QuePaxa](https://bford.info/pub/os/quepax
 on timeouts. Any replica can drive any slot; a leader is only a fast path (one round trip),
 and hedged, randomized proposers keep the replicated log moving when the leader is slow,
 partitioned or gone. QuePaxa is the algorithm behind Cloudflare Research's
-[Meerkat](https://blog.cloudflare.com/meerkat-introduction/) global consensus service.
+[Meerkat](https://blog.cloudflare.com/meerkat-introduction/) global consensus service
+([why they chose QuePaxa](https://blog.cloudflare.com/choosing-quepaxa/)).
 
 - **No timeout tuning for availability.** A slow or dead leader costs latency, never a
   stall; there are no elections.
@@ -32,6 +33,14 @@ cargo add quepaxa bytes
 ```
 
 On `no_std` targets, use `cargo add bytes --no-default-features` for `bytes`.
+
+For multi-group coordination over `quepaxa::Replica`:
+
+```sh
+cargo add quepaxa-multi quepaxa bytes
+```
+
+See [docs.rs/quepaxa-multi](https://docs.rs/quepaxa-multi) for the multi-group API reference.
 
 From C, C++, Go, Swift or another FFI language: download the prebuilt library for your
 platform from the [releases](https://github.com/dyxushuai/quepaxa/releases) and read
@@ -117,7 +126,34 @@ readable in [`crates/quepaxa/docs`](https://github.com/dyxushuai/quepaxa/tree/ma
 | [Linearizable reads](https://docs.rs/quepaxa/latest/quepaxa/guide/reads/index.html) | Quorum reads on any replica, without a log slot |
 | [Membership and leaders](https://docs.rs/quepaxa/latest/quepaxa/guide/membership/index.html) | Adding and removing members, choosing the leader order |
 | [Tuning](https://docs.rs/quepaxa/latest/quepaxa/guide/tuning/index.html) | Every `Config` field, WAN settings, metrics |
+| [Operating a cluster](https://docs.rs/quepaxa/latest/quepaxa/guide/operations/index.html) | Terms, LAN/WAN timers, membership, observers, metrics |
 | [How the protocol works](https://docs.rs/quepaxa/latest/quepaxa/guide/protocol/index.html) | QuePaxa in a few pages, and a glossary |
+
+### Multi-group guide (`quepaxa-multi`)
+
+Multi-group API reference on [docs.rs/quepaxa-multi](https://docs.rs/quepaxa-multi) and guide chapters in [`crates/quepaxa-multi/docs`](https://github.com/dyxushuai/quepaxa/tree/main/crates/quepaxa-multi/docs):
+
+| Chapter | What it covers |
+|---|---|
+| [Driving MultiShard](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/driving.md) | Single-owner event loop, `cluster_id[0..8]` routing, `PersistBatch`, `UnknownGroupMessage` |
+| [Snapshots and compaction](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/snapshots.md) | `SnapshotBudget` throttling, straggler compaction, window rebalancing |
+| [Group lifecycle](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/lifecycle.md) | Online split and three-phase merge drains without zombie resurrection |
+
+### Specifications, architecture, and project references
+
+| Document | What it covers |
+|---|---|
+| [Paper tradeoffs](https://github.com/dyxushuai/quepaxa/blob/main/docs/paper-tradeoffs.md) | Design tradeoffs, deviations, and boundaries against the SOSP'23 paper |
+| [Binary formats](https://github.com/dyxushuai/quepaxa/blob/main/docs/formats.md) | Wire v4, Durable v4, CoreState v6, and QWAL v1 specifications |
+| [ADR 0002: Persist-before-send](https://github.com/dyxushuai/quepaxa/blob/main/docs/adr/0002-persist-before-send.md) | Structural durability gating contract (`Gate` and `Action::Persist`) |
+| [Transport and storage](https://github.com/dyxushuai/quepaxa/blob/main/docs/transport.md) | Reference `examples/kv-tokio` TCP/mTLS/QUIC wire and vectored WAL design |
+| [Benchmarks](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md) | LAN/WAN throughput, latency, degraded-leader, and etcd/OpenRaft comparisons |
+| [Unsafe & FFI audit](https://github.com/dyxushuai/quepaxa/blob/main/docs/reviews/ffi-unsafe-audit.md) | Workspace `unsafe` inventory and C ABI safety audit |
+| [Verification suite](https://github.com/dyxushuai/quepaxa/blob/main/verification/README.md) | TLA+/TLAPS specs, Verus proofs, Kani, bug canaries, and mutation ratchets |
+| [Glossary](https://github.com/dyxushuai/quepaxa/blob/main/GLOSSARY.md) | Canonical QuePaxa terminology and banned Raft-family API terms |
+| [Security](https://github.com/dyxushuai/quepaxa/blob/main/SECURITY.md) | Threat model, durability/crypto boundaries, and vulnerability reporting |
+| [Contributing](https://github.com/dyxushuai/quepaxa/blob/main/CONTRIBUTING.md) | Local setup, `./scripts/check.sh` lanes, and PR/canary workflow |
+| [Changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) | Release history and format/ABI compatibility notes |
 
 ## Examples
 
@@ -126,7 +162,7 @@ readable in [`crates/quepaxa/docs`](https://github.com/dyxushuai/quepaxa/tree/ma
 | `cargo run -p quepaxa --example cluster` | Three replicas, writes and a linearizable read |
 | `cargo run -p quepaxa --example restart` | Crash recovery, compaction, catching up from a snapshot |
 | `cargo run -p quepaxa --example membership` | Replacing a member and the leader |
-| [`examples/kv-tokio`](https://github.com/dyxushuai/quepaxa/tree/main/examples/kv-tokio) | A networked key-value store: TCP/mTLS and QUIC ([transport reference](docs/transport.md)), vectored fsync'd storage, snapshots, membership changes, a load generator |
+| [`examples/kv-tokio`](https://github.com/dyxushuai/quepaxa/tree/main/examples/kv-tokio) | A networked key-value store: TCP/mTLS and QUIC ([transport reference](https://github.com/dyxushuai/quepaxa/blob/main/docs/transport.md)), vectored fsync'd storage, snapshots, membership changes, a load generator |
 | [`crates/quepaxa-ffi/examples/smoke.c`](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-ffi/examples/smoke.c) | The same loop in C |
 
 The first three share a small in-memory driver,

@@ -1,10 +1,12 @@
 # src
 
 ## Overview
-Core `#![no_std]` implementation of the `quepaxa-multi` multi-group coordinator: value types and errors, zero-copy `cluster_id` shard routing and tombstone tracking, cross-group `PersistBatch` coalescing, priority-ordered `OutboundBatch` aggregation, FIFO `SnapshotBudget` throttling, Split/Merge state machines, observability metrics, shared `RttCache` + `WindowCoordinator`, and the `MultiShard` coordinator submodule.
+Core `#![no_std]` implementation of the `quepaxa-multi` multi-group coordinator: value types and errors, zero-copy `cluster_id` shard routing and tombstone tracking, cross-group `PersistBatch` coalescing, priority-ordered `OutboundBatch` aggregation, FIFO `SnapshotBudget` throttling, split and merge state machines, observability metrics, shared `RttCache` and `WindowCoordinator`, embedded `guide` documentation, `#[cfg(kani)]` proof harnesses, and the `MultiShard` coordinator submodule.
 
 ## Interface
-- `[lib.rs]`: `#![no_std]` crate root re-exporting public types and statically asserting `Send + Sync` on `MultiShard`, `MultiShardConfig`, `MultiAction`, `PersistBatch`, `GroupPersist`, `OutboundBatch`, `SnapshotBudget`, `SnapshotPermit`, `SnapshotRequest`, `MultiMetrics`, `GroupStats`, `MultiError`, `Router`, and `RttCache`.
+- `[lib.rs]`: `#![no_std]` crate root re-exporting public types, exposing `pub mod guide` and `#[cfg(kani)] mod multi_proofs`, and statically asserting `Send + Sync` on `MultiShard`, `MultiShardConfig`, `MultiAction`, `PersistBatch`, `GroupPersist`, `OutboundBatch`, `SnapshotBudget`, `SnapshotPermit`, `SnapshotRequest`, `MultiMetrics`, `GroupStats`, `MultiError`, `Router`, and `RttCache`.
+- `[guide.rs]`: Public `guide` documentation modules (`driving`, `snapshots`, `lifecycle`) included from `../docs/*.md`.
+- `[multi_proofs.rs]`: `#[cfg(kani)]` formal proof harnesses (`window_coordinator_bounds_and_conservation`, `shard_for_ignores_leader_order_bits`, `snapshot_budget_single_request_bounds`, `snapshot_budget_fifo_non_bypass`, `router_retire_sets_permanent_tombstone`, `split_and_merge_state_invariants`).
 - `[types.rs]`: `GroupId` (`to_cluster_id`), `ShardId`, `BatchPersistId`, `SnapshotPermitId`, `GroupPriority`, `GroupRole`, `CompactReason`, `SplitInit`, `GroupSpec` (`new`), and `MultiError` (`From<quepaxa::Error>`, `Display`, `core::error::Error`).
 - `[routing.rs]`: `shard_for`, `shard_for_group`, `RouteTarget`, and `Router` (`new`, `is_tombstoned`, `register`, `update_route`, `retire`, `lookup`, `len`, `is_empty`).
 - `[persist.rs]`: `GroupPersist`, `PersistBatch` (`total_records`, `total_bytes`), `pub(crate) PendingEntry`, and `pub(crate) BatchTable` (`push`, `remove_pending_for`, `take_batch`, `complete`, `is_empty`).
@@ -13,7 +15,7 @@ Core `#![no_std]` implementation of the `quepaxa-multi` multi-group coordinator:
 - `[lifecycle.rs]`: `SplitState`, `MergeState`, and `balanced_leader_order`.
 - `[metrics.rs]`: `MultiMetrics` (plus `#[cfg(feature = "model")] MultiMetrics::fingerprint`) and `GroupStats`.
 - `[window.rs]`: `RttCache` (`new`, `note`, `iter`, `len`, `is_empty`) and `WindowCoordinator::allocate`.
-- Subdirectory `./shard`: [./shard/README.md](./shard/README.md) - `MultiShard`, `MultiShardConfig`, `MultiAction`, and all hot-path/lifecycle/drain methods.
+- Subdirectory `./shard`: [./shard/README.md](./shard/README.md) - `MultiShard`, `MultiShardConfig`, `MultiAction`, and all hot-path, lifecycle, and drain methods.
 
 ## Invariants
 - `[lib.rs]`: Enforces `#![no_std]` (`extern crate alloc`) and denies `unwrap_used`, `expect_used`, and `panic` in non-test builds.
@@ -28,10 +30,10 @@ Core `#![no_std]` implementation of the `quepaxa-multi` multi-group coordinator:
 
 ## Side Effects
 - `[routing.rs:Router]`: Mutates `wire_to_group`, `tombstone_clusters`, and `tombstone_groups`.
-- `[persist.rs:BatchTable]`, `[outbound.rs:OutboundQueue]`: Mutates staged batch tables/queues and advances `next_id` in `BatchTable`.
+- `[persist.rs:BatchTable]`, `[outbound.rs:OutboundQueue]`: Mutates staged batch tables and queues and advances `next_id` in `BatchTable`.
 - `[budget.rs:SnapshotBudget]`: Mutates `active`, `waiters`, `inflight_bytes`, and `next_id` on `request`, `release`, and `cancel_group_waiters`.
 - `[window.rs:RttCache::note]`: Updates cached `(rtt_ns, Timestamp)` entries per `NodeId`.
 - Subdirectory side effects: see [./shard/README.md](./shard/README.md).
 
 ## Verification
-- Run: `cargo test -p quepaxa-multi`
+- Run: `cargo test -p quepaxa-multi`, `cargo test -p quepaxa-multi --doc`, and `cargo kani -p quepaxa-multi`

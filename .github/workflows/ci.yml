@@ -194,6 +194,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         if: runner.environment != 'self-hosted'
       - run: cargo build -p quepaxa --target wasm32-unknown-unknown
+      - run: cargo build -p quepaxa-multi --target wasm32-unknown-unknown
 
   android:
     needs: changes
@@ -286,6 +287,24 @@ jobs:
             exit 0
           fi
           cargo semver-checks -p quepaxa --baseline-version "$latest"
+      - name: Check quepaxa-multi Rust API against the latest real release
+        run: |
+          resp=$(curl -sS -w '\n%{http_code}' -A "quepaxa-ci (github.com/dyxushuai/quepaxa)" https://crates.io/api/v1/crates/quepaxa-multi)
+          code=${resp##*$'\n'}
+          body=${resp%$'\n'*}
+          if [ "$code" = "404" ]; then
+            echo "quepaxa-multi is not published on crates.io yet; skipping"
+            exit 0
+          elif [ "$code" != "200" ]; then
+            echo "::error::crates.io lookup for quepaxa-multi returned HTTP $code" >&2
+            exit 1
+          fi
+          latest=$(jq -r '.crate.max_stable_version // .crate.max_version // empty' <<< "$body")
+          if [ -z "$latest" ] || [ "$(printf '%s\n0.1.0\n' "$latest" | sort -V | head -1)" != "0.1.0" ]; then
+            echo "no real quepaxa-multi release yet (latest ${latest:-none}); skipping"
+            exit 0
+          fi
+          cargo semver-checks -p quepaxa-multi --baseline-version "$latest"
 
   canaries:
     needs: changes

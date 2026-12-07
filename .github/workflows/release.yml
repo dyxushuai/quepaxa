@@ -141,12 +141,17 @@ jobs:
       - name: Which crates still need publishing
         id: pending
         run: |
+          meta=$(cargo metadata --no-deps --format-version 1)
           pending=""
-          for crate in quepaxa quepaxa-ffi; do
-            v=$(cargo metadata --no-deps --format-version 1 | jq -r ".packages[] | select(.name==\"$crate\") | .version")
-            if ! curl -fsS -A "quepaxa-release (github.com/dyxushuai/quepaxa)" "https://crates.io/api/v1/crates/$crate/$v" >/dev/null 2>&1; then
-              pending="$pending $crate"
-            fi
+          for crate in quepaxa quepaxa-multi quepaxa-ffi; do
+            v=$(jq -r --arg crate "$crate" '.packages[] | select(.name==$crate) | .version' <<< "$meta")
+            test -n "$v"
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -A "quepaxa-release (github.com/dyxushuai/quepaxa)" "https://crates.io/api/v1/crates/$crate/$v")
+            case "$code" in
+              200) ;;
+              404) pending="$pending $crate" ;;
+              *) echo "::error::crates.io lookup for $crate@$v returned HTTP $code" >&2; exit 1 ;;
+            esac
           done
           echo "crates=${pending# }" >> "$GITHUB_OUTPUT"
           echo "to publish: ${pending:- none}"

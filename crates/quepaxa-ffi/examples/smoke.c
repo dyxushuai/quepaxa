@@ -99,8 +99,8 @@ static void drain(qpx_replica **r, int i) {
 }
 
 int main(void) {
-  assert(QPX_ABI_VERSION_MAJOR == 1 && QPX_ABI_VERSION_MINOR == 0);
-  assert(qpx_abi_version() == 0x00010000u);
+  assert(QPX_ABI_VERSION_MAJOR == 1 && QPX_ABI_VERSION_MINOR == 1);
+  assert(qpx_abi_version() == 0x00010001u);
   assert(qpx_abi_version() == ((QPX_ABI_VERSION_MAJOR << 16) | QPX_ABI_VERSION_MINOR));
   uint32_t members[N] = {0, 1, 2};
   qpx_replica *r[N];
@@ -113,6 +113,9 @@ int main(void) {
     check(qpx_config_set(cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 16), "qpx_config_set");
     check(qpx_replica_new(cfg, NULL, 0, 0, &r[i]), "qpx_replica_new");
     qpx_config_free(cfg); /* the replica keeps its own copy */
+    uint8_t idle = 1;
+    check(qpx_is_idle(r[i], &idle), "qpx_is_idle initial");
+    assert(idle == 0);
     uint8_t wire_id[16];
     check(qpx_wire_cluster_id(r[i], wire_id), "qpx_wire_cluster_id");
     if (i == 0) memcpy(expected_wire_id, wire_id, 16);
@@ -128,6 +131,7 @@ int main(void) {
 
   uint64_t id;
   check(qpx_propose(r[1], 0, (const uint8_t *)"hello", 5, &id), "qpx_propose");
+  check(qpx_note_peer_rtt(r[1], 1000, 0, 5000000), "qpx_note_peer_rtt undrained");
   drain(r, 1);
   uint8_t large[2048];
   memset(large, 0x5A, sizeof large);
@@ -140,6 +144,34 @@ int main(void) {
     check(qpx_handle_message(r[m.to], 0, m.data, m.len), "qpx_handle_message");
     free(m.data);
     drain(r, (int)m.to);
+  }
+  for (int step = 0; step < 64; step++) {
+    uint64_t min_dl = 0;
+    int has_dl = 0;
+    for (int i = 0; i < N; i++) {
+      uint64_t dl = 0;
+      int32_t rc = qpx_next_deadline(r[i], &dl);
+      check(rc, "qpx_next_deadline");
+      if (rc == QPX_OK && (!has_dl || dl < min_dl)) {
+        min_dl = dl;
+        has_dl = 1;
+      }
+    }
+    if (!has_dl && net_len == 0) break;
+    if (has_dl) {
+      for (int i = 0; i < N; i++) {
+        check(qpx_handle_timeout(r[i], min_dl), "qpx_handle_timeout");
+        drain(r, i);
+      }
+    }
+    for (int round = 0; round < 10000 && net_len > 0; round++) {
+      msg m = net[0];
+      memmove(net, net + 1, (net_len - 1) * sizeof(msg));
+      net_len--;
+      check(qpx_handle_message(r[m.to], min_dl, m.data, m.len), "qpx_handle_message");
+      free(m.data);
+      drain(r, (int)m.to);
+    }
   }
   assert(saw_tail == 1);
   for (int i = 0; i < N; i++) {
@@ -162,6 +194,11 @@ int main(void) {
       fprintf(stderr, "replica %d reports no decided slot\n", i);
       return 1;
     }
+    uint8_t idle = 0;
+    check(qpx_is_idle(r[i], &idle), "qpx_is_idle settled");
+    assert(idle == 1);
+    uint64_t dl = 0;
+    assert(qpx_next_deadline(r[i], &dl) == QPX_EMPTY);
     qpx_replica_free(r[i]);
   }
   printf("c smoke ok: all %d replicas committed\n", N);
