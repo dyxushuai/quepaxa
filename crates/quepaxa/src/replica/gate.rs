@@ -97,9 +97,9 @@ impl<E> Gate<E> {
         matches!(self.durability, IncarnationDurability::Durable { .. })
     }
 
-    /// Whether everything written so far is durable.
-    fn idle(&self) -> bool {
-        self.ready() && self.writes.is_empty() && self.in_flight.is_empty()
+    /// Whether everything written so far is durable and no gated sends wait to flush.
+    pub(super) fn idle(&self) -> bool {
+        self.ready() && self.writes.is_empty() && self.in_flight.is_empty() && self.gated.is_empty()
     }
 
     pub fn write(&mut self, record: Frame) {

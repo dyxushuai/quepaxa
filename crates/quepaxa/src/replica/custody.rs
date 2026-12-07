@@ -164,6 +164,14 @@ impl Custody {
         !self.missing_log.is_empty() || !self.mismatched_log.is_empty()
     }
 
+    #[inline]
+    pub(super) fn has_pending_work(&self) -> bool {
+        self.has_unready_log()
+            || !self.fetches.is_empty()
+            || !self.pending_forwards.is_empty()
+            || !self.parked.is_empty()
+    }
+
     #[cfg(any(test, feature = "model"))]
     pub(super) fn has_mismatched_log(&self) -> bool {
         !self.mismatched_log.is_empty()

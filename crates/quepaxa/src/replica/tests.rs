@@ -285,10 +285,14 @@ proptest! {
     // violate the API contract.
     #[test]
     fn arbitrary_member_messages_are_handled(msgs in proptest::collection::vec((1u32..3, arb_body()), 1..40)) {
-        let mut r = replica();
-        r.cfg.placement = true;
-        r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
+        let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+        cfg.placement = true;
+        let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
         let mut out = Vec::new();
+        r.poll_actions(&mut out);
+        r.handle(Timestamp(0), Input::Persisted(PersistId(0))).unwrap();
+        r.poll_actions(&mut out);
+        r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
         r.poll_actions(&mut out);
         for (i, (from, body)) in msgs.into_iter().enumerate() {
             prop_assert!(r.handle(Timestamp(2 + i as u64), msg_from(from, 0, i as u64, body)).is_ok());

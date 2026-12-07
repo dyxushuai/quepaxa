@@ -120,6 +120,58 @@ replicas get their address from `--peers`, the client command `RECONFIGURE <ids>
 [LEADERS <ids>]` proposes a change, and a removed replica exits with status 0 when it
 reports `Retired` (its `tests/membership.rs` replaces a member end to end).
 
+## Split, merge, and disaster recovery
+
+Groups can be cloned, split, or drained into another group using four core primitives:
+[`Replica::recover_new_cluster`](crate::Replica::recover_new_cluster),
+[`Replica::read_barrier`](crate::Replica::read_barrier),
+[`Replica::propose_reconfiguration`](crate::Replica::propose_reconfiguration), and
+[`Replica::install_snapshot`](crate::Replica::install_snapshot).
+
+- **Disaster recovery (`recover_new_cluster`).** Starts a replica in a new `cluster_id` and
+  arbitrary `members` / `leader_order` from a surviving snapshot's `(through, core_state)`.
+  The new cluster resets its schedule to `epoch = 0`, keeps the `through + 1` slot floor and
+  commit deduplication table (advancing `incarnation` past any surviving entry for a reused
+  `NodeId`), and emits an atomic `replace: true` checkpoint [`Persist`](crate::Action::Persist).
+- **Splitting a group (Pattern A vs. Pattern B).**
+  - **Pattern A (fresh child log at `Slot(0)`, recommended for online splits):** Commit a
+    deterministic split barrier entry on the parent at `split_slot`. As each replica applies
+    `split_slot`, capture the child's deterministic state from the parent's applied prefix up to
+    `split_slot` and start every child replica via [`Replica::new`](crate::Replica::new) with
+    a distinct `cluster_id` and empty durable records (`[]`). Because every child starts at
+    `Slot(0)`, no cross-replica `through` synchronization is required.
+  - **Pattern B (inherited `dedup` and `through + 1` floor via `recover_new_cluster`):**
+    [`Replica::core_state()`](crate::Replica::core_state) covers
+    [`Replica::emitted_index()`](crate::Replica::emitted_index), and a single
+    [`Replica::handle`](crate::Replica::handle) call can emit multiple contiguous decided
+    slots together (so one replica may emit `split_slot + 1` in the same batch while another
+    emits only `split_slot`). Every child replica initialized with `recover_new_cluster` must
+    receive the **exact same** `(through, core_state)` pair—either by pausing parent
+    proposals until `emitted_index() - 1 == through` everywhere, or by having one coordinator
+    capture `(through, core_state)` and ship that child snapshot to peers via
+    [`Replica::install_snapshot`](crate::Replica::install_snapshot).
+- **Merging a group away (three-phase drain without shrinking `members` to `[]`).**
+  `propose_reconfiguration` rejects an empty `members` list (`InvalidConfig`). Merging an
+  entire source group into a target group therefore does **not** reconfigure `members` to
+  `[]`; instead:
+  1. Pause new proposals on the source group and drain all in-flight local proposals.
+  2. Call [`Replica::read_barrier`](crate::Replica::read_barrier) and wait for
+     [`Action::ReadReady`](crate::Action::ReadReady), applying every slot up to that barrier so
+     all previously decided source writes are included.
+  3. Transfer and commit the drained state into the target group, then remove the source
+     replica locally (recording a `cluster_id` tombstone in multi-group hosts so late network
+     packets cannot resurrect it).
+
+  Single-node removal from a still-live group still uses `propose_reconfiguration` and keeps
+  the departing replica running until [`Action::Retired`](crate::Action::Retired).
+- **Snapshot and barrier interaction.** Calling
+  [`Replica::install_snapshot`](crate::Replica::install_snapshot) on a lagging replica resolves
+  any covered local `App` proposals in its deduplication table as
+  [`Action::Committed { slot: through, .. }`](crate::Action::Committed), resolves covered local
+  `Reconfigure` proposals as
+  [`Action::Dropped { reason: DropReason::Unresolved, .. }`](crate::Action::Dropped), and
+  automatically resolves or advances any pending [`Replica::read_barrier`](crate::Replica::read_barrier).
+
 **Upgrades:** a replica running a version without membership changes cannot decode a
 change entry and would keep the old majorities. Propose changes only once every replica
 runs 0.3 or later.

@@ -101,6 +101,16 @@ pub struct Config {
     /// probe nor answer, so enable it on every member. Off by default. See
     /// [`guide::tuning`](crate::guide::tuning).
     pub placement: bool,
+    /// Whether this replica sends per-group `RttProbe` messages when `placement` is enabled.
+    /// Defaults to `true`. Set to `false` in multi-group hosts that measure physical peer RTT
+    /// once per node and inject samples via
+    /// [`Replica::note_peer_rtt`](crate::Replica::note_peer_rtt), avoiding duplicate
+    /// per-group RTT probes. Note: with `probe_peer_rtt = false`, remote peer RTT tables and
+    /// remote commit tails are not exchanged via `RttProbe`; `note_peer_rtt` populates local
+    /// `self -> peer` RTTs ([`Replica::members`](crate::Replica::members), cold
+    /// `request_rtt`) while multi-node `RttView::cost` / `writers_tail` placement moves
+    /// require `probe_peer_rtt = true`.
+    pub probe_peer_rtt: bool,
     /// How long, in nanoseconds, a member must keep a gain of at least 20% over the leader
     /// before placement moves the leader to it. Default 3 minutes.
     pub placement_sustain: u64,
@@ -153,6 +163,7 @@ impl fmt::Debug for Config {
             .field("hedge_max", &self.hedge_max)
             .field("leader_order", &self.leader_order)
             .field("placement", &self.placement)
+            .field("probe_peer_rtt", &self.probe_peer_rtt)
             .field("placement_sustain", &self.placement_sustain)
             .field("placement_hold", &self.placement_hold)
             .field("inline_batch_bytes", &self.inline_batch_bytes)
@@ -184,6 +195,7 @@ impl Config {
             hedge_max: 1000 * MILLI,
             leader_order: Vec::new(),
             placement: false,
+            probe_peer_rtt: true,
             placement_sustain: 180_000 * MILLI,
             placement_hold: 600_000 * MILLI,
             inline_batch_bytes: 1024,

@@ -98,6 +98,24 @@ impl RttView<'_> {
         Some(rtts[majority - 1])
     }
 
+    /// Majority median of fresh round trips from `self.me` to `members` (excluding `self.me`),
+    /// falling back to the largest fresh sample seen so far when fewer than a majority exist.
+    pub(super) fn quorum_rtt_estimate(&self, members: &[NodeId]) -> Option<u64> {
+        let mut peer_rtts: Vec<u64> =
+            members.iter().filter(|&&m| m != self.me).filter_map(|&m| self.fresh_rtt(m)).collect();
+        if peer_rtts.is_empty() {
+            return None;
+        }
+        peer_rtts.sort_unstable();
+        let needed_peers = if members.contains(&self.me) { members.len() / 2 } else { members.len() / 2 + 1 };
+        let idx = if peer_rtts.len() >= needed_peers && needed_peers > 0 {
+            needed_peers - 1
+        } else {
+            peer_rtts.len() - 1
+        };
+        Some(peer_rtts[idx])
+    }
+
     /// Candidate `c`'s cost over `members`, or none if it cannot be ranked.
     pub(super) fn cost(&self, c: NodeId, members: &[NodeId]) -> Option<u128> {
         let own_table = self.tables.get(&c).is_some_and(|(_, at)| fresh(*at, self.now));

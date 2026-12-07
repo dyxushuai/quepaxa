@@ -111,7 +111,7 @@ impl Replica {
         if installed.committed_advanced {
             self.last_committed_at = Some(self.now);
         }
-        if self.cfg.placement {
+        if self.placement.is_some() {
             self.restart_placement_hold();
         }
         // Local work the snapshot already contains is resolved from its dedup state. Local
@@ -124,7 +124,7 @@ impl Replica {
             if self.retirement.committed(id) {
                 continue;
             }
-            if self.placement.on_resolved(id) {
+            if self.placement.as_mut().is_some_and(|p| p.on_resolved(id)) {
                 continue;
             }
             // A decided change enters dedup whether it was applied or ignored.

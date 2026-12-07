@@ -141,6 +141,7 @@ fn round_trips_within_a_datacenter_never_move_the_leader() {
             applied_members: &u.order,
             committed_order: &u.order,
             may_move: true,
+            probe_peers: true,
         });
         now += PROBE_INTERVAL;
     }

@@ -278,8 +278,8 @@ impl Replica {
                         self.on_read_reply(from, incarnation, round, high)
                     }
                     Body::RttProbe { incarnation, sent, commit, table } => {
-                        if self.cfg.placement
-                            && let Some(reply) = self.placement.on_rtt_probe(
+                        if let Some(p) = &mut self.placement
+                            && let Some(reply) = p.on_rtt_probe(
                                 self.now,
                                 from,
                                 super::placement::RttProbeInput { incarnation, sent, commit, table },
@@ -290,8 +290,8 @@ impl Replica {
                         }
                     }
                     Body::RttReply { incarnation, sent } => {
-                        if self.cfg.placement {
-                            self.placement.on_rtt_reply(self.now, self.incarnation, from, incarnation, sent);
+                        if let Some(p) = &mut self.placement {
+                            p.on_rtt_reply(self.now, self.incarnation, from, incarnation, sent);
                         }
                     }
                     Body::Data { id, bytes } => self.on_data(from, id, bytes),
