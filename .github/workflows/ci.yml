@@ -46,7 +46,7 @@ jobs:
 
   lint:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
@@ -59,7 +59,7 @@ jobs:
 
   test:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
@@ -87,7 +87,7 @@ jobs:
 
   no-std:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
@@ -100,7 +100,7 @@ jobs:
 
   deny:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v5
@@ -324,7 +324,7 @@ jobs:
 
   scenarios-smoke:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
@@ -341,7 +341,7 @@ jobs:
       - name: Scenario smoke (3 seeds)
         env:
           QPX_SIM_SEEDS: "3"
-        run: cargo nextest run --cargo-profile sim -p quepaxa-sim --test placement --test disk_faults --test leader_loss --no-fail-fast
+        run: cargo nextest run --cargo-profile sim -p quepaxa-sim --test placement --test disk_faults --test leader_loss --test compound_gray_faults --no-fail-fast
 
   ci-ok:
     if: always()
