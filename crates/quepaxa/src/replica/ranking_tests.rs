@@ -207,3 +207,20 @@ fn explored_unit(ms: u64, others: &[(u32, u64, u64)]) -> Unit {
     }
     u
 }
+
+#[test]
+fn placement_note_rtt_same_timestamp_and_non_member_quorum_rtt_estimate() {
+    let mut p = Placement::new(Timestamp(0), NodeId(0));
+    p.note_rtt(Timestamp(10), NodeId(1), 80 * MS);
+    // Re-noting at identical timestamp must update EWMA (80 - 10 + 20 = 90ms), not drop the sample.
+    p.note_rtt(Timestamp(10), NodeId(1), 160 * MS);
+    assert_eq!(p.quorum_rtt_estimate(Timestamp(10), NodeId(0), &[NodeId(0), NodeId(1)]), Some(90 * MS));
+
+    // Non-member view over 5 members: needed_peers = 5 / 2 + 1 = 3 -> sorted[2] = 30ms.
+    let mut non_member = Placement::new(Timestamp(0), NodeId(0));
+    for (id, rtt) in [(0u32, 50 * MS), (1, 10 * MS), (2, 40 * MS), (3, 20 * MS), (4, 30 * MS)] {
+        non_member.note_rtt(Timestamp(10), NodeId(id), rtt);
+    }
+    let members = [NodeId(0), NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
+    assert_eq!(non_member.quorum_rtt_estimate(Timestamp(10), NodeId(99), &members), Some(30 * MS));
+}

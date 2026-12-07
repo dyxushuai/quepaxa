@@ -1,7 +1,7 @@
 //! Wakeable bounded per-shard event inbox, reliable control queue, and lossless WAL mailbox.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,10 @@ impl WalMailbox {
 pub struct CtrlMailbox {
     queue: Arc<Mutex<VecDeque<ShardEv>>>,
     shutdown: Arc<AtomicBool>,
+    idle: Arc<AtomicBool>,
+    wakeups: Arc<AtomicU64>,
+    timeout_wakeups: Arc<AtomicU64>,
+    snapshots_installed: Arc<AtomicU64>,
     bell: std::sync::Arc<Bell>,
 }
 
@@ -118,6 +122,34 @@ impl CtrlMailbox {
     pub fn drain_into(&self, out: &mut Vec<ShardEv>) {
         let mut g = self.queue.lock().expect("ctrl mailbox lock poisoned");
         out.extend(g.drain(..));
+    }
+
+    /// Updates the shard worker's latest `MultiShard::is_idle()` observation.
+    pub fn set_idle(&self, idle: bool) {
+        self.idle.store(idle, Ordering::Release);
+    }
+
+    /// Returns whether the shard worker last observed `MultiShard::is_idle() == true`.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.idle.load(Ordering::Acquire)
+    }
+
+    /// Returns `(bell_wakeups, timeout_wakeups)`.
+    #[must_use]
+    pub fn wakeup_counts(&self) -> (u64, u64) {
+        (self.wakeups.load(Ordering::Acquire), self.timeout_wakeups.load(Ordering::Acquire))
+    }
+
+    /// Records one completed snapshot disk + core + KV install.
+    pub fn note_snapshot_installed(&self) {
+        self.snapshots_installed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns snapshots installed on this shard.
+    #[must_use]
+    pub fn snapshots_installed(&self) -> u64 {
+        self.snapshots_installed.load(Ordering::Acquire)
     }
 }
 
@@ -169,9 +201,11 @@ impl ShardInbox {
                 return RecvStatus::Events;
             }
             if deadline.is_some_and(|t| t <= Instant::now()) {
+                self.ctrl.timeout_wakeups.fetch_add(1, Ordering::Relaxed);
                 return RecvStatus::Timeout;
             }
             self.ctrl.bell.wait(deadline);
+            self.ctrl.wakeups.fetch_add(1, Ordering::Relaxed);
         }
     }
 

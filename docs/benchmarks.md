@@ -1521,6 +1521,82 @@ at `EGRESS 0 = 7.86 MB` / `9.52 MB`, and RSS plateaued across compactions (`53.3
 at `t = 25 s`, peaking at `73.9 / 67.6 / 82.5 MiB` at `t = 30 s`, settling to
 `72.0 / 64.6 / 79.0 MiB` at `t = 40 s`, down from `822.8 MiB` before the transport fixes).
 
+## Multi-Group & Quantitative Redlines (2026-12-07)
+
+Measured on the 16-vCPU host (`Genuine Intel(R) 0000`, `Linux 7.0.14-30-pve`), `/dev/mapper/pve-vm--102--disk--0` (`ext4`, `1,708 µs` mean 512-byte append+`fsync` across 200 samples), `rustc 1.102.0-nightly (5989b83b1 2026-12-03)`, `docker 29.10.0`, under `./scripts/heavy`.
+
+### 1. Single-group CPU hot-path (`<= 2%` regression vs `477c0ef`)
+
+Pinned (`taskset -c 0-3`) 5× interleaved Criterion comparison (`--warm-up-time 1 --measurement-time 2`) between pre-Phase-1 `477c0ef` and `HEAD` (`quepaxa 1.0.0-rc.2`):
+
+| Benchmark | `477c0ef` median (range) | `HEAD` median (range) | Delta |
+|---|---|---|---|
+| `replica/single_member_propose_to_commit` | 1.6445 µs (1.6373–1.6690) | 1.6401 µs (1.5284–1.7168) | −0.27% |
+| `replica/three_members_leader_propose_to_commit` | 5.0615 µs (5.0345–5.0979) | 5.0976 µs (4.7042–5.4039) | +0.71% |
+| `replica/three_members_follower_propose_to_commit` | 5.7855 µs (5.5887–5.8122) | 5.8221 µs (5.3501–5.8873) | +0.63% |
+| `replica/three_members_leader_1000_outstanding_propose_to_commit` | 332.7 ns (318.3–337.4) | 332.0 ns (313.3–350.6) | −0.23% |
+| `replica/reject_malformed_message` | 48.7 ns (47.1–51.4) | 48.6 ns (44.2–49.5) | −0.24% |
+| `coalesce/multi_slot_small_message_flush` | 3.5014 µs (3.2792–3.6253) | 3.4139 µs (3.2810–3.5897) | −2.50% |
+
+Note: single unpinned runs on the shared VM exhibited wide scheduling spikes (`replica/three_members_follower_propose_to_commit_64k`: `72.60 → 96.67 µs` in Run 1, then `120.49 → 71.42 µs` in Run 2); pinning to cores `0-3` across 5 interleaved A/B rounds confirmed all hot paths stay within `−2.50%` to `+0.71%` (**PASS**). Full-suite `HEAD` Criterion medians on the same run: `compaction/compact_10k_slots` `229.93 µs`, `broadcast/five_members_follower_4k` `21.75 µs`, `broadcast/five_members_follower_64k` `123.36 µs`.
+
+### 2. Idle-group quiescence (`1,024` groups, `0` timer wakeups, `< 1%` CPU)
+
+- Deterministic DST check (`cargo test -p quepaxa-sim one_thousand_idle_groups_quiescence_zero_wakeups`): **PASS** (`0.56 s`).
+- Live 3-node TCP cluster (`multi-bench --mode idle-groups --groups 1024 --shards 4 --secs 10 --io-uring on`): `settled=true` (`settle_ms=65`), `window_s=10`, **`wakeups=0`**, **`timeout_wakeups=0`**, `cpu_ms=0.11`, **`cpu_pct=0.0011%`** (**PASS**).
+
+### 3. Group-commit WAL coalescing (`>= 5×`) and multi-core scaling
+
+`multi-bench --mode wal-scaling` drives single-node (`1`-member) groups (`32` and `64` active groups) sharing one `WalEngine` on `/dev/mapper/pve-vm--102--disk--0` (`ext4`) to isolate `MultiShard` + shared WAL scaling without peer network RTTs, holding offered concurrency **constant** across all shard counts (`64` client tasks × `8` pipelined proposals = `512` concurrent in-flight writes):
+
+| Backend | Groups | Shards | Commits/s | `fsync`/s | Commits / `fsync` | Scaling vs 1 shard |
+|---|---|---|---|---|---|---|
+| `VectoredSyncBackend` (`--io-uring off`, 10 s) | 32 | 1 | 97,858.9 | 658.7 | 148.56× | 1.00× |
+| `VectoredSyncBackend` (`--io-uring off`, 10 s) | 32 | 2 | 92,743.9 | 604.7 | 153.36× | 0.95× |
+| `VectoredSyncBackend` (`--io-uring off`, 10 s) | 32 | 4 | 104,075.6 | 632.4 | 164.58× | 1.06× |
+| `VectoredSyncBackend` (`--io-uring off`, 10 s) | 32 | 8 | 95,737.6 | 531.6 | 180.10× | 0.98× |
+| `IoUringBackend` (`--io-uring on`, 10 s) | 32 | 1 | 91,510.4 | 605.4 | 151.15× | 1.00× |
+| `IoUringBackend` (`--io-uring on`, 10 s) | 32 | 2 | 99,416.7 | 645.4 | 154.04× | 1.09× |
+| `IoUringBackend` (`--io-uring on`, 10 s) | 32 | 4 | 103,215.6 | 627.4 | 164.51× | 1.13× |
+| `IoUringBackend` (`--io-uring on`, 10 s) | 32 | 8 | 105,384.9 | 567.9 | 185.57× | 1.15× |
+| `IoUringBackend` (`--io-uring on`, 5 s) | 64 | 1 | 108,404.6 | 665.1 | 162.99× | 1.00× |
+| `IoUringBackend` (`--io-uring on`, 5 s) | 64 | 2 | 124,387.8 | 567.9 | 219.01× | 1.15× |
+| `IoUringBackend` (`--io-uring on`, 5 s) | 64 | 4 | 128,838.1 | 579.7 | 222.25× | 1.19× |
+| `IoUringBackend` (`--io-uring on`, 5 s) | 64 | 8 | 118,489.5 | 518.8 | 228.40× | 1.09× |
+
+Both backends achieve **`148.56×–228.40×` commits per `fsync`** (redline `>= 5×`: **PASS**). Under constant `512`-op concurrency, `1` `ShardWorker` core already approaches `91.5k–108.4k commits/s`; multi-shard scaling peaks at `1.15×–1.19×` (`128.8k commits/s`, `4` shards) because all shards drain through one shared `WalWriter` performing serial `write + fdatasync` (~`519–665 fsync/s`, matching the `1.71 ms` host disk `fsync` latency).
+
+### 4. Neighbor snapshot latency isolation
+
+`multi-bench --mode snapshot-isolation --snap-mb 8 --rate 2000 --secs 10 --io-uring on` on a 3-node TCP cluster (`shards = 2`): closed-loop sequential writes on foreground `GroupId(1)` (~`280 ops/s`, bounded by 1-RTT + `fsync`), comparing a 5 s baseline against 5 s during real catch-up of `8` registered neighbor groups (`GroupId(2..=9)`). Nodes `{0, 1}` first committed `~8 MiB` of KV state per neighbor group and compacted via `RecommendCompact`; during the concurrent phase, node `2` registered `GroupId(2..=9)` staggered over 5 s, emitted `SnapshotNeeded`, requested snapshots via `n0`'s `SnapshotCoordinator` (`max_concurrent = 1`), streamed `GroupSnapshot` over TCP `PeerLink::bulk`, saved `snapshot.bin` to disk, and applied `MultiShard::install_snapshot` + `MultiApplier::install_snapshot`:
+
+- **Baseline (`GroupId(1)` alone):** `1,399` commits, `p50 = 3.53 ms`, `p99 = 5.01 ms`
+- **Concurrent neighbor snapshots (`8/8` installed on node `2`, `bytes_tx = 67,449,658` / `~64.3 MiB` over TCP `PeerLink::bulk`):** `1,418` commits, `p50 = 3.47 ms`, `p99 = 5.04 ms` (`p99_ratio = 1.01×`, **PASS**)
+
+### 5. Comparable LAN & 50 ms RTT / 1% Loss WAN (`quepaxa` vs `openraft` vs `etcd`)
+
+Run via `SECS=15 LAN_RATE=5000 WAN_RATE=1000 MIXED_RATE=5000 SYSTEMS="quepaxa openraft etcd" ./examples/kv-tokio/bench/compare-lan-wan.sh lan wan` (single 15 s run per cell, 3 nodes, `17 B` payloads, `16` connections, host `ext4` disk, `tc` HTB + `netem delay 25ms loss 1%` strictly on peer-to-peer links in `wan` with measured peer RTT `50.18–50.23 ms`):
+
+| Profile | Workload | System | Offered | Completed | p50 | p90 | p99 | Errors / Unanswered |
+|---|---|---|---|---|---|---|---|---|
+| `lan` | `steady` (100% PUT) | `quepaxa` | 5,000/s | 4,986/s | 6.98 ms | 10.32 ms | 12.16 ms | 0 / 0 |
+| `lan` | `steady` (100% PUT) | `openraft` | 5,000/s | 4,986/s | 5.02 ms | 6.03 ms | 8.51 ms | 0 / 0 |
+| `lan` | `steady` (100% PUT) | `etcd` | 5,000/s | 4,986/s | 8.78 ms | 12.82 ms | 17.64 ms | 0 / 0 |
+| `lan` | `mixed` (90% GET / 10% PUT) | `quepaxa` | 5,000/s | 4,986/s | 4.21 ms | 6.68 ms | 9.76 ms | 0 / 0 |
+| `lan` | `mixed` (90% GET / 10% PUT) | `openraft` | 5,000/s | 4,986/s | 1.34 ms | 2.37 ms | 5.33 ms | 0 / 0 |
+| `lan` | `mixed` (90% GET / 10% PUT) | `etcd` | 5,000/s | 4,986/s | 4.04 ms | 9.31 ms | 14.13 ms | 0 / 0 |
+| `wan` | `steady` (100% PUT) | `quepaxa` | 1,000/s | 1,001/s | 111.09 ms | 150.20 ms | 202.02 ms | 0 / 0 |
+| `wan` | `steady` (100% PUT) | `openraft` | 1,000/s | 1,001/s | 107.46 ms | 138.62 ms | 194.17 ms | 0 / 0 |
+| `wan` | `steady` (100% PUT) | `etcd` | 1,000/s | 1,001/s | 151.97 ms | 237.77 ms | 419.26 ms | 0 / 0 |
+| `wan` | `mixed` (90% GET / 10% PUT) | `quepaxa` | 5,000/s | 4,986/s | 140.16 ms | 263.34 ms | 338.40 ms | 0 / 0 |
+| `wan` | `mixed` (90% GET / 10% PUT) | `openraft` | 5,000/s | 4,986/s | 110.72 ms | 147.23 ms | 196.51 ms | 0 / 0 |
+| `wan` | `mixed` (90% GET / 10% PUT) | `etcd` | 5,000/s | 4,986/s | 146.99 ms | 225.81 ms | 351.73 ms | 0 / 0 |
+
+Observations:
+- All three systems sustained 100% of offered throughput with zero errors and zero unanswered requests under both LAN and `50 ms` RTT / `1%` packet loss WAN.
+- Under `50 ms` / `1%` WAN steady writes, `quepaxa` (`111.1 ms` p50, `202.0 ms` p99) and `openraft` (`107.5 ms` p50, `194.2 ms` p99) cut p99 tail latency by >2× compared with `etcd` (`152.0 ms` p50, `419.3 ms` p99).
+- On `mixed` (90% linearizable `GET`), `openraft` leads (`1.34 ms` LAN / `110.7 ms` WAN p50) because `kv-tokio` routes follower reads through leader quorum confirmation (`4.21 ms` LAN / `140.2 ms` WAN p50) and `etcd` serves serializable/quorum reads across members (`4.04 ms` LAN / `147.0 ms` WAN p50).
+
 ## Not measured
 
 - No comparison against the Go reference implementation: running the Go code was out of

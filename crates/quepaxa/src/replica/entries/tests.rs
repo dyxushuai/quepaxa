@@ -148,4 +148,42 @@ mod batch_unit_tests {
         assert!(e4.own[&ProposalId(1)].copied);
         assert!(e4.check(true, &dedup).is_ok());
     }
+
+    #[test]
+    fn entries_is_idle_checks_each_queue_independently() {
+        let mut e = Entries::new(NodeId(0), 1);
+        assert!(e.is_idle());
+
+        e.pending.push_back(Piece::Entry(own_item(1)));
+        assert!(!e.is_idle());
+        e.pending.clear();
+
+        e.relayed.push_back(Piece::Entry(own_item(2)));
+        assert!(!e.is_idle());
+        e.relayed.clear();
+
+        e.forwarded.insert(ProposalId(3), (own_item(3), Timestamp(5)));
+        assert!(!e.is_idle());
+        e.forwarded.clear();
+
+        let _ = e.new_batch(&[]);
+        assert!(!e.is_idle());
+        e.batches.clear();
+
+        e.unslotted.insert(7);
+        assert!(!e.is_idle());
+        e.unslotted.clear();
+
+        e.own.insert(
+            ProposalId(4),
+            super::super::Own {
+                since: Timestamp(1),
+                kind: Kind::App,
+                hedged: false,
+                at: super::super::At::Pending,
+                copied: false,
+            },
+        );
+        assert!(!e.is_idle());
+    }
 }
