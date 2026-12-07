@@ -162,3 +162,26 @@ data disk is shared by all five replicas, and on a shared virtual disk its `fsyn
 can double mid-run, which moves every region's commit latency together (see
 `docs/benchmarks.md`, "A slow member"); check the summary's disk regime, or run with
 `DATA_TMPFS=1`.
+
+## Interface
+- `run.sh`: `[--smoke] [steady|mixed|load|crash|partition|slow-disk|stuck-disk|far-leader ...]` driven by `NODES`, `SYSTEMS`, `REPEATS`, `INTERLEAVE`, `RATE`, `SIZE`, `CONNS`, `LOAD_RATES`, `LOAD_SECS`, `SNAPSHOT_EVERY`, `QUEPAXA_FLAGS`, `OPENRAFT_FLAGS`, `DATA_TMPFS`, `NODE_CPUS`, `GEN_CPUS`, `PROBE_CPUS`, `SLOW_IOPS`, `FAR_MS`, `MIXED_RATE`, `RESULTS_DIR`, and `OPENRAFT_*` timer env vars `[run.sh]`.
+- `wan.sh`: `[--smoke] [calm|crash|partition|slow|jitter|convergence|heterogeneous|shift|burst|speedup|ladder|load|adversary|hedge-crash|observer ...]` driven by `RATE`, `REPEATS`, `REPLICA_CPUS`, `GEN_CPUS`, `SLOW_MS`, `JITTER_MS`, `LOSS`, `POLICY`, `POLICY_EVERYWHERE`, `SLOW_CPUS`, `SLOW_REGION`, `SYSTEMS`, `INTERLEAVE`, `PROBE_CPUS`, `DATA_TMPFS`, `QUEPAXA_FLAGS`, `INLINE_BATCH_BYTES`, `OPENRAFT_FLAGS`, `OPENRAFT_HEARTBEAT_MS`, `OPENRAFT_ELECTION_MIN_MS`, `OPENRAFT_ELECTION_MAX_MS`, `OPENRAFT_TUNED_HEARTBEAT_MS`, `OPENRAFT_TUNED_ELECTION_MIN_MS`, `OPENRAFT_TUNED_ELECTION_MAX_MS`, `SNAPSHOT_EVERY`, `SIZE`, `LOAD_RATES`, `LOAD_SECS`, `ADVERSARY_*`, `HEDGE_*`, `OBSERVER_*`, `LADDER_*`, `CPU_PERIOD_US`, `POLICY_SECS`, `SETTLED_FROM`, `SAMPLE_S`, `CONNS`, and `RESULTS_DIR` `[wan.sh]`.
+- `summarize.sh` / `summarize-wan.sh`: `<results dir>` Markdown table formatters classifying disk regimes via `DISK_SLOW_MS` (default `6`) `[summarize.sh]`, `[summarize-wan.sh:regime]`.
+- `lib.sh`: Shared Docker/cgroup/disk-probe helpers (`build_images`, `build_openraft_image`, `describe_host`, `wipe_data`, `sidecar`, `cgroup_of`, `sleep_until`, `probe_disk`) and pinned images (`qpx-bench:local`, `qpx-openraft:local`, `etcd_image`) `[lib.sh:build_images]`, `[lib.sh:probe_disk]`.
+- `Dockerfile`: Multi-stage image bundling `kv-tokio`, `kv-bench`, etcd v3.7.2 `benchmark` (`ETCD_COMMIT`), `iproute2`, `iptables`, and `iputils-ping` `[Dockerfile]`.
+
+## Invariants
+- `run.sh` requires `NODES` to be `3` or `5`, skips `etcd-tuned` and `openraft-tuned` on fault-free `steady`/`mixed`/`load` scenarios (`skip_case`), and waits up to 90 s in `ready` before injecting faults `[run.sh:skip_case]`, `[run.sh:ready]`.
+- `wan.sh` aborts via `check_links` if any emulated WAN link deviates by more than `max(10%, 5ms)` and via `check_generators` if local generator RTT is `>= 1ms`; `netem_cmd` uses `tc qdisc change` with `rate 10gbit` to avoid dropping or reordering queued packets `[wan.sh:check_links]`, `[wan.sh:netem_cmd]`.
+- `wan.sh` restricts policy scenarios, `hedge-crash`, and `observer` to `quepaxa*` (`quepaxa_only_case`) `[wan.sh:quepaxa_only_case]`.
+- `lib.sh::cgroup_of` fails immediately if the container's cgroup v2 directory is missing so `slow-disk` and `stuck-disk` IOPS limits never silently no-op `[lib.sh:cgroup_of]`.
+- `summarize-wan.sh` disambiguates system name prefixes (`quepaxa` vs `quepaxa-auto`, `etcd` vs `etcd-tuned`, `openraft` vs `openraft-tuned`) when aggregating per-case and per-region rows `[summarize-wan.sh]`.
+
+## Side Effects
+- Builds `qpx-bench:local` and `qpx-openraft:local` Docker images, pulls `gcr.io/etcd-development/etcd:v3.7.2`, and creates/removes Docker bridge networks `qpx-bench` (`172.31.250.0/24`) and `qpx-wan` (`172.31.251.0/24`) `[lib.sh:build_images]`, `[run.sh]`, `[wan.sh]`.
+- Runs privileged sidecar containers in replica network/cgroup namespaces to apply `iptables`, `tc netem` HTB classes, and cgroup v2 `io.max` limits `[lib.sh:sidecar]`, `[run.sh:inject]`, `[wan.sh:shape_links]`.
+- Writes/wipes replica data under `target/bench-etcd/data` (unless `DATA_TMPFS=1`), runs the `qpx-disk` `fsync` prober (`probe_disk`), and emits logs, CSVs, and `summary.md` under `RESULTS_DIR` `[lib.sh:wipe_data]`, `[lib.sh:probe_disk]`.
+
+## Verification
+- Run: `examples/kv-tokio/bench/etcd/run.sh --smoke steady` (requires Docker, `jq`, and cgroup v2 for `slow-disk`)
+
