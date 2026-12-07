@@ -346,7 +346,10 @@ fn no_slow_machine_leaves_the_schedule_unchanged() {
 
 #[test]
 fn observers_follow_and_serve_linearizable_reads_under_hostile_faults_and_reconfiguration() {
-    for_seeds(30, |seed| {
+    let env = |name: &str| std::env::var(name).ok().and_then(|s| s.parse::<u64>().ok());
+    let seeds = env("QPX_SIM_MEMBERSHIP_SEEDS")
+        .unwrap_or_else(|| env("QPX_SIM_SEEDS").map_or(30, |s| (s / 200).max(30)));
+    for_seeds(seeds, |seed| {
         let cfg =
             SimConfig { spares: 1, observers: 2, reconfigure: 2, read: 250, ..SimConfig::hostile(3, seed) };
         let report = Sim::new(cfg).run().unwrap_or_else(|e| panic!("{e}"));

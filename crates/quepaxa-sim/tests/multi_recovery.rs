@@ -8,6 +8,11 @@ use quepaxa_multi::{
 };
 use quepaxa_sim::multi::{MultiSim, MultiSimConfig};
 
+/// `QPX_SIM_SEEDS`, or `default`.
+fn seed_count(default: u64) -> u64 {
+    std::env::var("QPX_SIM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(default)
+}
+
 fn drain_shard_persists(shard: &mut MultiShard, now: Timestamp) -> Vec<MultiAction> {
     let mut all = Vec::new();
     let mut out = Vec::new();
@@ -33,15 +38,18 @@ fn drain_shard_persists(shard: &mut MultiShard, now: Timestamp) -> Vec<MultiActi
 
 #[test]
 fn multi_sim_survives_storage_failures_with_crash_recovery() {
-    let mut cfg = MultiSimConfig::hostile(31);
-    cfg.storage_fail_per_mille = 40;
-    cfg.crash_per_mille = 80;
-    cfg.fault_phase_ms = 1_500;
-    cfg.settle_phase_ms = 3_000;
-    let report = MultiSim::new(cfg).run().unwrap_or_else(|e| panic!("{e}"));
-    assert!(report.storage_failures > 0, "expected simulated storage failures");
-    assert!(report.crashes > 0, "expected crashes to recover fenced shards");
-    assert!(report.commits_total > 0);
+    for i in 0..seed_count(1) {
+        let seed = 31 + i;
+        let mut cfg = MultiSimConfig::hostile(seed);
+        cfg.storage_fail_per_mille = 40;
+        cfg.crash_per_mille = 80;
+        cfg.fault_phase_ms = 1_500;
+        cfg.settle_phase_ms = 3_000;
+        let report = MultiSim::new(cfg).run().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        assert!(report.storage_failures > 0, "seed {seed}: expected simulated storage failures");
+        assert!(report.crashes > 0, "seed {seed}: expected crashes to recover fenced shards");
+        assert!(report.commits_total > 0, "seed {seed}: expected commits");
+    }
 }
 
 #[test]

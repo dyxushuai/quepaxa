@@ -223,6 +223,7 @@ fn safety_modules_never_read_clock_or_timing_params() {
         "crates/quepaxa-multi/src/persist.rs",
         "crates/quepaxa-multi/src/outbound.rs",
         "crates/quepaxa-multi/src/budget.rs",
+        "crates/quepaxa-multi/src/lifecycle.rs",
     ];
     let forbidden = [
         "Timestamp",
