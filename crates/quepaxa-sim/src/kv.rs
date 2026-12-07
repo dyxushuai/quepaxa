@@ -140,6 +140,16 @@ impl Kv {
         self.state[node] = state;
     }
 
+    /// Seeds pre-log baseline KV state on `node` (e.g. from a parent group at split time)
+    /// and idempotently registers baseline payloads in `writes`/`positions` before `Slot(0)`.
+    pub(crate) fn seed_baseline(&mut self, node: usize, state: State) {
+        for val in state.values() {
+            self.writes.entry(val.clone()).or_insert(WriteOp { invoked: 0, completed: Some(0) });
+            self.positions.entry(val.clone()).or_insert((0, 0));
+        }
+        self.state[node] = state;
+    }
+
     pub fn reads(&self) -> usize {
         self.reads.len()
     }
