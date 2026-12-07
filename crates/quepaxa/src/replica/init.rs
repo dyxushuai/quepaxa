@@ -1,5 +1,6 @@
 //! Replica initialization and replay of durable log/register/snapshot state.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use bytes::Bytes;
@@ -108,6 +109,20 @@ impl Replica {
     /// [`Action::Persist`](crate::Action::Persist) with `replace: true` containing the new
     /// incarnation and compacted core state.
     ///
+    /// # Split Initialization Patterns
+    ///
+    /// - **Pattern A (fresh child log at `Slot(0)`, recommended for online splits):** start
+    ///   every child replica via [`Replica::new`](Self::new) with a distinct `cluster_id` and
+    ///   empty durable records, seeded from the deterministic application snapshot captured at
+    ///   `split_slot`. Because [`Replica::core_state`](Self::core_state) reflects
+    ///   [`Replica::emitted_index`](Self::emitted_index) and a single [`Replica::handle`](Self::handle)
+    ///   call can emit contiguous decided slots past `split_slot` on one replica while another
+    ///   emits only through `split_slot`, Pattern A avoids cross-replica `through` skew.
+    /// - **Pattern B (inherited `dedup` + `through + 1` floor via `recover_new_cluster`):**
+    ///   all child replicas must receive the exact same `(through, old_core_state)` pair
+    ///   (either by pausing parent proposals so `emitted_index() == through + 1`, or by
+    ///   distributing one coordinator snapshot to peers via [`Replica::install_snapshot`](Self::install_snapshot)).
+    ///
     /// # Errors
     ///
     /// - [`Error::InvalidConfig`] if `new_cfg` fails validation or `new_cfg.cluster_id` matches
@@ -200,8 +215,13 @@ impl Replica {
         let leader = log_state.schedule().leader(Slot(log_state.floor()));
         let entries = entries::Entries::new(cfg.id, incarnation);
         let tuner = cfg.tune_in_flight_slots.then(|| {
-            crate::pipeline_tuner::PipelineTuner::new(cfg.max_in_flight_slots, cfg.max_batch_bytes, now)
+            Box::new(crate::pipeline_tuner::PipelineTuner::new(
+                cfg.max_in_flight_slots,
+                cfg.max_batch_bytes,
+                now,
+            ))
         });
+        let placement = cfg.placement.then(|| Box::new(placement::Placement::new(now, leader)));
         let in_flight_slots = tuner.as_ref().map_or(cfg.max_in_flight_slots, |t| t.current());
         let metrics = Metrics { in_flight_slots: u64::from(in_flight_slots), ..Metrics::default() };
 
@@ -228,10 +248,11 @@ impl Replica {
             proposers: BTreeMap::new(),
             entries,
             watch: watch::Watch::default(),
-            placement: placement::Placement::new(now, leader),
+            placement,
             reads: reads::Reads::default(),
             commit_latency: None,
             request_rtt: None,
+            request_rtt_seeded: false,
             last_committed_at: None,
             last_slot_started: None,
             next_proposal: 0,

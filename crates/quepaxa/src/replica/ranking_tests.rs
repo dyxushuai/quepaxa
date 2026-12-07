@@ -56,6 +56,7 @@ impl Unit {
             applied_members: &self.order,
             committed_order: &self.order,
             may_move: self.order[0] == self.me,
+            probe_peers: true,
         });
         if let Some(order) = out.move_order {
             let id = ProposalId(self.next_id);
@@ -128,8 +129,9 @@ fn leader(me: u32, order: &[u32]) -> Replica {
 /// One probe round at `t` on a full `Replica`.
 fn round(r: &mut Replica, t: u64, rtt: &[&[u64]], writes: &[(u32, u64)]) {
     let now = Timestamp(t);
-    seed_rtts(&mut r.placement, r.me, now, rtt);
-    r.placement.seed_writes(now, writes.iter().map(|&(o, n)| (NodeId(o), n)));
+    let p = r.placement.as_mut().unwrap();
+    seed_rtts(p, r.me, now, rtt);
+    p.seed_writes(now, writes.iter().map(|&(o, n)| (NodeId(o), n)));
     r.handle_timeout(now).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
@@ -147,7 +149,7 @@ fn rounds(r: &mut Replica, from: u64, secs: u64, rtt: &[&[u64]], writes: &[(u32,
 
 /// The order placement submitted on `r`, if any.
 fn moved(r: &Replica) -> Option<Vec<u32>> {
-    let id = r.placement.moving()?;
+    let id = r.placement.as_ref()?.moving()?;
     let item = r
         .entries
         .pending()

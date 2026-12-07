@@ -141,5 +141,17 @@ snapshot (any transport: it can be large) and call
   this snapshot or this cluster (corrupted, mismatched `through`, or built under another
   leader order).
 
+When `install_snapshot` returns `Ok(true)`, any covered local application proposal recorded in
+the snapshot's deduplication state resolves as
+[`Action::Committed { slot: through, .. }`](crate::Action::Committed), covered local
+reconfiguration proposals resolve as
+[`Action::Dropped { reason: DropReason::Unresolved, .. }`](crate::Action::Dropped), and any
+pending [`Replica::read_barrier`](crate::Replica::read_barrier) resolves once the emitted
+prefix reaches the barrier (or resumes catch-up if peers are still ahead).
+
+See [split, merge, and disaster recovery](crate::guide::membership#split-merge-and-disaster-recovery)
+for using [`Replica::recover_new_cluster`](crate::Replica::recover_new_cluster) across
+clusters and synchronizing `(through, core_state)` during group splits.
+
 `examples/restart.rs` shows a replica that was down while its peers compacted, coming back
 and catching up through a peer's snapshot.

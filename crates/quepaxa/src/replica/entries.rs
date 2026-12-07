@@ -264,6 +264,16 @@ impl Entries {
         self.own.len()
     }
 
+    /// Whether no local proposals, queued pieces, forwards, or local batches remain.
+    pub(super) fn is_idle(&self) -> bool {
+        self.own.is_empty()
+            && self.pending.is_empty()
+            && self.relayed.is_empty()
+            && self.forwarded.is_empty()
+            && self.batches.is_empty()
+            && self.unslotted.is_empty()
+    }
+
     /// Whether an own membership change awaits commit.
     pub(super) fn proposing_change(&self) -> bool {
         self.own.values().any(|o| o.kind == Kind::Reconfigure)

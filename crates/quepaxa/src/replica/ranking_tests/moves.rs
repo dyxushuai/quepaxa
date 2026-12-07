@@ -12,9 +12,9 @@ fn the_leader_moves_to_the_best_placed_member_after_the_sustained_period() {
     round(&mut r, t, &wan(), &all);
     assert_eq!(moved(&r), Some(alloc::vec![0, 1, 2, 4, 3]));
     // One move at a time.
-    let id = r.placement.moving();
+    let id = r.placement.as_ref().unwrap().moving();
     rounds(&mut r, t + PROBE_INTERVAL, 5, &wan(), &all);
-    assert_eq!(r.placement.moving(), id);
+    assert_eq!(r.placement.as_ref().unwrap().moving(), id);
     assert_eq!(r.entries.own().values().filter(|o| o.kind == Kind::Reconfigure).count(), 1);
 }
 
@@ -115,12 +115,13 @@ fn only_the_leader_in_force_evaluates() {
         applied_members: &u.order,
         committed_order: &u.order,
         may_move: false,
+        probe_peers: true,
     });
     assert_eq!((out.move_order, u.placement.target()), (None, None));
     // Also end-to-end on `Replica`: a leader that has stepped aside proposes no move.
     let mut r = leader(0, &[0, 1, 2]);
     let t = rounds(&mut r, PROBE_INTERVAL, SUSTAIN / PROBE_INTERVAL, &rows(&three(50)), &writes);
-    assert!(r.placement.target().is_some());
+    assert!(r.placement.as_ref().unwrap().target().is_some());
     r.propose(Timestamp(t - 10 * MS), Bytes::from_static(b"x")).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
@@ -130,7 +131,7 @@ fn only_the_leader_in_force_evaluates() {
     let step_aside_at = t + r.cfg.hedge_max;
     round(&mut r, step_aside_at, &rows(&three(50)), &writes);
     assert!(r.stepped_aside());
-    assert_eq!((moved(&r), r.placement.target()), (None, None));
+    assert_eq!((moved(&r), r.placement.as_ref().unwrap().target()), (None, None));
 }
 
 #[test]

@@ -133,6 +133,7 @@ pub(super) struct TickInput<'a> {
     pub(super) applied_members: &'a [NodeId],
     pub(super) committed_order: &'a [NodeId],
     pub(super) may_move: bool,
+    pub(super) probe_peers: bool,
 }
 
 /// Incoming `Body::RttProbe` fields delivered to [`Placement::on_rtt_probe`].
@@ -260,17 +261,30 @@ impl Placement {
         let Some(probes) = self.awaiting.get_mut(&from) else { return };
         let Some(i) = probes.iter().position(|&s| s == sent) else { return };
         probes.drain(..=i);
-        let sample = now.0 - sent;
+        self.record_rtt_sample(from, now, now.0 - sent);
+    }
+
+    fn record_rtt_sample(&mut self, peer: NodeId, now: Timestamp, sample: u64) {
         // An average not sampled for a while says nothing about the path now: start over.
-        match self.rtt.get_mut(&from) {
+        match self.rtt.get_mut(&peer) {
             Some((avg, at)) if fresh(*at, now) => {
                 *avg = *avg - *avg / 8 + sample / 8;
                 *at = now;
             }
             _ => {
-                self.rtt.insert(from, (sample, now));
+                self.rtt.insert(peer, (sample, now));
             }
         }
+    }
+
+    pub(super) fn note_rtt(&mut self, now: Timestamp, peer: NodeId, rtt_ns: u64) {
+        if !self.rtt.get(&peer).is_some_and(|(_, prev_at)| *prev_at > now) {
+            self.record_rtt_sample(peer, now, rtt_ns);
+        }
+    }
+
+    pub(super) fn quorum_rtt_estimate(&self, now: Timestamp, me: NodeId, members: &[NodeId]) -> Option<u64> {
+        self.rtt_view(now, me).quorum_rtt_estimate(members)
     }
 
     #[inline]
@@ -335,24 +349,29 @@ impl Placement {
             return TickOutput::default();
         }
         let mut probes = Vec::new();
-        let table: Vec<(NodeId, u64)> =
-            input.committed_order.iter().filter_map(|&m| Some((m, self.fresh_rtt(input.now, m)?))).collect();
-        let commit = tail.unwrap_or(0);
-        for &to in input.committed_order.iter().filter(|&&m| m != input.me) {
-            let sent = self.awaiting.entry(to).or_default();
-            if sent.len() as u64 >= FRESH_FOR / PROBE_INTERVAL {
-                sent.remove(0);
+        if input.probe_peers {
+            let table: Vec<(NodeId, u64)> = input
+                .committed_order
+                .iter()
+                .filter_map(|&m| Some((m, self.fresh_rtt(input.now, m)?)))
+                .collect();
+            let commit = tail.unwrap_or(0);
+            for &to in input.committed_order.iter().filter(|&&m| m != input.me) {
+                let sent = self.awaiting.entry(to).or_default();
+                if sent.len() as u64 >= FRESH_FOR / PROBE_INTERVAL {
+                    sent.remove(0);
+                }
+                sent.push(input.now.0);
+                probes.push((
+                    to,
+                    Body::RttProbe {
+                        incarnation: input.incarnation,
+                        sent: input.now.0,
+                        commit,
+                        table: table.clone(),
+                    },
+                ));
             }
-            sent.push(input.now.0);
-            probes.push((
-                to,
-                Body::RttProbe {
-                    incarnation: input.incarnation,
-                    sent: input.now.0,
-                    commit,
-                    table: table.clone(),
-                },
-            ));
         }
         let writes: u64 = self.rates.values().sum();
         let costs: Vec<Option<u128>> = if input.may_move && self.policy.moving().is_none() {

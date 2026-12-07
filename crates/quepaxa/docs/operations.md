@@ -44,6 +44,21 @@ automatically moves to the replica with the lowest weighted commit latency, and 
 [`Config::inline_batch_bytes`](crate::Config::inline_batch_bytes) at `1024` unless direct
 `Data` broadcasts routinely arrive after `RecordRequest`s (`fetches` / `parked_requests`).
 
+### Multi-group quiescence and shared peer RTT
+
+- **Native quiescence ([`Replica::is_idle`](crate::Replica::is_idle)):** Returns `true` when
+  a live replica has no pending work, undrained actions, in-flight durability writes, active
+  timers, or unemitted commits. Whenever `is_idle()` is `true`,
+  [`Replica::next_deadline`](crate::Replica::next_deadline) is guaranteed to be `None`, so
+  multi-group hosts can park idle replicas with zero timer wakeups until the next request or
+  [`Input`](crate::Input) arrives.
+- **Shared peer RTT ([`Replica::note_peer_rtt`](crate::Replica::note_peer_rtt) and
+  [`Config::probe_peer_rtt`](crate::Config::probe_peer_rtt)):** Multi-group hosts that probe
+  each physical peer once per node rather than per group can set `probe_peer_rtt = false` to
+  suppress per-group `RttProbe` messages while injecting measured samples via
+  `note_peer_rtt`, keeping local `self -> peer` RTTs in [`Replica::members`](crate::Replica::members)
+  and cold `request_rtt` seeding active without touching consensus safety paths.
+
 ```rust
 use quepaxa::{Config, NodeId, Replica, Timestamp};
 
@@ -100,6 +115,11 @@ assert!(!observer.is_member());
 4. **Move the preferred proposer.** Use
    [`Replica::propose_leader_order`](crate::Replica::propose_leader_order) to shift the fast-path
    leader without changing the member set.
+5. **Split, merge, and recover clusters.** See
+   [split, merge, and disaster recovery](crate::guide::membership#split-merge-and-disaster-recovery)
+   for Pattern A (`Replica::new` at `Slot(0)`) vs. Pattern B
+   ([`Replica::recover_new_cluster`](crate::Replica::recover_new_cluster)) splits and
+   three-phase merge draining via [`Replica::read_barrier`](crate::Replica::read_barrier).
 
 ### Operating non-voting observers
 

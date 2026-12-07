@@ -96,11 +96,66 @@ impl Replica {
             .iter()
             .map(|&id| MemberView {
                 id,
-                round_trip: self.cfg.placement.then(|| self.placement.fresh_rtt(self.now, id)).flatten(),
+                round_trip: self.placement.as_ref().and_then(|p| p.fresh_rtt(self.now, id)),
                 committed: if id == self.me { Some(committed) } else { self.watch.peer_committed(id) },
                 last_heard: self.watch.last_heard(id),
             })
             .collect()
+    }
+
+    /// Whether this replica has no pending work, undrained actions, in-flight durability writes,
+    /// active timers, or unemitted commits, and can sleep until the next external call.
+    ///
+    /// When `true` is returned, [`Replica::next_deadline`] is guaranteed to be `None` and the host
+    /// needs no timer wakeup until a new request or [`Input`] arrives. Returns `false` when fenced
+    /// (a fenced replica requires restart from durable state rather than idle sleep).
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        !self.phase.fenced()
+            && self.phase.probe_at().is_none()
+            && self.actions.is_empty()
+            && self.inbox.is_empty()
+            && self.gate.idle()
+            && self.entries.is_idle()
+            && self.proposers.is_empty()
+            && self.reads.len() == 0
+            && !self.log_state.has_pending_reconfiguration()
+            && self.log_state.emitted() == self.log_state.committed()
+            && self.log_state.committed() == self.log_state.held()
+            && !self.custody.has_pending_work()
+            && self.unresolved.is_empty()
+            && self.earliest_timer().is_none()
+    }
+
+    /// Injects an externally measured physical round-trip time (`rtt_ns`, in nanoseconds) to
+    /// `peer` observed at `now`.
+    ///
+    /// Used by multi-group hosts that probe each physical peer once per node rather than per
+    /// group (typically with [`Config::probe_peer_rtt`](crate::Config::probe_peer_rtt) set to
+    /// `false`). Updates local `self -> peer` placement RTT (when `placement` is enabled) and
+    /// seeds cold `request_rtt` before the first slot completes, without mutating consensus
+    /// safety state or queuing [`Action`]s.
+    pub fn note_peer_rtt(&mut self, now: Timestamp, peer: NodeId, rtt_ns: u64) {
+        if self.phase.fenced() || peer == self.me {
+            return;
+        }
+        self.now = self.now.max(now);
+        if let Some(p) = &mut self.placement {
+            p.note_rtt(now, peer, rtt_ns);
+        }
+        if (self.request_rtt.is_none() || self.request_rtt_seeded)
+            && self.log_state.committed_members().contains(&peer)
+        {
+            let members = self.log_state.committed_members();
+            let seeded = match &self.placement {
+                Some(p) => p.quorum_rtt_estimate(self.now, self.me, members),
+                None => Some(self.request_rtt.map_or(rtt_ns, |prev| prev.max(rtt_ns))),
+            };
+            if let Some(rtt) = seeded {
+                self.request_rtt = Some(rtt.min(self.cfg.hedge_max));
+                self.request_rtt_seeded = true;
+            }
+        }
     }
 
     /// Queues `payload` to be appended to the log.
@@ -132,6 +187,12 @@ impl Replica {
     /// call, on any replica. The read asks a majority for a bound and waits to apply up to
     /// it; it takes no slot and writes nothing. See [`guide::reads`](crate::guide::reads).
     ///
+    /// Also serves as a merge drain barrier after pausing new proposals and draining local
+    /// entries on a source group: `Action::ReadReady` is emitted only after all prior
+    /// decided writes are applied. If [`Replica::install_snapshot`](Self::install_snapshot)
+    /// advances the emitted prefix to or past the read bound, the read resolves immediately
+    /// (or resumes catch-up if higher slots exist).
+    ///
     /// # Errors
     ///
     /// [`Error::Busy`] (reads count against
@@ -161,7 +222,16 @@ impl Replica {
     /// another change or a leader rotation is decided first, every replica ignores it and
     /// its id is reported as [`Action::Dropped`] with [`DropReason::Superseded`](crate::DropReason::Superseded).
     /// [`DropReason::Unresolved`](crate::DropReason::Unresolved) means this replica learned
-    /// it from a snapshot and cannot tell.
+    /// it from an [`Replica::install_snapshot`](Self::install_snapshot) checkpoint and
+    /// cannot tell whether it applied or was superseded (whereas covered `App` proposals
+    /// resolve as [`Action::Committed`] at the snapshot's `through`).
+    ///
+    /// Retiring an entire group during a merge does not shrink `members` to `[]` (empty
+    /// memberships are rejected). Instead, pause proposals on the source group, drain local
+    /// proposals, wait for [`Replica::read_barrier`](Self::read_barrier)
+    /// (`Action::ReadReady`), transfer state to the target, and remove the source locally;
+    /// single-node removal from a still-live group uses `propose_reconfiguration` and waits
+    /// for [`Action::Retired`].
     ///
     /// # Errors
     ///
@@ -185,14 +255,14 @@ impl Replica {
         }
         let order = if !leader_order.is_empty() {
             leader_order
-        } else if self.cfg.placement {
+        } else if let Some(p) = &self.placement {
             // Placement owns the order: members that stay are ranked by cost (as last
             // scheduled for ties and for those without one, a rotation not yet in force
             // included), so the change itself puts the best-placed member first; new ones,
             // never measured, go last.
             let committed = Slot(self.log_state.committed());
             let in_force = self.log_state.schedule().member_sets_from(committed).last().unwrap_or_default();
-            self.placement.placed_order(self.now, self.me, in_force, &by_id)
+            p.placed_order(self.now, self.me, in_force, &by_id)
         } else {
             by_id.clone()
         };

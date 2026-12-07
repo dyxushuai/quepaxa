@@ -10,8 +10,13 @@ const PERIODS: Periods = Periods { sustain: 180 * PROBE_INTERVAL, hold: 600 * PR
 const MEMBERS: [NodeId; 3] = [NodeId(0), NodeId(1), NodeId(2)];
 
 fn placed(me: u32) -> Replica {
-    let mut r = replica_as(me);
-    r.cfg.placement = true;
+    let mut cfg = Config::new([3; 16], NodeId(me), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+    cfg.placement = true;
+    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    r.handle(Timestamp(0), Input::Persisted(PersistId(0))).unwrap();
+    r.poll_actions(&mut out);
     r
 }
 
@@ -44,6 +49,7 @@ fn tick_at(p: &mut Placement, now: u64) -> Vec<(NodeId, Body)> {
         applied_members: &MEMBERS,
         committed_order: &MEMBERS,
         may_move: true,
+        probe_peers: true,
     })
     .probes
 }
@@ -103,7 +109,9 @@ fn rtt_replies(out: &[Action]) -> Vec<(NodeId, u64)> {
 
 /// Delivers `from`'s answer to a probe `r` sent it at `sent`, arriving at `at`.
 fn answer(r: &mut Replica, from: u32, sent: u64, at: u64) {
-    r.placement.seed_awaiting(NodeId(from), [sent]);
+    if let Some(p) = &mut r.placement {
+        p.seed_awaiting(NodeId(from), [sent]);
+    }
     r.handle(Timestamp(at), from_peer(from, r.me.0, Body::RttReply { incarnation: r.incarnation, sent }))
         .unwrap();
     let mut out = Vec::new();
@@ -150,7 +158,7 @@ fn a_write_starts_probing_every_other_member() {
     r.poll_actions(&mut out);
     let sent: Vec<_> = probes(&out).into_iter().map(|(to, sent, _)| (to, sent)).collect();
     assert_eq!(sent, [(NodeId(1), at.0), (NodeId(2), at.0)]);
-    assert_eq!(r.placement.next_probe_at(), Some(at.after(PROBE_INTERVAL)));
+    assert_eq!(r.placement.as_ref().unwrap().next_probe_at(), Some(at.after(PROBE_INTERVAL)));
 }
 
 #[test]
@@ -226,7 +234,7 @@ fn a_probe_is_answered_and_its_table_kept() {
     .unwrap();
     r.poll_actions(&mut out);
     assert_eq!(rtt_replies(&out), [(NodeId(1), 12345)]);
-    let kept = r.placement.table(NodeId(1)).unwrap();
+    let kept = r.placement.as_ref().unwrap().table(NodeId(1)).unwrap();
     assert_eq!(kept.0, [(NodeId(0), 70 * MS), (NodeId(2), 30 * MS)], "only members in force");
     assert_eq!(kept.1, Timestamp(3 * MS));
 }
@@ -269,7 +277,7 @@ fn a_member_without_placement_neither_probes_nor_answers() {
     let mut out = Vec::new();
     apply_writes(&mut r, Timestamp(MS), &[1]);
     assert_eq!(r.next_deadline(), None);
-    assert!(r.placement.write_counts().is_empty(), "nothing is counted");
+    assert!(r.placement.is_none(), "no placement state allocated when disabled");
     r.handle(
         Timestamp(2 * MS),
         from_peer(1, 0, Body::RttProbe { incarnation: 7, sent: 7, commit: 0, table: Vec::new() }),
@@ -277,9 +285,9 @@ fn a_member_without_placement_neither_probes_nor_answers() {
     .unwrap();
     r.poll_actions(&mut out);
     assert!(rtt_replies(&out).is_empty());
-    assert!(r.placement.table(NodeId(1)).is_none());
+    assert!(r.placement.is_none());
     answer(&mut r, 1, MS, 3 * MS);
-    assert_eq!(r.placement.fresh_rtt(r.now, NodeId(1)), None);
+    assert_eq!(r.members()[1].round_trip, None);
 }
 
 #[test]
@@ -290,7 +298,7 @@ fn writes_are_counted_by_origin_and_reads_are_not() {
     let mut out = Vec::new();
     r.read_barrier(Timestamp(3 * MS)).unwrap();
     r.poll_actions(&mut out);
-    assert_eq!(r.placement.write_counts(), [(0, 1), (1, 2), (2, 2)]);
+    assert_eq!(r.placement.as_ref().unwrap().write_counts(), [(0, 1), (1, 2), (2, 2)]);
 }
 
 #[test]
@@ -298,8 +306,8 @@ fn a_restarted_replica_measures_afresh() {
     let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     cfg.placement = true;
     let r = Replica::new(cfg, [], Timestamp(0)).unwrap();
-    assert!(!r.placement.has_state());
-    assert_eq!(r.placement.next_probe_at(), None);
+    assert!(!r.placement.as_ref().unwrap().has_state());
+    assert_eq!(r.placement.as_ref().unwrap().next_probe_at(), None);
 }
 
 #[test]
@@ -425,7 +433,11 @@ fn only_own_application_entries_feed_the_tail() {
     r.entries.insert_own(ProposalId(1), Timestamp(MS), Kind::App);
     r.entries.insert_own(ProposalId(2), Timestamp(2 * MS), Kind::Reconfigure);
     apply_items(&mut r, Timestamp(10 * MS), &items);
-    assert_eq!(r.placement.latency_state().0, [9 * MS], "an order change's latency counted");
+    assert_eq!(
+        r.placement.as_ref().unwrap().latency_state().0,
+        [9 * MS],
+        "an order change's latency counted"
+    );
 }
 
 #[test]
@@ -434,5 +446,48 @@ fn a_tenure_starts_when_the_replica_starts_not_at_the_clocks_epoch() {
     cfg.placement = true;
     let start = Timestamp(1_000 * PROBE_INTERVAL);
     let r = Replica::new(cfg, [], start).unwrap();
-    assert_eq!(r.placement.tenure().since(), start);
+    assert_eq!(r.placement.as_ref().unwrap().tenure().since(), start);
+}
+
+#[test]
+fn note_peer_rtt_seeds_quorum_rtt_and_probe_peer_rtt_false_skips_probes() {
+    let members = alloc::vec![NodeId(0), NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
+    let mut cfg = Config::new([3; 16], NodeId(0), members, [9; 32]);
+    cfg.placement = true;
+    cfg.probe_peer_rtt = false;
+    let mut r = Replica::new(cfg, [], Timestamp(10 * MS)).unwrap();
+    assert!(!r.is_idle(), "pending initial Persist");
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    r.handle(Timestamp(10 * MS), Input::Persisted(PersistId(0))).unwrap();
+    r.poll_actions(&mut out);
+    assert!(r.is_idle() && r.next_deadline().is_none());
+
+    // Fast peer injected before slow majority peers still converges to quorum median (80ms).
+    r.note_peer_rtt(Timestamp(20 * MS), NodeId(0), 1);
+    r.note_peer_rtt(Timestamp(20 * MS), NodeId(1), MS);
+    r.note_peer_rtt(Timestamp(20 * MS), NodeId(2), 80 * MS);
+    r.note_peer_rtt(Timestamp(20 * MS), NodeId(3), 100 * MS);
+    r.note_peer_rtt(Timestamp(20 * MS), NodeId(4), 120 * MS);
+    r.note_peer_rtt(Timestamp(15 * MS), NodeId(2), 2 * MS); // stale timestamp ignored
+    assert_eq!(r.request_rtt, Some(80 * MS));
+    assert!(r.request_rtt_seeded);
+    assert_eq!(r.members()[2].round_trip, Some(80 * MS));
+
+    r.note_request_rtt(20 * MS, false);
+    assert!(!r.request_rtt_seeded);
+
+    apply_writes(&mut r, Timestamp(30 * MS), &[1]);
+    assert!(!r.is_idle(), "pending Persist from decided slot");
+    r.handle(Timestamp(30 * MS), Input::Persisted(PersistId(1))).unwrap();
+    r.poll_actions(&mut out);
+    out.clear();
+    let at = r.next_deadline().expect("placement timer active");
+    assert!(!r.is_idle(), "active placement probe timer");
+    r.handle_timeout(at).unwrap();
+    r.poll_actions(&mut out);
+    assert!(probes(&out).is_empty(), "probe_peer_rtt=false must emit no RttProbe");
+    r.handle_timeout(Timestamp(30 * MS + ACTIVE_FOR + PROBE_INTERVAL)).unwrap();
+    r.poll_actions(&mut out);
+    assert!(r.is_idle() && r.next_deadline().is_none());
 }

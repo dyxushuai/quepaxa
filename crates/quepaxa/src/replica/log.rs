@@ -352,8 +352,8 @@ impl Replica {
                 let (custody, dedup, entries) = (&mut self.custody, self.log_state.dedup(), &self.entries);
                 custody.release_committed_own(dedup, |id| entries.contains_ref(id));
             }
-            if self.cfg.placement {
-                self.placement.record_writes(self.now, &emitted.items);
+            if let Some(p) = &mut self.placement {
+                p.record_writes(self.now, &emitted.items);
             }
             let mine: Vec<ProposalId> = emitted
                 .items
@@ -371,7 +371,7 @@ impl Replica {
                     continue;
                 }
                 // Placement's own move: applied or ignored, the application never sees it.
-                if self.placement.on_resolved(id) {
+                if self.placement.as_mut().is_some_and(|p| p.on_resolved(id)) {
                     continue;
                 }
                 if emitted.superseded.contains(&id) {
@@ -381,8 +381,10 @@ impl Replica {
                     continue;
                 }
                 if let Some(Own { since, kind, hedged, .. }) = own {
-                    if self.cfg.placement && kind == Kind::App {
-                        self.placement.record_commit_latency(self.now.0.saturating_sub(since.0));
+                    if kind == Kind::App
+                        && let Some(p) = &mut self.placement
+                    {
+                        p.record_commit_latency(self.now.0.saturating_sub(since.0));
                     }
                     // A hedged entry waited out the hedge delay itself, and an entry emitted while
                     // this replica's own disk is stalled (`Stuck` / `SharedStall`) waited out that
@@ -418,7 +420,7 @@ impl Replica {
                     }
                 }
             }
-            if self.cfg.placement {
+            if self.placement.is_some() {
                 self.note_placement_applied(slot);
             }
         }
@@ -426,10 +428,13 @@ impl Replica {
 
     /// Reports a leadership change taking effect from `applied + 1` to placement.
     pub(super) fn note_placement_applied(&mut self, applied: Slot) {
+        let Some(p) = &mut self.placement else {
+            return;
+        };
         let Some((old, new, decided)) = self.log_state.applied_order_change(applied) else {
             return;
         };
-        self.placement.on_order_applied(self.now, self.cfg.placement_hold, old, new, decided);
+        p.on_order_applied(self.now, self.cfg.placement_hold, old, new, decided);
     }
 
     fn expand_batch(custody: &super::custody::Custody, value: &Bytes) -> Result<Vec<batch::Item>, ()> {

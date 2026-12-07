@@ -25,6 +25,7 @@ mod snapshot;
 mod watch;
 
 use self::gate::Gate;
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 #[cfg(test)]
@@ -152,7 +153,7 @@ pub struct Replica {
     /// without shrinking the content store or peer-acceptance windows (#251).
     in_flight_slots: u32,
     /// Optional online tuner adjusting `in_flight_slots` while leading (#175).
-    tuner: Option<crate::pipeline_tuner::PipelineTuner>,
+    tuner: Option<Box<crate::pipeline_tuner::PipelineTuner>>,
     proposers: BTreeMap<Slot, Active>,
     /// Own entries awaiting commit and those handed here, queued, forwarded or batched
     /// (`entries.rs`).
@@ -160,7 +161,7 @@ pub struct Replica {
     /// Whether this replica suspects the leader it hands entries to (`watch.rs`).
     watch: watch::Watch,
     /// Round trips and write origins for leader placement (`placement.rs`).
-    placement: placement::Placement,
+    placement: Option<Box<placement::Placement>>,
     /// Linearizable reads in progress (`reads.rs`).
     reads: reads::Reads,
     /// Smoothed propose-to-commit latency of own proposals that were not hedged, in
@@ -169,6 +170,9 @@ pub struct Replica {
     /// Smoothed time from starting a slot to its decision at the first step, over slots
     /// whose requests were never sent again, in nanoseconds (`send_requests`).
     request_rtt: Option<u64>,
+    /// Whether `request_rtt` was seeded externally by `note_peer_rtt` rather than observed
+    /// from a real slot reply.
+    request_rtt_seeded: bool,
     /// When `committed` last advanced, used to distinguish normal in-flight pipeline lag on
     /// distant WAN members from a stalled replica needing bulk catch-up.
     last_committed_at: Option<Timestamp>,
@@ -279,13 +283,15 @@ impl Replica {
     }
 
     pub(super) fn restart_placement_hold(&mut self) {
-        let (leader, changed) = self.log_state.applied_leader_and_changed();
-        self.placement.on_restart(self.now, leader, changed);
+        if let Some(p) = &mut self.placement {
+            let (leader, changed) = self.log_state.applied_leader_and_changed();
+            p.on_restart(self.now, leader, changed);
+        }
     }
 
     fn fence(&mut self) {
         self.phase.fence();
-        let moving = self.placement.fence();
+        let moving = self.placement.as_mut().and_then(|p| p.fence());
         let internal = [self.retirement.fence(), moving];
         self.watch.fence();
         for id in self.entries.fence().into_iter().map(|l| l.id).filter(|id| !internal.contains(&Some(*id))) {

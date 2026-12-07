@@ -13,7 +13,8 @@ impl Replica {
     /// estimate (or sets it if it already exceeds half the floor), never pulls it down:
     /// otherwise a link whose round trip crosses `retransmit_interval` resends every slot
     /// and never gets a clean sample to raise the floor (#231).
-    pub(super) fn note_request_rtt(&mut self, sample: u64, resent: bool) {
+    pub(in crate::replica) fn note_request_rtt(&mut self, sample: u64, resent: bool) {
+        self.request_rtt_seeded = false;
         let sample = sample.min(self.cfg.hedge_max);
         match self.request_rtt {
             Some(avg) if sample >= avg => self.request_rtt = Some(sample),
@@ -137,8 +138,8 @@ impl Replica {
         if !self.watch.is_aside() {
             consider(self.aside_at());
         }
-        if self.cfg.placement {
-            consider(self.placement.next_probe_at());
+        if let Some(p) = &self.placement {
+            consider(p.next_probe_at());
         }
         if !self.unresolved.is_empty() {
             consider(self.earliest_unresolved());
@@ -155,7 +156,7 @@ impl Replica {
         if self.phase.probe_at().is_some_and(|t| t <= now) {
             self.probe_peers();
         }
-        if self.cfg.placement {
+        if self.placement.is_some() {
             self.tick_placement();
         }
         self.retry_unresolved();
@@ -247,7 +248,10 @@ impl Replica {
             && !self.stepped_aside()
             && self.log_state.schedule().settled(Slot(self.log_state.committed()))
             && !self.entries.any_change();
-        let out = self.placement.tick(placement::TickInput {
+        let Some(p) = &mut self.placement else {
+            return;
+        };
+        let out = p.tick(placement::TickInput {
             now: self.now,
             me: self.me,
             incarnation: self.incarnation,
@@ -258,6 +262,7 @@ impl Replica {
             applied_members: self.log_state.applied_members(),
             committed_order: self.log_state.committed_members(),
             may_move,
+            probe_peers: self.cfg.probe_peer_rtt,
         });
         for (to, body) in out.probes {
             self.send(to, body);
@@ -266,7 +271,9 @@ impl Replica {
             let change = crate::schedule::encode_change(self.log_state.schedule().generation(), &new_order);
             if let Ok(id) = self.submit(change, Kind::Reconfigure) {
                 self.metrics.placement_moves += 1;
-                self.placement.on_submitted(id);
+                if let Some(p) = &mut self.placement {
+                    p.on_submitted(id);
+                }
             }
         }
     }

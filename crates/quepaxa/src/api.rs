@@ -149,6 +149,12 @@ pub enum Action {
     /// down. Reported once per start. A change decided after that barrier can still add it
     /// back; the operator who proposes one keeps the replica running. See
     /// [`guide::membership`](crate::guide::membership).
+    ///
+    /// Applies only to single-replica removal from a still-live group via
+    /// [`Replica::propose_reconfiguration`](crate::Replica::propose_reconfiguration). When
+    /// retiring an entire group during a merge, drain local proposals and wait for
+    /// [`Replica::read_barrier`](crate::Replica::read_barrier) instead of proposing an empty
+    /// membership.
     Retired {
         /// The epoch this replica is not a member of.
         epoch: u64,
