@@ -1,41 +1,48 @@
 # QuePaxa 1.0 binary formats
 
-All multi-byte integer fields in **Wire v4**, **Durable v4**, **CoreState v6**, and **QWAL v1** are little-endian.
+All multi-byte integer fields in **Wire v5**, **Durable v4**, **CoreState v7**, **C ABI 1.2**, and **QWAL v1** are little-endian.
 This reference describes the exact layouts implemented in the workspace:
 
-- Wire v4 and batch framing: [`crates/quepaxa/src/codec.rs`](../crates/quepaxa/src/codec.rs), [`crates/quepaxa/src/codec/io.rs`](../crates/quepaxa/src/codec/io.rs), [`crates/quepaxa/src/batch.rs`](../crates/quepaxa/src/batch.rs), [`crates/quepaxa/src/batch/wire.rs`](../crates/quepaxa/src/batch/wire.rs)
+- Wire v5 and batch framing: [`crates/quepaxa/src/wire.rs`](../crates/quepaxa/src/wire.rs), [`crates/quepaxa/src/codec.rs`](../crates/quepaxa/src/codec.rs), [`crates/quepaxa/src/codec/io.rs`](../crates/quepaxa/src/codec/io.rs), [`crates/quepaxa/src/batch.rs`](../crates/quepaxa/src/batch.rs), [`crates/quepaxa/src/batch/wire.rs`](../crates/quepaxa/src/batch/wire.rs)
 - Durable v4: [`crates/quepaxa/src/durable.rs`](../crates/quepaxa/src/durable.rs)
-- CoreState v6: [`crates/quepaxa/src/core_state.rs`](../crates/quepaxa/src/core_state.rs), [`crates/quepaxa/src/schedule.rs`](../crates/quepaxa/src/schedule.rs), [`crates/quepaxa/src/dedup.rs`](../crates/quepaxa/src/dedup.rs)
+- CoreState v7: [`crates/quepaxa/src/core_state.rs`](../crates/quepaxa/src/core_state.rs), [`crates/quepaxa/src/schedule.rs`](../crates/quepaxa/src/schedule.rs), [`crates/quepaxa/src/dedup.rs`](../crates/quepaxa/src/dedup.rs)
+- C ABI 1.2 header: [`crates/quepaxa-ffi/include/quepaxa.h`](../crates/quepaxa-ffi/include/quepaxa.h)
 - Golden compatibility fixtures: [`crates/quepaxa/tests/compat_v1.rs`](../crates/quepaxa/tests/compat_v1.rs)
-- Host WAL (`QWAL` v1): [`examples/kv-tokio/src/wal/format.rs`](../examples/kv-tokio/src/wal/format.rs)
+- Host WAL (`QWAL` v1 and `tombstones.bin`): [`examples/kv-tokio/src/wal/format.rs`](../examples/kv-tokio/src/wal/format.rs), [`examples/kv-tokio/src/wal/tombstones.rs`](../examples/kv-tokio/src/wal/tombstones.rs)
+- Host multi-group snapshots (`QMSN` / `QRNG` v2): [`examples/kv-tokio/src/multi_apply.rs`](../examples/kv-tokio/src/multi_apply.rs), [`examples/kv-tokio/src/multi_node/io_offload.rs`](../examples/kv-tokio/src/multi_node/io_offload.rs), [`examples/kv-tokio/src/storage.rs`](../examples/kv-tokio/src/storage.rs)
 
 Host network framing (`QXTP` 8-byte preface and `PeerFrame` envelopes) is documented in [docs/transport.md](transport.md).
 
-## Wire v4 (`QP`)
+## Wire v5 (`QP`)
 
-### Packet header (`HEADER_LEN = 38` bytes)
+### Packet header (`HEADER_LEN = 50` bytes)
 
 ```text
-Offset  Size  Field         Notes
-0       2     magic         b"QP" (0x51, 0x50)
-2       1     version       4 (WIRE_VERSION)
-3       1     flags         bit 0: FLAG_BROADCAST (0x01)
-                            bit 1: FLAG_HAS_EXT (0x02)
-                            bits 2..3: OutboundClass (0=Consensus, 1=Control, 2=Bulk, 3->Consensus)
-                            bits 4..7: CRITICAL_MASK (0xF0; must be 0, else DecodeError::BadTag)
-4       16    cluster_id    16-byte cluster id with any custom leader_order folded in
-20      4     from          u32 sender NodeId
-24      4     to            u32 destination NodeId (must be 0xFFFF_FFFF when FLAG_BROADCAST is set)
-28      8     commit_index  u64 sender held commit index
-36      2     msg_count     u16 sub-message count in 1..=256 (MAX_BATCH_MESSAGES = 256)
+Offset  Size  Field             Notes
+0       2     magic             b"QP" (0x51, 0x50)
+2       1     version           5 (WIRE_VERSION)
+3       1     flags             bit 0: FLAG_BROADCAST (0x01)
+                                bit 1: FLAG_HAS_EXT (0x02)
+                                bits 2..3: OutboundClass (0=Consensus, 1=Control, 2=Bulk, 3->Consensus)
+                                bits 4..7: CRITICAL_MASK (0xF0; must be 0, else DecodeError::BadTag)
+4       4     crc32c            u32 Castagnoli CRC-32C over [0..4] ++ [8..]
+8       16    cluster_id        16-byte wire_cluster_id (bytes [0..8] unchanged for routing; sorted
+                                members, max_batch_bytes, and custom leader_order mixed into [8..16])
+24      4     from              u32 sender NodeId
+28      4     to                u32 destination NodeId (must be 0xFFFF_FFFF when FLAG_BROADCAST is set)
+32      8     commit_index      u64 sender held commit index
+40      8     from_incarnation  u64 sender restart incarnation
+48      2     msg_count         u16 sub-message count in 1..=256 (MAX_BATCH_MESSAGES = 256)
 ```
 
-When `flags & FLAG_HAS_EXT != 0`, a header extension immediately follows at offset 38:
+`crc32c` covers `[0..4]` (precomputed prefix CRC for `flags < 16`) followed by `[8..]` across both `head[8..]` and `tail`. `quepaxa::peek_header` reads the fixed 50-byte header fields without verifying full-packet CRC; full `Packet::decode` verifies `crc32c` first (`DecodeError::BadChecksum` on mismatch) before decoding sub-messages or updating `peer_incarnations`.
+
+When `flags & FLAG_HAS_EXT != 0`, a header extension immediately follows at offset 50:
 
 ```text
 Offset  Size     Field       Notes
-38      2        ext_len     u16 byte length
-40      ext_len  ext_bytes   Skipped by v4 decoders; must fit in remaining packet bytes
+50      2        ext_len     u16 byte length
+52      ext_len  ext_bytes   Skipped by v5 decoders; must fit in remaining packet bytes
 ```
 
 Packets exceeding `WireCtx::max_message_bytes` fail with `DecodeError::TooLarge` before reading.
@@ -54,7 +61,7 @@ Offset  Size     Field      Notes
 
 - Unknown `sub_kind` values skip cleanly when `sub_flags & 0x80 == 0` and return `DecodeError::UnknownKind` when `sub_flags & 0x80 != 0`.
 - Trailing bytes inside `sub_len` are ignored for forward-compatible minor additions. Trailing bytes after the `msg_count` sub-messages return `DecodeError::Trailing`.
-- Single-message `RecordRequest` and `Data` frames larger than `COALESCE_MAX_FRAME_BYTES` (`1024`) emit a 2-segment `Frame { head, tail }` sharing payload `Bytes` without copying. Small single-message frames (`<= 1024` bytes, `tail.is_empty()`, no `FLAG_HAS_EXT`) coalesce per `(to, OutboundClass)` at flush time up to `min(max_message_bytes, 65536)` bytes and `256` sub-messages.
+- Single-message `RecordRequest` and `Data` frames larger than `COALESCE_MAX_FRAME_BYTES` (`1024`) emit a 2-segment `Frame { head, tail }` sharing payload `Bytes` without copying. Small single-message frames (`<= 1024` bytes, `tail.is_empty()`, no `FLAG_HAS_EXT`) coalesce per `(to, OutboundClass, from_incarnation)` at flush time up to `min(max_message_bytes, 65536)` bytes and `256` sub-messages; any open group for `to` with a different `OutboundClass` or `from_incarnation` flushes first so `Forward` (`Consensus`) never overtakes `Data` (`Bulk`).
 
 ### Common wire primitives
 
@@ -143,13 +150,13 @@ In `KIND_RECORDER`:
 - `OptProposal` uses `tag: u8` (`0 = NIL`, `1 = PRESENT` followed by `Proposal`).
 - `SharedProposal` uses `tag: u8` (`0 = NIL`, `1 = PRESENT` followed by `Proposal`, `3 = SAME_AS_FIRST`, `4 = SAME_AS_AGG`); referencing an absent field fails with `DecodeError::BadTag`.
 
-## CoreState v6
+## CoreState v7
 
 Snapshot metadata returned by `Replica::core_state` and consumed by `Replica::install_snapshot` and `Record::Compacted`:
 
 ```text
 Offset  Size      Field        Notes
-0       1         version      6
+0       1         version      7
 1       1         flags        bit 0: FLAG_HAS_EXT (0x01)
                                bits 4..7: CRITICAL_MASK (0xF0; must be 0)
 2       16        cluster_id   Must match wire_cluster_id (except offline decode_for_recovery)
@@ -159,7 +166,10 @@ Offset  Size      Field        Notes
 ...     var       schedule     Encoded Schedule (see below)
 ...     var       dedup        Encoded Dedup (see below)
 ...     opt       ext          Present when FLAG_HAS_EXT is set: ext_len: u16 + [u8; ext_len]
+len-4   4         crc32c       u32 Castagnoli CRC-32C over [0..len - 4]
 ```
+
+Decoders verify the trailing 4-byte `crc32c` over `[0..len - 4]` before parsing any fields (`DecodeError::BadChecksum` on mismatch).
 
 ### `Schedule` encoding
 
@@ -168,7 +178,7 @@ epoch: u64 | epoch_from: u64 | generation: u64 | streak: u32 | quiet_until: u64 
 history_len * (from: u64 | order_len: u32 | order: [u32; order_len])
 ```
 
-Validation requires `generation >= epoch`, `streak < 8` (`ROTATE_AFTER`), `1 <= order_len <= 1024`, non-empty sorted `history`, and `schedule.fits(next)`.
+Validation rejects `epoch == 0 && epoch_from > 0`, `generation < epoch`, `streak >= 8` (`ROTATE_AFTER`), `history_len == 0 || history_len > LAG + 1` (`1..=65`), `order_len == 0 || order_len > 1024`, unsorted `history`, or `!schedule.fits(next)`.
 
 ### `Dedup` encoding
 
@@ -195,6 +205,7 @@ Offset  Size  Field           Notes
 4       2     version         1 (WAL_VERSION)
 6       2     flags           bit 0: FLAG_RELOCATION (0x01; GC relocation)
                               bit 1: FLAG_INTERNAL (0x02; internal metadata or removal marker)
+                              bit 2: FLAG_RELOC_PARTIAL (0x04; uncommitted chunk of a multi-batch GC relocation)
 8       4     shard_id        u32 ShardId
 12      8     batch_id        u64 monotonic shard batch id
 20      4     group_count     u32 number of group blocks in payload
@@ -220,8 +231,43 @@ Offset  Size  Field         Notes
 
 Each group subheader is followed by `record_count` length-prefixed frames (`[len: u32][frame_bytes: len bytes]`) and `[0u8; padding_len]` rounding `40 + payload_len` up to the next 512-byte sector boundary.
 
-### Recovery and torn-tail rules
+### Recovery, torn-tail, and `tombstones.bin` (`QTMB` v1) rules
 
-On startup, `recover_dir` and `scan_segment_bytes` scan segments in ascending `seq` order:
-- A batch with invalid magic, version, `header_crc32c`, or `payload_crc32c` is treated as a torn tail only when no non-zero bytes appear past its end in the segment (`zero_run < pos + BATCH_HEADER_LEN` or `zero_run < pos + 40 + payload_len`); otherwise recovery fails with `io::ErrorKind::InvalidData`.
-- `replace = 1` discards earlier recovered records for that `group_id`; `removed = 1` clears the group's records and inserts a tombstone.
+On startup, `recover_dir` scans `wal-<seq:016>.seg` files in ascending `seq` order and loads `tombstones.bin`:
+- **Active tail vs. sealed segments.** Only the final segment (`is_tail == true`) may end in an incomplete or sector-reordered torn tail (`!has_valid_batch_after(bytes, pos)` and either truncated end or a zero-filled sector overlapping the failed batch). Any invalid batch in a sealed non-tail segment or followed by a valid batch fails recovery with `io::ErrorKind::InvalidData`.
+- **`replace` and `removed`.** `replace = 1` discards earlier recovered records for that `group_id`; `removed = 1` clears the group's records and inserts a permanent tombstone.
+- **Multi-batch GC relocations (`FLAG_RELOC_PARTIAL`).** When WAL GC splits a large group's relocated records across multiple batches, intermediate chunks set `FLAG_RELOC_PARTIAL | FLAG_RELOCATION` and are staged in `pending_reloc` during recovery; only the final committing batch (carrying `FLAG_RELOCATION` without `FLAG_RELOC_PARTIAL`) applies the staged records, so an interrupted relocation never partially overwrites live state.
+- **`tombstones.bin` (`QTMB` v1).** Layout: `magic = b"QTMB"` (4B), `version = 1` (`u16`), `reserved = 0` (`u16`), `count` (`u32`), `group_ids` (`[u64; count]`), trailing `crc32c` (`u32`). Updated atomically via `tombstones.tmp` + `sync_all` + `rename` + `sync_dir` so segment GC never resurrects retired groups.
+
+## `QMSN` multi-group snapshots (`examples/kv-tokio`)
+
+Multi-group snapshots and split seeds wrap the per-group `GroupMeta` (`QRNG` v2) alongside the standard KV [`Snapshot`](../examples/kv-tokio/src/storage.rs) payload (`encode_group_snapshot_from_kv` / `decode_group_snapshot`):
+
+```text
+Offset      Size      Field       Notes
+0           4         magic       b"QMSN" (0x51, 0x4D, 0x53, 0x4E)
+4           4         meta_len    u32 byte length of the following QRNG v2 GroupMeta block
+8           meta_len  meta        CRC-32C-protected QRNG v2 GroupMeta (see below)
+8+meta_len  var       snapshot    [through: u64][core_len: u32][core: CoreState v7][revision: u64][count: u32][entries...][crc32: u32]
+```
+
+If `b"QMSN"` is absent, `decode_group_snapshot` falls back to decoding a bare `Snapshot` with `GroupMeta::default()`.
+
+### `QRNG` v2 `GroupMeta` layout
+
+```text
+Offset  Size        Field             Notes
+0       4           magic             b"QRNG" (0x51, 0x52, 0x4E, 0x47)
+4       2           version           2 (RANGE_VERSION)
+6       1           has_end           0 = unbounded upper end (None), non-zero = bounded end key
+7       1           reserved          0
+8       4           start_len         u32 byte length of range.start
+12      start_len   start             [u8; start_len] inclusive range lower bound
+...     4           end_len           u32 byte length of range.end (0 when has_end == 0)
+...     end_len     end               [u8; end_len] exclusive range upper bound
+...     4           split_count       u32 count of completed_splits entries
+...     16*s        completed_splits  [(child_group_id: u64, split_slot: u64); split_count]
+...     4           absorb_count      u32 count of absorbed_sources entries
+...     16*a        absorbed_sources  [(source_group_id: u64, absorb_slot: u64); absorb_count]
+len-4   4           crc32c            u32 Castagnoli CRC-32C over [0..len - 4]
+```

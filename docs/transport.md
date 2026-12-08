@@ -6,24 +6,32 @@ This reference documents the dual-transport network layer and write-ahead log in
 
 `crates/quepaxa` is `#![no_std]` (`alloc` only), sans-IO, and depends only on `bytes`. `Replica` does not own threads, sockets, files, or clocks, and it contains no connection or capability negotiation state machine.
 
-`Replica` emits `Action::Send(Outbound { to, frame })` and `Action::Persist { id, records, then, replace }`, where `frame` and each record in `records` are 2-segment `Frame { head: Bytes, tail: Bytes }` values. `Outbound::class` inspects the Wire v4 header flags (bits `2..3`) to classify each outbound frame as `OutboundClass::Control`, `OutboundClass::Consensus`, or `OutboundClass::Bulk`.
+`Replica` emits `Action::Send(Outbound { to, frame })` and `Action::Persist { id, records, then, replace }`, where `frame` and each record in `records` are 2-segment `Frame { head: Bytes, tail: Bytes }` values. `Outbound::class` inspects the Wire v5 header flags (bits `2..3`) to classify each outbound frame as `OutboundClass::Control`, `OutboundClass::Consensus`, or `OutboundClass::Bulk`.
 
-Multi-group hosts route incoming packets without decoding message bodies by calling `quepaxa::peek_header(bytes: &[u8]) -> Option<PacketHeader>` (which reads the fixed 38-byte Wire v4 header including `cluster_id` at bytes `[4..20]`) and comparing against `Replica::wire_cluster_id`.
+Multi-group hosts route incoming packets without decoding message bodies by calling `quepaxa::peek_header(bytes: &[u8]) -> Option<PacketHeader>` (which reads the fixed 50-byte Wire v5 header including `cluster_id` at bytes `[8..24]`) and comparing against `Replica::wire_cluster_id`. `ShardRouter::dispatch` routes inbound frames via non-blocking `try_send` so a full shard channel drops inbound frames instead of head-of-line blocking sibling shards.
 
 ## Peer queues and framing
 
-`PeerLink` (`examples/kv-tokio/src/peer_io/mod.rs`) gives each remote peer four bounded MPSC queues so bulk traffic does not block consensus messages:
+`PeerLink` (`examples/kv-tokio/src/peer_io/link.rs`) gives each remote peer bounded MPSC queues with high-priority reservations (`HI_QUEUE = 1024`, `HI_DATA_QUEUE = 32`) for `GroupPriority::High` groups so bulk or noisy-neighbor traffic does not block consensus messages:
 
 | Queue | Capacity | `FramePacing` | Traffic |
 |---|---|---|---|
 | `ctrl` | `MSG_QUEUE` (`4096`) | `Unpaced` | `OutboundClass::Control` |
-| `msgs` | `MSG_QUEUE` (`4096`) | `Unpaced` | `OutboundClass::Consensus`, `PeerFrame::SnapshotRequest` |
+| `msgs` | `MSG_QUEUE` (`4096`) | `Unpaced` | `OutboundClass::Consensus`, `PeerFrame::SnapshotRequest`, `PeerFrame::GroupSnapshotRequest` |
 | `data` | `DATA_QUEUE` (`64`) | `Unpaced` | `OutboundClass::Bulk` (`Data`, `Entries`) |
-| `bulk` | `BULK_QUEUE` (`1`) | `Paced` | `PeerFrame::Snapshot` |
+| `bulk` | `BULK_QUEUE` (`1`) | `Paced` | `PeerFrame::Snapshot`, `PeerFrame::GroupSnapshot`, `PeerFrame::GroupSnapshotChunk` |
 
 `Peers::send` and `Peers::send_outbound` use `try_send` and drop frames when a peer queue is full rather than blocking the `Replica` event loop.
 
-Each frame on the wire carries `[len: u32 LE][kind: u8][payload]`, where `kind` is `0` for `PeerFrame::Msg`, `1` for `PeerFrame::SnapshotRequest`, and `2` for `PeerFrame::Snapshot`. Maximum accepted frame size is `MAX_FRAME` (`64 MiB`).
+Each frame on the wire carries `[len: u32 LE][kind: u8][payload]`:
+- `0`: `PeerFrame::Msg(Frame)`
+- `1`: `PeerFrame::SnapshotRequest`
+- `2`: `PeerFrame::Snapshot(Bytes)`
+- `3`: `PeerFrame::GroupSnapshotRequest { cluster_id: [u8; 16], slot: u64 }`
+- `4`: `PeerFrame::GroupSnapshot { cluster_id: [u8; 16], data: Bytes }`
+- `5`: `PeerFrame::GroupSnapshotChunk { cluster_id: [u8; 16], through: u64, offset: u64, total_len: u64, data: Bytes }`
+
+Maximum accepted frame size is `MAX_FRAME` (`64 MiB`); multi-group snapshots larger than `SNAPSHOT_CHUNK_BYTES` (`4 MiB`) stream over `PeerFrame::GroupSnapshotChunk` decoupled from `MAX_FRAME`.
 
 ## Zero-RTT ALPN and `QXTP` preface
 
@@ -59,11 +67,12 @@ TCP connections send the 8-byte `QXTP` preface (`role = 0`) followed by a length
 - **Vectored writes.** `send_unpaced_batch` drains up to `MAX_BATCH_FRAMES` (`64`) frames or `MAX_BATCH_BYTES` (`256 KiB`) per write cycle and submits `[len: u32 LE][kind: u8]` headers plus each `Frame`'s `head()` and `tail()` slices through `AsyncWriteExt::write_vectored` (`IoSlice`) with zero payload copies. Each write call must make forward progress within `STALL` (`2 s`).
 - **Paced snapshots.** `send_paced_frame` writes `PeerFrame::Snapshot` in `BULK_CHUNK` (`32 KiB`) slices, each subject to `STALL`, so a slow link does not stall consensus queues.
 - **Bounded slab reader.** `FrameSlab` (`examples/kv-tokio/src/peer_io/mod.rs`) starts at `INITIAL_SLAB` (`64 KiB`), never reserves memory from an untrusted length prefix, reserves at most `need.min(INITIAL_SLAB)` as bytes arrive from `read_buf`, slices completed frames with `split_to(len).freeze()`, and resets capacity back to `INITIAL_SLAB` once drained after any frame exceeding `SHRINK_THRESHOLD` (`256 KiB`).
-- **mTLS configuration.** Plaintext TCP is the default (`TlsMode::Disabled`). Pass `--tls-self-signed` for a deterministic shared Ed25519 dev CA and leaf certificate (`DEV_SERVER_NAME = "quepaxa-peer"`, SANs for `127.0.0.1` and `::1`), or pass `--tls-ca`, `--tls-cert`, and `--tls-key` for explicit PEM mTLS credentials (`TlsMode::Custom`).
+- **Inbound connection cap and idle timeout.** Inbound TCP and QUIC peer listeners bound concurrent connections via `MAX_INBOUND_PEER_CONNS` (`256`) and close inactive inbound peer streams after `PEER_IDLE_READ_TIMEOUT` (`60 s`).
+- **mTLS configuration and `NodeId` SAN URI binding.** Plaintext TCP is the default (`TlsMode::Disabled`). When mTLS is enabled, both outbound dialing and inbound hello handling verify that the peer leaf certificate carries the X.509 `SubjectAltName` URI `urn:quepaxa:node:<id>` matching the expected or declared `NodeId` (`peer_certs_match_node_id`). Pass `--tls-ca`, `--tls-cert`, and `--tls-key` for production mTLS credentials (`TlsMode::Custom`). The deterministic dev PKI (`--tls-self-signed`, `TlsMode::SelfSigned`) is gated behind the `insecure-dev-tls` Cargo feature and is never compiled or enabled by default.
 
 ## QUIC transport
 
-Select QUIC via `--transport quic`. When `--tls-ca`/`--tls-cert`/`--tls-key` are omitted, QUIC upgrades `TlsMode::Disabled` to `TlsMode::SelfSigned` (`quic_tls_config`).
+Select QUIC via `--transport quic`. QUIC requires explicit mTLS credentials (`--tls-ca`, `--tls-cert`, and `--tls-key`, or `--tls-self-signed` when built with `insecure-dev-tls`): `quic_tls_config` rejects `TlsMode::Disabled` with no silent fallback to dev credentials.
 
 `examples/kv-tokio/src/peer_io/quic.rs` maintains one `quinn::Connection` per peer (`keep_alive_interval = 5 s`, `max_idle_timeout = 30 s`) and spawns four unidirectional stream senders (`QuicControl`, `QuicConsensus`, `QuicBulk`, `QuicSnapshot`), isolating `Control`, `Consensus`, `Bulk`, and `Snapshot` traffic from cross-stream head-of-line blocking under packet loss.
 
@@ -78,6 +87,4 @@ Optional transport capabilities such as frame compression (for example zstd or l
 
 ## Vectored write-ahead log
 
-`examples/kv-tokio/src/storage.rs` implements `Log::append(&mut self, records: &[Frame])` and `Log::replace(&mut self, records: &[Frame])`.
-
-Each durable record on disk uses `[len: u32 LE][len_crc32: u32 LE][data_crc32: u32 LE][record bytes]`. `write_records` computes `data_crc32` incrementally with `crc32fast::Hasher` across `r.head()` and `r.tail()`, builds `IoSlice` entries for the 12-byte header and each non-empty `Frame` segment, and writes the entire batch through `std::io::Write::write_vectored` (`write_all_vectored`) before `sync_data()` (or `sync_all()` + `fs::rename` + `sync_dir` on `replace`). On open, `read_frames` truncates incomplete or zero-filled torn tails at `512`-byte sector boundaries and fails with `InvalidData` on mid-log checksum mismatches.
+For single-group runs, `examples/kv-tokio/src/storage.rs` implements `Log::append(&mut self, records: &[Frame])` and `Log::replace(&mut self, records: &[Frame])` using `[len: u32 LE][len_crc32: u32 LE][data_crc32: u32 LE][record bytes]`. For multi-group runs, `examples/kv-tokio/src/wal/` implements `WalEngine` over segmented `QWAL` v1 files (`wal-<seq:016>.seg`) and atomic `tombstones.bin` (`QTMB` v1) via `VectoredSyncBackend` and Linux `IoUringBackend` (`AutoWalBackend`). See [docs/durability.md](durability.md) and [docs/formats.md](formats.md) for layout and torn-tail recovery rules.
