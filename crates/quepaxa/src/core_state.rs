@@ -4,10 +4,10 @@
 use alloc::vec::Vec;
 use bytes::{BufMut, Bytes};
 
-use crate::codec::{DecodeError, Reader};
 use crate::dedup::Dedup;
 use crate::schedule::{MAX_MEMBERS, Schedule};
 use crate::types::NodeId;
+use crate::wire::{DecodeError, Reader};
 
 /// Only this version is read; earlier ones are rejected (no compatibility before 1.0).
 const VERSION: u8 = 6;

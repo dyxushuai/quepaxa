@@ -1,10 +1,10 @@
 # codec
 
 ## Overview
-Low-level Wire v4 binary framing, bounded zero-copy `Reader`, sub-message encoding/decoding, and flush-time packet coalescing for `crates/quepaxa/src/codec.rs`.
+Low-level Wire v4 binary framing, bounded `Reader` domain helpers (extending the primitive cursor in `../wire.rs`), sub-message encoding/decoding, and flush-time packet coalescing for `crates/quepaxa/src/codec.rs`.
 
 ## Interface
-- `[io.rs:Reader]`: `pub(crate)` zero-copy cursor over `&Bytes` with bounded count and value readers (`new`, `pos`, `remaining`, `finish`, `sub_reader`, `checked_u32_count`, `checked_count`, `proposal`, `proposal_bounded`, `peek_u8`, `opt_proposal`, `wire_proposal` [`pub(super)`], `take`, `u8`, `u16`, `u32`, `u64`, `head`, `data_id`, `value`, `value_bounded`).
+- `[io.rs:Reader]`: Adds domain-level Wire v4 readers (`proposal`, `proposal_bounded`, `opt_proposal`, `head`, `data_id`, `wire_proposal` [`pub(super)`]) on top of `crate::wire::Reader`.
 - `[io.rs:put_head]`, `[io.rs:put_data_id]`, `[io.rs:put_value]`, `[io.rs:put_proposal]`, `[io.rs:put_opt_proposal]`: `pub(crate)` little-endian field encoders.
 - `[io.rs:coalesce_outbound]`, `[io.rs:has_coalesce_pair]`: `pub(crate)` packet coalescer (`has_coalesce_pair` zero-alloc precheck; `has_coalesce_pair` gated under `#[cfg(test)]` in `codec.rs`).
 - `[io.rs:DATA_ID_LEN]`, `[io.rs:write_sub_message]`, `[io.rs:decode_body]`: `pub(super)` sub-message serializers and decoders for all 14 Wire v4 `Body` variants.

@@ -7,9 +7,11 @@
 mod io;
 
 #[cfg(test)]
+pub(crate) use crate::api::outbound_class;
+#[cfg(test)]
 pub(crate) use io::has_coalesce_pair;
 use io::{DATA_ID_LEN, decode_body, write_sub_message};
-pub(crate) use io::{Reader, coalesce_outbound, put_data_id, put_head, put_opt_proposal};
+pub(crate) use io::{coalesce_outbound, put_data_id, put_head, put_opt_proposal};
 
 use alloc::vec::Vec;
 use bytes::{BufMut, Bytes};
@@ -19,9 +21,8 @@ use crate::batch::DataId;
 use crate::frame::Frame;
 use crate::proposal::{Proposal, ValueKey};
 use crate::types::{NodeId, Slot, Step};
+pub(crate) use crate::wire::{DecodeError, MAGIC, Reader, WIRE_VERSION};
 
-pub(crate) const MAGIC: [u8; 2] = *b"QP";
-pub(crate) const WIRE_VERSION: u8 = 4;
 pub(crate) const HEADER_LEN: usize = 38;
 
 pub(crate) const FLAG_BROADCAST: u8 = 0x01;
@@ -61,7 +62,7 @@ impl PacketHeader {
     /// Traffic class encoded in the header flags.
     #[must_use]
     pub fn class(&self) -> OutboundClass {
-        decode_class(self.flags)
+        OutboundClass::from_wire_flags(self.flags)
     }
 }
 
@@ -90,31 +91,6 @@ pub fn peek_header(bytes: &[u8]) -> Option<PacketHeader> {
         return None;
     }
     Some(PacketHeader { version: WIRE_VERSION, flags, cluster_id, from, to, commit_index, msg_count })
-}
-
-pub(crate) fn encode_class(class: OutboundClass) -> u8 {
-    (match class {
-        OutboundClass::Consensus => 0,
-        OutboundClass::Control => 1,
-        OutboundClass::Bulk => 2,
-    }) << 2
-}
-
-fn decode_class(flags: u8) -> OutboundClass {
-    match (flags >> 2) & 0x03 {
-        1 => OutboundClass::Control,
-        2 => OutboundClass::Bulk,
-        _ => OutboundClass::Consensus,
-    }
-}
-
-/// Traffic class of an encoded message, inspected from its Wire v4 header flags.
-pub(crate) fn outbound_class(frame: &Frame) -> OutboundClass {
-    let head = frame.head();
-    if head.len() < 4 || head[0..2] != MAGIC || head[2] != WIRE_VERSION {
-        return OutboundClass::Consensus;
-    }
-    decode_class(head[3])
 }
 
 /// Fields every packet carries.
@@ -302,19 +278,6 @@ pub(crate) struct WireCtx {
     pub max_value_bytes: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DecodeError {
-    TooLarge,
-    Truncated,
-    BadMagic,
-    BadVersion,
-    WrongCluster,
-    UnknownKind,
-    BadTag,
-    Trailing,
-    BadChecksum,
-}
-
 /// Builds a reply proposal, eliding its value when it is the request's own proposal.
 pub(crate) fn reply_proposal(p: &Proposal, request_key: ValueKey) -> WireProposal {
     let value = (p.key != request_key).then(|| p.value.clone());
@@ -324,7 +287,7 @@ pub(crate) fn reply_proposal(p: &Proposal, request_key: ValueKey) -> WireProposa
 fn write_header(out: &mut Vec<u8>, env: &Envelope, class: OutboundClass, msg_count: u16) {
     out.put_slice(&MAGIC);
     out.put_u8(WIRE_VERSION);
-    let flags = (if env.broadcast { FLAG_BROADCAST } else { 0 }) | encode_class(class);
+    let flags = (if env.broadcast { FLAG_BROADCAST } else { 0 }) | class.encode_wire_bits();
     out.put_u8(flags);
     out.put_slice(&env.cluster_id);
     out.put_u32_le(env.from.0);

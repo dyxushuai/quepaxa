@@ -119,6 +119,7 @@ mod schedule;
 #[cfg(test)]
 mod slot_sim;
 mod types;
+mod wire;
 
 pub use api::{Action, Config, DropReason, Error, Input, MemberView, Metrics, Outbound, OutboundClass};
 pub use batch::Entry;

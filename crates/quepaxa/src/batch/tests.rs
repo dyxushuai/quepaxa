@@ -346,7 +346,7 @@ proptest::proptest! {
         proptest::prop_assert_eq!((raw & HAS_CHANGES_FLAG) != 0, has_changes);
 
         let buf = Bytes::copy_from_slice(&raw.to_le_bytes());
-        let mut reader = crate::codec::Reader::new(&buf);
+        let mut reader = crate::wire::Reader::new(&buf);
         let (count, flags) = read_header(&mut reader).expect("4-byte header parses");
         proptest::prop_assert_eq!(count, n as usize);
         proptest::prop_assert_eq!((flags & HEDGE_FLAG) != 0, hedge);

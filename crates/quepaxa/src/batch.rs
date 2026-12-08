@@ -13,7 +13,7 @@ use crate::types::{NodeId, ProposalId};
 mod wire;
 
 #[cfg(test)]
-use crate::codec::DecodeError;
+use crate::wire::DecodeError;
 #[cfg(test)]
 pub(crate) use wire::decode;
 #[cfg(test)]

@@ -6,7 +6,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use bytes::BufMut;
 
-use crate::codec::{DecodeError, Reader};
+use crate::wire::{DecodeError, Reader};
 
 use crate::types::{NodeId, ProposalId};
 
