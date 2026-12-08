@@ -10,7 +10,7 @@ const PEER_PRUNE_NS: u64 = 60_000_000_000;
 
 /// Fixed-size stride-2 decimated sample window for deterministic `O(1)` p90 estimation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct TailWindow<const N: usize> {
     samples: [u64; N],
     len: usize,
@@ -60,7 +60,7 @@ impl<const N: usize> TailWindow<N> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 struct PeerLag {
     last_heard: Timestamp,
     last_committed: u64,
@@ -95,7 +95,7 @@ pub(super) struct PeerReport {
 /// Tracks live follower commit lag from envelope `commit_index` headers against a bounded
 /// ring of `(slot, decided_at)` timestamps.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct PeerTracker {
     decided_ring: [(u64, Timestamp); DECIDED_RING],
     decided_valid: u64,

@@ -18,7 +18,7 @@ const REGIME_SCORE_SLACK_NS: u64 = 10_000_000;
 const REGIME_BPR_SLACK_BYTES: u128 = 32_768;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) enum Mode {
     Warmup,
     Exploit,

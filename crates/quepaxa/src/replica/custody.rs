@@ -6,7 +6,7 @@
 //! child `fetch` module adds timed fetch scheduling (`FetchPhase`, staged forward expiry)
 //! and the thin `Replica` glue.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use bytes::Bytes;
 
@@ -15,16 +15,17 @@ mod replica;
 #[cfg(test)]
 mod tests;
 
+use self::fetch::{InFlightFetch, PendingForward};
 use crate::batch::{self, DataId, Item, Piece, Ref};
 use crate::content::{PinError, Store};
 use crate::crc::crc32c;
 use crate::dedup::Dedup;
 use crate::proposal::{Proposal, ValueKey};
-use crate::types::{MAX_SLOT, NodeId, ProposalId, Slot, Timestamp};
+use crate::types::{MAX_SLOT, NodeId, ProposalId, Slot};
 
 /// Whether a woken forward enters `entries.pending` or `entries.relayed`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) enum ForwardTarget {
     Pending,
     Relayed,
@@ -48,38 +49,13 @@ pub(super) enum FetchServe {
     Reply { data: Vec<(DataId, Bytes)>, compacted: Option<Slot> },
 }
 
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 struct Parked {
     step: u32,
     proposal: Proposal,
 }
 
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
-struct PendingForward {
-    from: NodeId,
-    seq: u64,
-    target: ForwardTarget,
-    pieces: Vec<Piece>,
-    expires_at: Timestamp,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
-enum FetchPhase {
-    Grace { send_at: Timestamp },
-    Sent { attempt: u32, retry_at: Timestamp },
-}
-
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
-struct InFlightFetch {
-    slot: Slot,
-    len: u32,
-    crc: u32,
-    first: NodeId,
-    phase: FetchPhase,
-}
-
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 struct MissingSlot {
     hint: Option<NodeId>,
     refs: Vec<Ref>,
@@ -87,7 +63,7 @@ struct MissingSlot {
 
 /// Owns batch storage, waiter retention leases, rule-R/P parking, staged forwards, and
 /// fetch scheduling for one [`Replica`](super::Replica).
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub(super) struct Custody {
     store: Store,
     next_data: u64,
@@ -101,8 +77,6 @@ pub(super) struct Custody {
     fetches: BTreeMap<DataId, InFlightFetch>,
     /// Decided slots in `log` still missing at least one referenced batch.
     missing_log: BTreeMap<Slot, MissingSlot>,
-    /// Decided slots in `log` whose referenced batch mismatched held bytes (corrupt cluster).
-    mismatched_log: BTreeSet<Slot>,
     /// Active proposers blocked in `ProposerPhase::WaitingContent` and their working refs.
     waiting_proposers: BTreeMap<Slot, Vec<Ref>>,
 }
@@ -117,7 +91,6 @@ impl Custody {
             pending_forwards: Vec::new(),
             fetches: BTreeMap::new(),
             missing_log: BTreeMap::new(),
-            mismatched_log: BTreeSet::new(),
             waiting_proposers: BTreeMap::new(),
         }
     }
@@ -161,7 +134,7 @@ impl Custody {
 
     #[inline]
     pub(super) fn has_unready_log(&self) -> bool {
-        !self.missing_log.is_empty() || !self.mismatched_log.is_empty()
+        !self.missing_log.is_empty()
     }
 
     #[inline]
@@ -172,12 +145,7 @@ impl Custody {
             || !self.parked.is_empty()
     }
 
-    #[cfg(any(test, feature = "model"))]
-    pub(super) fn has_mismatched_log(&self) -> bool {
-        !self.mismatched_log.is_empty()
-    }
-
-    #[inline]
+    #[cfg(test)]
     pub(super) fn is_missing_slot(&self, slot: Slot) -> bool {
         self.missing_log.contains_key(&slot)
     }
@@ -319,11 +287,28 @@ impl Custody {
     }
 
     pub(super) fn note_missing_slot(&mut self, slot: Slot, hint: Option<NodeId>, refs: Vec<Ref>) {
-        self.missing_log.entry(slot).or_insert(MissingSlot { hint, refs });
+        let entry = self.missing_log.entry(slot).or_insert(MissingSlot { hint, refs });
+        if entry.hint.is_none() {
+            entry.hint = hint;
+        }
     }
 
-    pub(super) fn note_mismatched_slot(&mut self, slot: Slot) {
-        self.mismatched_log.insert(slot);
+    /// Evicts any local batch in `refs` whose length or CRC-32C disagrees with its reference,
+    /// clears any stale fetch for it, and returns all currently missing refs.
+    pub(super) fn evict_mismatched_refs(&mut self, refs: &[Ref]) -> Vec<Ref> {
+        let mut missing = Vec::new();
+        for &r in refs {
+            match self.store.check(r) {
+                Ok(()) => {}
+                Err(PinError::Mismatch) => {
+                    self.store.evict_mismatched(r.id);
+                    self.fetches.remove(&r.id);
+                    missing.push(r);
+                }
+                Err(PinError::Missing) => missing.push(r),
+            }
+        }
+        missing
     }
 
     #[inline]
@@ -338,6 +323,24 @@ impl Custody {
                 false
             } else {
                 true
+            }
+        });
+        for id in released {
+            self.reconcile_kept(id, &entries_has);
+        }
+    }
+
+    pub(super) fn prune_parked_below(&mut self, committed: u64, entries_has: impl Fn(DataId) -> bool) {
+        if self.parked.is_empty() {
+            return;
+        }
+        let mut released = Vec::new();
+        self.parked.retain(|(s, _), p| {
+            if s.0 >= committed {
+                true
+            } else {
+                released.extend(batch::refs(&p.proposal.value).into_iter().map(|r| r.id));
+                false
             }
         });
         for id in released {
@@ -398,7 +401,6 @@ impl Custody {
             released.extend(refs.into_iter().map(|r| r.id));
         }
         self.missing_log = self.missing_log.split_off(&floor);
-        self.mismatched_log = self.mismatched_log.split_off(&floor);
         if !self.fetches.is_empty() {
             let needed = self.needed_data_slots();
             self.fetches.retain(|id, f| {
@@ -425,7 +427,6 @@ impl Custody {
         self.pending_forwards.clear();
         self.fetches.clear();
         self.missing_log.clear();
-        self.mismatched_log.clear();
         self.waiting_proposers.clear();
         self.own_data.clear();
     }

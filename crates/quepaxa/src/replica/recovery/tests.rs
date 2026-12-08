@@ -1,9 +1,9 @@
-//! One test per transition of `Phase`, `CatchUp` and `Reservation`.
+//! One test per transition of `Phase` and `CatchUp`.
 
 use alloc::collections::BTreeSet;
 
-use super::{CatchUp, Phase, Reservation};
-use crate::types::{NodeId, Slot, Timestamp};
+use super::{CatchUp, Phase};
+use crate::types::{NodeId, Timestamp};
 
 const ME: NodeId = NodeId(0);
 const MEMBERS: [NodeId; 3] = [NodeId(0), NodeId(1), NodeId(2)];
@@ -199,44 +199,16 @@ fn a_retry_prefers_the_most_advanced_peer_and_else_the_read_mark() {
 }
 
 #[test]
-fn a_fresh_replica_may_lead_every_slot() {
-    let r = Reservation::recovered(None).unwrap();
-    assert!(r.may_lead(Slot(0)));
-    assert_eq!(r.checkpoint(), None);
-    assert!(!r.covers(Slot(0)));
-}
-
-#[test]
-fn a_restart_leads_only_past_what_it_reserved_before() {
-    let r = Reservation::recovered(Some(40)).unwrap();
-    assert!(!r.may_lead(Slot(40)));
-    assert!(r.may_lead(Slot(41)));
-    assert_eq!(r.checkpoint(), Some(40), "a checkpoint keeps the recovered reservation");
-}
-
-#[test]
-fn a_reservation_through_the_last_slot_is_not_recovered() {
-    assert!(Reservation::recovered(Some(u64::MAX)).is_none());
-    let r = Reservation::recovered(Some(u64::MAX - 1)).unwrap();
-    assert!(!r.may_lead(Slot(u64::MAX - 1)) && r.may_lead(Slot(u64::MAX)));
-}
-
-#[test]
-fn leading_past_the_reservation_extends_it() {
-    let mut r = Reservation::recovered(Some(40)).unwrap();
-    assert_eq!(r.extend(Slot(41), 16), Some(57));
-    assert_eq!(r.extend(Slot(57), 16), None, "still covered");
-    assert_eq!(r.extend(Slot(58), 16), Some(74));
-    assert_eq!(r.checkpoint(), Some(74));
-}
-
-#[test]
-fn a_durable_reservation_covers_its_slots() {
-    let mut r = Reservation::recovered(None).unwrap();
-    r.extend(Slot(0), 16);
-    r.extend(Slot(17), 16);
-    assert!(!r.covers(Slot(0)));
-    r.made_durable(33);
-    r.made_durable(16);
-    assert!(r.covers(Slot(33)) && !r.covers(Slot(34)), "an older durable write never lowers it");
+fn quiet_one_slot_behind_uses_quiet_timer_after_last_commit() {
+    let mut c = CatchUp::default();
+    c.heard(NodeId(1), 100);
+    // Once committed previously, 1 slot behind triggers catch-up only after `retransmit_interval` quiet.
+    let quiet = Timestamp(20);
+    assert_eq!(c.deadline_with(99, false, 4, Some(quiet), Timestamp(25), 10), Some(Timestamp(30)));
+    assert_eq!(
+        c.retry_with(99, false, 4, Some(quiet), Timestamp(29), 10, || None),
+        None,
+        "waits for quiet interval before catching up final slot"
+    );
+    assert_eq!(c.retry_with(99, false, 4, Some(quiet), Timestamp(30), 10, || None), Some(NodeId(1)));
 }

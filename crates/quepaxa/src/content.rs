@@ -19,7 +19,7 @@ use crate::crc::crc32c;
 use crate::types::{NodeId, Slot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum Durability {
     Unwritten,
     Durable,
@@ -32,7 +32,7 @@ impl Durability {
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 struct Held {
     bytes: Bytes,
     crc: u32,
@@ -63,7 +63,7 @@ pub(crate) enum PinError {
 }
 
 #[derive(Debug)]
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub(crate) struct Store {
     batches: BTreeMap<DataId, Held>,
     /// Bytes of unpinned batches per origin; at most `cap` each after every change.
@@ -71,15 +71,28 @@ pub(crate) struct Store {
     /// Highest `(incarnation, seq)` evicted per origin: a missing batch at or below this mark
     /// already arrived and was trimmed, so waiting out `fetch_grace` cannot help it arrive.
     evicted: BTreeMap<NodeId, (u64, u64)>,
-    cap: usize,
+    cap: u32,
+    global_cap: u32,
     /// First slot not covered by a snapshot.
     floor: u64,
 }
 
 impl Store {
-    /// A store keeping at most `cap` bytes of unpinned batches per origin.
+    /// A store keeping at most `cap` bytes of unpinned batches per origin (`4 * cap` globally).
     pub fn new(cap: usize) -> Self {
-        Self { batches: BTreeMap::new(), loose: BTreeMap::new(), evicted: BTreeMap::new(), cap, floor: 0 }
+        Self::with_caps(cap, cap.saturating_mul(4))
+    }
+
+    /// A store with explicit per-origin (`cap`) and global (`global_cap`) unpinned byte budgets.
+    pub fn with_caps(cap: usize, global_cap: usize) -> Self {
+        Self {
+            batches: BTreeMap::new(),
+            loose: BTreeMap::new(),
+            evicted: BTreeMap::new(),
+            cap: cap.min(u32::MAX as usize) as u32,
+            global_cap: global_cap.min(u32::MAX as usize) as u32,
+            floor: 0,
+        }
     }
 
     /// Whether `id` (or a newer batch from the same origin) was already trimmed from the
@@ -96,6 +109,16 @@ impl Store {
     /// The content of batch `id`, if held.
     pub fn get(&self, id: &DataId) -> Option<&Bytes> {
         self.batches.get(id).map(|h| &h.bytes)
+    }
+
+    /// Evicts local bytes stored under `id` after a length or CRC-32C mismatch so the
+    /// correct batch can be re-fetched from another holder.
+    pub fn evict_mismatched(&mut self, id: DataId) {
+        if let Some(held) = self.batches.remove(&id)
+            && !held.pinned(self.floor)
+        {
+            unloose(&mut self.loose, id.origin, held.bytes.len());
+        }
     }
 
     /// Checks whether `r`'s batch is held and agrees with `r.len` and `r.crc`.
@@ -291,16 +314,32 @@ impl Store {
             .map(|(id, h)| (*id, &h.bytes))
     }
 
-    /// Evicts `origin`'s oldest unpinned batches until they fit the cap.
+    /// Evicts `origin`'s oldest unpinned batches past per-origin `cap`, then enforces
+    /// `global_cap` by evicting oldest unpinned batches from the largest consumer first.
     fn trim(&mut self, origin: NodeId) {
-        let Some(&total) = self.loose.get(&origin) else { return };
-        if total <= self.cap {
-            return;
+        let cap = self.cap as usize;
+        if let Some(&total) = self.loose.get(&origin)
+            && total > cap
+        {
+            self.evict_excess(origin, total - cap);
         }
+        let mut total_loose: usize = self.loose.values().sum();
+        while total_loose > self.global_cap as usize {
+            let Some((&biggest, _)) = self.loose.iter().max_by_key(|&(&o, &n)| (n, core::cmp::Reverse(o)))
+            else {
+                break;
+            };
+            let Some(freed) = self.evict_one_unpinned(biggest) else {
+                break;
+            };
+            total_loose -= freed;
+        }
+    }
+
+    fn evict_excess(&mut self, origin: NodeId, mut excess: usize) {
         let floor = self.floor;
         let lo = DataId { origin, incarnation: 0, seq: 0 };
         let hi = DataId { origin, incarnation: u64::MAX, seq: u64::MAX };
-        let mut excess = total - self.cap;
         let mut gone = Vec::new();
         for (id, h) in self.batches.range(lo..=hi) {
             if excess == 0 {
@@ -312,12 +351,29 @@ impl Store {
             }
         }
         for (id, len) in gone {
-            self.batches.remove(&id);
-            unloose(&mut self.loose, origin, len);
-            let cur = (id.incarnation, id.seq);
-            let mark = self.evicted.entry(origin).or_insert(cur);
-            *mark = (*mark).max(cur);
+            self.remove_loose(id, len);
         }
+    }
+
+    fn evict_one_unpinned(&mut self, origin: NodeId) -> Option<usize> {
+        let floor = self.floor;
+        let lo = DataId { origin, incarnation: 0, seq: 0 };
+        let hi = DataId { origin, incarnation: u64::MAX, seq: u64::MAX };
+        let (id, len) = self
+            .batches
+            .range(lo..=hi)
+            .find(|(_, h)| !h.pinned(floor))
+            .map(|(id, h)| (*id, h.bytes.len()))?;
+        self.remove_loose(id, len);
+        Some(len)
+    }
+
+    fn remove_loose(&mut self, id: DataId, len: usize) {
+        self.batches.remove(&id);
+        unloose(&mut self.loose, id.origin, len);
+        let cur = (id.incarnation, id.seq);
+        let mark = self.evicted.entry(id.origin).or_insert(cur);
+        *mark = (*mark).max(cur);
     }
 }
 

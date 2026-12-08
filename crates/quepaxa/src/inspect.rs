@@ -1,4 +1,4 @@
-//! Read-only view of protocol-internal state for verification (feature `model`; not a
+//! Read-only view of protocol-internal state for verification (`--cfg quepaxa_model`; not a
 //! stable API). Lets simulators and model checkers check the paper's global invariants
 //! (G3–G5) across real replicas, not only client-visible outcomes.
 

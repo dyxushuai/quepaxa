@@ -8,6 +8,7 @@ use core::num::NonZeroU64;
 
 use super::gate::Gate;
 use super::log_state::{LogState, RecoveredLog};
+use super::reservation::Reservation;
 use super::{Replica, custody, entries, follow, placement, reads, recovery, retire, watch};
 use crate::api::{Config, Error, Metrics, ValidatedConfig};
 use crate::batch;
@@ -25,8 +26,40 @@ enum StartupKind {
 }
 
 impl Replica {
-    /// Starts a replica from the durable records of its previous incarnations, in the
-    /// order they were persisted (empty for a fresh replica).
+    /// Bootstraps a fresh replica from empty durable storage (cluster genesis).
+    ///
+    /// Use [`Replica::new`](Self::new) when restarting an existing replica from durable
+    /// records. Emits the initial [`Action::Persist`](crate::Action::Persist) of incarnation
+    /// `1`; nothing is sent before it is durable.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidConfig`] if `cfg` breaks a rule documented on [`Config`]; the
+    ///   message says which.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use quepaxa::{Action, Config, NodeId, Replica, Timestamp};
+    ///
+    /// let members = vec![NodeId(0), NodeId(1), NodeId(2)];
+    /// let cfg = Config::new([1; 16], NodeId(0), members, [7; 32]);
+    /// let mut replica = Replica::bootstrap(cfg, Timestamp(0))?;
+    /// let mut actions = Vec::new();
+    /// replica.poll_actions(&mut actions);
+    /// assert!(matches!(actions[..], [Action::Persist { .. }]));
+    /// # Ok::<(), quepaxa::Error>(())
+    /// ```
+    pub fn bootstrap(cfg: Config, now: Timestamp) -> Result<Self, Error> {
+        Self::init_with_durable(cfg, core::iter::empty(), now)
+    }
+
+    /// Recovers a replica from the durable records of its previous incarnations, in the
+    /// order they were persisted.
+    ///
+    /// Rejects empty `durable` with [`Error::InvalidConfig`] to prevent silent amnesia
+    /// restarts when a disk directory is missing or replaced; use
+    /// [`Replica::bootstrap`](Self::bootstrap) for fresh genesis.
     ///
     /// `cfg.seed` must be fresh CSPRNG output on every start. The startup actions are the
     /// [`Action::Commit`](crate::Action::Commit)s of the slots recovered from `durable` (emitted again, in order)
@@ -37,31 +70,50 @@ impl Replica {
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidConfig`] if `cfg` breaks a rule documented on [`Config`]; the
-    ///   message says which.
+    /// - [`Error::InvalidConfig`] if `cfg` breaks a rule documented on [`Config`], if
+    ///   `durable` is empty, or if the durable state was built under another config
+    ///   (members, batch size, or [`Config::leader_order`]).
     /// - [`Error::CorruptRecord`] if a record fails its checksum, does not decode, or holds
     ///   a value no further incarnation can follow (a slot past the last valid one, a
     ///   reservation through `u64::MAX`, incarnation `u64::MAX`); `index` is its position in
     ///   `durable`. Records are never skipped. Incarnation `u64::MAX` is also what a replica
     ///   restarted from `u64::MAX - 1` writes: after that, the counter is exhausted and
     ///   further restarts fail here, which is not corruption.
-    /// - [`Error::InvalidConfig`] also if the durable state was built under another
-    ///   [`Config::leader_order`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use quepaxa::{Action, Config, NodeId, Replica, Timestamp};
+    /// use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
     ///
     /// let members = vec![NodeId(0), NodeId(1), NodeId(2)];
     /// let cfg = Config::new([1; 16], NodeId(0), members, [7; 32]);
-    /// let mut replica = Replica::new(cfg, [], Timestamp(0))?;
+    /// let mut bootstrapped = Replica::bootstrap(cfg.clone(), Timestamp(0))?;
     /// let mut actions = Vec::new();
+    /// bootstrapped.poll_actions(&mut actions);
+    /// let disk: Vec<_> = match actions.pop() {
+    ///     Some(Action::Persist { records, .. }) => {
+    ///         records.into_iter().map(Frame::into_bytes).collect()
+    ///     }
+    ///     _ => unreachable!(),
+    /// };
+    /// let mut replica = Replica::new(cfg, disk, Timestamp(1))?;
     /// replica.poll_actions(&mut actions);
     /// assert!(matches!(actions[..], [Action::Persist { .. }]));
     /// # Ok::<(), quepaxa::Error>(())
     /// ```
     pub fn new(cfg: Config, durable: impl IntoIterator<Item = Bytes>, now: Timestamp) -> Result<Self, Error> {
+        let mut durable = durable.into_iter().peekable();
+        if durable.peek().is_none() {
+            return Err(Error::InvalidConfig("durable state is empty; use Replica::bootstrap"));
+        }
+        Self::init_with_durable(cfg, durable, now)
+    }
+
+    fn init_with_durable(
+        cfg: Config,
+        durable: impl IntoIterator<Item = Bytes>,
+        now: Timestamp,
+    ) -> Result<Self, Error> {
         let cfg = cfg.into_validated()?;
         let RecoveredLog { log_state, content, incarnation, reservation, missing_decided, started_slots } =
             LogState::recover(cfg.as_config(), durable)?;
@@ -112,9 +164,8 @@ impl Replica {
     /// # Split Initialization Patterns
     ///
     /// - **Pattern A (fresh child log at `Slot(0)`, recommended for online splits):** start
-    ///   every child replica via [`Replica::new`](Self::new) with a distinct `cluster_id` and
-    ///   empty durable records, seeded from the deterministic application snapshot captured at
-    ///   `split_slot`. Because [`Replica::core_state`](Self::core_state) reflects
+    ///   every child replica via [`Replica::bootstrap`](Self::bootstrap) with a distinct `cluster_id`
+    ///   seeded from the deterministic application snapshot captured at `split_slot`. Because [`Replica::core_state`](Self::core_state) reflects
     ///   [`Replica::emitted_index`](Self::emitted_index) and a single [`Replica::handle`](Self::handle)
     ///   call can emit contiguous decided slots past `split_slot` on one replica while another
     ///   emits only through `split_slot`, Pattern A avoids cross-replica `through` skew.
@@ -165,7 +216,7 @@ impl Replica {
         let was_member = new_cfg.as_config().members.contains(&new_cfg.as_config().id);
         let log_state =
             LogState::from_compacted(next, new_core_state.clone(), schedule, old_state.dedup, was_member);
-        let reservation = recovery::Reservation::recovered(None).ok_or(Error::InvalidCoreState)?;
+        let reservation = Reservation::recovered(None).ok_or(Error::InvalidCoreState)?;
         let content = Store::new(new_cfg.as_config().content_cache_cap());
 
         let mut r = Self::from_parts(
@@ -201,7 +252,7 @@ impl Replica {
         log_state: LogState,
         content: Store,
         incarnation: u64,
-        reservation: recovery::Reservation,
+        reservation: Reservation,
         next_alloc: u64,
         startup: StartupKind,
         now: Timestamp,
@@ -222,6 +273,8 @@ impl Replica {
             ))
         });
         let placement = cfg.placement.then(|| Box::new(placement::Placement::new(now, leader)));
+        let seeded: BTreeMap<_, _> = log_state.dedup().max_incarnations().collect();
+        let peer_incarnations = (!seeded.is_empty()).then(|| Box::new(super::PeerIncarnations(seeded)));
         let in_flight_slots = tuner.as_ref().map_or(cfg.max_in_flight_slots, |t| t.current());
         let metrics = Metrics { in_flight_slots: u64::from(in_flight_slots), ..Metrics::default() };
 
@@ -258,6 +311,7 @@ impl Replica {
             next_proposal: 0,
             next_alloc,
             reservation,
+            peer_incarnations,
             snapshot_asked: None,
             retirement: retire::Retirement::default(),
         }
@@ -265,222 +319,4 @@ impl Replica {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::{Action, Input};
-    use crate::dedup::Dedup;
-    use crate::frame::Frame;
-    use crate::types::{NodeId, PersistId, ProposalId};
-
-    fn make_old_core_state(cluster_id: [u8; 16], next: u64, leaders: Vec<NodeId>, dedup: Dedup) -> Bytes {
-        let mut schedule = Schedule::with_order(leaders.clone());
-        for s in 0..next.min(12) {
-            schedule.observe(
-                Slot(s),
-                *leaders.last().unwrap_or(&NodeId(0)),
-                crate::schedule::BatchKind::Normal,
-            );
-        }
-        CoreState { cluster_id, next, leaders, schedule, dedup }.encode()
-    }
-
-    #[test]
-    fn recover_new_cluster_resets_schedule_preserves_dedup_and_persists_replace() {
-        let old_cluster = [1u8; 16];
-        let new_cluster = [2u8; 16];
-        let mut dedup = Dedup::default();
-        dedup.first_time(NodeId(9), 4, ProposalId(77));
-        let old_cs = make_old_core_state(old_cluster, 5, alloc::vec![NodeId(0), NodeId(1), NodeId(2)], dedup);
-
-        let mut cfg = Config::new(new_cluster, NodeId(5), alloc::vec![NodeId(5), NodeId(6)], [9; 32]);
-        cfg.leader_order = alloc::vec![NodeId(6), NodeId(5)];
-        cfg.placement = true;
-        let expected_wire_id = cfg.wire_cluster_id();
-
-        let mut r = Replica::recover_new_cluster(cfg.clone(), Slot(4), old_cs, Timestamp(100)).unwrap();
-        assert_eq!(r.incarnation(), 1);
-        assert_eq!(r.emitted_index(), 5);
-        assert_eq!(r.commit_index(), 5);
-        assert_eq!(r.wire_cluster_id(), expected_wire_id);
-        assert_eq!(r.next_alloc, 5);
-        assert!(!r.phase.fenced());
-        assert_eq!(r.log_state.schedule().epoch(), (0, 0));
-        assert_eq!(r.log_state.schedule().generation(), 0);
-        assert_eq!(r.log_state.schedule().leader(Slot(5)), NodeId(6));
-        assert!(r.log_state.was_member());
-        assert!(r.log_state.dedup().contains(NodeId(9), 4, ProposalId(77)));
-
-        let mut actions = Vec::new();
-        r.poll_actions(&mut actions);
-        assert_eq!(actions.len(), 1);
-        let persisted = match actions.pop().unwrap() {
-            Action::Persist { id: PersistId(0), records, then, replace: true } => {
-                assert!(then.is_empty());
-                assert_eq!(records.len(), 2);
-                assert_eq!(Record::decode(&records[0].to_bytes()).unwrap(), Record::Incarnation(1));
-                assert!(matches!(
-                    Record::decode(&records[1].to_bytes()).unwrap(),
-                    Record::Compacted { through: Slot(4), .. }
-                ));
-                records.into_iter().map(Frame::into_bytes).collect::<Vec<_>>()
-            }
-            other => panic!("unexpected action: {other:?}"),
-        };
-
-        // Restarting from the persisted checkpoint preserves slot 5 floor and new cluster config.
-        let mut r2 = Replica::new(cfg, persisted, Timestamp(200)).unwrap();
-        assert_eq!(r2.incarnation(), 2);
-        assert_eq!(r2.emitted_index(), 5);
-        assert_eq!(r2.commit_index(), 5);
-        let mut a2 = Vec::new();
-        r2.poll_actions(&mut a2);
-        assert!(matches!(a2[..], [Action::Persist { id: PersistId(0), replace: false, .. }]));
-    }
-
-    #[test]
-    fn recover_new_cluster_rejects_invalid_inputs() {
-        let old_cluster = [1u8; 16];
-        let new_cluster = [2u8; 16];
-        let old_cs = make_old_core_state(old_cluster, 5, alloc::vec![NodeId(0), NodeId(1)], Dedup::default());
-
-        let mut bad_cfg = Config::new(new_cluster, NodeId(0), Vec::new(), [1; 32]);
-        assert!(matches!(
-            Replica::recover_new_cluster(bad_cfg.clone(), Slot(4), old_cs.clone(), Timestamp(0)),
-            Err(Error::InvalidConfig(_))
-        ));
-        bad_cfg.members = alloc::vec![NodeId(0)];
-
-        let same_cluster_cfg = Config::new(old_cluster, NodeId(0), alloc::vec![NodeId(0)], [1; 32]);
-        assert_eq!(
-            Replica::recover_new_cluster(same_cluster_cfg, Slot(4), old_cs.clone(), Timestamp(0))
-                .unwrap_err(),
-            Error::InvalidConfig("cluster_id must differ from the recovered core_state")
-        );
-
-        let good_cfg = Config::new(new_cluster, NodeId(0), alloc::vec![NodeId(0)], [1; 32]);
-        assert_eq!(
-            Replica::recover_new_cluster(good_cfg.clone(), Slot(3), old_cs.clone(), Timestamp(0))
-                .unwrap_err(),
-            Error::InvalidCoreState
-        );
-        assert_eq!(
-            Replica::recover_new_cluster(good_cfg.clone(), Slot(MAX_SLOT), old_cs, Timestamp(0)).unwrap_err(),
-            Error::InvalidCoreState
-        );
-        assert_eq!(
-            Replica::recover_new_cluster(good_cfg.clone(), Slot(u64::MAX), Bytes::new(), Timestamp(0))
-                .unwrap_err(),
-            Error::InvalidCoreState
-        );
-        assert_eq!(
-            Replica::recover_new_cluster(good_cfg, Slot(0), Bytes::from_static(b"bad"), Timestamp(0))
-                .unwrap_err(),
-            Error::InvalidCoreState
-        );
-    }
-
-    #[test]
-    fn recover_new_cluster_single_node_commits_at_next_slot_and_observer_follows() {
-        let old_cs = make_old_core_state([1u8; 16], 3, alloc::vec![NodeId(0), NodeId(1)], Dedup::default());
-        let cfg = Config::new([3u8; 16], NodeId(7), alloc::vec![NodeId(7)], [5; 32]);
-        let mut r = Replica::recover_new_cluster(cfg, Slot(2), old_cs, Timestamp(10)).unwrap();
-
-        let mut actions = Vec::new();
-        r.poll_actions(&mut actions);
-        let Action::Persist { id, .. } = actions.pop().unwrap() else { panic!("expected Persist") };
-        r.handle(Timestamp(11), Input::Persisted(id)).unwrap();
-        r.propose(Timestamp(12), Bytes::from_static(b"after-recovery")).unwrap();
-
-        let mut committed = Vec::new();
-        for step in 0..10 {
-            r.poll_actions(&mut actions);
-            if actions.is_empty() {
-                break;
-            }
-            for action in core::mem::take(&mut actions) {
-                match action {
-                    Action::Persist { id, .. } => {
-                        r.handle(Timestamp(13 + step), Input::Persisted(id)).unwrap();
-                    }
-                    Action::Commit { slot, entries } => committed.push((slot, entries.len())),
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(committed, alloc::vec![(Slot(3), 1)]);
-
-        // Outside observer with follow_interval > 0 gates initial CatchUp behind Persist(0).
-        let old_cs2 = make_old_core_state([1u8; 16], 3, alloc::vec![NodeId(0)], Dedup::default());
-        let mut obs_cfg = Config::new([4u8; 16], NodeId(99), alloc::vec![NodeId(0), NodeId(1)], [6; 32]);
-        obs_cfg.follow_interval = 100;
-        let mut obs = Replica::recover_new_cluster(obs_cfg, Slot(2), old_cs2, Timestamp(10)).unwrap();
-        assert!(!obs.log_state.was_member());
-        let mut obs_actions = Vec::new();
-        obs.poll_actions(&mut obs_actions);
-        assert!(matches!(
-            &obs_actions[..],
-            [Action::Persist { id: PersistId(0), replace: true, then, .. }] if then.len() == 2
-        ));
-    }
-
-    #[test]
-    fn recover_new_cluster_reused_node_id_advances_incarnation_past_old_dedup() {
-        let mut dedup = Dedup::default();
-        for inc in 1..=5 {
-            dedup.first_time(NodeId(0), inc, ProposalId(0));
-        }
-        let old_cs = make_old_core_state([1u8; 16], 4, alloc::vec![NodeId(0), NodeId(1)], dedup);
-        let multi_cfg = Config::new([5u8; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1)], [8; 32]);
-        let mut multi =
-            Replica::recover_new_cluster(multi_cfg, Slot(3), old_cs.clone(), Timestamp(10)).unwrap();
-        assert_eq!(multi.incarnation(), 6);
-        assert_eq!(multi.next_deadline(), None);
-        let mut multi_actions = Vec::new();
-        multi.poll_actions(&mut multi_actions);
-        assert!(matches!(
-            &multi_actions[..],
-            [Action::Persist { id: PersistId(0), then, replace: true, .. }] if then.is_empty()
-        ));
-        multi_actions.clear();
-        multi.handle_timeout(Timestamp(10)).unwrap();
-        multi.poll_actions(&mut multi_actions);
-        assert!(multi_actions.is_empty());
-        assert_eq!(multi.next_deadline(), None);
-
-        let cfg = Config::new([6u8; 16], NodeId(0), alloc::vec![NodeId(0)], [8; 32]);
-        let mut r = Replica::recover_new_cluster(cfg, Slot(3), old_cs, Timestamp(10)).unwrap();
-        assert_eq!(r.incarnation(), 6);
-        assert_eq!(r.next_deadline(), None);
-
-        let mut actions = Vec::new();
-        r.poll_actions(&mut actions);
-        let Action::Persist { id, records, then, replace: true } = actions.pop().unwrap() else {
-            panic!("expected Persist");
-        };
-        assert!(then.is_empty());
-        assert_eq!(Record::decode(&records[0].to_bytes()).unwrap(), Record::Incarnation(6));
-        r.handle_timeout(Timestamp(10)).unwrap();
-        r.poll_actions(&mut actions);
-        assert!(actions.is_empty());
-        r.handle(Timestamp(11), Input::Persisted(id)).unwrap();
-        let pid = r.propose(Timestamp(12), Bytes::from_static(b"fresh-on-reused-id")).unwrap();
-
-        let mut committed = Vec::new();
-        for step in 0..10 {
-            r.poll_actions(&mut actions);
-            if actions.is_empty() {
-                break;
-            }
-            for action in core::mem::take(&mut actions) {
-                match action {
-                    Action::Persist { id, .. } => {
-                        r.handle(Timestamp(13 + step), Input::Persisted(id)).unwrap();
-                    }
-                    Action::Committed { id, slot } => committed.push((id, slot)),
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(committed, alloc::vec![(pid, Slot(4))]);
-    }
-}
+mod tests;

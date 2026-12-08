@@ -1,4 +1,4 @@
-//! Canonical Wire v4 encoding of network packets (spec §7).
+//! Canonical Wire v5 encoding of network packets (spec §7).
 //!
 //! Little-endian, fixed-width integers, zero-copy payloads and 2-segment [`Frame`]
 //! emission for large `Data`/`RecordRequest` frames. Every length is checked against the
@@ -6,24 +6,23 @@
 
 mod io;
 
-#[cfg(test)]
-pub(crate) use crate::api::outbound_class;
-#[cfg(test)]
-pub(crate) use io::has_coalesce_pair;
-use io::{DATA_ID_LEN, decode_body, write_sub_message};
 pub(crate) use io::{coalesce_outbound, put_data_id, put_head, put_opt_proposal, put_value};
+#[cfg(test)]
+pub(crate) use io::{has_coalesce_pair, seal_wire_crc};
 
 use alloc::vec::Vec;
 use bytes::{BufMut, Bytes};
 
 use crate::api::OutboundClass;
 use crate::batch::DataId;
+use crate::crc::crc32c_append;
 use crate::frame::Frame;
 use crate::proposal::{Proposal, ValueKey};
 use crate::types::{NodeId, Slot, Step};
 pub(crate) use crate::wire::{DecodeError, MAGIC, Reader, WIRE_VERSION};
+use io::{DATA_ID_LEN, decode_body, prefix_crc_v5, write_sub_message};
 
-pub(crate) const HEADER_LEN: usize = 38;
+pub(crate) const HEADER_LEN: usize = 50;
 
 pub(crate) const FLAG_BROADCAST: u8 = 0x01;
 pub(crate) const FLAG_HAS_EXT: u8 = 1 << 1;
@@ -33,10 +32,11 @@ pub(crate) const MAX_BATCH_MESSAGES: usize = 256;
 pub(crate) const COALESCE_MAX_FRAME_BYTES: usize = 1024;
 pub(crate) const COALESCE_MAX_PACKET_BYTES: usize = 64 * 1024;
 
-/// Decoded fixed Wire v4 packet header, for multi-group routing without decoding the body.
+/// Decoded fixed Wire v5 packet header, for multi-group routing without decoding the body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct PacketHeader {
-    /// Wire protocol version (`4`).
+    /// Wire protocol version (`5`).
     pub version: u8,
     /// Header flags (`bit 0 = broadcast`, `bit 1 = has_ext`, `bits 2..3 = outbound class`).
     pub flags: u8,
@@ -48,6 +48,8 @@ pub struct PacketHeader {
     pub to: NodeId,
     /// Sender's held commit index.
     pub commit_index: u64,
+    /// Sender's incarnation counter.
+    pub from_incarnation: u64,
     /// Number of sub-messages carried in this packet (`1..=256`).
     pub msg_count: u16,
 }
@@ -66,7 +68,8 @@ impl PacketHeader {
     }
 }
 
-/// Inspects a Wire v4 packet header without allocating or decoding sub-messages.
+/// Inspects a Wire v5 packet header without allocating or decoding sub-messages or
+/// verifying the full-packet CRC-32C.
 #[must_use]
 pub fn peek_header(bytes: &[u8]) -> Option<PacketHeader> {
     if bytes.len() < HEADER_LEN || bytes[0..2] != MAGIC || bytes[2] != WIRE_VERSION {
@@ -77,20 +80,32 @@ pub fn peek_header(bytes: &[u8]) -> Option<PacketHeader> {
         return None;
     }
     let mut cluster_id = [0u8; 16];
-    cluster_id.copy_from_slice(&bytes[4..20]);
-    let from = NodeId(u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]));
-    let to = NodeId(u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]));
+    cluster_id.copy_from_slice(&bytes[8..24]);
+    let from = NodeId(u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]));
+    let to = NodeId(u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]));
     if flags & FLAG_BROADCAST != 0 && to.0 != u32::MAX {
         return None;
     }
     let commit_index = u64::from_le_bytes([
-        bytes[28], bytes[29], bytes[30], bytes[31], bytes[32], bytes[33], bytes[34], bytes[35],
+        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
     ]);
-    let msg_count = u16::from_le_bytes([bytes[36], bytes[37]]);
+    let from_incarnation = u64::from_le_bytes([
+        bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
+    ]);
+    let msg_count = u16::from_le_bytes([bytes[48], bytes[49]]);
     if !(1..=MAX_BATCH_MESSAGES as u16).contains(&msg_count) {
         return None;
     }
-    Some(PacketHeader { version: WIRE_VERSION, flags, cluster_id, from, to, commit_index, msg_count })
+    Some(PacketHeader {
+        version: WIRE_VERSION,
+        flags,
+        cluster_id,
+        from,
+        to,
+        commit_index,
+        from_incarnation,
+        msg_count,
+    })
 }
 
 /// Fields every packet carries.
@@ -100,13 +115,14 @@ pub(crate) struct Envelope {
     pub from: NodeId,
     pub to: NodeId,
     pub commit_index: u64,
+    pub from_incarnation: u64,
     pub broadcast: bool,
 }
 
 /// A proposal as it appears in a reply: its value may be elided when the requester
 /// already holds it (same key as the request's proposal).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct WireProposal {
     pub priority: u64,
     pub key: ValueKey,
@@ -123,7 +139,7 @@ impl WireProposal {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) enum Body {
     RecordRequest {
         slot: Slot,
@@ -272,7 +288,7 @@ impl Body {
 
 /// What the receiver expects from every message.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct WireCtx {
     pub cluster_id: [u8; 16],
     pub max_message_bytes: u32,
@@ -291,10 +307,12 @@ fn write_header(out: &mut Vec<u8>, env: &Envelope, class: OutboundClass, msg_cou
     out.put_u8(WIRE_VERSION);
     let flags = (if env.broadcast { FLAG_BROADCAST } else { 0 }) | class.encode_wire_bits();
     out.put_u8(flags);
+    out.put_u32_le(0);
     out.put_slice(&env.cluster_id);
     out.put_u32_le(env.from.0);
     out.put_u32_le(if env.broadcast { u32::MAX } else { env.to.0 });
     out.put_u64_le(env.commit_index);
+    out.put_u64_le(env.from_incarnation);
     out.put_u16_le(msg_count);
 }
 
@@ -311,6 +329,7 @@ fn encode_single_frame(env: &Envelope, body: &Body) -> Frame {
     write_header(&mut out, env, body.class(), 1);
     let tail = write_sub_message(&mut out, body, split);
     debug_assert_eq!(out.len(), out.capacity());
+    io::seal_wire_crc(&mut out, tail.as_deref().unwrap_or(&[]));
     match tail {
         Some(tail) => Frame::from_parts(Bytes::from(out), tail),
         None => Frame::from_bytes(Bytes::from(out)),
@@ -325,10 +344,18 @@ impl Message {
     pub fn encode_broadcast_frame(
         cluster_id: [u8; 16],
         from: NodeId,
+        from_incarnation: u64,
         commit_index: u64,
         body: &Body,
     ) -> Frame {
-        let env = Envelope { cluster_id, from, to: NodeId(u32::MAX), commit_index, broadcast: true };
+        let env = Envelope {
+            cluster_id,
+            from,
+            to: NodeId(u32::MAX),
+            commit_index,
+            from_incarnation,
+            broadcast: true,
+        };
         encode_single_frame(&env, body)
     }
 
@@ -355,17 +382,25 @@ pub(crate) fn decode_header<'a>(
     if buf.len() > ctx.max_message_bytes as usize {
         return Err(DecodeError::TooLarge);
     }
-    let mut r = Reader::new(buf);
-    if r.take(2)? != MAGIC {
+    if buf.len() < HEADER_LEN {
+        return Err(DecodeError::Truncated);
+    }
+    if buf[0..2] != MAGIC {
         return Err(DecodeError::BadMagic);
     }
-    if r.u8()? != WIRE_VERSION {
+    if buf[2] != WIRE_VERSION {
         return Err(DecodeError::BadVersion);
     }
-    let flags = r.u8()?;
+    let flags = buf[3];
+    let expected_crc = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if crc32c_append(prefix_crc_v5(flags, &buf[0..4]), &buf[8..]) != expected_crc {
+        return Err(DecodeError::BadChecksum);
+    }
     if flags & CRITICAL_MASK != 0 {
         return Err(DecodeError::BadTag);
     }
+    let mut r = Reader::new(buf);
+    r.take(8)?;
     if r.take(16)? != ctx.cluster_id {
         return Err(DecodeError::WrongCluster);
     }
@@ -376,6 +411,7 @@ pub(crate) fn decode_header<'a>(
         return Err(DecodeError::BadTag);
     }
     let commit_index = r.u64()?;
+    let from_incarnation = r.u64()?;
     let msg_count = r.u16()? as usize;
     if !(1..=MAX_BATCH_MESSAGES).contains(&msg_count) {
         return Err(DecodeError::BadTag);
@@ -384,7 +420,11 @@ pub(crate) fn decode_header<'a>(
         let ext_len = r.u16()? as usize;
         r.take(ext_len)?;
     }
-    Ok((Envelope { cluster_id: ctx.cluster_id, from, to, commit_index, broadcast }, msg_count, r))
+    Ok((
+        Envelope { cluster_id: ctx.cluster_id, from, to, commit_index, from_incarnation, broadcast },
+        msg_count,
+        r,
+    ))
 }
 
 #[inline]
@@ -438,6 +478,7 @@ impl Packet {
             let _ = write_sub_message(&mut out, body, false);
         }
         debug_assert_eq!(out.len(), out.capacity());
+        io::seal_wire_crc(&mut out, &[]);
         Frame::from_bytes(Bytes::from(out))
     }
 

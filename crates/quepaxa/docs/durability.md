@@ -63,7 +63,7 @@ fn settle(r: &mut Replica, disk: &mut Vec<Bytes>) -> Vec<Bytes> {
 let config = |seed| Config::new([7; 16], NodeId(0), vec![NodeId(0)], seed);
 let mut disk = Vec::new();
 
-let mut replica = Replica::new(config([1; 32]), [], Timestamp(0))?;
+let mut replica = Replica::bootstrap(config([1; 32]), Timestamp(0))?;
 settle(&mut replica, &mut disk);
 replica.propose(Timestamp(0), Bytes::from_static(b"a"))?;
 settle(&mut replica, &mut disk);

@@ -14,7 +14,7 @@ use crate::types::{NodeId, ProposalId};
 const INCARNATIONS_KEPT: usize = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 struct Window {
     /// Every id below this was seen.
     below: u64,
@@ -23,7 +23,7 @@ struct Window {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct Dedup {
     origins: BTreeMap<NodeId, BTreeMap<u64, Window>>,
 }
@@ -98,6 +98,14 @@ impl Dedup {
             w.below += 1;
         }
         true
+    }
+
+    pub(crate) fn has_origin(&self, origin: NodeId) -> bool {
+        self.origins.contains_key(&origin)
+    }
+
+    pub(crate) fn max_incarnations(&self) -> impl Iterator<Item = (NodeId, u64)> + '_ {
+        self.origins.iter().filter_map(|(&origin, incs)| incs.keys().next_back().map(|&inc| (origin, inc)))
     }
 
     /// Smallest incarnation greater than every incarnation recorded for `origin` (1 if none).

@@ -32,7 +32,7 @@ pub(super) enum Health {
 
 /// Calibration state of smoothed persist latency.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum UsualLatency {
     #[default]
     Uncalibrated,
@@ -42,7 +42,7 @@ enum UsualLatency {
 }
 
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct Disk {
     /// Writes issued and not yet durable: id and when.
     writes: VecDeque<(u64, Timestamp)>,

@@ -16,7 +16,7 @@ const FIRST_STEP: Step = 4;
 
 /// A recorder's answer to this proposer's request at `req_step`, values already resolved.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct Reply {
     pub req_step: Step,
     pub step: Step,
@@ -36,7 +36,7 @@ pub(crate) enum Progress {
 
 /// Whether a slot proposer acts as the slot's agreed leader at step 4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) enum ProposerRole {
     /// Agreed leader for the slot: uses `LEADER_PRIORITY` on step 4.
     Leader,
@@ -44,7 +44,7 @@ pub(crate) enum ProposerRole {
     Follower,
 }
 
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub(crate) struct SlotProposer {
     /// Original recorder order (determines `rng.priority()` draw order).
     recorders: Vec<NodeId>,
@@ -214,10 +214,11 @@ impl SlotProposer {
         match self.step % 4 {
             0 => {
                 if self.step == FIRST_STEP
-                    && firsts().all(|f| f.is_some_and(|f| f.priority == LEADER_PRIORITY))
+                    && self.role == ProposerRole::Leader
+                    && firsts()
+                        .all(|f| f.is_some_and(|f| f.priority == LEADER_PRIORITY && f.key == self.p.key))
                 {
-                    let v = firsts().flatten().next().cloned();
-                    return self.decide(v);
+                    return self.decide(Some(self.p.clone()));
                 }
                 if let Some(best) = firsts().flatten().max().cloned() {
                     self.p = best;
@@ -330,6 +331,18 @@ mod tests {
         p.on_reply(NodeId(0), reply(prop(3, 7, 0)), &mut rng);
         assert_eq!(p.on_reply(NodeId(1), reply(prop(9, 8, 0)), &mut rng), Progress::Advanced);
         assert!(p.requests().all(|(_, q)| *q == prop(9, 8, 0)));
+    }
+
+    #[test]
+    fn fast_path_rejects_quorum_matching_firsts_with_foreign_value_key() {
+        let mut rng = rng();
+        let leader = prop(0, 0, 0);
+        let foreign = Proposal { priority: LEADER_PRIORITY, ..prop(LEADER_PRIORITY, 1, 0) };
+        let mut p = SlotProposer::new(ids(3), ProposerRole::Leader, leader, &mut rng);
+        let reply = Reply { req_step: FIRST_STEP, step: FIRST_STEP, first: Some(foreign), prev_agg: None };
+        p.on_reply(NodeId(0), reply.clone(), &mut rng);
+        assert_ne!(p.on_reply(NodeId(1), reply, &mut rng), Progress::Decided(prop(0, 0, 0)));
+        assert!(p.decided().is_none(), "fast path must require f.key == self.p.key");
     }
 
     fn feed(

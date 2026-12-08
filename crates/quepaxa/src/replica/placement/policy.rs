@@ -40,7 +40,7 @@ pub(in crate::replica) struct Periods {
 /// The leader in force as this replica saw it start. Built only from a `now` the replica
 /// was given, so a tenure never starts at the clock's zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(in crate::replica) struct Tenure {
     leader: NodeId,
     since: Timestamp,
@@ -49,7 +49,7 @@ pub(in crate::replica) struct Tenure {
 /// What placement is doing about the leader in force: nothing, keeping track of a member
 /// that keeps a gain over it, or waiting for its own order change to resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(in crate::replica) enum Pending {
     Idle,
     Tracking(Target),
@@ -58,7 +58,7 @@ pub(in crate::replica) enum Pending {
 
 /// The member that has kept a gain over `leader`, and since when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(in crate::replica) struct Target {
     pub(in crate::replica) member: NodeId,
     pub(in crate::replica) leader: NodeId,
@@ -66,7 +66,7 @@ pub(in crate::replica) struct Target {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(in crate::replica) struct Exclusion {
     pub(in crate::replica) until: Timestamp,
     /// Holds this exclusion lasts: doubled each time the member is demoted again before it
@@ -77,7 +77,7 @@ pub(in crate::replica) struct Exclusion {
 /// Per-round samples (microseconds): count, sum, sum of squares, and the first and latest
 /// rounds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(in crate::replica) struct Led {
     pub(in crate::replica) count: u64,
     pub(in crate::replica) sum: u128,
@@ -132,7 +132,7 @@ impl Led {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(in crate::replica) struct Policy {
     tenure: Tenure,
     pending: Pending,

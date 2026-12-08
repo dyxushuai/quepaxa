@@ -62,7 +62,7 @@ impl OutboundClass {
     }
 }
 
-/// Traffic class of an encoded frame, inspected from its Wire v4 header flags.
+/// Traffic class of an encoded frame, inspected from its Wire v5 header flags.
 #[inline]
 pub(crate) fn outbound_class(frame: &crate::frame::Frame) -> OutboundClass {
     let head = frame.head();
@@ -74,7 +74,8 @@ pub(crate) fn outbound_class(frame: &crate::frame::Frame) -> OutboundClass {
 
 /// A message to send to one peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
+#[non_exhaustive]
 pub struct Outbound {
     /// Destination replica.
     pub to: NodeId,
@@ -83,6 +84,13 @@ pub struct Outbound {
 }
 
 impl Outbound {
+    /// Creates an outbound message frame addressed to `to`.
+    #[inline]
+    #[must_use]
+    pub const fn new(to: NodeId, frame: crate::frame::Frame) -> Self {
+        Self { to, frame }
+    }
+
     /// Traffic class of this message, for transports that separate streams per peer.
     #[inline]
     #[must_use]
@@ -93,7 +101,7 @@ impl Outbound {
 
 /// Why a local proposal is no longer tracked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 #[non_exhaustive]
 pub enum DropReason {
     /// The replica fenced itself after a storage failure. As after a crash, the outcome is
@@ -111,7 +119,7 @@ pub enum DropReason {
 
 /// Work the caller must carry out, in the order returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 #[non_exhaustive]
 pub enum Action {
     /// Durably append `records` after every earlier `Persist`, then send `then`, then
@@ -204,7 +212,7 @@ pub enum Action {
 /// within one incarnation; gauges (marked) go up and down.
 /// [`guide::tuning`](crate::guide::tuning) says what unusual values indicate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 #[non_exhaustive]
 pub struct Metrics {
     /// Network messages that failed to decode or came from a non-member.
@@ -217,8 +225,9 @@ pub struct Metrics {
     pub slots_decided: u64,
     /// Decisions this replica's proposers reached on the leader fast path.
     pub fast_path_decisions: u64,
-    /// Decided batches whose entries could not be decoded (committed as empty). Always 0
-    /// unless replicas run incompatible versions.
+    /// Decided batches whose entries could not be decoded (causing the replica to fence
+    /// without emitting an empty commit). Always 0 unless replicas run incompatible versions
+    /// or corrupt state is encountered.
     pub corrupt_batches: u64,
     /// Batches of entries forwarded to the leader.
     pub forwarded: u64,

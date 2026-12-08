@@ -215,6 +215,8 @@ fn safety_modules_never_read_clock_or_timing_params() {
         "crates/quepaxa/src/replica/log_state/inspect.rs",
         "crates/quepaxa/src/replica/log_state/replay.rs",
         "crates/quepaxa/src/replica/log_state/watermarks.rs",
+        "crates/quepaxa/src/replica/reservation.rs",
+        "crates/quepaxa/src/replica/rules.rs",
         "crates/quepaxa/src/rng.rs",
         "crates/quepaxa/src/schedule.rs",
         "crates/quepaxa/src/wire.rs",

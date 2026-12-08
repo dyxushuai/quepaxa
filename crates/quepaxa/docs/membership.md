@@ -137,7 +137,7 @@ Groups can be cloned, split, or drained into another group using four core primi
   - **Pattern A (fresh child log at `Slot(0)`, recommended for online splits):** Commit a
     deterministic split barrier entry on the parent at `split_slot`. As each replica applies
     `split_slot`, capture the child's deterministic state from the parent's applied prefix up to
-    `split_slot` and start every child replica via [`Replica::new`](crate::Replica::new) with
+    `split_slot` and start every child replica via [`Replica::bootstrap`](crate::Replica::bootstrap) with
     a distinct `cluster_id` and empty durable records (`[]`). Because every child starts at
     `Slot(0)`, no cross-replica `through` synchronization is required.
   - **Pattern B (inherited `dedup` and `through + 1` floor via `recover_new_cluster`):**

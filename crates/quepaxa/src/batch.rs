@@ -49,7 +49,8 @@ const HEADER_FLAGS: u32 = HEDGE_FLAG | HAS_REFS_FLAG | HAS_CHANGES_FLAG;
 
 /// One application payload committed in the log, tagged with where it was proposed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
+#[non_exhaustive]
 pub struct Entry {
     /// Replica that accepted the proposal.
     pub origin: NodeId,
@@ -61,9 +62,18 @@ pub struct Entry {
     pub payload: Bytes,
 }
 
+impl Entry {
+    /// Creates a committed log entry.
+    #[inline]
+    #[must_use]
+    pub const fn new(origin: NodeId, incarnation: u64, id: ProposalId, payload: Bytes) -> Self {
+        Self { origin, incarnation, id, payload }
+    }
+}
+
 /// What an entry in a batch is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) enum Kind {
     /// Application data, handed to the application in `Commit`.
     App,
@@ -75,7 +85,7 @@ pub(crate) enum Kind {
 
 /// An entry as carried in a batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct Item {
     pub entry: Entry,
     pub kind: Kind,
@@ -99,7 +109,7 @@ pub(crate) struct DataId {
 /// A reference to a data batch in a slot value. `len` and `crc` check the content, they do
 /// not identify it: a batch whose bytes disagree with them is malformed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct Ref {
     pub id: DataId,
     pub len: u32,
@@ -108,7 +118,7 @@ pub(crate) struct Ref {
 
 /// One element of a slot value or forward: an inline entry, or a reference to a data batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) enum Piece {
     Entry(Item),
     Ref(Ref),

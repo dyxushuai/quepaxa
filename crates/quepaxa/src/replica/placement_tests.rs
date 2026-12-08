@@ -12,7 +12,7 @@ const MEMBERS: [NodeId; 3] = [NodeId(0), NodeId(1), NodeId(2)];
 fn placed(me: u32) -> Replica {
     let mut cfg = Config::new([3; 16], NodeId(me), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     cfg.placement = true;
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     r.handle(Timestamp(0), Input::Persisted(PersistId(0))).unwrap();
@@ -305,7 +305,7 @@ fn writes_are_counted_by_origin_and_reads_are_not() {
 fn a_restarted_replica_measures_afresh() {
     let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     cfg.placement = true;
-    let r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     assert!(!r.placement.as_ref().unwrap().has_state());
     assert_eq!(r.placement.as_ref().unwrap().next_probe_at(), None);
 }
@@ -445,7 +445,7 @@ fn a_tenure_starts_when_the_replica_starts_not_at_the_clocks_epoch() {
     let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     cfg.placement = true;
     let start = Timestamp(1_000 * PROBE_INTERVAL);
-    let r = Replica::new(cfg, [], start).unwrap();
+    let r = Replica::bootstrap(cfg, start).unwrap();
     assert_eq!(r.placement.as_ref().unwrap().tenure().since(), start);
 }
 
@@ -455,7 +455,7 @@ fn note_peer_rtt_seeds_quorum_rtt_and_probe_peer_rtt_false_skips_probes() {
     let mut cfg = Config::new([3; 16], NodeId(0), members, [9; 32]);
     cfg.placement = true;
     cfg.probe_peer_rtt = false;
-    let mut r = Replica::new(cfg, [], Timestamp(10 * MS)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(10 * MS)).unwrap();
     assert!(!r.is_idle(), "pending initial Persist");
     let mut out = Vec::new();
     r.poll_actions(&mut out);

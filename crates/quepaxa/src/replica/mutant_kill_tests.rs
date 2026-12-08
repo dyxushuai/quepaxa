@@ -161,10 +161,11 @@ fn advance_committed_and_on_message_branches() {
     };
     let encode_msg = |from: u32, to: u32, commit_index: u64, body: Body| {
         let env = Envelope {
-            cluster_id: [3; 16],
+            cluster_id: super::tests::r_wire_id(),
             from: NodeId(from),
             to: NodeId(to),
             commit_index,
+            from_incarnation: 1,
             broadcast: false,
         };
         Input::Message(Message { env, body }.encode())
@@ -186,7 +187,7 @@ fn advance_committed_and_on_message_branches() {
     for (interval, expect_timer) in [(0u64, false), (5_000_000u64, true)] {
         let mut cfg = Config::new([3; 16], NodeId(9), members.clone(), [9; 32]);
         cfg.follow_interval = interval;
-        let mut obs = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        let mut obs = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         persist_all(&mut obs);
         obs.follow.stop();
         obs.learn(Slot(0), proposal(1, 0, 1), false, Some(NodeId(0)), true);
@@ -199,7 +200,7 @@ fn advance_committed_and_on_message_branches() {
     let mut obs_cfg = Config::new([3; 16], NodeId(9), members.clone(), [9; 32]);
     obs_cfg.follow_interval = 10_000_000;
     obs_cfg.retransmit_interval = 1_000_000;
-    let mut obs = Replica::new(obs_cfg, [], Timestamp(0)).unwrap();
+    let mut obs = Replica::bootstrap(obs_cfg, Timestamp(0)).unwrap();
     persist_all(&mut obs);
 
     // Outside self-send and wrong destination are rejected; unknown peers on an outside replica
@@ -224,7 +225,7 @@ fn advance_committed_and_on_message_branches() {
             _ => None,
         })
     };
-    let mut obs_follow = Replica::new(obs.cfg.clone(), [], Timestamp(0)).unwrap();
+    let mut obs_follow = Replica::bootstrap(obs.cfg.clone(), Timestamp(0)).unwrap();
     persist_all(&mut obs_follow);
     obs_follow
         .handle(
@@ -288,7 +289,7 @@ fn advance_committed_and_on_message_branches() {
         let mut cfg = Config::new([3; 16], NodeId(me), members.clone(), [9; 32]);
         cfg.tune_in_flight_slots = true;
         cfg.retransmit_interval = 1_000_000_000;
-        let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         persist_all(&mut r);
         r.learn(Slot(0), proposal(1, 0, 1), false, Some(NodeId(0)), true);
         persist_all(&mut r);

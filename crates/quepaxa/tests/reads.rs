@@ -23,7 +23,7 @@ impl Net {
             .map(|id| {
                 let mut cfg = config(&[0, 1, 2]);
                 cfg.id = NodeId(id);
-                Replica::new(cfg, [], Timestamp(0)).unwrap()
+                Replica::bootstrap(cfg, Timestamp(0)).unwrap()
             })
             .collect();
         let mut net = Self { rs, now: Timestamp(0), seen: Vec::new(), persists: 0 };
@@ -177,7 +177,7 @@ fn reads_requested_together_share_one_round_and_count_against_the_limit() {
 
     let mut cfg = config(&[0]);
     cfg.max_outstanding_proposals = 3;
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     common::settle(&mut r, &mut Vec::new());
     r.propose(Timestamp(0), Bytes::new()).unwrap();
     drain(&mut r);
@@ -190,7 +190,7 @@ fn reads_requested_together_share_one_round_and_count_against_the_limit() {
 
 #[test]
 fn fencing_drops_pending_reads() {
-    let mut r = Replica::new(config(&[0, 1, 2]), [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(config(&[0, 1, 2]), Timestamp(0)).unwrap();
     common::settle(&mut r, &mut Vec::new());
     let write = r.propose(Timestamp(0), Bytes::new()).unwrap();
     let mut actions = drain(&mut r);

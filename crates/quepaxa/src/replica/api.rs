@@ -331,6 +331,10 @@ impl Replica {
         if !batch::fits_alone(&item, self.cfg.max_batch_bytes as usize) {
             return Err(Error::PayloadTooLarge);
         }
+        let weight = batch::piece_weight(&crate::batch::Piece::Entry(item.clone()));
+        if self.entries.own_bytes() + weight > self.cfg.outstanding_bytes_cap() {
+            return Err(Error::Busy);
+        }
         self.next_proposal += 1;
         self.entries.submit(self.now, item);
         Ok(id)

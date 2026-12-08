@@ -52,5 +52,5 @@ pub fn ordered(id: u32, order: &[u32]) -> Replica {
     let mut cfg = config(&[0, 1, 2]);
     cfg.id = NodeId(id);
     cfg.leader_order = order.iter().copied().map(NodeId).collect();
-    Replica::new(cfg, [], T0).unwrap()
+    Replica::bootstrap(cfg, T0).unwrap()
 }

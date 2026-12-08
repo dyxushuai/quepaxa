@@ -2,11 +2,30 @@
 
 use alloc::vec::Vec;
 
-use super::{BatchView, Entries};
+#[cfg(test)]
+pub(in crate::replica) struct BatchView {
+    pub(in crate::replica) seq: u64,
+    pub(in crate::replica) key: crate::proposal::ValueKey,
+    pub(in crate::replica) slot: Option<u64>,
+    pub(in crate::replica) handed: bool,
+    pub(in crate::replica) entries: Vec<(NodeId, u64, ProposalId)>,
+}
+
+use super::Entries;
 use crate::batch::Piece;
-use crate::types::{NodeId, ProposalId};
+use crate::types::{NodeId, ProposalId, Timestamp};
 
 impl Entries {
+    pub(in crate::replica) fn received(
+        &mut self,
+        pieces: Vec<Piece>,
+        to_pending: bool,
+        cap: usize,
+        now: Timestamp,
+    ) -> bool {
+        self.received_capped(pieces, to_pending, cap, usize::MAX, now)
+    }
+
     pub(in crate::replica) fn pending_keys(&self) -> impl Iterator<Item = (NodeId, u64, ProposalId)> + '_ {
         self.pending.iter().filter_map(|p| match p {
             Piece::Entry(i) => Some(i.key()),
@@ -35,7 +54,7 @@ impl Entries {
     }
 }
 
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 mod route_model_tests {
     use bytes::Bytes;
 
@@ -181,6 +200,7 @@ mod batch_unit_tests {
                 kind: Kind::App,
                 hedged: false,
                 at: super::super::At::Pending,
+                bytes: 0,
                 copied: false,
             },
         );

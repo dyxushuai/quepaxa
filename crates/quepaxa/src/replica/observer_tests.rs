@@ -38,7 +38,7 @@ impl MiniCluster {
             if observers.contains(&id) {
                 cfg.follow_interval = follow_ms * MS;
             }
-            replicas[id as usize] = Some(Replica::new(cfg, [], Timestamp(0)).unwrap());
+            replicas[id as usize] = Some(Replica::bootstrap(cfg, Timestamp(0)).unwrap());
         }
         let mut c = Self {
             replicas,
@@ -256,7 +256,7 @@ fn observer_installs_snapshot_when_voters_compact_and_keeps_following() {
     // Start a brand-new observer after all voters compacted slots 0..=snap_slot.
     let mut cfg = Config::new([3; 16], NodeId(3), vec![NodeId(0), NodeId(1), NodeId(2)], [4; 32]);
     cfg.follow_interval = 50 * MS;
-    c.replicas.push(Some(Replica::new(cfg, [], c.now).unwrap()));
+    c.replicas.push(Some(Replica::bootstrap(cfg, c.now).unwrap()));
     c.disks.push(Vec::new());
     c.retired.push(None);
     c.read_ready.push(Vec::new());
@@ -343,7 +343,7 @@ fn observer_read_barrier_completes_on_empty_cluster() {
     // Initial CatchUp requests are gated behind the Incarnation persist.
     let mut cfg = Config::new([3; 16], NodeId(3), vec![NodeId(0), NodeId(1), NodeId(2)], [7; 32]);
     cfg.follow_interval = 50 * MS;
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     let catchups = out

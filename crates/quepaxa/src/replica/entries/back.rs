@@ -94,7 +94,7 @@ impl Entries {
         let handed = b.handed;
         let refs = b.refs;
         self.take_back(seq, pieces, handed, dedup, |s, p| {
-            #[cfg(feature = "model")]
+            #[cfg(quepaxa_model)]
             if let Piece::Entry(e) = &p {
                 if !s.mine(e) {
                     s.probes.d2_foreign += u64::from(handed);
@@ -197,7 +197,9 @@ impl Entries {
             }
             hedged += 1;
             self.changes += usize::from(super::is_change(&e));
-            self.pending.push_front(Piece::Entry(e));
+            let piece = Piece::Entry(e);
+            self.pending_bytes = self.pending_bytes.saturating_add(batch::piece_weight(&piece) as u32);
+            self.pending.push_front(piece);
         }
         hedged
     }
@@ -253,6 +255,9 @@ impl Entries {
         let left = ids.into_iter().filter_map(|id| self.leave(id)).collect();
         self.pending.clear();
         self.relayed.clear();
+        self.pending_bytes = 0;
+        self.relayed_bytes = 0;
+        self.own_bytes = 0;
         self.forwarded.clear();
         self.forwarded_by_time.clear();
         self.batches.clear();

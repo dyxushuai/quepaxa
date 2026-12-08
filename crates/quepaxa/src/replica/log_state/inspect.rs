@@ -2,18 +2,18 @@
 
 #[cfg(test)]
 use alloc::collections::BTreeSet;
-#[cfg(any(test, feature = "model"))]
+#[cfg(any(test, quepaxa_model))]
 use alloc::format;
-#[cfg(any(test, feature = "model"))]
+#[cfg(any(test, quepaxa_model))]
 use alloc::string::String;
-#[cfg(any(test, feature = "model"))]
+#[cfg(any(test, quepaxa_model))]
 use alloc::vec::Vec;
 #[cfg(test)]
 use bytes::Bytes;
 
-#[cfg(any(test, feature = "model"))]
+#[cfg(any(test, quepaxa_model))]
 use super::LogState;
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 use crate::proposal::Proposal;
 #[cfg(test)]
 use crate::proposal::Proposal as TestProposal;
@@ -21,10 +21,10 @@ use crate::proposal::Proposal as TestProposal;
 use crate::recorder::Register;
 #[cfg(test)]
 use crate::schedule::{BatchKind, Schedule};
-#[cfg(any(test, feature = "model"))]
+#[cfg(any(test, quepaxa_model))]
 use crate::types::{NodeId, Slot};
 
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 impl LogState {
     pub(in crate::replica) fn record_decided_step(&mut self, slot: Slot, proposal: &Proposal, step: u32) {
         self.decided_steps.insert(slot, (proposal.clone(), step));
@@ -64,7 +64,7 @@ impl LogState {
     }
 }
 
-#[cfg(any(test, feature = "model"))]
+#[cfg(any(test, quepaxa_model))]
 impl LogState {
     pub(in crate::replica) fn check_invariants(&self, me: NodeId) -> Result<(), String> {
         let floor = self.floor();

@@ -36,7 +36,7 @@ pub(super) const ACTIVE_FOR: u64 = 4 * PROBE_INTERVAL;
 /// Explicit lifecycle for round-trip probing: idle until an application entry is applied,
 /// then probing once per `PROBE_INTERVAL` until `ACTIVE_FOR` elapses after the last write.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum ProbeSchedule {
     #[default]
     Idle,
@@ -79,7 +79,7 @@ impl ProbeSchedule {
 
 /// Strided reservoir of own commit latencies (nanoseconds) for one probe round's p90 tail.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 struct LatencySampler {
     samples: Vec<u64>,
     seen: u64,
@@ -153,7 +153,7 @@ pub(super) struct TickOutput {
 
 /// Standalone leader-placement state: probing, latency/rate tracking, ranking, and policy.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct Placement {
     /// Smoothed round trip to each member, in nanoseconds, and when it was last sampled.
     rtt: BTreeMap<NodeId, (u64, Timestamp)>,

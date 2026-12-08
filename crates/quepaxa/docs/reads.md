@@ -25,7 +25,7 @@ use bytes::Bytes;
 use quepaxa::{Action, Config, Input, NodeId, Replica, Timestamp};
 
 let cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0)], [9; 32]);
-let mut replica = Replica::new(cfg, [], Timestamp(0))?;
+let mut replica = Replica::bootstrap(cfg, Timestamp(0))?;
 let mut state = std::collections::BTreeMap::new();
 let mut actions = Vec::new();
 let mut answer = None;

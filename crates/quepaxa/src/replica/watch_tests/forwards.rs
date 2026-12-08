@@ -236,10 +236,11 @@ fn control_messages_do_not_trigger_speculative_catch_up() {
     let mut out = Vec::new();
     let ack = Message {
         env: Envelope {
-            cluster_id: [1; 16],
+            cluster_id: r.wire_cluster_id(),
             from: NodeId(0),
             to: NodeId(1),
             commit_index: 10,
+            from_incarnation: 1,
             broadcast: false,
         },
         body: Body::ForwardAck { seqs: Vec::new() },

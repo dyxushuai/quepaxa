@@ -4,15 +4,28 @@
 use alloc::vec::Vec;
 use bytes::{BufMut, Bytes};
 
+use crate::crc::crc32c;
 use crate::dedup::Dedup;
 use crate::schedule::{MAX_MEMBERS, Schedule};
 use crate::types::NodeId;
 use crate::wire::{DecodeError, Reader};
 
 /// Only this version is read; earlier ones are rejected (no compatibility before 1.0).
-const VERSION: u8 = 6;
+const VERSION: u8 = 7;
 const FLAG_HAS_EXT: u8 = 0x01;
 const CRITICAL_MASK: u8 = 0xF0;
+
+fn verify_and_strip_crc(buf: &Bytes) -> Result<Bytes, DecodeError> {
+    if buf.len() < 4 {
+        return Err(DecodeError::Truncated);
+    }
+    let split = buf.len() - 4;
+    let expected = u32::from_le_bytes([buf[split], buf[split + 1], buf[split + 2], buf[split + 3]]);
+    if crc32c(&buf[..split]) != expected {
+        return Err(DecodeError::BadChecksum);
+    }
+    Ok(buf.slice(..split))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CoreState {
@@ -39,6 +52,8 @@ impl CoreState {
         }
         self.schedule.encode(&mut out);
         self.dedup.encode(&mut out);
+        let crc = crc32c(&out);
+        out.put_u32_le(crc);
         Bytes::from(out)
     }
 
@@ -47,7 +62,8 @@ impl CoreState {
         members: &[NodeId],
         expected_cluster_id: [u8; 16],
     ) -> Result<Self, DecodeError> {
-        let mut r = Reader::new(buf);
+        let payload = verify_and_strip_crc(buf)?;
+        let mut r = Reader::new(&payload);
         let version = r.u8()?;
         if version != VERSION {
             return Err(DecodeError::BadVersion);
@@ -89,7 +105,8 @@ impl CoreState {
     }
 
     pub fn decode_for_recovery(buf: &Bytes) -> Result<Self, DecodeError> {
-        let mut r = Reader::new(buf);
+        let payload = verify_and_strip_crc(buf)?;
+        let mut r = Reader::new(&payload);
         let version = r.u8()?;
         if version != VERSION {
             return Err(DecodeError::BadVersion);
@@ -139,6 +156,18 @@ mod tests {
         (0..3).map(NodeId).collect()
     }
 
+    fn seal_with_crc(mut raw: Vec<u8>) -> Bytes {
+        let crc = crc32c(&raw);
+        raw.extend_from_slice(&crc.to_le_bytes());
+        Bytes::from(raw)
+    }
+
+    fn strip_and_reseal(encoded: &Bytes, edit: impl FnOnce(&mut Vec<u8>)) -> Bytes {
+        let mut raw = encoded[..encoded.len() - 4].to_vec();
+        edit(&mut raw);
+        seal_with_crc(raw)
+    }
+
     #[test]
     fn round_trips_after_rotations_and_dedup_activity() {
         let mut schedule = Schedule::new(&members());
@@ -174,20 +203,29 @@ mod tests {
         assert_eq!(CoreState::decode(&encoded, &members(), [0xCD; 16]), Err(DecodeError::WrongCluster));
         assert_eq!(CoreState::decode_for_recovery(&encoded), Ok(state.clone()));
 
-        let mut critical = encoded.to_vec();
-        critical[1] = 0x10;
-        assert_eq!(
-            CoreState::decode(&Bytes::from(critical.clone()), &members(), CLUSTER),
-            Err(DecodeError::BadTag)
-        );
-        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(critical)), Err(DecodeError::BadTag));
+        let critical = strip_and_reseal(&encoded, |raw| raw[1] = 0x10);
+        assert_eq!(CoreState::decode(&critical, &members(), CLUSTER), Err(DecodeError::BadTag));
+        assert_eq!(CoreState::decode_for_recovery(&critical), Err(DecodeError::BadTag));
 
-        let mut with_ext = encoded.to_vec();
-        with_ext[1] = FLAG_HAS_EXT;
-        with_ext.extend_from_slice(&3u16.to_le_bytes());
-        with_ext.extend_from_slice(b"ext");
-        assert_eq!(CoreState::decode(&Bytes::from(with_ext.clone()), &members(), CLUSTER), Ok(state.clone()));
-        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(with_ext)), Ok(state));
+        let with_ext = strip_and_reseal(&encoded, |raw| {
+            raw[1] = FLAG_HAS_EXT;
+            raw.extend_from_slice(&3u16.to_le_bytes());
+            raw.extend_from_slice(b"ext");
+        });
+        assert_eq!(CoreState::decode(&with_ext, &members(), CLUSTER), Ok(state.clone()));
+        assert_eq!(CoreState::decode_for_recovery(&with_ext), Ok(state));
+
+        let mut bad_crc = encoded.to_vec();
+        bad_crc[4] ^= 0x01;
+        assert_eq!(
+            CoreState::decode(&Bytes::from(bad_crc.clone()), &members(), CLUSTER),
+            Err(DecodeError::BadChecksum)
+        );
+        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(bad_crc)), Err(DecodeError::BadChecksum));
+        assert_eq!(
+            CoreState::decode(&Bytes::from_static(b"123"), &members(), CLUSTER),
+            Err(DecodeError::Truncated)
+        );
     }
 
     #[test]
@@ -230,18 +268,18 @@ mod tests {
 
         let mut zero = hdr.clone();
         zero.extend_from_slice(&0u32.to_le_bytes());
-        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(zero)), Err(DecodeError::BadTag));
+        assert_eq!(CoreState::decode_for_recovery(&seal_with_crc(zero)), Err(DecodeError::BadTag));
 
         let mut max_ok = hdr.clone();
         max_ok.extend_from_slice(&(MAX_MEMBERS as u32).to_le_bytes());
         for i in 0..MAX_MEMBERS as u32 {
             max_ok.extend_from_slice(&i.to_le_bytes());
         }
-        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(max_ok)), Err(DecodeError::Truncated));
+        assert_eq!(CoreState::decode_for_recovery(&seal_with_crc(max_ok)), Err(DecodeError::Truncated));
 
         let mut over = hdr;
         over.extend_from_slice(&((MAX_MEMBERS as u32) + 1).to_le_bytes());
-        assert_eq!(CoreState::decode_for_recovery(&Bytes::from(over)), Err(DecodeError::BadTag));
+        assert_eq!(CoreState::decode_for_recovery(&seal_with_crc(over)), Err(DecodeError::BadTag));
     }
 
     #[test]
@@ -262,9 +300,8 @@ mod tests {
             schedule: Schedule::new(&members()),
             dedup: Dedup::default(),
         };
-        let mut old = state.encode().to_vec();
-        old[0] = VERSION - 1;
-        assert_eq!(CoreState::decode(&Bytes::from(old), &members(), CLUSTER), Err(DecodeError::BadVersion));
+        let old = strip_and_reseal(&state.encode(), |raw| raw[0] = VERSION - 1);
+        assert_eq!(CoreState::decode(&old, &members(), CLUSTER), Err(DecodeError::BadVersion));
     }
 
     #[test]

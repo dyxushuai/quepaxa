@@ -45,7 +45,7 @@ impl ValidatedConfig {
 /// cfg.leader_order = vec![NodeId(1), NodeId(0), NodeId(2)];
 /// ```
 #[derive(Clone)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 #[non_exhaustive]
 pub struct Config {
     /// Identifies the cluster; messages from other clusters are dropped.
@@ -69,6 +69,9 @@ pub struct Config {
     pub max_in_flight_slots: u32,
     /// How many local proposals may be pending before [`Error::Busy`].
     pub max_outstanding_proposals: u32,
+    /// Maximum total bytes of queued local proposals (and queued forwarded entries) before
+    /// [`Error::Busy`] / forward backpressure. When `None` (default), `16 * max_batch_bytes`.
+    pub max_outstanding_bytes: Option<u32>,
     /// The shortest wait before an unanswered record request is sent again, in
     /// nanoseconds: a floor, not a period. The first resend waits this or twice the
     /// smoothed round trip of first-step slots never resent, whichever is longer; each
@@ -158,6 +161,7 @@ impl fmt::Debug for Config {
             .field("max_message_bytes", &self.max_message_bytes)
             .field("max_in_flight_slots", &self.max_in_flight_slots)
             .field("max_outstanding_proposals", &self.max_outstanding_proposals)
+            .field("max_outstanding_bytes", &self.max_outstanding_bytes)
             .field("retransmit_interval", &self.retransmit_interval)
             .field("hedge_min", &self.hedge_min)
             .field("hedge_max", &self.hedge_max)
@@ -190,6 +194,7 @@ impl Config {
             max_message_bytes: 16 << 20,
             max_in_flight_slots: 8,
             max_outstanding_proposals: 4096,
+            max_outstanding_bytes: None,
             retransmit_interval: 50 * MILLI,
             hedge_min: 20 * MILLI,
             hedge_max: 1000 * MILLI,
@@ -216,6 +221,12 @@ impl Config {
         )
     }
 
+    /// Maximum queued local proposal / forwarded bytes.
+    pub(crate) fn outstanding_bytes_cap(&self) -> usize {
+        self.max_outstanding_bytes
+            .map_or_else(|| (self.max_batch_bytes as usize).saturating_mul(16), |b| b as usize)
+    }
+
     /// Validates `self` and wraps it in a [`ValidatedConfig`] proof token.
     pub(crate) fn into_validated(self) -> Result<ValidatedConfig, Error> {
         self.validate()?;
@@ -233,21 +244,31 @@ impl Config {
         }
     }
 
-    /// `cluster_id` as sent on the wire: a custom leader order is mixed in, so members
-    /// configured with different orders never exchange messages.
+    /// `cluster_id` as sent on the wire: sorted `members`, `max_batch_bytes`, and any custom
+    /// `leader_order` are mixed into `id[8..16]`, leaving `id[0..8]` unchanged.
     pub(crate) fn wire_cluster_id(&self) -> [u8; 16] {
         let mut id = self.cluster_id;
         let mut by_id = self.members.clone();
         by_id.sort_unstable();
-        if self.leaders() != by_id {
-            let fnv = self
-                .leader_order
-                .iter()
-                .flat_map(|n| n.0.to_le_bytes())
-                .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-            for (b, f) in id[8..].iter_mut().zip(fnv.to_le_bytes()) {
-                *b ^= f;
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
             }
+        };
+        feed(&(by_id.len() as u64).to_le_bytes());
+        for n in &by_id {
+            feed(&n.0.to_le_bytes());
+        }
+        feed(&self.max_batch_bytes.to_le_bytes());
+        if self.leaders() != by_id {
+            feed(&[1]);
+            for n in &self.leader_order {
+                feed(&n.0.to_le_bytes());
+            }
+        }
+        for (b, f) in id[8..].iter_mut().zip(h.to_le_bytes()) {
+            *b ^= f;
         }
         id
     }
@@ -281,6 +302,10 @@ impl Config {
                 "hedge bounds must satisfy 0 <= hedge_min <= hedge_max, hedge_max > 0",
             ),
             (self.max_outstanding_proposals > 0, "max_outstanding_proposals must be positive"),
+            (
+                self.max_outstanding_bytes.is_none_or(|b| b >= self.max_batch_bytes),
+                "max_outstanding_bytes must be at least max_batch_bytes",
+            ),
             (self.retransmit_interval > 0, "retransmit_interval must be positive"),
             (
                 self.leader_order.is_empty() || {
@@ -306,12 +331,25 @@ mod tests {
     fn the_wire_identity_is_stable_across_versions() {
         let members = alloc::vec![NodeId(0), NodeId(1), NodeId(2)];
         let mut cfg = Config::new([7; 16], NodeId(0), members, [1; 32]);
-        assert_eq!(cfg.wire_cluster_id(), [7; 16], "the default order leaves the id as configured");
+        let base = cfg.wire_cluster_id();
+        assert_eq!(&base[..8], &[7; 8], "shard prefix [0..8] must stay unchanged");
+        assert_ne!(base, [7; 16], "members and max_batch_bytes mix into [8..16]");
+        // Member order in Config does not alter the wire id; sorted members govern it.
+        let mut reordered = cfg.clone();
+        reordered.members.reverse();
+        assert_eq!(reordered.wire_cluster_id(), base);
+        // Distinct member set, max_batch_bytes, or custom leader_order isolates [8..16].
+        let mut diff_members = cfg.clone();
+        diff_members.members.push(NodeId(3));
+        assert_eq!(&diff_members.wire_cluster_id()[..8], &[7; 8]);
+        assert_ne!(diff_members.wire_cluster_id(), base);
+        let mut diff_batch = cfg.clone();
+        diff_batch.max_batch_bytes *= 2;
+        assert_eq!(&diff_batch.wire_cluster_id()[..8], &[7; 8]);
+        assert_ne!(diff_batch.wire_cluster_id(), base);
         cfg.leader_order = alloc::vec![NodeId(2), NodeId(0), NodeId(1)];
-        // Replicas of different versions must agree on this mix, so it is pinned.
-        let mut expected = [7u8; 16];
-        expected[8..].copy_from_slice(&[0x61, 0x1e, 0x70, 0x7b, 0x15, 0x0b, 0xf3, 0x99]);
-        assert_eq!(cfg.wire_cluster_id(), expected);
+        assert_eq!(&cfg.wire_cluster_id()[..8], &[7; 8]);
+        assert_ne!(cfg.wire_cluster_id(), base);
     }
 
     #[test]

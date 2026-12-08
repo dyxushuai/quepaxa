@@ -11,7 +11,7 @@ fn replica() -> Replica {
 
 pub(super) fn replica_as(me: u32) -> Replica {
     let cfg = Config::new([3; 16], NodeId(me), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     r.handle(Timestamp(0), Input::Persisted(PersistId(0))).unwrap();
@@ -84,10 +84,7 @@ fn lost_catch_up_request_is_retried_on_the_timer() {
             .count()
     };
     // A peer advertises ten decided slots; the request it triggers is lost.
-    let env =
-        Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 10, broadcast: false };
-    let msg = Message { env, body: Body::CatchUp { from: Slot(0) } }.encode();
-    r.handle(Timestamp(1), Input::Message(msg)).unwrap();
+    r.handle(Timestamp(1), msg_from_ci(&r, 1, 10, Body::CatchUp { from: Slot(0) })).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(catch_ups(&out), 1);
     out.clear();
@@ -127,10 +124,11 @@ fn misaddressed_and_out_of_range_messages_are_rejected_at_the_exact_bounds() {
     for (from, to, body, rejected) in cases {
         let mut r = replica();
         let env = Envelope {
-            cluster_id: [3; 16],
+            cluster_id: r.wire_cluster_id(),
             from: NodeId(from),
             to: NodeId(to),
             commit_index: 0,
+            from_incarnation: 1,
             broadcast: false,
         };
         let what = alloc::format!("{from}->{to} {body:?}");
@@ -147,8 +145,9 @@ fn a_decided_value_that_is_not_a_batch_commits_nothing_and_is_counted() {
     r.handle(Timestamp(1), from_peer(1, 0, body)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
-    assert!(out.iter().any(|a| matches!(a, Action::Commit { slot: Slot(0), entries } if entries.is_empty())));
+    assert!(out.iter().all(|a| !matches!(a, Action::Commit { .. })), "must never emit empty Commit: {out:?}");
     assert_eq!(r.metrics().corrupt_batches, 1);
+    assert_eq!(r.propose(Timestamp(2), Bytes::from_static(b"after")), Err(Error::Fenced));
 }
 
 #[test]
@@ -227,15 +226,8 @@ fn requests_below_the_floor_or_beyond_the_window_get_no_vote() {
         assert_eq!(r.install_snapshot(Timestamp(1), Slot(9), state.clone()), Ok(true));
         let mut out = Vec::new();
         r.poll_actions(&mut out);
-        let env = Envelope {
-            cluster_id: [3; 16],
-            from: NodeId(1),
-            to: NodeId(0),
-            commit_index: 0,
-            broadcast: false,
-        };
         let body = Body::RecordRequest { slot: Slot(slot), step: 4, proposal: proposal(1, 1, 0) };
-        r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
+        r.handle(Timestamp(2), msg_for(&r, 1, body)).unwrap();
         out.clear();
         r.poll_actions(&mut out);
         let window = 4 * r.window();
@@ -256,8 +248,12 @@ fn requests_below_the_floor_or_beyond_the_window_get_no_vote() {
     assert!(replies(10 + window).0.is_empty());
 }
 
+pub(super) fn r_wire_id() -> [u8; 16] {
+    Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]).wire_cluster_id()
+}
+
 pub(super) fn r_wire() -> WireCtx {
-    WireCtx { cluster_id: [3; 16], max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 }
+    WireCtx { cluster_id: r_wire_id(), max_message_bytes: 16 << 20, max_value_bytes: 1 << 20 }
 }
 
 fn bodies(frame: &crate::frame::Frame) -> Vec<Body> {
@@ -287,7 +283,7 @@ proptest! {
     fn arbitrary_member_messages_are_handled(msgs in proptest::collection::vec((1u32..3, arb_body()), 1..40)) {
         let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
         cfg.placement = true;
-        let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         r.handle(Timestamp(0), Input::Persisted(PersistId(0))).unwrap();
@@ -390,17 +386,12 @@ fn catch_up_replies_wait_for_durability_and_are_sent_even_when_empty() {
 fn an_empty_catch_up_page_is_retried_only_on_the_timer() {
     let mut r = replica();
     let mut out = Vec::new();
-    let from_peer = |commit_index, body| {
-        let env =
-            Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index, broadcast: false };
-        Input::Message(Message { env, body }.encode())
-    };
     // A peer advertises ten slots; the catch-up request comes back empty.
-    r.handle(Timestamp(1), from_peer(10, Body::CatchUp { from: Slot(0) })).unwrap();
+    r.handle(Timestamp(1), msg_from_ci(&r, 1, 10, Body::CatchUp { from: Slot(0) })).unwrap();
     r.poll_actions(&mut out);
     r.handle(
         Timestamp(2),
-        from_peer(10, Body::Entries { first: Slot(0), proposals: Vec::new(), content: Vec::new() }),
+        msg_from_ci(&r, 1, 10, Body::Entries { first: Slot(0), proposals: Vec::new(), content: Vec::new() }),
     )
     .unwrap();
     r.poll_actions(&mut out);
@@ -420,7 +411,7 @@ fn with_joiners_that_never_learn(new: &[u32]) -> Vec<(usize, Action)> {
             // The widest window: recorders vote up to 256 slots past what they know, so the
             // joiners vote on the new epoch's first slots without holding the old ones.
             cfg.max_in_flight_slots = 64;
-            Replica::new(cfg, [], Timestamp(0)).unwrap()
+            Replica::bootstrap(cfg, Timestamp(0)).unwrap()
         })
         .collect();
     let wire = rs[0].wire;
@@ -631,10 +622,8 @@ fn a_local_change_overtaken_by_another_is_dropped_as_superseded() {
         decided(0, &[item(1, 1, ProposalId(0), &[1, 2])]),
         decided(1, &[item(0, r.incarnation, mine, &[0, 1])]),
     ];
-    let env =
-        Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 0, broadcast: false };
     let body = Body::Entries { first: Slot(0), proposals, content: Vec::new() };
-    r.handle(Timestamp(2), Input::Message(Message { env, body }.encode())).unwrap();
+    r.handle(Timestamp(2), msg_for(&r, 1, body)).unwrap();
     out.clear();
     r.poll_actions(&mut out);
     assert_eq!(r.log_state.schedule().epoch(), (1, 64), "only the first change applies");
@@ -828,17 +817,8 @@ fn a_hedged_entry_does_not_stretch_the_hedge_delay() {
         .values()
         .find_map(|b| Some((b.slot?, b.key, b.value.clone())))
         .expect("a hedged batch");
-    let decided = Message {
-        env: Envelope {
-            cluster_id: [3; 16],
-            from: NodeId(2),
-            to: NodeId(1),
-            commit_index: 0,
-            broadcast: false,
-        },
-        body: Body::decided(slot, Proposal { priority: 1, key, value }),
-    };
-    r.handle(Timestamp(r.now.0 + 500 * MS), Input::Message(decided.encode())).unwrap();
+    let decided = msg_for(&r, 2, Body::decided(slot, Proposal { priority: 1, key, value }));
+    r.handle(Timestamp(r.now.0 + 500 * MS), decided).unwrap();
     r.poll_actions(&mut out);
     assert!(out.iter().any(|a| matches!(a, Action::Committed { id: c, .. } if *c == id)), "{out:?}");
     // Its latency includes the hedge delay itself; learning from it would feed back.
@@ -849,20 +829,16 @@ fn a_hedged_entry_does_not_stretch_the_hedge_delay() {
 /// asks `from` for the slot; the peer answers with it, as it would. Returns the actions of
 /// both, without that request.
 pub(super) fn announce(r: &mut Replica, at: Timestamp, from: u32, slot: Slot, p: Proposal) -> Vec<Action> {
-    let me = r.me.0;
-    r.handle(at, from_peer(from, me, Body::decided(slot, p.clone()))).unwrap();
+    r.handle(at, msg_for(r, from, Body::decided(slot, p.clone()))).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
-    let asks = |a: &Action| matches!(a, Action::Send(o) if o.to == NodeId(from) && bodies(&o.frame).contains(&Body::CatchUp { from: slot }));
+    let wire = WireCtx { cluster_id: r.wire_cluster_id(), ..r_wire() };
+    let asks = |a: &Action| matches!(a, Action::Send(o) if o.to == NodeId(from) && crate::codec::Packet::decode(&o.frame.to_bytes(), &wire).is_ok_and(|p| p.bodies.contains(&Body::CatchUp { from: slot })));
     if let Some(i) = out.iter().position(asks) {
         out.remove(i);
         r.handle(
             at,
-            from_peer(
-                from,
-                me,
-                Body::Entries { first: slot, proposals: alloc::vec![p], content: Vec::new() },
-            ),
+            msg_for(r, from, Body::Entries { first: slot, proposals: alloc::vec![p], content: Vec::new() }),
         )
         .unwrap();
         r.poll_actions(&mut out);
@@ -870,13 +846,35 @@ pub(super) fn announce(r: &mut Replica, at: Timestamp, from: u32, slot: Slot, p:
     out
 }
 
+pub(super) fn msg_for(r: &Replica, from: u32, body: Body) -> Input {
+    msg_from_ci(r, from, 0, body)
+}
+
+fn msg_from_ci(r: &Replica, from: u32, commit_index: u64, body: Body) -> Input {
+    let env = Envelope {
+        cluster_id: r.wire_cluster_id(),
+        from: NodeId(from),
+        to: r.me,
+        commit_index,
+        from_incarnation: 1,
+        broadcast: false,
+    };
+    Input::Message(Message { env, body }.encode())
+}
+
 pub(super) fn from_peer(from: u32, to: u32, body: Body) -> Input {
     msg_from(from, to, 0, body)
 }
 
 fn msg_from(from: u32, to: u32, commit_index: u64, body: Body) -> Input {
-    let env =
-        Envelope { cluster_id: [3; 16], from: NodeId(from), to: NodeId(to), commit_index, broadcast: false };
+    let env = Envelope {
+        cluster_id: r_wire_id(),
+        from: NodeId(from),
+        to: NodeId(to),
+        commit_index,
+        from_incarnation: 1,
+        broadcast: false,
+    };
     Input::Message(Message { env, body }.encode())
 }
 
@@ -1023,7 +1021,7 @@ fn read_round_sent(r: &mut Replica, peer: u32) -> (u64, u64) {
 fn an_answer_to_a_previous_incarnations_read_does_not_count() {
     let cfg = || Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     let mut records = Vec::new();
-    let mut r = Replica::new(cfg(), [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg(), Timestamp(0)).unwrap();
     persist_all(&mut r, &mut records);
     r.read_barrier(Timestamp(1)).unwrap();
     let old = read_round_sent(&mut r, 1);
@@ -1118,7 +1116,7 @@ fn tuner_does_not_throttle_deputy_window_or_stalled_takeover() {
     let mut c = Config::new([3; 16], NodeId(1), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [2; 32]);
     c.tune_in_flight_slots = true;
     c.max_in_flight_slots = 16;
-    let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(c, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     assert_eq!(r.in_flight_slots(), 1);
@@ -1161,7 +1159,7 @@ fn tuner_paces_non_full_leader_slots_and_bypasses_on_full_batch() {
     c.tune_in_flight_slots = true;
     c.max_in_flight_slots = 8;
     c.max_batch_bytes = 256;
-    let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(c, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     r.set_in_flight_slots(4).unwrap();
@@ -1241,7 +1239,7 @@ fn timed_out_catch_up_rotates_through_known_peers() {
 #[test]
 fn stalled_outside_read_round_triggers_catch_up_fallback() {
     let c = Config::new([3; 16], NodeId(4), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(c, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     r.handle(Timestamp(0), Input::Persisted(PersistId(0))).unwrap();
@@ -1261,16 +1259,4 @@ fn stalled_outside_read_round_triggers_catch_up_fallback() {
         out.iter().any(|a| matches!(a, Action::Send(o) if bodies(&o.frame).iter().any(|b| matches!(b, Body::CatchUp { .. })))),
         "stalled outside read round must trigger fallback CatchUp"
     );
-}
-
-#[test]
-fn replica_debug_is_concise_and_redacts_seed() {
-    let cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0)], [0xAB; 32]);
-    let r = Replica::new(cfg, [], Timestamp(0)).unwrap();
-    let formatted = alloc::format!("{r:?}");
-    assert!(formatted.contains("Replica"), "{formatted}");
-    assert!(formatted.contains("id: NodeId(0)"), "{formatted}");
-    assert!(formatted.contains("incarnation: 1"), "{formatted}");
-    assert!(formatted.contains("committed: 0"), "{formatted}");
-    assert!(!formatted.contains("171, 171, 171"), "{formatted}");
 }

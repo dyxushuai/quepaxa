@@ -179,8 +179,14 @@ fn one_write_a_round_reaches_the_floor() {
 fn the_member_view_reports_what_each_peer_said_last() {
     let mut r = leader(0, &[0, 1, 2]);
     round(&mut r, PROBE_INTERVAL, &rows(&three(50)), &[(0, 1)]);
-    let env =
-        Envelope { cluster_id: [3; 16], from: NodeId(1), to: NodeId(0), commit_index: 9, broadcast: false };
+    let env = Envelope {
+        cluster_id: r.wire_cluster_id(),
+        from: NodeId(1),
+        to: NodeId(0),
+        commit_index: 9,
+        from_incarnation: 1,
+        broadcast: false,
+    };
     let msg = Message { env, body: Body::CatchUp { from: Slot(0) } }.encode();
     r.handle(Timestamp(2 * PROBE_INTERVAL), Input::Message(msg)).unwrap();
     let mut out = Vec::new();

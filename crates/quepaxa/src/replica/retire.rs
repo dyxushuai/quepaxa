@@ -42,7 +42,7 @@ pub(super) struct Removal<'a> {
 
 /// Where this replica's own retirement barrier stands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) enum Phase {
     /// No barrier in flight: a member, removed and waiting for the new members, or fenced.
     #[default]
@@ -74,7 +74,7 @@ pub(super) enum Next {
 }
 
 #[derive(Default)]
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub(super) struct Retirement {
     phase: Phase,
     /// Durable progress each member of the latest epoch reported in catch-up replies, while

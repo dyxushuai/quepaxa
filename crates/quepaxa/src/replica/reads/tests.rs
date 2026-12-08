@@ -45,7 +45,7 @@ fn settle(r: &mut Replica, disk: &mut Vec<Bytes>) -> Vec<Action> {
 
 #[test]
 fn request_id_ranges_exhaust_independently_without_reuse() {
-    let mut r = Replica::new(config(), [], NOW).unwrap();
+    let mut r = Replica::bootstrap(config(), NOW).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
     r.next_proposal = READ_ID_BASE - 1;
@@ -74,7 +74,7 @@ fn request_id_ranges_exhaust_independently_without_reuse() {
 
 #[test]
 fn exhausted_reads_do_not_prevent_logged_requests() {
-    let mut r = Replica::new(config(), [], NOW).unwrap();
+    let mut r = Replica::bootstrap(config(), NOW).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
     r.reads.next_id = READ_ID_BASE;
@@ -107,7 +107,7 @@ fn legacy_snapshot_holes_and_high_write_ids_remain_valid_after_recovery_and_inst
     ];
     let mut recovered = Replica::new(config(), disk.clone(), NOW).unwrap();
     settle(&mut recovered, &mut disk);
-    let mut installed = Replica::new(config(), [], NOW).unwrap();
+    let mut installed = Replica::bootstrap(config(), NOW).unwrap();
     settle(&mut installed, &mut Vec::new());
     assert!(installed.install_snapshot(NOW, Slot(0), state.clone()).unwrap());
     settle(&mut installed, &mut Vec::new());

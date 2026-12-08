@@ -98,7 +98,7 @@ use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 use std::collections::VecDeque;
 
 let cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0)], [42; 32]);
-let mut replica = Replica::new(cfg, [], Timestamp(0))?;
+let mut replica = Replica::bootstrap(cfg, Timestamp(0))?;
 let mut disk = Vec::new(); // stands in for an append-only, fsync'd file
 let mut queue = VecDeque::new();
 let mut actions = Vec::new();
