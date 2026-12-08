@@ -74,7 +74,11 @@ check_sources_sync() {
     seen_files["$verus_file"]=1
 
     if ! git -C "$root" rev-parse --verify "${audited_commit}^{commit}" >/dev/null 2>&1; then
-      echo "Invalid audited_commit for $verus_file: $audited_commit" >&2
+      if [[ "$(git -C "$root" rev-parse --is-shallow-repository 2>/dev/null)" == "true" ]]; then
+        echo "Invalid audited_commit for $verus_file: $audited_commit (shallow git clone: fetch full history with fetch-depth: 0)" >&2
+      else
+        echo "Invalid audited_commit for $verus_file: $audited_commit" >&2
+      fi
       exit 1
     fi
 

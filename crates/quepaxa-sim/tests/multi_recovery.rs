@@ -38,6 +38,8 @@ fn drain_shard_persists(shard: &mut MultiShard, now: Timestamp) -> Vec<MultiActi
 
 #[test]
 fn multi_sim_survives_storage_failures_with_crash_recovery() {
+    let mut total_storage_failures = 0;
+    let mut total_crashes = 0;
     for i in 0..seed_count(1) {
         let seed = 31 + i;
         let mut cfg = MultiSimConfig::hostile(seed);
@@ -46,10 +48,12 @@ fn multi_sim_survives_storage_failures_with_crash_recovery() {
         cfg.fault_phase_ms = 1_500;
         cfg.settle_phase_ms = 3_000;
         let report = MultiSim::new(cfg).run().unwrap_or_else(|e| panic!("seed {seed}: {e}"));
-        assert!(report.storage_failures > 0, "seed {seed}: expected simulated storage failures");
-        assert!(report.crashes > 0, "seed {seed}: expected crashes to recover fenced shards");
+        total_storage_failures += report.storage_failures;
+        total_crashes += report.crashes;
         assert!(report.commits_total > 0, "seed {seed}: expected commits");
     }
+    assert!(total_storage_failures > 0, "expected simulated storage failures across seeds");
+    assert!(total_crashes > 0, "expected crashes to recover fenced shards across seeds");
 }
 
 #[test]

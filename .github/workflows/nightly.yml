@@ -196,6 +196,8 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - name: Verus proofs of the durability gate, dedup and the leader schedule (Verus pinned), and their seeded bugs
         run: verification/verus/prove.sh
 
