@@ -141,16 +141,24 @@ impl Schedule {
         }
     }
 
+    #[inline]
     fn order(&self, slot: Slot) -> &[NodeId] {
-        let i = self.history.partition_point(|(from, _)| *from <= slot.0);
-        &self.history[i.saturating_sub(1)].1
+        match self.history.as_slice() {
+            [(_, only)] => only,
+            entries => {
+                let i = entries.partition_point(|(from, _)| *from <= slot.0);
+                &entries[i.saturating_sub(1)].1
+            }
+        }
     }
 
+    #[inline]
     pub fn leader(&self, slot: Slot) -> NodeId {
         self.order(slot)[0]
     }
 
     /// The members of `slot`'s epoch: its recorders, preferred leaders first.
+    #[inline]
     pub fn members(&self, slot: Slot) -> &[NodeId] {
         self.order(slot)
     }
@@ -160,6 +168,7 @@ impl Schedule {
     /// planned membership or leader-order change, where the current leader keeps leading
     /// until `epoch_from`). A rotation with `quiet_until = s + LAG` was counted at slot `s`,
     /// so it is only visible once `slot > s` (`slot + LAG > quiet_until`).
+    #[inline]
     pub fn routing_order(&self, slot: Slot) -> &[NodeId] {
         if slot.0 < self.quiet_until
             && slot.0.saturating_add(LAG) > self.quiet_until
@@ -202,11 +211,13 @@ impl Schedule {
 
     /// Whether every order change counted so far (membership change or rotation) is in
     /// force by `slot`.
+    #[inline]
     pub fn settled(&self, slot: Slot) -> bool {
         self.history.last().is_some_and(|(from, _)| *from <= slot.0)
     }
 
     /// The latest epoch and the slot it starts at (possibly still in the future).
+    #[inline]
     pub fn epoch(&self) -> (u64, u64) {
         (self.epoch, self.epoch_from)
     }
@@ -247,6 +258,7 @@ impl Schedule {
     }
 
     /// 0 for the leader, then the hedging order; a non-member ranks last.
+    #[inline]
     pub fn position(&self, node: NodeId, slot: Slot) -> u64 {
         let order = self.order(slot);
         order.iter().position(|&n| n == node).unwrap_or(order.len()) as u64

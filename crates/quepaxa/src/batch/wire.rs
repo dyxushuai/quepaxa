@@ -93,6 +93,7 @@ fn encode_pieces_with(pieces: &[Piece], hedge: bool) -> Bytes {
     Bytes::from(out)
 }
 
+#[inline]
 pub(super) fn read_header(r: &mut Reader<'_>) -> Result<(usize, u32), DecodeError> {
     let raw = r.u32()?;
     Ok(((raw & !HEADER_FLAGS) as usize, raw & HEADER_FLAGS))
@@ -239,6 +240,7 @@ struct RawEntry {
     len: usize,
 }
 
+#[inline]
 fn decode_raw_entry(r: &mut Reader<'_>) -> Result<RawEntry, DecodeError> {
     let origin = NodeId(r.u32()?);
     let incarnation = r.u64()?;
@@ -254,12 +256,15 @@ fn decode_raw_entry(r: &mut Reader<'_>) -> Result<RawEntry, DecodeError> {
     Ok(RawEntry { origin, incarnation, id, tag, start, len })
 }
 
-fn for_each_piece(
+#[inline]
+fn collect_pieces<T>(
     buf: &Bytes,
-    mut on_piece: impl FnMut(Piece) -> Result<(), DecodeError>,
-) -> Result<usize, DecodeError> {
+    mut push: impl FnMut(&mut Vec<T>, Piece) -> Result<(), DecodeError>,
+) -> Result<Vec<T>, DecodeError> {
     let mut r = Reader::new(buf);
     let (n, flags) = read_header(&mut r)?;
+    // Each entry takes at least 25 bytes, which bounds the allocation by the input size.
+    let mut out = Vec::with_capacity(n.min(buf.len() / 25));
     let has_refs = (flags & HAS_REFS_FLAG) != 0;
     let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
     for _ in 0..n {
@@ -290,24 +295,18 @@ fn for_each_piece(
             }
             _ => return Err(DecodeError::BadTag),
         };
-        on_piece(piece)?;
+        push(&mut out, piece)?;
     }
     r.finish()?;
-    Ok(n)
+    Ok(out)
 }
 
 /// The pieces (inline items and data-batch references) of an encoded slot value or forward.
 pub(crate) fn decode_pieces(buf: &Bytes) -> Result<Vec<Piece>, DecodeError> {
-    // Each entry takes at least 25 bytes, which bounds the allocation by the input size.
-    let mut pieces = Vec::new();
-    for_each_piece(buf, |piece| {
-        if pieces.capacity() == 0 {
-            pieces.reserve((buf.len() / 25).max(1));
-        }
+    collect_pieces(buf, |pieces, piece| {
         pieces.push(piece);
         Ok(())
-    })?;
-    Ok(pieces)
+    })
 }
 
 /// Decodes an encoded batch directly into inline items, expanding any `ENTRY_REF` via `expand`.
@@ -316,18 +315,13 @@ pub(crate) fn decode_expanded(
     buf: &Bytes,
     mut expand: impl FnMut(Ref) -> Result<Vec<Item>, DecodeError>,
 ) -> Result<Vec<Item>, DecodeError> {
-    let mut items = Vec::new();
-    for_each_piece(buf, |piece| {
-        if items.capacity() == 0 {
-            items.reserve((buf.len() / 25).max(1));
-        }
+    collect_pieces(buf, |items, piece| {
         match piece {
             Piece::Entry(item) => items.push(item),
             Piece::Ref(r) => items.extend(expand(r)?),
         }
         Ok(())
-    })?;
-    Ok(items)
+    })
 }
 
 /// Decodes a data batch's content: application entries only (no control entries and no

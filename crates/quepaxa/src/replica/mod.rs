@@ -307,6 +307,7 @@ impl Replica {
     }
 }
 
+#[inline]
 fn any_run_can_coalesce(actions: &[Action]) -> bool {
     if actions.len() <= 1 {
         return false;
@@ -338,10 +339,16 @@ fn any_run_can_coalesce(actions: &[Action]) -> bool {
     false
 }
 
+#[inline]
 fn coalesce_send_runs(actions: &mut Vec<Action>, max_packet_bytes: usize) {
-    if !any_run_can_coalesce(actions) {
-        return;
+    if any_run_can_coalesce(actions) {
+        coalesce_send_runs_slow(actions, max_packet_bytes);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn coalesce_send_runs_slow(actions: &mut Vec<Action>, max_packet_bytes: usize) {
     let mut out = Vec::with_capacity(actions.len());
     let mut run = Vec::new();
     for action in actions.drain(..) {

@@ -8,12 +8,13 @@ use alloc::vec::Vec;
 use bytes::{BufMut, Bytes};
 
 use crate::batch::DataId;
-use crate::codec::{DecodeError, Reader, put_data_id, put_head, put_opt_proposal};
+use crate::codec::{put_data_id, put_head, put_opt_proposal, put_value};
 use crate::crc::{crc32c, crc32c_append, crc32c_append2};
 use crate::frame::Frame;
 use crate::proposal::Proposal;
 use crate::recorder::Register;
 use crate::types::Slot;
+use crate::wire::{DecodeError, Reader};
 
 const MAGIC: [u8; 2] = *b"QR";
 const FORMAT_VERSION: u8 = 4;
@@ -21,6 +22,9 @@ const HEADER_LEN: usize = 13;
 /// Precomputed CRC-32C of `[b'Q', b'R', FORMAT_VERSION, 0]`, avoiding a second CRC dispatch
 /// on the `flags == 0` fast path.
 const HEADER_PREFIX_CRC_V4: u32 = 0x61C2_C127;
+/// Payloads up to this size inline into one segment for `Record::Decided`, avoiding extra
+/// `Bytes` cloning/dropping and 2-segment CRC passes on the commit hot path.
+const INLINE_RECORD_MAX_BYTES: usize = 1024;
 
 const FLAG_HAS_EXT: u8 = 0x01;
 const CRITICAL_MASK: u8 = 0xF0;
@@ -91,6 +95,13 @@ impl Record {
     }
 
     pub fn encode_decided(slot: Slot, proposal: &Proposal) -> Frame {
+        if proposal.value.len() <= INLINE_RECORD_MAX_BYTES {
+            return Self::finish_single(KIND_DECIDED, 40 + proposal.value.len(), |out| {
+                out.put_u64_le(slot.0);
+                put_head(out, proposal.priority, proposal.key);
+                put_value(out, &proposal.value);
+            });
+        }
         Self::finish_two_segment(KIND_DECIDED, 40, proposal.value.clone(), |out| {
             out.put_u64_le(slot.0);
             put_head(out, proposal.priority, proposal.key);
@@ -307,6 +318,27 @@ mod tests {
         assert_eq!(
             Record::decode(&compacted.to_bytes()),
             Ok(Record::Compacted { through: Slot(7), core_state: payload })
+        );
+    }
+
+    #[test]
+    fn decided_inlines_small_and_splits_above_threshold() {
+        let mut small = prop(8, 2, 1);
+        small.value = Bytes::from(alloc::vec![0x11; INLINE_RECORD_MAX_BYTES]);
+        let small_frame = Record::Decided { slot: Slot(9), proposal: small.clone() }.encode();
+        assert!(small_frame.tail().is_empty());
+        assert_eq!(
+            Record::decode(&small_frame.to_bytes()),
+            Ok(Record::Decided { slot: Slot(9), proposal: small })
+        );
+
+        let mut large = prop(8, 2, 1);
+        large.value = Bytes::from(alloc::vec![0x22; INLINE_RECORD_MAX_BYTES + 1]);
+        let large_frame = Record::Decided { slot: Slot(9), proposal: large.clone() }.encode();
+        assert_eq!(large_frame.tail().as_ptr(), large.value.as_ptr());
+        assert_eq!(
+            Record::decode(&large_frame.to_bytes()),
+            Ok(Record::Decided { slot: Slot(9), proposal: large })
         );
     }
 

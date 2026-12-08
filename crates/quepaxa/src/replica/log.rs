@@ -257,12 +257,19 @@ impl Replica {
     pub(super) fn broadcast_decided(&mut self, slot: Slot, priority: u64, key: ValueKey) {
         let body = Body::Decided { slot, priority, key };
         let mut shared: Option<crate::frame::Frame> = None;
+        let mut pending: Option<NodeId> = None;
         for i in 0..self.log_state.schedule().everyone().len() {
             let peer = self.log_state.schedule().everyone()[i];
-            if peer != self.me {
+            if peer != self.me
+                && let Some(prev) = pending.replace(peer)
+            {
                 let frame = shared.get_or_insert_with(|| self.encode_broadcast(&body)).clone();
-                self.gate.send(crate::api::Outbound { to: peer, frame }, &mut self.actions);
+                self.gate.send(crate::api::Outbound { to: prev, frame }, &mut self.actions);
             }
+        }
+        if let Some(last) = pending {
+            let frame = shared.unwrap_or_else(|| self.encode_broadcast(&body));
+            self.gate.send(crate::api::Outbound { to: last, frame }, &mut self.actions);
         }
     }
 
