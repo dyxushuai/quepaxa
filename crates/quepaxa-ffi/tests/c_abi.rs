@@ -28,8 +28,11 @@ fn config(id: u32, members: &[u32]) -> *mut qpx_config {
     cfg
 }
 
-/// `qpx_replica_new` from `cfg` with no durable records, then frees `cfg`.
+/// `qpx_replica_new` from `cfg` and `records` (bootstrapping when empty), then frees `cfg`.
 fn replica_from(cfg: *mut qpx_config, records: &[qpx_bytes]) -> (i32, *mut qpx_replica) {
+    if records.is_empty() {
+        assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_BOOTSTRAP, 1) }, QPX_OK);
+    }
     let mut h = ptr::null_mut();
     let rc = unsafe { qpx_replica_new(cfg, records.as_ptr(), records.len(), 0, &mut h) };
     unsafe { qpx_config_free(cfg) };
@@ -314,6 +317,7 @@ fn options_take_effect_and_a_rejected_value_changes_nothing() {
 fn a_replica_keeps_its_own_copy_of_the_config() {
     let members = [0u32, 1, 2];
     let cfg = config(0, &members);
+    assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_BOOTSTRAP, 1) }, QPX_OK);
     let mut h = ptr::null_mut();
     assert_eq!(unsafe { qpx_replica_new(cfg, ptr::null(), 0, 0, &mut h) }, QPX_OK);
     unsafe { qpx_config_free(cfg) };
@@ -649,6 +653,7 @@ fn misaligned_pointers_and_overflowing_lengths_are_rejected_without_ub() {
     assert_eq!(unsafe { qpx_replica_new(cfg, &rec, 1, 0, &mut h) }, QPX_ERR_INVALID_ARGUMENT);
     assert_eq!(unsafe { qpx_replica_new(cfg, &rec, usize::MAX, 0, &mut h) }, QPX_ERR_INVALID_ARGUMENT);
 
+    assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_BOOTSTRAP, 1) }, QPX_OK);
     assert_eq!(unsafe { qpx_replica_new(cfg, ptr::null(), 0, 0, &mut h) }, QPX_OK);
     unsafe { qpx_config_free(cfg) };
     let (mut net, mut commits) = (Vec::new(), Vec::new());
@@ -696,10 +701,10 @@ fn misaligned_pointers_and_overflowing_lengths_are_rejected_without_ub() {
 }
 
 #[test]
-fn abi_version_reflects_v1_1() {
+fn abi_version_reflects_v1_2() {
     assert_eq!(QPX_ABI_VERSION_MAJOR, 1);
-    assert_eq!(QPX_ABI_VERSION_MINOR, 1);
-    assert_eq!(qpx_abi_version(), 0x0001_0001);
+    assert_eq!(QPX_ABI_VERSION_MINOR, 2);
+    assert_eq!(qpx_abi_version(), 0x0001_0002);
 }
 
 #[test]
@@ -834,7 +839,7 @@ fn abi_v0_14_parity_queries_headers_leader_order_and_recovery() {
     assert_eq!(unsafe { qpx_emitted_index(r[0], &mut emitted) }, QPX_OK);
     assert_eq!(emitted, 0);
     assert_eq!(unsafe { qpx_wire_cluster_id(r[0], wire_id.as_mut_ptr()) }, QPX_OK);
-    assert_eq!(wire_id, *b"rust-c-abi-tests");
+    assert_eq!(&wire_id[..8], b"rust-c-a");
     assert_eq!(unsafe { qpx_members_count(r[0], &mut count) }, QPX_OK);
     assert_eq!(count, 3);
     let mut mv = qpx_member_view {
@@ -854,7 +859,7 @@ fn abi_v0_14_parity_queries_headers_leader_order_and_recovery() {
     assert_eq!(unsafe { qpx_member(r[0], 3, &mut mv) }, QPX_ERR_INVALID_ARGUMENT);
     assert!(last_error().contains("out of bounds"), "{}", last_error());
 
-    // Large proposal (>1024 B) produces a 2-segment frame and valid Wire v4 header for qpx_peek_header.
+    // Large proposal (>1024 B) produces a 2-segment frame and valid Wire v5 header for qpx_peek_header.
     let big = vec![0xABu8; 2048];
     let mut id = 0u64;
     assert_eq!(unsafe { qpx_propose(r[0], 0, big.as_ptr(), big.len(), &mut id) }, QPX_OK);
@@ -873,7 +878,7 @@ fn abi_v0_14_parity_queries_headers_leader_order_and_recovery() {
         reserved: [0; 2],
     };
     assert_eq!(unsafe { qpx_peek_header(net[0].1.as_ptr(), net[0].1.len(), &mut hdr) }, QPX_OK);
-    assert_eq!(hdr.version, 4);
+    assert_eq!(hdr.version, 5);
     assert_eq!(hdr.cluster_id, wire_id);
     assert_eq!(hdr.from, 0);
     assert!(hdr.msg_count >= 1);

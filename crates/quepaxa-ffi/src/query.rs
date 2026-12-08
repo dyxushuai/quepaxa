@@ -8,7 +8,7 @@ use crate::{
     set_last_error, valid_const, valid_mut, with,
 };
 
-/// Decoded fixed Wire v4 packet header, for multi-group routing without decoding the body.
+/// Decoded fixed Wire v5 packet header, for multi-group routing without decoding the body.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct qpx_packet_header {
@@ -22,7 +22,7 @@ pub struct qpx_packet_header {
     pub to: u32,
     /// Number of sub-messages carried in this packet (`1..=256`).
     pub msg_count: u16,
-    /// Wire protocol version (`4`).
+    /// Wire protocol version (`5`).
     pub version: u8,
     /// Raw header flags byte (`bit 0 = broadcast`, `bit 1 = has_ext`, `bits 2..3 = outbound class`).
     pub flags: u8,
@@ -107,9 +107,9 @@ pub unsafe extern "C" fn qpx_wire_cluster_id(h: *mut qpx_replica, out_id: *mut u
     })
 }
 
-/// Inspects a Wire v4 packet prefix without allocating or decoding sub-messages (ABI 0.14).
+/// Inspects a Wire v5 packet prefix without allocating or decoding sub-messages (ABI 0.14).
 ///
-/// Returns `QPX_OK` on a valid Wire v4 header, `QPX_EMPTY` on a short, non-Wire-v4, or
+/// Returns `QPX_OK` on a valid Wire v5 header, `QPX_EMPTY` on a short, non-Wire-v5, or
 /// malformed prefix, or `QPX_ERR_INVALID_ARGUMENT` on invalid pointers/length.
 ///
 /// # Safety

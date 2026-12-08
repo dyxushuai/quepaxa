@@ -5,9 +5,9 @@ use quepaxa::{Action, DropReason, OutboundClass};
 use crate::{
     QPX_ACTION_COMMIT, QPX_ACTION_COMMITTED, QPX_ACTION_DROPPED, QPX_ACTION_PERSIST, QPX_ACTION_READ_READY,
     QPX_ACTION_RECONFIGURED, QPX_ACTION_RETIRED, QPX_ACTION_SEND, QPX_ACTION_SNAPSHOT_NEEDED,
-    QPX_DROP_FENCED, QPX_DROP_SUPERSEDED, QPX_DROP_UNRESOLVED, QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_OK,
-    QPX_OUTBOUND_BULK, QPX_OUTBOUND_CONSENSUS, QPX_OUTBOUND_CONTROL, QPX_PERSIST_REPLACE, invalid, qpx_bytes,
-    qpx_replica, valid_mut, with,
+    QPX_ACTION_UNKNOWN, QPX_DROP_FENCED, QPX_DROP_SUPERSEDED, QPX_DROP_UNRESOLVED, QPX_EMPTY,
+    QPX_ERR_INVALID_ARGUMENT, QPX_OK, QPX_OUTBOUND_BULK, QPX_OUTBOUND_CONSENSUS, QPX_OUTBOUND_CONTROL,
+    QPX_PERSIST_REPLACE, invalid, qpx_bytes, qpx_replica, valid_mut, with,
 };
 
 /// One action. Borrowed fields stay valid until the next call on the handle.
@@ -138,7 +138,9 @@ pub unsafe extern "C" fn qpx_poll(h: *mut qpx_replica, out: *mut qpx_action) -> 
                     _ => 0,
                 };
             }
-            _ => {}
+            _ => {
+                v.kind = QPX_ACTION_UNKNOWN;
+            }
         }
         // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
         unsafe { out.write(v) };
