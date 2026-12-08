@@ -86,6 +86,9 @@ pub struct SimConfig {
     /// Optional bursty write-rate schedule `(at_ms, propose_per_mille)` overriding `propose`
     /// from each virtual ms onward. Values above 1000 issue multiple writes per tick.
     pub propose_schedule: Option<Vec<(u64, u32)>>,
+    /// Override per-replica `Config::inline_batch_bytes` (`None` draws deterministically from
+    /// `{64, 256, u32::MAX}` per `(seed, node)`).
+    pub inline_batch_bytes: Option<u32>,
 }
 
 /// Draws `Config::inline_batch_bytes` per replica per seed from `{64, 256, u32::MAX}` so
@@ -169,6 +172,7 @@ impl SimConfig {
             payload_bytes: None,
             tune_in_flight_slots: false,
             propose_schedule: None,
+            inline_batch_bytes: None,
         }
     }
 }

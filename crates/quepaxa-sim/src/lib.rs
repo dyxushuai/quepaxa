@@ -374,7 +374,8 @@ impl Sim {
         cfg.max_in_flight_slots = self.cfg.in_flight_slots;
         cfg.tune_in_flight_slots = self.cfg.tune_in_flight_slots;
         cfg.max_batch_bytes = 4096;
-        cfg.inline_batch_bytes = config::inline_batch_bytes(self.cfg.seed, i);
+        cfg.inline_batch_bytes =
+            self.cfg.inline_batch_bytes.unwrap_or_else(|| config::inline_batch_bytes(self.cfg.seed, i));
         cfg.max_message_bytes = self.cfg.max_message_bytes;
         if self.is_observer(i) {
             cfg.follow_interval = self.cfg.retransmit_ms * MS;
