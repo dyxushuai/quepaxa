@@ -133,10 +133,7 @@ fn snapshot_coordinator_respects_budget_and_wakes_all_shards_fifo_pct() {
     run_pct(150, || {
         const SHARDS: usize = 2;
         const TOTAL_REQS: usize = 6;
-        let coord = Arc::new(SnapshotCoordinator::new(SnapshotBudgetConfig {
-            max_concurrent: 2,
-            max_inflight_bytes: 1024,
-        }));
+        let coord = Arc::new(SnapshotCoordinator::new(SnapshotBudgetConfig::new(2, 1024)));
 
         let mut txs = Vec::with_capacity(SHARDS);
         let mut rxs = Vec::with_capacity(SHARDS);

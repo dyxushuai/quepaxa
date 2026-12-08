@@ -1,6 +1,7 @@
 //! Zero-copy inbound shard routing via `quepaxa::peek_header` and 4-level QoS outbound batching.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc as tmpsc;
 
@@ -12,13 +13,21 @@ use crate::node::Ev;
 #[derive(Clone, Debug)]
 pub struct ShardRouter {
     shards: Arc<Vec<tmpsc::Sender<ShardEv>>>,
+    dropped_inbound: Arc<AtomicU64>,
 }
 
 impl ShardRouter {
     /// Builds a [`ShardRouter`] targeting `shards` (`shards.len() >= 1`).
     #[must_use]
     pub fn new(shards: Vec<tmpsc::Sender<ShardEv>>) -> Self {
-        Self { shards: Arc::new(shards) }
+        Self { shards: Arc::new(shards), dropped_inbound: Arc::new(AtomicU64::new(0)) }
+    }
+
+    /// Total inbound frames dropped via non-blocking `try_send` when a target shard queue was full.
+    #[allow(dead_code, reason = "verified by inbound isolation regression tests")]
+    #[must_use]
+    pub fn dropped_inbound(&self) -> u64 {
+        self.dropped_inbound.load(Ordering::Relaxed)
     }
 
     /// Computes the owning shard index for `frame` without decoding packet bodies.
@@ -37,16 +46,18 @@ impl ShardRouter {
                 Some(quepaxa_multi::shard_for(hdr.cluster_id, num_shards))
             }
             PeerFrame::GroupSnapshotRequest { cluster_id, .. }
-            | PeerFrame::GroupSnapshot { cluster_id, .. } => {
+            | PeerFrame::GroupSnapshot { cluster_id, .. }
+            | PeerFrame::GroupSnapshotChunk { cluster_id, .. } => {
                 Some(quepaxa_multi::shard_for(*cluster_id, num_shards))
             }
             PeerFrame::SnapshotRequest | PeerFrame::Snapshot(_) => None,
         }
     }
 
-    /// Dispatches `frame` from `from` directly to the owning shard's bounded channel.
+    /// Dispatches `frame` from `from` directly to the owning shard's bounded channel via non-blocking
+    /// `try_send` so one full shard never head-of-line blocks sibling shards (K8).
     ///
-    /// Returns `false` if the target shard channel has shut down.
+    /// Returns `false` only if the target shard channel has shut down.
     pub async fn dispatch(&self, from: u32, frame: PeerFrame) -> bool {
         let Some(idx) = Self::target_shard(&frame, self.shards.len()) else {
             return true;
@@ -54,7 +65,14 @@ impl ShardRouter {
         let Some(tx) = self.shards.get(idx) else {
             return true;
         };
-        tx.send(ShardEv::Peer { from, frame }).await.is_ok()
+        match tx.try_send(ShardEv::Peer { from, frame }) {
+            Ok(()) => true,
+            Err(tmpsc::error::TrySendError::Full(_)) => {
+                self.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+            Err(tmpsc::error::TrySendError::Closed(_)) => false,
+        }
     }
 }
 
@@ -78,14 +96,14 @@ impl InboundRouter {
 }
 
 /// Routes a multi-group [`quepaxa_multi::OutboundBatch`] into the peer's 4-level QoS queues
-/// (`Control` -> `ctrl`, `Consensus` -> `msgs`, `Bulk` -> `data`).
+/// (`Control` -> `ctrl`, `Consensus` -> `msgs`, `Bulk` -> `data`), honoring `high_priority` (K9).
 pub fn send_outbound_batch(peers: &Peers, batch: quepaxa_multi::OutboundBatch) {
     let Some(link) = peers.get(batch.to.0) else {
         return;
     };
     let class = batch.class;
-    let _high_priority = batch.high_priority;
+    let high_priority = batch.high_priority;
     for frame in batch.frames {
-        link.send_on(PeerFrame::Msg(frame), class);
+        link.send_on_priority(PeerFrame::Msg(frame), class, high_priority);
     }
 }

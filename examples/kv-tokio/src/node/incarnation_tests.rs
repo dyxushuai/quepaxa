@@ -42,7 +42,11 @@ fn restarted_request_gets_its_own_result_when_incarnations_share_a_slot() {
         let (disk, records) = Disk::open(&root.join(id.to_string())).unwrap();
         let mut cfg = Config::new([1; 16], NodeId(id), (0..3).map(NodeId).collect(), seed);
         cfg.max_in_flight_slots = 1;
-        let replica = Replica::new(cfg, records, Timestamp(0)).unwrap();
+        let replica = if records.is_empty() {
+            Replica::bootstrap(cfg, Timestamp(0)).unwrap()
+        } else {
+            Replica::new(cfg, records, Timestamp(0)).unwrap()
+        };
         let mut peers = Peers::default();
         for (id, tx) in senders.iter().enumerate() {
             peers.insert(

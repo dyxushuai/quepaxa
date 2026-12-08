@@ -12,6 +12,9 @@ use tokio::sync::{mpsc as tmpsc, oneshot};
 use crate::node::Ev;
 use crate::ops::{Applied, RangeReq, Request, Response};
 
+/// Default idle timeout before closing an inactive client line connection (K15).
+pub const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 #[derive(Debug)]
 pub enum Cmd {
     /// A request that goes through the log (put, delete range, transaction).
@@ -24,6 +27,45 @@ pub enum Cmd {
     Reconfigure(Vec<NodeId>, Vec<NodeId>),
     /// A new leader order for the members in force.
     LeaderOrder(Vec<NodeId>),
+    /// Multi-group online split (`SPLIT <parent> <child> <key> <members>`).
+    Split { parent: u64, child: u64, key: Vec<u8>, members: Vec<NodeId> },
+    /// Multi-group merge (`MERGE <source> <target>`).
+    Merge { source: u64, target: u64 },
+    /// Explicit group target prefix (`@<gid> <cmd>`).
+    Scoped { group: u64, inner: Box<Cmd> },
+}
+
+impl Cmd {
+    /// Whether this command is a cluster-control / topology admin command.
+    #[must_use]
+    pub fn is_admin(&self) -> bool {
+        match self {
+            Self::Reconfigure(..) | Self::LeaderOrder(_) | Self::Split { .. } | Self::Merge { .. } => true,
+            Self::Scoped { inner, .. } => inner.is_admin(),
+            Self::Write(_) | Self::Read { .. } | Self::Stats => false,
+        }
+    }
+}
+
+/// Access policy and idle timeout for a line-protocol listener.
+#[derive(Clone, Debug)]
+pub struct AuthPolicy {
+    pub allow_admin: bool,
+    pub admin_token: Option<String>,
+    pub idle_timeout: Duration,
+}
+
+impl AuthPolicy {
+    #[must_use]
+    pub fn public_client(allow_token_auth: Option<String>) -> Self {
+        let allow_admin = allow_token_auth.is_some();
+        Self { allow_admin, admin_token: allow_token_auth, idle_timeout: CLIENT_IDLE_TIMEOUT }
+    }
+
+    #[must_use]
+    pub fn admin(admin_token: Option<String>) -> Self {
+        Self { allow_admin: true, admin_token, idle_timeout: CLIENT_IDLE_TIMEOUT }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -79,7 +121,7 @@ pub struct Pending {
     /// The proposal's payload (empty for a reconfiguration) and its client.
     writes: HashMap<ProposalId, (Vec<u8>, oneshot::Sender<Reply>)>,
     /// Results of this replica's own committed entries, by id: the slot they committed in.
-    results: HashMap<ProposalId, Vec<(u64, Applied)>>,
+    results: HashMap<ProposalId, Vec<(u64, Reply)>>,
 }
 
 impl Pending {
@@ -96,7 +138,17 @@ impl Pending {
     /// to the current incarnation: payload equality cannot distinguish two identical requests.
     pub fn applied(&mut self, slot: u64, id: ProposalId, payload: &[u8], applied: Applied) {
         if self.writes.get(&id).is_some_and(|(p, _)| p == payload) {
-            self.results.entry(id).or_default().push((slot, applied));
+            self.results.entry(id).or_default().push((slot, Reply::Done(applied)));
+        }
+    }
+
+    /// Records a local write that committed after its group's key range changed (K1).
+    pub fn rejected(&mut self, slot: u64, id: ProposalId, payload: &[u8], reason: &'static str) {
+        if self.writes.get(&id).is_some_and(|(p, _)| p == payload) {
+            self.results
+                .entry(id)
+                .or_default()
+                .push((slot, Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig(reason)))));
         }
     }
 
@@ -105,7 +157,7 @@ impl Pending {
         let found = self.results.remove(&id).and_then(|rs| rs.into_iter().find(|(s, _)| *s == slot));
         if let Some((payload, reply)) = self.writes.remove(&id) {
             let r = match found {
-                Some((_, applied)) => Reply::Done(applied),
+                Some((_, reply_val)) => reply_val,
                 None if payload.is_empty() => Reply::Text("OK".to_owned()),
                 None => Reply::Unknown { revision },
             };
@@ -134,26 +186,70 @@ pub const MAX_LINE: usize = 1 << 20;
 pub const MAX_PIPELINE: usize = 1024;
 
 pub fn parse_cmd(line: &str) -> Option<Cmd> {
-    let ids = |s: &str| s.split(',').map(|i| i.parse().map(NodeId)).collect::<Result<Vec<_>, _>>().ok();
     let words: Vec<&str> = line.split_whitespace().collect();
-    match words[..] {
-        ["PUT", k, v] => Some(Cmd::Write(Request::Put { key: k.into(), value: v.into(), prev_kv: false })),
+    if let Some(first) = words.first()
+        && let Some(raw_gid) = first.strip_prefix('@')
+    {
+        let group = raw_gid.parse::<u64>().ok()?;
+        let inner = parse_words(&words[1..])?;
+        return Some(Cmd::Scoped { group, inner: Box::new(inner) });
+    }
+    parse_words(&words)
+}
+
+fn parse_words(words: &[&str]) -> Option<Cmd> {
+    let ids = |s: &str| s.split(',').map(|i| i.parse().map(NodeId)).collect::<Result<Vec<_>, _>>().ok();
+    match words {
+        ["PUT", k, v] => {
+            Some(Cmd::Write(Request::Put { key: (*k).into(), value: (*v).into(), prev_kv: false }))
+        }
         ["GET", k] => Some(Cmd::Read { range: RangeReq::key(k.as_bytes()), linearizable: true }),
         ["STALE", k] => Some(Cmd::Read { range: RangeReq::key(k.as_bytes()), linearizable: false }),
         ["STATS"] => Some(Cmd::Stats),
         ["RECONFIGURE", members] => Some(Cmd::Reconfigure(ids(members)?, Vec::new())),
         ["RECONFIGURE", members, "LEADERS", order] => Some(Cmd::Reconfigure(ids(members)?, ids(order)?)),
         ["LEADERS", order] => Some(Cmd::LeaderOrder(ids(order)?)),
+        ["SPLIT", parent, child, key, members] => Some(Cmd::Split {
+            parent: parent.parse().ok()?,
+            child: child.parse().ok()?,
+            key: key.as_bytes().to_vec(),
+            members: ids(members)?,
+        }),
+        ["MERGE", source, target] => {
+            Some(Cmd::Merge { source: source.parse().ok()?, target: target.parse().ok()? })
+        }
         _ => None,
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Pipelined client connection: requests go to the node as they arrive, replies are
 /// written in request order.
+#[allow(dead_code, reason = "used by unit tests and default client callers")]
 pub async fn serve_line(
     r: impl AsyncRead + Unpin,
     w: impl AsyncWrite + Unpin + Send + 'static,
     events: tmpsc::Sender<Ev>,
+) {
+    serve_line_with_policy(r, w, events, AuthPolicy::public_client(None)).await;
+}
+
+/// Pipelined client/admin connection enforcing [`AuthPolicy`] and idle read timeout (K7, K15).
+pub async fn serve_line_with_policy(
+    r: impl AsyncRead + Unpin,
+    w: impl AsyncWrite + Unpin + Send + 'static,
+    events: tmpsc::Sender<Ev>,
+    policy: AuthPolicy,
 ) {
     let (tx, mut replies) = tmpsc::channel::<oneshot::Receiver<Reply>>(MAX_PIPELINE);
     let writer = tokio::spawn(async move {
@@ -179,9 +275,15 @@ pub async fn serve_line(
     });
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
+    let mut authed = policy.admin_token.is_none();
     loop {
         buf.clear();
-        if !matches!((&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf).await, Ok(1..)) {
+        let read_res = tokio::time::timeout(
+            policy.idle_timeout,
+            (&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf),
+        )
+        .await;
+        if !matches!(read_res, Ok(Ok(1..))) {
             break;
         }
         let (reply, rx) = oneshot::channel();
@@ -198,17 +300,43 @@ pub async fn serve_line(
             return;
         }
         let text = buf.strip_suffix(b"\n").map_or(&buf[..], |l| l.strip_suffix(b"\r").unwrap_or(l));
-        match std::str::from_utf8(text).ok().and_then(parse_cmd) {
-            Some(cmd) => {
-                if events.send(Ev::Client { cmd, reply }).await.is_err() {
-                    break;
+        let line_str = std::str::from_utf8(text).ok();
+        if let Some(s) = line_str
+            && let Some(tok) = s.trim().strip_prefix("AUTH ")
+        {
+            match &policy.admin_token {
+                Some(expected) if constant_time_eq(tok.trim().as_bytes(), expected.as_bytes()) => {
+                    authed = true;
+                    let _ = reply.send(Reply::Text("OK".to_owned()));
+                }
+                Some(_) => {
+                    let _ = reply.send(Reply::Text("ERR unauthorized".to_owned()));
+                }
+                None => {
+                    let _ = reply.send(Reply::Text("ERR AUTH not configured".to_owned()));
                 }
             }
-            None => {
-                let _ = reply.send(Reply::Text(
-                    "ERR expected PUT <k> <v> | GET <k> | STALE <k> | STATS | RECONFIGURE <ids> [LEADERS <ids>] | LEADERS <ids>"
-                        .to_owned(),
-                ));
+        } else {
+            match line_str.and_then(parse_cmd) {
+                Some(cmd) if cmd.is_admin() && (!policy.allow_admin || !authed) => {
+                    let msg = if !policy.allow_admin {
+                        "ERR admin commands disabled on client listener"
+                    } else {
+                        "ERR unauthorized (AUTH required)"
+                    };
+                    let _ = reply.send(Reply::Text(msg.to_owned()));
+                }
+                Some(cmd) => {
+                    if events.send(Ev::Client { cmd, reply }).await.is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    let _ = reply.send(Reply::Text(
+                        "ERR expected PUT <k> <v> | GET <k> | STALE <k> | STATS | RECONFIGURE <ids> [LEADERS <ids>] | LEADERS <ids>"
+                            .to_owned(),
+                    ));
+                }
             }
         }
         if tx.send(rx).await.is_err() {

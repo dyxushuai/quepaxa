@@ -327,7 +327,7 @@ fn replica_host(sim: &mut turmoil::Sim<'_>, id: u32, seen: Arc<Mutex<Seen>>) {
                 .collect();
             let ts = || Timestamp(now().as_nanos() as u64);
             let cfg = Config::new([1; 16], NodeId(id), (0..3).map(NodeId).collect(), [id as u8 + 1; 32]);
-            let mut replica = Replica::new(cfg, [], ts())?;
+            let mut replica = Replica::bootstrap(cfg, ts())?;
             let (mut proposed_at, mut snapshot_sent) = (Duration::ZERO, false);
             loop {
                 if replica.next_deadline().is_some_and(|t| t <= ts()) {

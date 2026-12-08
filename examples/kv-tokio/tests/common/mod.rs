@@ -16,7 +16,7 @@ const PORTS: std::ops::Range<u16> = 20_000..32_768;
 /// `n` ports that no other cluster, in this or a parallel test process, will use while the
 /// returned locks are held. A port's lock file is held for the cluster's lifetime, so a
 /// killed replica can restart on the same port; the OS drops it if the test process dies.
-fn reserve_ports(n: usize) -> (Vec<u16>, Vec<File>) {
+pub fn reserve_ports(n: usize) -> (Vec<u16>, Vec<File>) {
     let dir = std::env::temp_dir().join("kv-tokio-ports");
     std::fs::create_dir_all(&dir).unwrap();
     let span = PORTS.end - PORTS.start;
@@ -40,6 +40,7 @@ fn reserve_ports(n: usize) -> (Vec<u16>, Vec<File>) {
 pub struct Cluster {
     peers: Vec<u16>,
     clients: Vec<u16>,
+    admins: Vec<u16>,
     /// Where each replica serves etcd's v3 KV gRPC API; empty unless asked for
     /// ([`Cluster::with_etcd`]).
     pub etcd: Vec<u16>,
@@ -49,6 +50,8 @@ pub struct Cluster {
     _ports: Vec<File>,
     nodes: Vec<Option<Child>>,
 }
+
+const ADMIN_TOKEN: &str = "kv-tokio-test-admin";
 
 impl Cluster {
     /// `n` replicas, all configured members.
@@ -70,19 +73,32 @@ impl Cluster {
     fn build(n: usize, members: usize, etcd: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("kv-tokio-cluster-{}-{n}-{members}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (mut ports, locks) = reserve_ports(if etcd { 3 * n } else { 2 * n });
-        let etcd = ports.split_off(2 * n);
+        let (mut ports, locks) = reserve_ports(if etcd { 4 * n } else { 3 * n });
+        let etcd = ports.split_off(3 * n);
+        let admins = ports.split_off(2 * n);
         let clients = ports.split_off(n);
         let peers = ports;
-        let mut c =
-            Self { peers, clients, etcd, members, dir, _ports: locks, nodes: (0..n).map(|_| None).collect() };
+        let mut c = Self {
+            peers,
+            clients,
+            admins,
+            etcd,
+            members,
+            dir,
+            _ports: locks,
+            nodes: (0..n).map(|_| None).collect(),
+        };
         for i in 0..n {
-            c.start(i);
+            c.spawn_node(i, true);
         }
         c
     }
 
     pub fn start(&mut self, i: usize) {
+        self.spawn_node(i, false);
+    }
+
+    fn spawn_node(&mut self, i: usize, bootstrap: bool) {
         let addrs: Vec<String> =
             self.peers.iter().enumerate().map(|(j, p)| format!("{j}=127.0.0.1:{p}")).collect();
         let (members, joiners) = addrs.split_at(self.members);
@@ -92,8 +108,13 @@ impl Cluster {
             cmd.args(["--peers", &joiners.join(",")]);
         }
         cmd.args(["--client", &format!("127.0.0.1:{}", self.clients[i])]);
+        cmd.args(["--admin-listen", &format!("127.0.0.1:{}", self.admins[i])]);
+        cmd.args(["--admin-token", ADMIN_TOKEN]);
         if let Some(port) = self.etcd.get(i) {
             cmd.args(["--etcd", &format!("127.0.0.1:{port}")]);
+        }
+        if bootstrap {
+            cmd.arg("--bootstrap");
         }
         let child = cmd
             .args(["--data", self.dir.join(format!("n{i}")).to_str().unwrap()])
@@ -132,6 +153,48 @@ impl Cluster {
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).unwrap();
         line.trim().to_owned()
+    }
+
+    /// Sends one authenticated admin command to replica `i` once and returns its answer.
+    pub fn admin_request_once(&self, i: usize, cmd: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", self.admins[i])).expect("replica admin is up");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(format!("AUTH {ADMIN_TOKEN}\n{cmd}\n").as_bytes()).unwrap();
+        let mut reader = BufReader::new(&s);
+        let mut auth_reply = String::new();
+        reader.read_line(&mut auth_reply).unwrap();
+        assert_eq!(auth_reply.trim(), "OK");
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line.trim().to_owned()
+    }
+
+    /// Sends one authenticated admin command to replica `i`, retrying until it succeeds.
+    pub fn admin_request(&self, i: usize, cmd: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let connected = TcpStream::connect(("127.0.0.1", self.admins[i]))
+                .ok()
+                .filter(|s| s.local_addr().ok() != s.peer_addr().ok());
+            if let Some(mut s) = connected {
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                if s.write_all(format!("AUTH {ADMIN_TOKEN}\n{cmd}\n").as_bytes()).is_ok() {
+                    let mut reader = BufReader::new(&s);
+                    let mut auth_reply = String::new();
+                    let mut line = String::new();
+                    if reader.read_line(&mut auth_reply).is_ok()
+                        && auth_reply.trim() == "OK"
+                        && reader.read_line(&mut line).is_ok()
+                        && !line.is_empty()
+                        && !line.starts_with("ERR")
+                    {
+                        return line.trim().to_owned();
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "replica {i} admin did not answer {cmd}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Sends one command to replica `i`, retrying until it answers (startup, failover).

@@ -12,13 +12,13 @@
 //!   hardware sector.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{self, IoSlice};
-use std::path::Path;
 
 use bytes::Bytes;
 use quepaxa::{Frame, PersistId};
 use quepaxa_multi::{GroupId, ShardId};
+
+pub use super::recovery::recover_dir;
 
 /// Magic bytes identifying a batch header.
 pub const WAL_MAGIC: [u8; 4] = *b"QWAL";
@@ -34,6 +34,8 @@ pub const SECTOR_SIZE: usize = 512;
 pub const FLAG_RELOCATION: u16 = 1 << 0;
 /// Batch flag indicating an internal WAL metadata marker (e.g. group removal tombstone).
 pub const FLAG_INTERNAL: u16 = 1 << 1;
+/// Batch flag marking an uncommitted chunk of a multi-batch WAL GC relocation.
+pub const FLAG_RELOC_PARTIAL: u16 = 1 << 2;
 
 const ZERO_SECTOR: [u8; SECTOR_SIZE] = [0u8; SECTOR_SIZE];
 
@@ -247,29 +249,82 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(arr)
 }
 
-/// Scans a single WAL segment buffer, stopping cleanly at pre-allocated zero space or a
-/// sector-512 torn tail, and failing with [`io::ErrorKind::InvalidData`] on mid-log corruption.
 pub(crate) fn scan_segment_bytes(bytes: &[u8]) -> io::Result<(Vec<ScannedBatch>, usize, usize)> {
+    scan_segment_bytes_with_tail(bytes, true)
+}
+
+fn has_zero_sector(bytes: &[u8], start: usize, end: usize) -> bool {
+    let end = end.min(bytes.len());
+    let mut sec = start.next_multiple_of(SECTOR_SIZE);
+    while sec + SECTOR_SIZE <= end {
+        if bytes[sec..sec + SECTOR_SIZE] == ZERO_SECTOR {
+            return true;
+        }
+        sec += SECTOR_SIZE;
+    }
+    false
+}
+
+fn has_valid_batch_after(bytes: &[u8], after: usize) -> bool {
+    let mut probe = after.next_multiple_of(SECTOR_SIZE);
+    while probe + BATCH_HEADER_LEN <= bytes.len() {
+        let rest = &bytes[probe..];
+        let magic_ok = rest[0..4] == WAL_MAGIC;
+        let version_ok = u16_at(rest, 4) == WAL_VERSION;
+        let hdr_crc_ok = crc32c::crc32c(&rest[0..32]) == u32_at(rest, 32);
+        if magic_ok && version_ok && hdr_crc_ok {
+            let group_count = u32_at(rest, 20) as usize;
+            let payload_len = u32_at(rest, 24) as usize;
+            let payload_crc = u32_at(rest, 36);
+            if let Some(end) = BATCH_HEADER_LEN.checked_add(payload_len)
+                && let Some(payload) = rest.get(BATCH_HEADER_LEN..end)
+                && crc32c::crc32c(payload) == payload_crc
+                && decode_payload(payload, group_count).is_some()
+            {
+                return true;
+            }
+        }
+        probe += SECTOR_SIZE;
+    }
+    false
+}
+
+/// Scans a single WAL segment buffer, stopping cleanly at pre-allocated zero space or a
+/// sector-512 torn tail in the active tail segment, and failing with
+/// [`io::ErrorKind::InvalidData`] on mid-log corruption or corruption in sealed non-tail segments.
+pub(crate) fn scan_segment_bytes_with_tail(
+    bytes: &[u8],
+    is_tail: bool,
+) -> io::Result<(Vec<ScannedBatch>, usize, usize)> {
     let zero_run = bytes.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
     let mut batches = Vec::new();
     let mut pos = 0usize;
 
     while pos < bytes.len() {
         let rest = &bytes[pos..];
+        let corrupt =
+            || io::Error::new(io::ErrorKind::InvalidData, format!("WAL segment corrupt at byte {pos}"));
         if rest.len() < BATCH_HEADER_LEN {
-            break;
+            if is_tail || rest.iter().all(|&b| b == 0) {
+                break;
+            }
+            return Err(corrupt());
         }
         if rest[0..4] == [0; 4] && zero_run <= pos {
             break;
         }
-        let corrupt =
-            || io::Error::new(io::ErrorKind::InvalidData, format!("WAL segment corrupt at byte {pos}"));
 
         let magic_ok = rest[0..4] == WAL_MAGIC;
         let version_ok = u16_at(rest, 4) == WAL_VERSION;
         let hdr_crc_ok = crc32c::crc32c(&rest[0..32]) == u32_at(rest, 32);
         if !magic_ok || !version_ok || !hdr_crc_ok {
-            if zero_run < pos + BATCH_HEADER_LEN {
+            if !is_tail {
+                return Err(corrupt());
+            }
+            let first_sector_zero = rest.get(..SECTOR_SIZE).is_some_and(|s| s == ZERO_SECTOR);
+            if zero_run < pos + BATCH_HEADER_LEN
+                || (first_sector_zero && !has_valid_batch_after(bytes, pos + SECTOR_SIZE))
+            {
                 break;
             }
             return Err(corrupt());
@@ -286,19 +341,35 @@ pub(crate) fn scan_segment_bytes(bytes: &[u8]) -> io::Result<(Vec<ScannedBatch>,
             return Err(corrupt());
         };
         let Some(payload) = rest.get(BATCH_HEADER_LEN..end) else {
-            break;
+            if is_tail && !has_valid_batch_after(bytes, pos + SECTOR_SIZE) {
+                break;
+            }
+            return Err(corrupt());
         };
+        let aligned_end = end.next_multiple_of(SECTOR_SIZE);
         if crc32c::crc32c(payload) != payload_crc {
-            if zero_run < pos + end {
+            if !is_tail {
+                return Err(corrupt());
+            }
+            let sector_hole = has_zero_sector(bytes, pos + SECTOR_SIZE, pos + aligned_end);
+            if zero_run < pos + end || (sector_hole && !has_valid_batch_after(bytes, pos + aligned_end)) {
                 break;
             }
             return Err(corrupt());
         }
 
-        let groups = decode_payload(payload, group_count).ok_or_else(corrupt)?;
+        let Some(groups) = decode_payload(payload, group_count) else {
+            if is_tail
+                && (zero_run < pos + end
+                    || (has_zero_sector(bytes, pos + SECTOR_SIZE, pos + aligned_end)
+                        && !has_valid_batch_after(bytes, pos + aligned_end)))
+            {
+                break;
+            }
+            return Err(corrupt());
+        };
         batches.push(ScannedBatch { flags, shard_id, batch_id, groups });
 
-        let aligned_end = end.next_multiple_of(SECTOR_SIZE);
         if pos.saturating_add(aligned_end) >= bytes.len() {
             pos = bytes.len().min(pos + aligned_end);
             break;
@@ -334,94 +405,4 @@ fn decode_payload(payload: &[u8], group_count: usize) -> Option<Vec<ScannedGroup
         return None;
     }
     Some(groups)
-}
-
-/// Scans all `wal-<seq:016>.seg` files in `dir` in ascending sequence order.
-///
-/// # Errors
-///
-/// Returns [`io::Error`] on directory read failures or non-tail WAL checksum corruption.
-pub fn recover_dir(dir: &Path) -> io::Result<WalRecovery> {
-    let mut segs = Vec::new();
-    match fs::read_dir(dir) {
-        Ok(entries) => {
-            for ent in entries {
-                let ent = ent?;
-                let name = ent.file_name();
-                if let Some(seq) = name.to_str().and_then(parse_segment_seq) {
-                    segs.push(seq);
-                }
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(WalRecovery::default()),
-        Err(e) => return Err(e),
-    }
-    segs.sort_unstable();
-    let mut rec = WalRecovery {
-        next_segment_seq: segs.last().map_or(0, |s| s + 1),
-        segment_seqs: segs.clone(),
-        ..WalRecovery::default()
-    };
-
-    for (idx, &seq) in segs.iter().enumerate() {
-        let bytes = fs::read(dir.join(segment_file_name(seq)))?;
-        let (batches, valid_offset, zero_run) = scan_segment_bytes(&bytes)?;
-        if idx + 1 == segs.len() {
-            rec.tail_valid_offset = valid_offset as u64;
-            rec.tail_dirty_end = zero_run as u64;
-        }
-        for batch in batches {
-            rec.recovered_batches += 1;
-            if batch.flags & (FLAG_RELOCATION | FLAG_INTERNAL) == 0 {
-                rec.max_batch_per_shard
-                    .entry(batch.shard_id)
-                    .and_modify(|m| *m = (*m).max(batch.batch_id))
-                    .or_insert(batch.batch_id);
-            }
-            for g in batch.groups {
-                if g.removed {
-                    rec.groups.remove(&g.group);
-                    rec.tombstones.insert(g.group);
-                    rec.group_pins.remove(&g.group);
-                    rec.group_max_seg.remove(&g.group);
-                    continue;
-                }
-                rec.tombstones.remove(&g.group);
-                if g.replace {
-                    rec.groups.insert(g.group, g.records);
-                    rec.group_pins.insert(g.group, seq);
-                } else {
-                    rec.groups.entry(g.group).or_default().extend(g.records);
-                    rec.group_pins.entry(g.group).or_insert(seq);
-                }
-                rec.group_max_seg.insert(g.group, seq);
-            }
-        }
-    }
-    Ok(rec)
-}
-
-/// Scans a single segment file for live records belonging to any group in `targets`.
-pub(crate) fn scan_segment_for_groups(
-    path: &Path,
-    targets: &BTreeSet<GroupId>,
-    accum: &mut BTreeMap<GroupId, Vec<Bytes>>,
-) -> io::Result<()> {
-    let bytes = fs::read(path)?;
-    let (batches, _, _) = scan_segment_bytes(&bytes)?;
-    for batch in batches {
-        for g in batch.groups {
-            if !targets.contains(&g.group) {
-                continue;
-            }
-            if g.removed {
-                accum.remove(&g.group);
-            } else if g.replace {
-                accum.insert(g.group, g.records);
-            } else {
-                accum.entry(g.group).or_default().extend(g.records);
-            }
-        }
-    }
-    Ok(())
 }

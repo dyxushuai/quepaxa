@@ -1,27 +1,42 @@
 //! Peer framing, priority queues, zero-RTT `QXTP` preface, bounded slab reader, and
 //! TCP / mTLS / QUIC transport adapters.
 
+mod link;
 pub mod quic;
 pub mod router;
 pub mod tcp;
+mod tcp_net;
 pub mod tls;
 
-use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use quepaxa::Frame;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::mpsc::Sender;
+
+pub(crate) use link::{BulkItem, BulkPayload, PriorityRx};
+pub use link::{PeerLink, Peers};
 
 #[cfg(all(test, not(feature = "shuttle")))]
 pub use tcp::{dial_tcp, outbound, outbound_with, peer_link, read_frame, spawn_turmoil_inbound};
 pub use tcp::{spawn_tcp_inbound, tcp_peers};
 
-/// Largest frame on a peer link; snapshots larger than this are not taken.
+/// Largest frame on a peer link; snapshots larger than this are chunked via `GroupSnapshotChunk`.
 pub const MAX_FRAME: usize = 64 << 20;
+
+/// Maximum payload bytes per `GroupSnapshotChunk` frame (K6, decoupled from `MAX_FRAME`).
+pub const SNAPSHOT_CHUNK_BYTES: usize = 4 << 20;
+
+/// Maximum concurrent inbound peer connections accepted per listener (K15).
+pub const MAX_INBOUND_PEER_CONNS: usize = 256;
+
+/// Idle read timeout before closing an inactive inbound peer stream (K15).
+pub const PEER_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// High-priority queue capacity reserved for `GroupPriority::High` groups (K9).
+pub(crate) const HI_QUEUE: usize = 1024;
+pub(crate) const HI_DATA_QUEUE: usize = 32;
 
 /// Most time one chunk of a peer frame may take to be accepted by the socket.
 pub const STALL: Duration = Duration::from_secs(2);
@@ -48,7 +63,7 @@ pub(crate) const MSG_QUEUE: usize = 4096;
 /// Bulk payload frames (`Data`, `Entries`) queued for one peer.
 pub(crate) const DATA_QUEUE: usize = 64;
 /// Snapshots queued for one peer's paced bulk connection besides the one being sent.
-pub(crate) const BULK_QUEUE: usize = 1;
+pub(crate) const BULK_QUEUE: usize = 4;
 
 /// TLS / QUIC ALPN identifier for the `kv-tokio` reference transport.
 pub const ALPN: &[u8] = b"quepaxa-transport/1";
@@ -125,12 +140,27 @@ pub enum PeerFrame {
     Snapshot(Bytes),
     GroupSnapshotRequest { cluster_id: [u8; 16], slot: u64 },
     GroupSnapshot { cluster_id: [u8; 16], data: Bytes },
+    GroupSnapshotChunk { cluster_id: [u8; 16], through: u64, offset: u64, total_len: u64, data: Bytes },
 }
 
 pub(crate) fn encode_group_snapshot_req(cluster_id: [u8; 16], slot: u64) -> [u8; 24] {
     let mut buf = [0u8; 24];
     buf[..16].copy_from_slice(&cluster_id);
     buf[16..24].copy_from_slice(&slot.to_le_bytes());
+    buf
+}
+
+pub(crate) fn encode_group_snapshot_chunk_hdr(
+    cluster_id: [u8; 16],
+    through: u64,
+    offset: u64,
+    total_len: u64,
+) -> [u8; 40] {
+    let mut buf = [0u8; 40];
+    buf[..16].copy_from_slice(&cluster_id);
+    buf[16..24].copy_from_slice(&through.to_le_bytes());
+    buf[24..32].copy_from_slice(&offset.to_le_bytes());
+    buf[32..40].copy_from_slice(&total_len.to_le_bytes());
     buf
 }
 
@@ -142,6 +172,7 @@ impl PeerFrame {
             PeerFrame::Snapshot(_) => 2,
             PeerFrame::GroupSnapshotRequest { .. } => 3,
             PeerFrame::GroupSnapshot { .. } => 4,
+            PeerFrame::GroupSnapshotChunk { .. } => 5,
         }
     }
 
@@ -152,6 +183,7 @@ impl PeerFrame {
             PeerFrame::Snapshot(b) => b.len(),
             PeerFrame::GroupSnapshotRequest { .. } => 24,
             PeerFrame::GroupSnapshot { data, .. } => 16 + data.len(),
+            PeerFrame::GroupSnapshotChunk { data, .. } => 40 + data.len(),
         }
     }
 
@@ -161,6 +193,7 @@ impl PeerFrame {
             PeerFrame::SnapshotRequest | PeerFrame::GroupSnapshotRequest { .. } => (&[], &[]),
             PeerFrame::Snapshot(b) => (b, &[]),
             PeerFrame::GroupSnapshot { cluster_id, data } => (cluster_id, data),
+            PeerFrame::GroupSnapshotChunk { data, .. } => (&[], data),
         }
     }
 
@@ -175,6 +208,15 @@ impl PeerFrame {
             PeerFrame::GroupSnapshot { cluster_id, data } => {
                 (Bytes::copy_from_slice(cluster_id), data.clone())
             }
+            PeerFrame::GroupSnapshotChunk { cluster_id, through, offset, total_len, data } => (
+                Bytes::copy_from_slice(&encode_group_snapshot_chunk_hdr(
+                    *cluster_id,
+                    *through,
+                    *offset,
+                    *total_len,
+                )),
+                data.clone(),
+            ),
         }
     }
 
@@ -206,102 +248,25 @@ impl PeerFrame {
                 cluster_id.copy_from_slice(&b[1..17]);
                 Some(PeerFrame::GroupSnapshot { cluster_id, data: b.slice(17..) })
             }
+            5 => {
+                if b.len() < 41 {
+                    return None;
+                }
+                let mut cluster_id = [0u8; 16];
+                cluster_id.copy_from_slice(&b[1..17]);
+                let through = u64::from_le_bytes(b[17..25].try_into().ok()?);
+                let offset = u64::from_le_bytes(b[25..33].try_into().ok()?);
+                let total_len = u64::from_le_bytes(b[33..41].try_into().ok()?);
+                Some(PeerFrame::GroupSnapshotChunk {
+                    cluster_id,
+                    through,
+                    offset,
+                    total_len,
+                    data: b.slice(41..),
+                })
+            }
             _ => None,
         }
-    }
-}
-
-/// The bounded queues to one peer, each drained onto its own connection or QUIC stream.
-#[derive(Debug)]
-pub struct PeerLink {
-    ctrl: Sender<PeerFrame>,
-    msgs: Sender<PeerFrame>,
-    data: Sender<PeerFrame>,
-    bulk: Sender<PeerFrame>,
-    /// Bytes queued onto this link, 4-byte length prefixes included; dropped frames are not.
-    sent: AtomicU64,
-}
-
-impl PeerLink {
-    pub fn new(
-        ctrl: Sender<PeerFrame>,
-        msgs: Sender<PeerFrame>,
-        data: Sender<PeerFrame>,
-        bulk: Sender<PeerFrame>,
-    ) -> Self {
-        Self { ctrl, msgs, data, bulk, sent: AtomicU64::new(0) }
-    }
-
-    /// Queues `frame`, or drops it if its queue is full.
-    pub fn send(&self, frame: PeerFrame) {
-        self.send_on(frame, quepaxa::OutboundClass::Consensus);
-    }
-
-    /// Queues a protocol message on the connection/stream matching its [`quepaxa::OutboundClass`].
-    pub fn send_outbound(&self, o: quepaxa::Outbound) {
-        let class = o.class();
-        self.send_on(PeerFrame::Msg(o.frame), class);
-    }
-
-    /// Queues `frame` on the queue matching `class` (`Snapshot` / `GroupSnapshot` always use `bulk`).
-    pub fn send_on(&self, frame: PeerFrame, class: quepaxa::OutboundClass) {
-        let queue = if matches!(frame, PeerFrame::Snapshot(_) | PeerFrame::GroupSnapshot { .. }) {
-            &self.bulk
-        } else {
-            match class {
-                quepaxa::OutboundClass::Control => &self.ctrl,
-                quepaxa::OutboundClass::Bulk => &self.data,
-                _ => &self.msgs,
-            }
-        };
-        let len = 4 + frame.payload_len() as u64;
-        if queue.try_send(frame).is_ok() {
-            self.sent.fetch_add(len, Ordering::Relaxed);
-        }
-    }
-}
-
-/// All known peer links for a replica, plus egress byte accounting.
-#[derive(Debug, Default)]
-pub struct Peers {
-    links: HashMap<u32, PeerLink>,
-}
-
-impl Peers {
-    pub fn insert(&mut self, id: u32, link: PeerLink) {
-        self.links.insert(id, link);
-    }
-
-    pub fn contains(&self, id: u32) -> bool {
-        self.links.contains_key(&id)
-    }
-
-    pub fn get(&self, id: u32) -> Option<&PeerLink> {
-        self.links.get(&id)
-    }
-
-    pub fn sent_bytes(&self, to: u32) -> u64 {
-        self.links.get(&to).map_or(0, |p| p.sent.load(Ordering::Relaxed))
-    }
-
-    pub fn send(&self, to: u32, frame: PeerFrame) {
-        if let Some(p) = self.links.get(&to) {
-            p.send(frame);
-        }
-    }
-
-    pub fn send_outbound(&self, o: quepaxa::Outbound) {
-        if let Some(p) = self.links.get(&o.to.0) {
-            p.send_outbound(o);
-        }
-    }
-
-    pub fn egress_summary(&self) -> String {
-        let mut egress: Vec<_> =
-            self.links.iter().map(|(id, p)| (*id, p.sent.load(Ordering::Relaxed))).collect();
-        egress.sort_unstable();
-        let parts: Vec<String> = egress.iter().map(|(id, b)| format!("{id}={b}")).collect();
-        parts.join(",")
     }
 }
 
@@ -379,6 +344,8 @@ impl FrameSlab {
     }
 }
 
+#[cfg(all(test, not(feature = "shuttle")))]
+mod audit_tests;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests;
 

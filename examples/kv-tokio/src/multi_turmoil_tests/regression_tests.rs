@@ -104,8 +104,7 @@ fn split_child_kv_survives_restart_before_compaction() -> turmoil::Result {
 
 #[test]
 fn snapshot_coordinator_releases_permit_when_shard_channel_full_or_closed() {
-    let coord =
-        SnapshotCoordinator::new(SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 1024 });
+    let coord = SnapshotCoordinator::new(SnapshotBudgetConfig::new(1, 1024));
     let (tx0, mut rx0) = tmpsc::channel::<ShardEv>(1);
     let (tx1, rx1) = tmpsc::channel::<ShardEv>(1);
     drop(rx1);

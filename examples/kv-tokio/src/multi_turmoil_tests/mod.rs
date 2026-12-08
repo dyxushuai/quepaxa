@@ -1,6 +1,7 @@
 //! Multi-group `Turmoil` network, snapshot-throttling, WAL torn-tail + `snapshot.bin` crash
 //! recovery, and apply-site Split/Merge fault-injection tests over `ShardRouter` + `ShardWorker`.
 
+mod audit_tests;
 mod regression_tests;
 mod snapshot_and_lifecycle;
 
@@ -88,6 +89,38 @@ impl NodeSlots {
     ) -> Vec<oneshot::Receiver<Result<(), quepaxa_multi::MultiError>>> {
         let guard = self.0.lock().unwrap();
         guard.iter().filter_map(|h| h.as_ref().map(|n| n.merge_group(source, target))).collect()
+    }
+
+    fn split_one(
+        &self,
+        node: usize,
+        parent: GroupId,
+        child: GroupId,
+        split_key: &[u8],
+        members: &[NodeId],
+    ) -> oneshot::Receiver<Result<(), quepaxa_multi::MultiError>> {
+        let guard = self.0.lock().unwrap();
+        guard[node].as_ref().expect("node offline").split_group(
+            parent,
+            child,
+            split_key.to_vec(),
+            members.to_vec(),
+        )
+    }
+
+    fn merge_one(
+        &self,
+        node: usize,
+        source: GroupId,
+        target: GroupId,
+    ) -> oneshot::Receiver<Result<(), quepaxa_multi::MultiError>> {
+        let guard = self.0.lock().unwrap();
+        guard[node].as_ref().expect("node offline").merge_group(source, target)
+    }
+
+    fn route_key(&self, node: usize, key: &[u8]) -> GroupId {
+        let guard = self.0.lock().unwrap();
+        guard[node].as_ref().expect("node offline").route_key(key)
     }
 
     fn shutdown_all(&self) {
@@ -211,6 +244,20 @@ fn host_start_node(
     dir: PathBuf,
     slots: NodeSlots,
 ) {
+    host_start_node_with_bootstrap(sim, id, count, num_shards, initial_groups, dir, slots, true);
+}
+
+#[expect(clippy::too_many_arguments, reason = "turmoil host test helper")]
+fn host_start_node_with_bootstrap(
+    sim: &mut turmoil::Sim<'_>,
+    id: u32,
+    count: u32,
+    num_shards: usize,
+    initial_groups: u64,
+    dir: PathBuf,
+    slots: NodeSlots,
+    bootstrap: bool,
+) {
     sim.host(format!("n{id}"), move || {
         let dir = dir.clone();
         let slots = slots.clone();
@@ -218,6 +265,7 @@ fn host_start_node(
             let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
             let peers = turmoil_peers(id, count);
             let mut mcfg = MultiNodeConfig::new(num_shards, initial_groups, dir, base_cfg(id, count));
+            mcfg.bootstrap = bootstrap;
             mcfg.wal.segment_size = 64 * 1024;
             mcfg.wal.prefer_io_uring = false;
             let handle = start_multi_node(mcfg, peers)?;
@@ -334,7 +382,16 @@ fn wal_torn_tail_crash_recovery_and_restart_via_start_multi_node() -> turmoil::R
     let slots = NodeSlots::new(3);
     let mut sim = sim(1, 5);
     for id in 0..3u32 {
-        host_start_node(&mut sim, id, 3, 2, 4, dir.path().join(format!("n{id}")), slots.clone());
+        host_start_node_with_bootstrap(
+            &mut sim,
+            id,
+            3,
+            2,
+            4,
+            dir.path().join(format!("n{id}")),
+            slots.clone(),
+            false,
+        );
     }
     let c_slots = slots.clone();
     sim.client("phase2", async move {

@@ -116,9 +116,9 @@ fn snapshots_take_the_bulk_queue_and_nothing_else_does() {
     peers.send(1, PeerFrame::Msg(Frame::from_bytes(Bytes::from_static(b"m"))));
     // OutboundClass routes Control (class 1 = 0x04), Consensus (class 0 = 0x00), Bulk (class 2 = 0x08).
     let wire = |class_code: u8| {
-        let mut b = vec![b'Q', b'P', 4, class_code << 2];
-        b.extend_from_slice(&[0; 34]);
-        quepaxa::Outbound { to: quepaxa::NodeId(1), frame: Frame::from_bytes(Bytes::from(b)) }
+        let mut b = vec![b'Q', b'P', 5, class_code << 2];
+        b.extend_from_slice(&[0; 46]);
+        quepaxa::Outbound::new(quepaxa::NodeId(1), Frame::from_bytes(Bytes::from(b)))
     };
     peers.send_outbound(wire(1));
     peers.send_outbound(wire(0));
@@ -193,13 +193,62 @@ async fn qxtp_preface_mismatch_closes_tcp_connection() {
     assert!(rx.try_recv().is_err());
 }
 
+pub(super) fn build_test_mtls(tag: &str, node_ids: &[u32]) -> Vec<tls::TlsConfig> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+        Issuer, KeyPair, KeyUsagePurpose, PKCS_ED25519, SanType,
+    };
+
+    let ca_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+    let mut ca_params = CertificateParams::default();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "quepaxa-test-ca");
+    ca_params.distinguished_name = ca_dn;
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+
+    let dir = std::env::temp_dir().join(format!("qpx-tls-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ca_path = dir.join("ca.pem");
+    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+    let mut out = Vec::with_capacity(node_ids.len());
+    for &id in node_ids {
+        let leaf_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let mut leaf_params = CertificateParams::new(["localhost".to_owned()]).unwrap();
+        leaf_params.subject_alt_names.push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
+        leaf_params.subject_alt_names.push(SanType::URI(tls::node_san_uri(id).try_into().unwrap()));
+        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages =
+            vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let cert_path = dir.join(format!("cert-{id}.pem"));
+        let key_path = dir.join(format!("key-{id}.pem"));
+        std::fs::write(&cert_path, leaf_cert.pem()).unwrap();
+        std::fs::write(&key_path, leaf_key.serialize_pem()).unwrap();
+        out.push(
+            tls::build_tls_config_for_node(
+                &tls::TlsMode::Custom { ca: ca_path.clone(), cert: cert_path, key: key_path },
+                id,
+            )
+            .unwrap()
+            .unwrap(),
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
 #[tokio::test]
 async fn alpn_mismatch_rejected_on_tcp_mtls_and_quic() {
     use quinn::crypto::rustls::QuicClientConfig;
     use std::sync::Arc;
     use tokio_rustls::TlsConnector;
 
-    let tls = tls::build_tls_config(&tls::TlsMode::SelfSigned).unwrap().unwrap();
+    let tls = build_test_mtls("alpn", &[0]).into_iter().next().unwrap();
 
     let mut wrong_alpn_client = (*tls.client).clone();
     wrong_alpn_client.alpn_protocols = vec![b"wrong-alpn/99".to_vec()];
@@ -227,7 +276,7 @@ async fn alpn_mismatch_rejected_on_tcp_mtls_and_quic() {
 
     let bad_qclient =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(wrong_alpn_client).unwrap()));
-    let connecting = ep_client.connect_with(bad_qclient, addr1, tls::DEV_SERVER_NAME).unwrap();
+    let connecting = ep_client.connect_with(bad_qclient, addr1, "localhost").unwrap();
     let res = tokio::time::timeout(Duration::from_secs(3), connecting).await.unwrap();
     assert!(res.is_err(), "QUIC accepted peer with mismatched ALPN");
     assert!(rx.try_recv().is_err());
@@ -235,9 +284,10 @@ async fn alpn_mismatch_rejected_on_tcp_mtls_and_quic() {
 
 #[tokio::test]
 async fn qxtp_preface_mismatch_closes_quic_connection() {
-    let tls = tls::build_tls_config(&tls::TlsMode::SelfSigned).unwrap().unwrap();
-    let (ep0, client0) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
-    let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
+    let cfgs = build_test_mtls("preface", &[0, 1]);
+    let (tls0, tls1) = (&cfgs[0], &cfgs[1]);
+    let (ep0, client0) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls0).unwrap();
+    let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls1).unwrap();
     let addr1 = ep1.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(8);
     quic::spawn_quic_inbound(ep1, events);
@@ -253,7 +303,7 @@ async fn qxtp_preface_mismatch_closes_quic_connection() {
     ];
 
     for preface in cases {
-        let conn = ep0.connect_with(client0.clone(), addr1, tls::DEV_SERVER_NAME).unwrap().await.unwrap();
+        let conn = ep0.connect_with(client0.clone(), addr1, "localhost").unwrap().await.unwrap();
         let mut uni = conn.open_uni().await.unwrap();
         let mut hdr = [0u8; QXTP_LEN + 4];
         hdr[..QXTP_LEN].copy_from_slice(&preface);
@@ -268,68 +318,32 @@ async fn qxtp_preface_mismatch_closes_quic_connection() {
 
 #[tokio::test]
 async fn tcp_mtls_custom_pem_and_quic_four_streams_with_slab_shrink() {
-    use rcgen::{
-        BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-        Issuer, KeyPair, KeyUsagePurpose, PKCS_ED25519, SanType,
-    };
-
-    // 1. Explicit PEM CA/cert/key (`TlsMode::Custom`) over TCP mTLS with 2-segment Frame.
-    let ca_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
-    let mut ca_params = CertificateParams::default();
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    let mut ca_dn = DistinguishedName::new();
-    ca_dn.push(DnType::CommonName, "custom-test-ca");
-    ca_params.distinguished_name = ca_dn;
-    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
-    let issuer = Issuer::from_params(&ca_params, &ca_key);
-
-    let leaf_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
-    let mut leaf_params = CertificateParams::default();
-    leaf_params.subject_alt_names.push(SanType::IpAddress("127.0.0.1".parse().unwrap()));
-    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    leaf_params.extended_key_usages =
-        vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
-    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
-
-    let dir = std::env::temp_dir().join(format!("qpx-tls-custom-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let ca_path = dir.join("ca.pem");
-    let cert_path = dir.join("cert.pem");
-    let key_path = dir.join("key.pem");
-    std::fs::write(&ca_path, ca_cert.pem()).unwrap();
-    std::fs::write(&cert_path, leaf_cert.pem()).unwrap();
-    std::fs::write(&key_path, leaf_key.serialize_pem()).unwrap();
-
-    let custom_tls =
-        tls::build_tls_config(&tls::TlsMode::Custom { ca: ca_path, cert: cert_path, key: key_path })
-            .unwrap()
-            .unwrap();
+    // 1. Explicit PEM CA/cert/key (`TlsMode::Custom` with SAN URI binding) over TCP mTLS.
+    let cfgs = build_test_mtls("custom-tcp-quic", &[0, 1, 2]);
+    let (tls0, tls1, tls2) = (&cfgs[0], &cfgs[1], &cfgs[2]);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(16);
-    spawn_tcp_inbound(listener, events, Some(&custom_tls));
-    let (peers, _) = tcp_peers(1, [(1, "127.0.0.1:0".parse().unwrap()), (2, addr)], Some(&custom_tls));
-    let two_seg = Frame::from_parts(Bytes::from_static(b"QP\x04\x00"), Bytes::from(vec![0x3Cu8; 3072]));
+    spawn_tcp_inbound(listener, events, Some(tls2));
+    let (peers, _) = tcp_peers(1, [(1, "127.0.0.1:0".parse().unwrap()), (2, addr)], Some(tls1));
+    let two_seg = Frame::from_parts(Bytes::from_static(b"QP\x05\x00"), Bytes::from(vec![0x3Cu8; 3072]));
     peers.send(2, PeerFrame::Msg(two_seg.clone()));
     let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
     assert!(matches!(ev, Ev::Peer { from: 1, frame: PeerFrame::Msg(f) } if f == two_seg));
-    let _ = std::fs::remove_dir_all(&dir);
 
     // 2. QUIC all 4 streams (`Control`, `Consensus`, `Bulk`, `Snapshot`) + 2-segment `write_chunks`
     //    + oversized `> 256 KiB` snapshot delivery (`FrameSlab` shrink on receiver).
-    let tls = tls::build_tls_config(&tls::TlsMode::SelfSigned).unwrap().unwrap();
-    let (ep0, client0) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
-    let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
+    let (ep0, client0) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls0).unwrap();
+    let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls1).unwrap();
     let addr1 = ep1.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(32);
     quic::spawn_quic_inbound(ep1, events);
-    let qpeers = quic::quic_peers(0, &ep0, &client0, &tls, [(1, addr1)]);
+    let qpeers = quic::quic_peers(0, &ep0, &client0, tls0, [(1, addr1)]);
 
     let wire_with_class = |class_code: u8, fill: u8, tail_len: usize| {
-        let mut head = vec![b'Q', b'P', 4, class_code << 2];
-        head.extend_from_slice(&[fill; 34]);
+        let mut head = vec![b'Q', b'P', 5, class_code << 2];
+        head.extend_from_slice(&[fill; 46]);
         Frame::from_parts(Bytes::from(head), Bytes::from(vec![fill; tail_len]))
     };
     let ctrl_frame = wire_with_class(1, 0x11, 0);
@@ -337,9 +351,9 @@ async fn tcp_mtls_custom_pem_and_quic_four_streams_with_slab_shrink() {
     let bulk_frame = wire_with_class(2, 0x33, 2048);
     let big_snap = Bytes::from(vec![0x44u8; 320 << 10]); // > 256 KiB triggers FrameSlab shrink
 
-    qpeers.send_outbound(quepaxa::Outbound { to: quepaxa::NodeId(1), frame: ctrl_frame.clone() });
-    qpeers.send_outbound(quepaxa::Outbound { to: quepaxa::NodeId(1), frame: consensus_frame.clone() });
-    qpeers.send_outbound(quepaxa::Outbound { to: quepaxa::NodeId(1), frame: bulk_frame.clone() });
+    qpeers.send_outbound(quepaxa::Outbound::new(quepaxa::NodeId(1), ctrl_frame.clone()));
+    qpeers.send_outbound(quepaxa::Outbound::new(quepaxa::NodeId(1), consensus_frame.clone()));
+    qpeers.send_outbound(quepaxa::Outbound::new(quepaxa::NodeId(1), bulk_frame.clone()));
     qpeers.send(1, PeerFrame::Snapshot(big_snap.clone()));
 
     let mut got = Vec::new();
@@ -363,8 +377,8 @@ async fn tcp_mtls_custom_pem_and_quic_four_streams_with_slab_shrink() {
     );
 
     // Direct FrameSlab check over quinn::RecvStream confirming capacity shrinks <= SHRINK_THRESHOLD.
-    let (ep_a, client_a) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
-    let (ep_b, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
+    let (ep_a, client_a) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls0).unwrap();
+    let (ep_b, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls1).unwrap();
     let addr_b = ep_b.local_addr().unwrap();
     let server_task = tokio::spawn(async move {
         let conn = ep_b.accept().await.unwrap().await.unwrap();
@@ -373,7 +387,7 @@ async fn tcp_mtls_custom_pem_and_quic_four_streams_with_slab_shrink() {
         let frame = slab.read_frame(&mut recv).await.unwrap();
         (frame.len(), slab.capacity())
     });
-    let conn = ep_a.connect_with(client_a, addr_b, tls::DEV_SERVER_NAME).unwrap().await.unwrap();
+    let conn = ep_a.connect_with(client_a, addr_b, "localhost").unwrap().await.unwrap();
     let mut uni = conn.open_uni().await.unwrap();
     let len = (320u32 << 10).to_le_bytes();
     uni.write_all(&len).await.unwrap();
@@ -386,26 +400,27 @@ async fn tcp_mtls_custom_pem_and_quic_four_streams_with_slab_shrink() {
 
 #[tokio::test]
 async fn tcp_mtls_and_quic_four_streams_round_trip_two_segment_frames() {
-    let tls = tls::build_tls_config(&tls::TlsMode::SelfSigned).unwrap().unwrap();
+    let cfgs = build_test_mtls("two-seg", &[0, 1]);
+    let (tls0, tls1) = (&cfgs[0], &cfgs[1]);
 
     // 1. TCP mTLS with 2-segment Frame.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(16);
-    spawn_tcp_inbound(listener, events, Some(&tls));
-    let (peers, _) = tcp_peers(0, [(0, "127.0.0.1:0".parse().unwrap()), (1, addr)], Some(&tls));
-    let two_seg = Frame::from_parts(Bytes::from_static(b"QP\x04\x00"), Bytes::from(vec![5u8; 4096]));
+    spawn_tcp_inbound(listener, events, Some(tls1));
+    let (peers, _) = tcp_peers(0, [(0, "127.0.0.1:0".parse().unwrap()), (1, addr)], Some(tls0));
+    let two_seg = Frame::from_parts(Bytes::from_static(b"QP\x05\x00"), Bytes::from(vec![5u8; 4096]));
     peers.send(1, PeerFrame::Msg(two_seg.clone()));
     let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
     assert!(matches!(ev, Ev::Peer { from: 0, frame: PeerFrame::Msg(f) } if f == two_seg));
 
-    // 2. QUIC 4 streams (`Control`, `Consensus`, `Bulk`, `Snapshot`) with deterministic dev CA.
-    let (ep0, client0) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
-    let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
+    // 2. QUIC 4 streams (`Control`, `Consensus`, `Bulk`, `Snapshot`) with mTLS SAN URI binding.
+    let (ep0, client0) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls0).unwrap();
+    let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls1).unwrap();
     let addr1 = ep1.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(16);
     quic::spawn_quic_inbound(ep1, events);
-    let qpeers = quic::quic_peers(0, &ep0, &client0, &tls, [(1, addr1)]);
+    let qpeers = quic::quic_peers(0, &ep0, &client0, tls0, [(1, addr1)]);
     qpeers.send(1, PeerFrame::Msg(two_seg.clone()));
     let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
     assert!(matches!(ev, Ev::Peer { from: 0, frame: PeerFrame::Msg(f) } if f == two_seg));

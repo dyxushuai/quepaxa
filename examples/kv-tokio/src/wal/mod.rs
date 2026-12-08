@@ -5,13 +5,17 @@
 //! writes them in one vectored I/O + `fdatasync` call, and routes durability outcomes back to the
 //! exact owning `(ShardId, BatchPersistId)`.
 
+#[cfg(all(test, not(feature = "shuttle")))]
+mod audit_tests;
 pub mod format;
+pub(crate) mod recovery;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod regression_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests;
+pub(crate) mod tombstones;
 pub mod uring;
 pub mod vectored;
 pub mod writer;
@@ -266,24 +270,48 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
         }
 
         if !batches.is_empty() {
-            let ids: Vec<(ShardId, BatchPersistId)> = batches.iter().map(|(s, b)| (*s, b.id)).collect();
-            let ok = writer.write_coalesced(&batches).is_ok();
-            let metrics = writer.metrics();
-            {
+            let mut valid_batches = Vec::with_capacity(batches.len());
+            let mut rejected_ids = Vec::new();
+            for (s, b) in batches {
+                if writer.batch_has_tombstone(&b) {
+                    rejected_ids.push((s, b.id));
+                } else {
+                    valid_batches.push((s, b));
+                }
+            }
+            for (s, bid) in rejected_ids {
+                on_complete(s, bid, false);
+            }
+            if !valid_batches.is_empty() {
+                let ids: Vec<(ShardId, BatchPersistId)> =
+                    valid_batches.iter().map(|(s, b)| (*s, b.id)).collect();
+                let ok = writer.write_coalesced_no_gc(&valid_batches).is_ok();
+                let metrics = writer.metrics();
+                {
+                    let mut st = shared.state.lock().expect("WAL queue lock poisoned");
+                    st.durable_bytes = st.durable_bytes.saturating_add(batch_bytes);
+                    st.metrics = metrics;
+                    if !ok {
+                        st.failed = true;
+                    }
+                    shared.drained.notify_all();
+                }
+                for (s, bid) in ids {
+                    on_complete(s, bid, ok);
+                }
+                if !ok {
+                    fail_remaining(shared, removals, &mut on_complete);
+                    return;
+                }
+                if writer.maybe_gc().is_err() {
+                    writer.note_gc_failure();
+                }
+                let metrics = writer.metrics();
+                shared.state.lock().expect("WAL queue lock poisoned").metrics = metrics;
+            } else {
                 let mut st = shared.state.lock().expect("WAL queue lock poisoned");
                 st.durable_bytes = st.durable_bytes.saturating_add(batch_bytes);
-                st.metrics = metrics;
-                if !ok {
-                    st.failed = true;
-                }
                 shared.drained.notify_all();
-            }
-            for (s, bid) in ids {
-                on_complete(s, bid, ok);
-            }
-            if !ok {
-                fail_remaining(shared, removals, &mut on_complete);
-                return;
             }
         }
 

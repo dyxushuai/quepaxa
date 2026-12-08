@@ -10,10 +10,29 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc as tmpsc;
 
 use super::{MultiNodeConfig, MultiNodeHandle, start_multi_node};
-use crate::client;
+use crate::cli_args::serve_line_listeners;
+use crate::client::{Cmd, Reply};
+use crate::ops::Request;
 use crate::peer_io;
 use crate::peer_io::router::InboundRouter;
 use crate::sync::Arc;
+
+/// CLI arguments forwarded from `main.rs` for multi-shard / multi-group startup.
+pub struct MultiCliArgs {
+    pub cfg: Config,
+    pub data_dir: PathBuf,
+    pub bootstrap: bool,
+    pub shards: usize,
+    pub groups: u64,
+    pub prefer_io_uring: bool,
+    pub listen: SocketAddr,
+    pub client_addr: SocketAddr,
+    pub admin_listen: Option<SocketAddr>,
+    pub admin_token: Option<String>,
+    pub all_addrs: Vec<(u32, SocketAddr)>,
+    pub transport: peer_io::TransportKind,
+    pub tls_mode: peer_io::tls::TlsMode,
+}
 
 /// Spawns a periodic physical peer RTT prober and shard `in_flight_slots` budget rebalancer.
 pub fn spawn_rtt_and_window_task(
@@ -21,7 +40,7 @@ pub fn spawn_rtt_and_window_task(
     me: u32,
     addrs: Vec<(u32, SocketAddr)>,
     interval: Duration,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
         loop {
@@ -41,84 +60,136 @@ pub fn spawn_rtt_and_window_task(
             }
             handle.rebalance_windows();
         }
-    });
+    })
+}
+
+fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> GroupId {
+    match cmd {
+        Cmd::Scoped { group, .. } => GroupId(*group),
+        Cmd::Write(req) => match req {
+            Request::Put { key, .. } | Request::Delete { key, .. } => handle.route_key(key),
+            Request::Txn { compares, .. } => {
+                let k = compares.first().map_or(&[][..], |c| c.key.as_slice());
+                handle.route_key(k)
+            }
+            Request::Range(r) => handle.route_key(&r.key),
+            Request::Split { .. } | Request::Absorb { .. } => {
+                handle.active_groups().into_iter().next().unwrap_or(GroupId(1))
+            }
+        },
+        Cmd::Read { range, .. } => handle.route_key(&range.key),
+        Cmd::Stats | Cmd::Reconfigure(..) | Cmd::LeaderOrder(_) => {
+            handle.active_groups().into_iter().next().unwrap_or(GroupId(1))
+        }
+        Cmd::Split { parent, .. } => GroupId(*parent),
+        Cmd::Merge { source, .. } => GroupId(*source),
+    }
 }
 
 /// Runs the `kv-tokio` CLI in multi-shard / multi-group mode (`--shards` / `--groups`).
-#[expect(clippy::too_many_arguments, reason = "explicit CLI arguments passed from main.rs")]
-pub async fn run_cli(
-    cfg: Config,
-    data_dir: PathBuf,
-    shards: usize,
-    groups: u64,
-    prefer_io_uring: bool,
-    listen: SocketAddr,
-    client_addr: SocketAddr,
-    all_addrs: Vec<(u32, SocketAddr)>,
-    transport: peer_io::TransportKind,
-    tls_mode: peer_io::tls::TlsMode,
-) {
-    let me = cfg.id.0;
-    let mut node_cfg = MultiNodeConfig::new(shards, groups.max(1), data_dir, cfg);
-    node_cfg.wal.prefer_io_uring = prefer_io_uring;
+pub async fn run_cli(cli: MultiCliArgs) {
+    let me = cli.cfg.id.0;
+    let mut node_cfg = MultiNodeConfig::new(cli.shards, cli.groups.max(1), cli.data_dir, cli.cfg);
+    node_cfg.bootstrap = cli.bootstrap;
+    node_cfg.wal.prefer_io_uring = cli.prefer_io_uring;
 
-    let (peers, tcp_listener, quic_endpoint) = match transport {
+    let (peers, tcp_listener, quic_endpoint) = match cli.transport {
         peer_io::TransportKind::Tcp => {
-            let tls = peer_io::tls::build_tls_config(&tls_mode).unwrap_or_else(|e| {
+            let tls = peer_io::tls::build_tls_config_for_node(&cli.tls_mode, me).unwrap_or_else(|e| {
                 eprintln!("kv-tokio: {e}");
                 std::process::exit(2);
             });
-            let (peers, _) = peer_io::tcp_peers(me, all_addrs.clone(), tls.as_ref());
-            let listener = TcpListener::bind(listen).await.expect("bind peer address");
+            let (peers, _) = peer_io::tcp_peers(me, cli.all_addrs.clone(), tls.as_ref());
+            let listener = TcpListener::bind(cli.listen).await.expect("bind peer address");
             (Arc::new(peers), Some((listener, tls)), None)
         }
         peer_io::TransportKind::Quic => {
-            let tls = peer_io::tls::quic_tls_config(&tls_mode).unwrap_or_else(|e| {
+            let tls = peer_io::tls::quic_tls_config(&cli.tls_mode, me).unwrap_or_else(|e| {
                 eprintln!("kv-tokio: {e}");
                 std::process::exit(2);
             });
-            let (endpoint, client_cfg) = peer_io::quic::bind_endpoint(listen, &tls).unwrap_or_else(|e| {
+            let (endpoint, client_cfg) = peer_io::quic::bind_endpoint(cli.listen, &tls).unwrap_or_else(|e| {
                 eprintln!("kv-tokio: {e}");
                 std::process::exit(2);
             });
-            let peers = peer_io::quic::quic_peers(me, &endpoint, &client_cfg, &tls, all_addrs.clone());
+            let peers = peer_io::quic::quic_peers(me, &endpoint, &client_cfg, &tls, cli.all_addrs.clone());
             (Arc::new(peers), None, Some(endpoint))
         }
     };
 
-    let handle = Arc::new(start_multi_node(node_cfg, peers).expect("start multi-shard node"));
+    let handle = Arc::new(start_multi_node(node_cfg, peers).unwrap_or_else(|e| {
+        eprintln!("kv-tokio: {e}");
+        std::process::exit(2);
+    }));
     let router = InboundRouter::Multi(handle.router());
     if let Some((listener, tls)) = tcp_listener {
         peer_io::tcp::spawn_tcp_inbound_routed(listener, router, tls.as_ref());
     } else if let Some(endpoint) = quic_endpoint {
         peer_io::quic::spawn_quic_inbound_routed(endpoint, router);
     }
-    spawn_rtt_and_window_task(handle.clone(), me, all_addrs, Duration::from_secs(1));
+    let rtt_task = spawn_rtt_and_window_task(handle.clone(), me, cli.all_addrs, Duration::from_secs(1));
 
-    let client_listener = TcpListener::bind(client_addr).await.expect("bind client address");
+    let client_listener = TcpListener::bind(cli.client_addr).await.expect("bind client address");
+    let admin_listener = match cli.admin_listen {
+        Some(addr) => Some(TcpListener::bind(addr).await.expect("bind admin address")),
+        None => None,
+    };
     eprintln!(
-        "kv-tokio {me} (multi): shards={}, groups={}, wal={}, peers on {listen}, clients on {client_addr}",
+        "kv-tokio {me} (multi): shards={}, groups={}, wal={}, peers on {}, clients on {}",
         handle.num_shards(),
-        groups.max(1),
+        cli.groups.max(1),
         handle.wal().metrics().backend,
+        cli.listen,
+        cli.client_addr
     );
     let (compat_tx, mut compat_rx) = tmpsc::channel::<crate::node::Ev>(1024);
     let h2 = handle.clone();
     tokio::spawn(async move {
         while let Some(ev) = compat_rx.recv().await {
             if let crate::node::Ev::Client { cmd, reply } = ev {
-                let rx = h2.submit_client(GroupId(1), cmd);
+                let h_req = h2.clone();
                 tokio::spawn(async move {
-                    if let Ok(r) = rx.await {
-                        let _ = reply.send(r);
+                    match cmd {
+                        Cmd::Split { parent, child, key, members } => {
+                            let res = h_req
+                                .split_group(GroupId(parent), GroupId(child), key, members)
+                                .await
+                                .map_err(|_| quepaxa_multi::MultiError::Fenced)
+                                .and_then(|r| r);
+                            let msg = match res {
+                                Ok(()) => "OK".to_owned(),
+                                Err(e) => format!("ERR {e:?}"),
+                            };
+                            let _ = reply.send(Reply::Text(msg));
+                        }
+                        Cmd::Merge { source, target } => {
+                            let res = h_req
+                                .merge_group(GroupId(source), GroupId(target))
+                                .await
+                                .map_err(|_| quepaxa_multi::MultiError::Fenced)
+                                .and_then(|r| r);
+                            let msg = match res {
+                                Ok(()) => "OK".to_owned(),
+                                Err(e) => format!("ERR {e:?}"),
+                            };
+                            let _ = reply.send(Reply::Text(msg));
+                        }
+                        other => {
+                            let gid = route_client_cmd(&h_req, &other);
+                            let unwrapped = match other {
+                                Cmd::Scoped { inner, .. } => *inner,
+                                c => c,
+                            };
+                            if let Ok(r) = h_req.submit_client(gid, unwrapped).await {
+                                let _ = reply.send(r);
+                            }
+                        }
                     }
                 });
             }
         }
     });
-    while let Ok((s, _)) = client_listener.accept().await {
-        let _ = s.set_nodelay(true);
-        let (r, w) = s.into_split();
-        tokio::spawn(client::serve_line(r, w, compat_tx.clone()));
-    }
+    serve_line_listeners(client_listener, admin_listener, compat_tx, cli.admin_token).await;
+    rtt_task.abort();
+    handle.shutdown();
 }

@@ -172,6 +172,7 @@ async fn start_tcp_cluster_with(
         let peers = Arc::new(peers);
         let mut ncfg =
             MultiNodeConfig::new(shards, groups, root.join(format!("n{id}")), make_cfg(id as u32, nodes));
+        ncfg.bootstrap = true;
         ncfg.wal.prefer_io_uring = io_uring;
         if let Some(b) = straggler_bytes {
             ncfg.straggler_durable_bytes = Some(b);
@@ -254,6 +255,7 @@ async fn run_wal_scaling(args: &RedlineArgs) -> Result<(), String> {
         let sdir = dir.join(format!("s{s}"));
         let peers = Arc::new(Peers::default());
         let mut ncfg = MultiNodeConfig::new(s, args.groups, sdir, make_cfg(0, 1));
+        ncfg.bootstrap = true;
         ncfg.wal.prefer_io_uring = args.io_uring;
         let handle = Arc::new(start_multi_node(ncfg, peers).expect("start wal scaling node"));
 
@@ -375,7 +377,7 @@ async fn run_snapshot_isolation(args: &RedlineArgs) -> Result<(), String> {
     let dir = temp_work_dir(args.data.as_deref(), "snap");
     let snap_bytes = (args.snap_mb as u64) * 1024 * 1024;
     let compact_trigger = (snap_bytes * 3 / 4).max(512 * 1024);
-    let budget = SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 32 * 1024 * 1024 };
+    let budget = SnapshotBudgetConfig::new(1, 32 * 1024 * 1024);
     let (handles, peers) =
         start_tcp_cluster_with(3, 2, 1, args.io_uring, &dir, Some(compact_trigger), Some(budget)).await;
     tokio::time::sleep(Duration::from_millis(80)).await;

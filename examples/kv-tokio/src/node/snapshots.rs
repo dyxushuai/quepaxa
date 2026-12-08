@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 
 use crate::apply::Job;
+use crate::peer_io::{MAX_FRAME, PeerFrame, Peers, SNAPSHOT_CHUNK_BYTES};
 use crate::storage::SnapshotWriter;
 
 /// Minimum interval between snapshot requests so repeated `Action::SnapshotNeeded` events
@@ -28,6 +29,7 @@ pub struct Snapshots {
     writer: SnapshotWriter,
     /// The newest snapshot saved here (its `through` and encoding), served to peers.
     own: Option<(u64, Bytes)>,
+    incoming: Option<(u64, usize, Vec<u8>)>,
     save: SnapshotSave,
     fetch: SnapshotFetch,
     every: u64,
@@ -36,7 +38,15 @@ pub struct Snapshots {
 
 impl Snapshots {
     pub fn new(writer: SnapshotWriter, every: u64) -> Self {
-        Self { writer, own: None, save: SnapshotSave::Idle, fetch: SnapshotFetch::Idle, every, last: 0 }
+        Self {
+            writer,
+            own: None,
+            incoming: None,
+            save: SnapshotSave::Idle,
+            fetch: SnapshotFetch::Idle,
+            every,
+            last: 0,
+        }
     }
 
     #[cfg(all(test, not(feature = "shuttle")))]
@@ -44,8 +54,14 @@ impl Snapshots {
         &self.writer
     }
 
-    pub fn own_bytes(&self) -> Option<Bytes> {
-        self.own.as_ref().map(|(_, b)| b.clone())
+    pub fn send_to(&self, peer: u32, peers: &Peers) {
+        if let Some((through, s)) = self.own.as_ref().map(|(t, b)| (*t, b.clone())) {
+            if s.len() < MAX_FRAME && s.len() <= SNAPSHOT_CHUNK_BYTES {
+                peers.send(peer, PeerFrame::Snapshot(s));
+            } else {
+                peers.send_bulk_chunks_tracked(peer, [0u8; 16], through, s, SNAPSHOT_CHUNK_BYTES, None);
+            }
+        }
     }
 
     pub fn mark_restored(&mut self, through: u64, bytes: Bytes) {
@@ -71,6 +87,34 @@ impl Snapshots {
     pub fn mark_installed(&mut self, through: u64) {
         self.last = through + 1;
         self.fetch = SnapshotFetch::Idle;
+        self.incoming = None;
+    }
+
+    pub fn accept_chunk(&mut self, through: u64, offset: u64, total_len: u64, data: &[u8]) -> Option<Bytes> {
+        const MAX_SINGLE_REASSEMBLY: usize = 512 << 20;
+        let total = usize::try_from(total_len).ok()?;
+        if total == 0 || total > MAX_SINGLE_REASSEMBLY || offset > total_len {
+            self.incoming = None;
+            return None;
+        }
+        if offset == 0 {
+            self.incoming = Some((through, total, Vec::with_capacity(total.min(4 << 20))));
+        }
+        let (inc_through, inc_total, buf) = self.incoming.as_mut()?;
+        if *inc_through != through || *inc_total != total || buf.len() as u64 != offset {
+            self.incoming = None;
+            return None;
+        }
+        if buf.len().saturating_add(data.len()) > total {
+            self.incoming = None;
+            return None;
+        }
+        buf.extend_from_slice(data);
+        if buf.len() == total {
+            let (_, _, full) = self.incoming.take()?;
+            return Some(Bytes::from(full));
+        }
+        None
     }
 
     pub fn save_installed(&mut self, through: u64, bytes: Bytes) -> Result<(), std::io::Error> {

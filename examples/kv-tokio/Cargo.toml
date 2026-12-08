@@ -18,10 +18,10 @@ mimalloc = { version = "0.1.52", default-features = false }
 quepaxa = { path = "../../crates/quepaxa" }
 quepaxa-multi = { path = "../../crates/quepaxa-multi" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
 rustls = { version = "=0.23.46", default-features = false, features = ["logging", "std", "tls12", "ring"] }
 rustls-pki-types = "1.16.0"
-tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
 # etcd v3 KV gRPC front end (src/grpc.rs); pinned to releases at least two weeks old.
 prost = "0.14.4"
@@ -32,6 +32,7 @@ tonic-prost = "0.14.6"
 shuttle = { version = "=0.9.8", optional = true }
 
 [features]
+insecure-dev-tls = ["dep:rcgen"]
 io-uring = ["dep:io-uring"]
 shuttle = ["dep:shuttle"]
 
@@ -41,6 +42,7 @@ libc = "0.2"
 [dev-dependencies]
 # Simulated network and clock for the peer link and client pipeline tests (src/turmoil_tests.rs).
 turmoil = "=0.7.2"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [build-dependencies]
 # Compiles proto/ without a system protoc.

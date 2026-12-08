@@ -1,17 +1,20 @@
-//! TLS 1.3 mTLS configuration and deterministic dev CA generation for TCP and QUIC.
+//! TLS 1.3 mTLS configuration, X.509 SAN URI node-id binding, and opt-in dev PKI.
 
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(feature = "insecure-dev-tls")]
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
     KeyPair, KeyUsagePurpose, PKCS_ED25519, SanType, SerialNumber, date_time_ymd,
 };
 use rustls::RootCertStore;
+#[cfg(feature = "insecure-dev-tls")]
+use rustls::pki_types::PrivatePkcs8KeyDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 
 use super::ALPN;
@@ -19,10 +22,11 @@ use super::ALPN;
 /// How peer connections authenticate and encrypt.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum TlsMode {
-    /// Plaintext TCP (not valid for QUIC, which upgrades to [`TlsMode::SelfSigned`]).
+    /// Plaintext TCP (rejected by QUIC, which requires explicit mTLS).
     #[default]
     Disabled,
-    /// Deterministic dev CA shared across local/test processes so peers authenticate each other.
+    /// Deterministic dev CA shared across local/test processes (requires `insecure-dev-tls`).
+    #[cfg(feature = "insecure-dev-tls")]
     SelfSigned,
     /// Explicit PEM mTLS credentials.
     Custom { ca: PathBuf, cert: PathBuf, key: PathBuf },
@@ -42,16 +46,124 @@ impl fmt::Debug for TlsConfig {
     }
 }
 
+/// Canonical SAN URI prefix binding an mTLS leaf certificate to a `NodeId`.
+pub const NODE_SAN_URI_PREFIX: &str = "urn:quepaxa:node:";
+
+/// Formats the canonical SAN URI for `node_id` (`urn:quepaxa:node:<id>`).
+#[must_use]
+pub fn node_san_uri(node_id: u32) -> String {
+    format!("{NODE_SAN_URI_PREFIX}{node_id}")
+}
+
+/// Verifies that the peer's leaf certificate carries SAN URI `urn:quepaxa:node:<expected_id>`.
+#[must_use]
+pub fn peer_certs_match_node_id(certs: Option<&[CertificateDer<'_>]>, expected_id: u32) -> bool {
+    let Some(leaf) = certs.and_then(|c| c.first()) else {
+        return false;
+    };
+    cert_matches_node_id(leaf, expected_id)
+}
+
+/// Extracts X.509 `SubjectAltName` (`2.5.29.17`) URI entries from `cert` and checks for
+/// `urn:quepaxa:node:<expected_id>`.
+#[must_use]
+pub fn cert_matches_node_id(cert: &CertificateDer<'_>, expected_id: u32) -> bool {
+    let want = node_san_uri(expected_id);
+    extract_san_uris(cert.as_ref()).is_some_and(|uris| uris.contains(&want.as_bytes()))
+}
+
+fn read_der_tlv(buf: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = buf.first()?;
+    let &len_b = buf.get(1)?;
+    let (len, hdr) = if len_b < 0x80 {
+        (usize::from(len_b), 2usize)
+    } else {
+        let n = usize::from(len_b & 0x7f);
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let len_bytes = buf.get(2..2 + n)?;
+        let mut len = 0usize;
+        for &b in len_bytes {
+            len = (len << 8) | usize::from(b);
+        }
+        (len, 2 + n)
+    };
+    let end = hdr.checked_add(len)?;
+    let val = buf.get(hdr..end)?;
+    Some((tag, val, &buf[end..]))
+}
+
+fn extract_san_uris(cert_der: &[u8]) -> Option<Vec<&[u8]>> {
+    const OID_SAN: [u8; 3] = [0x55, 0x1d, 0x11]; // 2.5.29.17 id-ce-subjectAltName
+    let (tag, cert_seq, _) = read_der_tlv(cert_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_seq)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    while !tbs.is_empty() {
+        let (t, val, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+        if t != 0xa3 {
+            continue;
+        }
+        let (exts_tag, mut exts, _) = read_der_tlv(val)?;
+        if exts_tag != 0x30 {
+            return None;
+        }
+        while !exts.is_empty() {
+            let (ext_tag, mut ext, ext_rest) = read_der_tlv(exts)?;
+            exts = ext_rest;
+            if ext_tag != 0x30 {
+                continue;
+            }
+            let (oid_tag, oid, ext2) = read_der_tlv(ext)?;
+            if oid_tag != 0x06 || oid != OID_SAN {
+                continue;
+            }
+            ext = ext2;
+            let (mut val_tag, mut ext_val, _) = read_der_tlv(ext)?;
+            if val_tag == 0x01 {
+                // Skip optional `critical BOOLEAN`.
+                let (_, _, next_ext) = read_der_tlv(ext)?;
+                let (t2, v2, _) = read_der_tlv(next_ext)?;
+                val_tag = t2;
+                ext_val = v2;
+            }
+            if val_tag != 0x04 {
+                return None;
+            }
+            let (gn_seq_tag, mut gns, _) = read_der_tlv(ext_val)?;
+            if gn_seq_tag != 0x30 {
+                return None;
+            }
+            let mut uris = Vec::new();
+            while !gns.is_empty() {
+                let (gn_tag, gn_val, gn_rest) = read_der_tlv(gns)?;
+                gns = gn_rest;
+                if gn_tag == 0x86 {
+                    uris.push(gn_val);
+                }
+            }
+            return Some(uris);
+        }
+    }
+    Some(Vec::new())
+}
+
+#[cfg(feature = "insecure-dev-tls")]
 /// Fixed SAN/SNI used by `--tls-self-signed` clusters so arbitrary loopback/WAN IPs verify
 /// against the deterministic shared dev CA without per-host certs.
 pub const DEV_SERVER_NAME: &str = "quepaxa-peer";
 
-/// Fixed 32-byte seeds for the deterministic dev CA and leaf keypairs (RFC 8410 Ed25519).
+#[cfg(feature = "insecure-dev-tls")]
 const DEV_CA_SEED: [u8; 32] = *b"quepaxa-kv-tokio-dev-ca-seed-01!";
-const DEV_LEAF_SEED: [u8; 32] = *b"quepaxa-kv-tokio-dev-leaf-seed01";
 
+#[cfg(feature = "insecure-dev-tls")]
 fn ed25519_pkcs8_der(seed: &[u8; 32]) -> Vec<u8> {
-    // RFC 8410 PKCS#8 v1 PrivateKeyInfo wrapping OID 1.3.101.112 (Ed25519) + 32B seed.
     const PREFIX: [u8; 16] =
         [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
     let mut der = Vec::with_capacity(PREFIX.len() + 32);
@@ -60,12 +172,19 @@ fn ed25519_pkcs8_der(seed: &[u8; 32]) -> Vec<u8> {
     der
 }
 
-fn deterministic_dev_pki() -> Result<(CertificateDer<'static>, Vec<CertificateDer<'static>>, Vec<u8>), String>
-{
+#[cfg(feature = "insecure-dev-tls")]
+fn deterministic_dev_pki(
+    node_id: u32,
+) -> Result<(CertificateDer<'static>, Vec<CertificateDer<'static>>, Vec<u8>), String> {
     let ca_der = ed25519_pkcs8_der(&DEV_CA_SEED);
     let ca_key = KeyPair::from_pkcs8_der_and_sign_algo(&PrivatePkcs8KeyDer::from(&ca_der[..]), &PKCS_ED25519)
         .map_err(|e| format!("dev CA key: {e}"))?;
-    let leaf_der = ed25519_pkcs8_der(&DEV_LEAF_SEED);
+    let mut leaf_seed = *b"quepaxa-kv-tokio-dev-leaf-seed01";
+    let id_le = node_id.to_le_bytes();
+    for i in 0..4 {
+        leaf_seed[i] ^= id_le[i];
+    }
+    let leaf_der = ed25519_pkcs8_der(&leaf_seed);
     let leaf_key =
         KeyPair::from_pkcs8_der_and_sign_algo(&PrivatePkcs8KeyDer::from(&leaf_der[..]), &PKCS_ED25519)
             .map_err(|e| format!("dev leaf key: {e}"))?;
@@ -86,10 +205,12 @@ fn deterministic_dev_pki() -> Result<(CertificateDer<'static>, Vec<CertificateDe
     let issuer = Issuer::new(ca_params, ca_key);
 
     let mut leaf_params = CertificateParams::new([DEV_SERVER_NAME.to_owned(), "localhost".to_owned()])
-        .map_err(|e| format!("leaf SANs: {e}"))?;
+        .map_err(|e| format!("dev leaf params: {e}"))?;
     leaf_params.subject_alt_names.push(SanType::IpAddress("127.0.0.1".parse().expect("v4")));
     leaf_params.subject_alt_names.push(SanType::IpAddress("::1".parse().expect("v6")));
-    leaf_params.serial_number = Some(SerialNumber::from(2u64));
+    let uri = node_san_uri(node_id).try_into().map_err(|e| format!("dev SAN URI: {e}"))?;
+    leaf_params.subject_alt_names.push(SanType::URI(uri));
+    leaf_params.serial_number = Some(SerialNumber::from(u64::from(node_id) + 2));
     leaf_params.not_before = not_before;
     leaf_params.not_after = not_after;
     let mut leaf_dn = DistinguishedName::new();
@@ -151,16 +272,24 @@ fn build_rustls_pair(
 }
 
 /// Builds a [`TlsConfig`] for `mode`, returning `Ok(None)` for [`TlsMode::Disabled`].
+#[allow(dead_code, reason = "convenience wrapper for tests and callers without node-specific dev certs")]
 pub fn build_tls_config(mode: &TlsMode) -> Result<Option<TlsConfig>, String> {
+    build_tls_config_for_node(mode, 0)
+}
+
+/// Builds a [`TlsConfig`] for `mode` bound to `node_id` (used for dev SAN URI when `insecure-dev-tls`).
+pub fn build_tls_config_for_node(mode: &TlsMode, node_id: u32) -> Result<Option<TlsConfig>, String> {
     match mode {
         TlsMode::Disabled => Ok(None),
+        #[cfg(feature = "insecure-dev-tls")]
         TlsMode::SelfSigned => {
-            let (ca, chain, key_der) = deterministic_dev_pki()?;
+            let (ca, chain, key_der) = deterministic_dev_pki(node_id)?;
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
             let sni = ServerName::try_from(DEV_SERVER_NAME.to_owned()).expect("valid DNS name");
             build_rustls_pair(vec![ca], chain, key, Some(sni)).map(Some)
         }
         TlsMode::Custom { ca, cert, key } => {
+            let _ = node_id;
             let ca_certs = load_pem_certs(ca)?;
             let cert_chain = load_pem_certs(cert)?;
             let key =
@@ -170,13 +299,10 @@ pub fn build_tls_config(mode: &TlsMode) -> Result<Option<TlsConfig>, String> {
     }
 }
 
-/// Builds a [`TlsConfig`] suitable for QUIC (upgrading `Disabled` to `SelfSigned`).
-pub fn quic_tls_config(mode: &TlsMode) -> Result<TlsConfig, String> {
-    let effective = match mode {
-        TlsMode::Disabled => &TlsMode::SelfSigned,
-        other => other,
-    };
-    Ok(build_tls_config(effective)?.expect("SelfSigned/Custom yields Some"))
+/// Builds a [`TlsConfig`] for QUIC; rejects [`TlsMode::Disabled`] with no silent dev fallback (K7).
+pub fn quic_tls_config(mode: &TlsMode, node_id: u32) -> Result<TlsConfig, String> {
+    build_tls_config_for_node(mode, node_id)?
+        .ok_or_else(|| "QUIC requires mTLS (--tls-ca/--tls-cert/--tls-key)".to_owned())
 }
 
 /// Resolves the SNI `ServerName` for dialing `addr`.

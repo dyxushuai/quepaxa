@@ -107,6 +107,34 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
 }
 
+fn has_zero_sector_overlapping(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut sec = start - (start % SECTOR);
+    while sec < end {
+        if let Some(slice) = bytes.get(sec..sec + SECTOR)
+            && slice == [0u8; SECTOR]
+        {
+            return true;
+        }
+        sec += SECTOR;
+    }
+    false
+}
+
+fn has_valid_frame_after(bytes: &[u8], after: usize) -> bool {
+    for j in after..bytes.len().saturating_sub(HEADER) {
+        let rest = &bytes[j..];
+        if crc32fast::hash(&rest[..4]) == u32_at(rest, 4) {
+            let end = HEADER + u32_at(rest, 0) as usize;
+            if let Some(rec) = rest.get(HEADER..end)
+                && crc32fast::hash(rec) == u32_at(rest, 8)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The records in `bytes` and the length of the valid prefix holding them; an error if
 /// what follows that prefix is not a torn tail.
 fn read_frames(bytes: &[u8]) -> io::Result<(Vec<Bytes>, usize)> {
@@ -126,7 +154,11 @@ fn read_frames(bytes: &[u8]) -> io::Result<(Vec<Bytes>, usize)> {
             || io::Error::new(io::ErrorKind::InvalidData, format!("records.log is corrupt at byte {pos}"));
         // A frame that fails its check is torn only if the lost write reaches into it.
         if crc32fast::hash(&rest[..4]) != u32_at(rest, 4) {
-            if zero_run <= pos || zeros < pos + HEADER {
+            if zero_run <= pos
+                || zeros < pos + HEADER
+                || (has_zero_sector_overlapping(bytes, pos, pos + HEADER)
+                    && !has_valid_frame_after(bytes, pos + HEADER))
+            {
                 break;
             }
             return Err(corrupt());
@@ -134,7 +166,10 @@ fn read_frames(bytes: &[u8]) -> io::Result<(Vec<Bytes>, usize)> {
         let end = HEADER + u32_at(rest, 0) as usize;
         let Some(record) = rest.get(HEADER..end) else { break };
         if crc32fast::hash(record) != u32_at(rest, 8) {
-            if zeros < pos + end {
+            if zeros < pos + end
+                || (has_zero_sector_overlapping(bytes, pos, pos + end)
+                    && !has_valid_frame_after(bytes, pos + end))
+            {
                 break;
             }
             return Err(corrupt());
