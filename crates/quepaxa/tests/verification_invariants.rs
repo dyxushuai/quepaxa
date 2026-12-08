@@ -363,18 +363,8 @@ fn non_trivial_sccs(crate_src: &Path, label: &str) -> Vec<Vec<String>> {
 #[test]
 fn top_level_module_dependencies_are_acyclic() {
     let root = repo_root();
-    // Shrinking SCC ratchet: `quepaxa` has one pre-existing `{api, batch, codec, schedule}` SCC;
-    // no new module cycles may be introduced, and shrinking/breaking this SCC continues to pass.
     let core_sccs = non_trivial_sccs(&root.join("crates/quepaxa/src"), "crates/quepaxa/src");
-    let allowed_core: BTreeSet<Vec<String>> =
-        [vec!["api".to_owned(), "batch".to_owned(), "codec".to_owned(), "schedule".to_owned()]]
-            .into_iter()
-            .collect();
-    let unexpected_core: Vec<_> = core_sccs.into_iter().filter(|scc| !allowed_core.contains(scc)).collect();
-    assert!(
-        unexpected_core.is_empty(),
-        "crates/quepaxa/src: new top-level module dependency cycles: {unexpected_core:?}"
-    );
+    assert!(core_sccs.is_empty(), "crates/quepaxa/src: top-level module dependency cycles: {core_sccs:?}");
 
     let multi_sccs = non_trivial_sccs(&root.join("crates/quepaxa-multi/src"), "crates/quepaxa-multi/src");
     assert!(

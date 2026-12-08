@@ -7,8 +7,8 @@ use super::{
     DataId, ENTRY_APP, ENTRY_BARRIER, ENTRY_RECONFIGURE, ENTRY_REF, Entry, HAS_CHANGES_FLAG, HAS_REFS_FLAG,
     HEADER, HEADER_FLAGS, HEDGE_FLAG, Item, Kind, Piece, REF_ENCODED_LEN, REF_PAYLOAD, Ref, encoded_len,
 };
-use crate::codec::{DecodeError, Reader};
 use crate::types::{NodeId, ProposalId};
+use crate::wire::{DecodeError, Reader};
 
 fn put_item(out: &mut Vec<u8>, Item { entry: e, kind }: &Item) {
     out.put_u32_le(e.origin.0);

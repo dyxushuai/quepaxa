@@ -327,7 +327,7 @@ fn outbound_class_and_coalesce_outbound_preserve_order_and_limits() {
     assert!(peek_header(out[1].frame.head()).unwrap().is_broadcast());
     assert_eq!(out[3].frame.head(), b"x");
     assert!(!out[5].frame.tail().is_empty());
-    assert_eq!(outbound_class(&out[2].frame), OutboundClass::Control);
+    assert_eq!(out[2].class(), OutboundClass::Control);
     assert_eq!(outbound_class(&out[5].frame), OutboundClass::Bulk);
     assert_eq!(outbound_class(&Frame::from_bytes(Bytes::from_static(b"bad"))), OutboundClass::Consensus);
     assert_eq!(

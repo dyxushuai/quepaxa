@@ -5,7 +5,7 @@ use bytes::{BufMut, Bytes};
 
 use super::{
     Body, COALESCE_MAX_FRAME_BYTES, COALESCE_MAX_PACKET_BYTES, CRITICAL_MASK, DecodeError, FLAG_HAS_EXT,
-    HEADER_LEN, MAGIC, MAX_BATCH_MESSAGES, WIRE_VERSION, WireCtx, WireProposal, encode_class,
+    HEADER_LEN, MAGIC, MAX_BATCH_MESSAGES, Reader, WIRE_VERSION, WireCtx, WireProposal,
 };
 use crate::api::Outbound;
 use crate::batch::DataId;
@@ -77,84 +77,22 @@ fn put_wire_proposal(out: &mut Vec<u8>, p: Option<&WireProposal>) {
     }
 }
 
-pub(crate) struct Reader<'a> {
-    buf: &'a Bytes,
-    pos: usize,
-    end: usize,
-}
-
 impl<'a> Reader<'a> {
-    #[inline]
-    pub fn new(buf: &'a Bytes) -> Self {
-        Self { buf, pos: 0, end: buf.len() }
-    }
-    pub fn pos(&self) -> usize {
-        self.pos
-    }
-    pub fn remaining(&self) -> usize {
-        self.end - self.pos
-    }
-    #[inline]
-    pub fn finish(&self) -> Result<(), DecodeError> {
-        if self.pos == self.end { Ok(()) } else { Err(DecodeError::Trailing) }
-    }
-    #[inline]
-    pub fn sub_reader(&mut self, len: usize) -> Result<Self, DecodeError> {
-        let end = self.pos.checked_add(len).filter(|&e| e <= self.end).ok_or(DecodeError::Truncated)?;
-        let pos = self.pos;
-        self.pos = end;
-        Ok(Self { buf: self.buf, pos, end })
-    }
-    pub fn checked_u32_count(&mut self, item_min_bytes: usize) -> Result<usize, DecodeError> {
-        let n = self.u32()? as usize;
-        self.checked_count(n, item_min_bytes)
-    }
-    pub fn checked_count(&self, n: usize, item_min_bytes: usize) -> Result<usize, DecodeError> {
-        let need = n.checked_mul(item_min_bytes).ok_or(DecodeError::Truncated)?;
-        if need > self.remaining() {
-            return Err(DecodeError::Truncated);
-        }
-        Ok(n)
-    }
     pub fn proposal(&mut self) -> Result<Proposal, DecodeError> {
         self.proposal_bounded(u32::MAX)
     }
+
     pub fn proposal_bounded(&mut self, max_value_bytes: u32) -> Result<Proposal, DecodeError> {
         let (priority, key) = self.head()?;
         Ok(Proposal { priority, key, value: self.value_bounded(max_value_bytes)? })
     }
-    pub fn peek_u8(&self) -> Result<u8, DecodeError> {
-        if self.pos < self.end { Ok(self.buf[self.pos]) } else { Err(DecodeError::Truncated) }
-    }
+
     pub fn opt_proposal(&mut self) -> Result<Option<Proposal>, DecodeError> {
         match self.u8()? {
             NIL => Ok(None),
             PRESENT => Ok(Some(self.proposal()?)),
             _ => Err(DecodeError::BadTag),
         }
-    }
-    #[inline]
-    pub fn take(&mut self, n: usize) -> Result<&[u8], DecodeError> {
-        let end = self.pos.checked_add(n).filter(|&e| e <= self.end).ok_or(DecodeError::Truncated)?;
-        let s = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(s)
-    }
-    #[inline]
-    pub fn u8(&mut self) -> Result<u8, DecodeError> {
-        Ok(self.take(1)?[0])
-    }
-    #[inline]
-    pub fn u16(&mut self) -> Result<u16, DecodeError> {
-        Ok(u16::from_le_bytes(self.take(2)?.as_chunks::<2>().0[0]))
-    }
-    #[inline]
-    pub fn u32(&mut self) -> Result<u32, DecodeError> {
-        Ok(u32::from_le_bytes(self.take(4)?.as_chunks::<4>().0[0]))
-    }
-    #[inline]
-    pub fn u64(&mut self) -> Result<u64, DecodeError> {
-        Ok(u64::from_le_bytes(self.take(8)?.as_chunks::<8>().0[0]))
     }
 
     pub fn head(&mut self) -> Result<(u64, ValueKey), DecodeError> {
@@ -165,21 +103,6 @@ impl<'a> Reader<'a> {
 
     pub fn data_id(&mut self) -> Result<DataId, DecodeError> {
         Ok(DataId { origin: NodeId(self.u32()?), incarnation: self.u64()?, seq: self.u64()? })
-    }
-
-    /// Zero-copy: the value shares the input buffer.
-    pub fn value(&mut self) -> Result<Bytes, DecodeError> {
-        self.value_bounded(u32::MAX)
-    }
-
-    pub fn value_bounded(&mut self, max_value_bytes: u32) -> Result<Bytes, DecodeError> {
-        let len = self.u32()? as usize;
-        let start = self.pos;
-        self.take(len)?;
-        if len > max_value_bytes as usize {
-            return Err(DecodeError::TooLarge);
-        }
-        Ok(self.buf.slice(start..start + len))
     }
 
     pub(super) fn wire_proposal(
@@ -399,7 +322,7 @@ fn build_coalesced(mut group: Vec<Outbound>) -> Outbound {
     let mut out = Vec::with_capacity(total_len);
     out.put_slice(&MAGIC);
     out.put_u8(WIRE_VERSION);
-    out.put_u8(encode_class(first.class()));
+    out.put_u8(first.class().encode_wire_bits());
     out.put_slice(&first.frame.head()[4..24]);
     out.put_u32_le(to.0);
     out.put_slice(&last.frame.head()[28..36]);
@@ -429,9 +352,9 @@ pub(crate) fn has_coalesce_pair(items: &[Outbound]) -> bool {
             let (c, sender) = match info {
                 Some(v) => v,
                 None if !is_coalesce_eligible(&items[i].frame) => break,
-                None => *info.insert((encode_class(items[i].class()), &items[i].frame.head()[4..24])),
+                None => *info.insert((items[i].class().encode_wire_bits(), &items[i].frame.head()[4..24])),
             };
-            if encode_class(item_j.class()) == c {
+            if item_j.class().encode_wire_bits() == c {
                 if !is_coalesce_eligible(&item_j.frame) {
                     break;
                 }
@@ -455,7 +378,7 @@ pub(crate) fn coalesce_outbound(items: Vec<Outbound>, max_packet_bytes: usize) -
     let mut groups: Vec<OpenGroup> = Vec::new();
 
     for item in items {
-        let key = (item.to, encode_class(item.class()));
+        let key = (item.to, item.class().encode_wire_bits());
         let open_pos = groups.iter().position(|g| g.key == key);
         if is_coalesce_eligible(&item.frame) {
             if let Some(pos) = open_pos {
