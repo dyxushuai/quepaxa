@@ -346,7 +346,7 @@ fn joiner_does_not_drive_pre_handover_slots_of_prior_epoch() {
     let t0 = Timestamp(0);
     let members = |xs: &[u32]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
     let mut rs: Vec<Replica> = (0..4)
-        .map(|i| Replica::new(sim_config(i, &[0, 1, 2], next_seed(900 + u64::from(i))), [], t0).unwrap())
+        .map(|i| Replica::bootstrap(sim_config(i, &[0, 1, 2], next_seed(900 + u64::from(i))), t0).unwrap())
         .collect();
     let mut q = alloc::collections::VecDeque::new();
     let drain_one = |i: usize, r: &mut Replica, q: &mut alloc::collections::VecDeque<(usize, Input)>| {
@@ -390,7 +390,7 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
     let t0 = Timestamp(0);
     let members = |xs: &[u32]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
     let mut rs: Vec<Replica> = (0..3)
-        .map(|i| Replica::new(sim_config(i, &[0, 1, 2], next_seed(910 + u64::from(i))), [], t0).unwrap())
+        .map(|i| Replica::bootstrap(sim_config(i, &[0, 1, 2], next_seed(910 + u64::from(i))), t0).unwrap())
         .collect();
     let mut q = alloc::collections::VecDeque::new();
     let mut deliver = |rs: &mut [Replica], now: Timestamp| loop {
@@ -526,7 +526,7 @@ fn outside_replica_with_own_entry_polls_catch_up_on_timeout() {
     use crate::api::Input;
     let mut cfg = sim_config(3, &[0, 1, 2], next_seed(920));
     cfg.follow_interval = 0;
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     for a in out.drain(..) {
@@ -558,7 +558,7 @@ fn leaving_epoch_hands_relayed_entries_to_new_members() {
     let t0 = Timestamp(0);
     let members = |xs: &[u32]| xs.iter().copied().map(NodeId).collect::<Vec<_>>();
     let cfgs: Vec<_> = (0..3).map(|i| sim_config(i, &[0, 1, 2], next_seed(930 + u64::from(i)))).collect();
-    let mut rs: Vec<Replica> = cfgs.into_iter().map(|cfg| Replica::new(cfg, [], t0).unwrap()).collect();
+    let mut rs: Vec<Replica> = cfgs.into_iter().map(|cfg| Replica::bootstrap(cfg, t0).unwrap()).collect();
     let mut q = alloc::collections::VecDeque::new();
     let mut step = |rs: &mut [Replica], skip_node2: bool| loop {
         for (i, r) in rs.iter_mut().enumerate().filter(|&(i, _)| !(skip_node2 && i == 2)) {
@@ -607,6 +607,7 @@ fn leaving_epoch_hands_relayed_entries_to_new_members() {
         from: NodeId(0),
         to: NodeId(2),
         commit_index: rs[0].commit_index(),
+        from_incarnation: 1,
         broadcast: false,
     };
     let page =
@@ -657,7 +658,7 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
         c.tune_in_flight_slots = true;
         c.max_in_flight_slots = 8;
         c.max_batch_bytes = 256;
-        let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+        let mut r = Replica::bootstrap(c, Timestamp(0)).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         r.set_in_flight_slots(4).unwrap();
@@ -685,7 +686,7 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
     c1.tune_in_flight_slots = true;
     c1.max_in_flight_slots = 8;
     c1.max_batch_bytes = 256;
-    let mut r1 = Replica::new(c1, [], Timestamp(0)).unwrap();
+    let mut r1 = Replica::bootstrap(c1, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r1.poll_actions(&mut out);
     r1.set_in_flight_slots(4).unwrap();
@@ -703,7 +704,7 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
     c3.tune_in_flight_slots = true;
     c3.max_in_flight_slots = 8;
     c3.max_batch_bytes = 256;
-    let mut r3 = Replica::new(c3, [], Timestamp(0)).unwrap();
+    let mut r3 = Replica::bootstrap(c3, Timestamp(0)).unwrap();
     r3.set_in_flight_slots(4).unwrap();
     r3.request_rtt = Some(80_000_000);
     r3.now = Timestamp(1_000_000);
@@ -732,12 +733,8 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
 
     // 6. has_relayed()
     let mut r6 = paced_replica();
-    assert!(r6.entries.received(
-        alloc::vec![Piece::Entry(item(1, 77, Bytes::from_static(b"rel")))],
-        false,
-        64,
-        r6.now
-    ));
+    let relayed = alloc::vec![Piece::Entry(item(1, 77, Bytes::from_static(b"rel")))];
+    assert!(r6.entries.received(relayed, false, 64, r6.now));
     assert!(!r6.entries.pending_exceeds(128));
     assert_eq!(r6.slot_pace_at(), None);
 

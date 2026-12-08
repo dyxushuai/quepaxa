@@ -14,7 +14,7 @@ fn split_child_reads_seeded_parent_key_without_oracle_panic() {
     let payload = Bytes::from_static(b"k0:1:0");
 
     oracle.write_invoked(parent, payload.clone());
-    let entry = Entry { origin: NodeId(0), incarnation: 1, id: ProposalId(1), payload: payload.clone() };
+    let entry = Entry::new(NodeId(0), 1, ProposalId(1), payload.clone());
     oracle.record_commit(parent, 0, Slot(0), &[entry]).unwrap();
     oracle.write_completed(parent, &payload);
 

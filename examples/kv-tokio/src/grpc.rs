@@ -218,7 +218,9 @@ fn op_response(r: Response, op: &RequestOp, header: Option<ResponseHeader>) -> R
             })
         }
         // Branches hold no transaction (decode refuses one).
-        Response::Txn { .. } => unreachable!("nested transaction response"),
+        Response::Txn { .. } | Response::Split | Response::Absorb => {
+            unreachable!("unexpected response inside transaction/gRPC op")
+        }
     };
     ResponseOp { response: Some(response) }
 }

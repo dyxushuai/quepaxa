@@ -1,4 +1,4 @@
-//! Shared low-level Wire v4 framing primitives (`MAGIC`, `WIRE_VERSION`, [`DecodeError`], and [`Reader`]).
+//! Shared low-level Wire v5 framing primitives (`MAGIC`, `WIRE_VERSION`, [`DecodeError`], and [`Reader`]).
 //!
 //! Kept as a zero-internal-dependency leaf module so lower layers (`api`, `batch`, `dedup`,
 //! `schedule`, `core_state`) share zero-copy decoding primitives without depending on `codec`.
@@ -7,7 +7,7 @@
 use bytes::Bytes;
 
 pub(crate) const MAGIC: [u8; 2] = *b"QP";
-pub(crate) const WIRE_VERSION: u8 = 4;
+pub(crate) const WIRE_VERSION: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeError {

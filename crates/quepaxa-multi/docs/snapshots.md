@@ -59,10 +59,7 @@ use quepaxa_multi::{
     GroupId, SnapshotBudget, SnapshotBudgetConfig, SnapshotRequest, WindowCoordinator,
 };
 
-let mut budget = SnapshotBudget::new(SnapshotBudgetConfig {
-    max_concurrent: 2,
-    max_inflight_bytes: 100,
-});
+let mut budget = SnapshotBudget::new(SnapshotBudgetConfig::new(2, 100));
 
 let p0 = budget
     .request(SnapshotRequest {

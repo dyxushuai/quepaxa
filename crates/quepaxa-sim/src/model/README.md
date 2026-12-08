@@ -6,7 +6,7 @@ Delay-bounded systematic model checker exploring schedules over real `quepaxa::R
 ## Interface
 - `[mod.rs:check]`: `pub fn check(cfg: &ModelConfig) -> Result<ModelReport, String>` exploring the bounded schedule space and returning coverage metrics or the violating schedule path.
 - `[mod.rs]`: Re-exports `ModelConfig` and `ModelReport` from `crate::config`.
-- `[mod.rs:MNode]`, `[mod.rs:Event]`, `[mod.rs:Step]`, `[state.rs:State]`, `[steps.rs:settle]`, `[steps.rs:replay]`: Internal exploration state, step transitions (`Run`, `Lose`, `Duplicate`, `Timeout`, `Heal`, `Isolate`, `Crash`), default-schedule settling (`SETTLE_STEPS = 5_000`), and trace replay helper.
+- `[mod.rs:MNode]`, `[mod.rs:Event]`, `[mod.rs:Step]`, `[state.rs:State]`, `[steps.rs:settle]`, `[steps.rs:replay]`: Internal exploration state, step transitions (`Run`, `Lose`, `Duplicate`, `Timeout`, `Heal`, `Isolate`, `CutLink`, `Crash`), default-schedule settling (`SETTLE_STEPS = 5_000`), and trace replay helper.
 
 ## Invariants
 - `[state.rs:State::node_mut]`, `[state.rs:State::fingerprint]`: Enforces `< 64` nodes for the `touched` bitmask and asserts `touched == 0` when computing `State::fingerprint` so stale cached `node_fp` / `replica_fp` / `durable_fp` values are never hashed.

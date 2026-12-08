@@ -140,7 +140,7 @@ fn snapshot_budget_throttling_and_lagging_recovery_over_turmoil() -> turmoil::Re
         (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
 
     let mut sim = sim(1, 5);
-    let cap = SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 64 * 1024 };
+    let cap = SnapshotBudgetConfig::new(1, 64 * 1024);
     spawn_compact_node(&mut sim, 0, vec![g_lag, g_live], cap, dir.path().join("n0"), n0_state.clone());
     spawn_compact_node(&mut sim, 1, vec![g_lag, g_live], cap, dir.path().join("n1"), n1_state.clone());
     spawn_compact_node(&mut sim, 2, vec![g_lag, g_live], cap, dir.path().join("n2"), n2_state.clone());

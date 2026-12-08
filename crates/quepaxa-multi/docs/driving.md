@@ -72,11 +72,14 @@ that coalesces pending writes across groups into one durability unit with a shar
 
 1. Write every [`GroupPersist`](crate::GroupPersist) entry in `batch.groups` atomically (`replace`
    clears prior durable records for that `group`, otherwise append `records`) and `fsync` once.
-2. Call [`MultiShard::handle_persisted`](crate::MultiShard::handle_persisted) with `batch.id`.
-   `MultiShard` fans out `Input::Persisted` and stages each entry's gated `then` sends into
-   [`OutboundBatch`](crate::OutboundBatch) items. It ignores out-of-order completions when a newer
-   `persist_id` for that group was already acknowledged, and skips groups removed while the batch
-   was in flight.
+2. Call [`MultiShard::handle_persisted`](crate::MultiShard::handle_persisted) with `batch.id` in
+   strict per-group FIFO order (`PersistId(0), PersistId(1), ...`). `MultiShard` checks every
+   live, unfenced entry against that group's next expected `PersistId` (Scheme A): if any entry
+   arrives out of order, `handle_persisted` returns
+   [`MultiError::OutOfOrderPersist`](crate::MultiError::OutOfOrderPersist) without consuming
+   `batch.id`, without submitting `Input::Persisted`, and without releasing `then` sends. Groups
+   removed or fenced while the batch was in flight are skipped cleanly, and any per-group
+   `Replica` error is returned after processing all remaining groups in the batch.
 3. On I/O failure, call
    [`MultiShard::handle_storage_failed`](crate::MultiShard::handle_storage_failed) with `batch.id`.
    `MultiShard` permanently fences every live group in that batch (rejecting future proposals with
@@ -89,7 +92,7 @@ that coalesces pending writes across groups into one durability unit with a shar
 ## Handling `UnknownGroupMessage`
 
 When [`MultiShard::handle_message`](crate::MultiShard::handle_message) receives a packet with a
-valid Wire v4 header whose `cluster_id` is neither active nor tombstoned, it stages
+valid Wire v5 header whose `cluster_id` is neither active nor tombstoned, it stages
 [`MultiAction::UnknownGroupMessage`](crate::MultiAction::UnknownGroupMessage) with the zero-copy
 [`quepaxa::PacketHeader`](quepaxa::PacketHeader) and packet bytes. Inspect `header.cluster_id[0..8]`
 to create or recover the group lazily, forward the packet if it arrived at the wrong shard, or call
@@ -150,9 +153,8 @@ assert_eq!(committed, [(g1, Bytes::from_static(b"put k v"))]);
 assert!(shard.is_idle());
 assert_eq!(shard.next_deadline(), None);
 
-let mut peer = quepaxa::Replica::new(
+let mut peer = quepaxa::Replica::bootstrap(
     Config::new(GroupId(99).to_cluster_id(), NodeId(1), vec![NodeId(0), NodeId(1)], [9; 32]),
-    [],
     Timestamp(0),
 )?;
 let mut r_actions = Vec::new();

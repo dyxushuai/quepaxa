@@ -1,7 +1,6 @@
-//! Recovery: a replica's way from a start to normal operation, catching up with peers, and
-//! the reservation that keeps a restart from reusing the leader priority.
+//! Recovery: a replica's way from a start to normal operation and catching up with peers.
 //!
-//! Three pieces of state, kept apart because each combination of them is reachable (#200):
+//! Two pieces of state, kept apart because each combination of them is reachable (#200):
 //!
 //! - [`Phase`]: `Recovering → Live`, and any phase `→ Fenced`. A replica restarted from
 //!   durable records with someone to ask starts `Recovering`: it asks every known replica
@@ -13,11 +12,9 @@
 //!   outstanding when an unanswered peer's slots arrive another way, so catching up is not a
 //!   phase: it is read from the commit indexes (and, outside the membership, from the read
 //!   mark) every time.
-//! - [`Reservation`]: the slots this incarnation may lead at the top priority. Set once from
-//!   the recovered records and extended by the leader; it does not depend on the phase (a
-//!   restarted leader may lead while it is still recovering, past what it reserved before).
 //!
-//! Proved on a port in `verification/verus/recovery.rs`.
+//! Top-priority slot reservations live in [`super::reservation::Reservation`] (FR1–FR4
+//! timing-free). Proved on a port in `verification/verus/recovery.rs`.
 
 use alloc::collections::BTreeSet;
 
@@ -27,7 +24,7 @@ use crate::types::{NodeId, Slot, Timestamp};
 
 /// Where this replica is between its start and its end.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) enum Phase {
     /// Restarted: asking every known replica where the log is (again at `probe_at`) until a
     /// majority of the members has answered, not just one: one as far behind as this
@@ -90,7 +87,7 @@ impl Phase {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum PeerProgress {
     #[default]
     None,
@@ -117,7 +114,7 @@ impl PeerProgress {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum CatchUpState {
     #[default]
     Idle,
@@ -132,7 +129,7 @@ enum CatchUpState {
 
 /// How far peers are ahead, and the bulk catch-up request in flight.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct CatchUp {
     /// The largest commit index a replica of a known epoch advertised, and who did.
     progress: PeerProgress,
@@ -247,7 +244,9 @@ impl CatchUp {
         now: Timestamp,
         interval: u64,
     ) -> Option<Timestamp> {
-        if !self.behind(committed, outside) || (self.progress.peer().is_none() && !self.in_flight()) {
+        let behind =
+            self.behind(committed, outside) || (last_committed.is_some() && self.ahead_of(committed));
+        if !behind || (self.progress.peer().is_none() && !self.in_flight()) {
             return None;
         }
         if outside {
@@ -295,92 +294,6 @@ impl CatchUp {
     pub(super) fn installed(&mut self, committed: u64) -> Option<NodeId> {
         self.state = CatchUpState::Idle;
         self.progress.peer().filter(|_| self.ahead_of(committed))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
-enum ReservationState {
-    Unreserved,
-    Pending { through: u64 },
-    Durable { through: u64, durable: u64 },
-}
-
-/// The slots this incarnation may propose at the leader priority in.
-///
-/// A leader proposes at the top priority in its slots only past every reservation a previous
-/// incarnation made durable, and a top-priority request leaves for another recorder only
-/// once a reservation covering its slot is durable: a restart never proposes a second
-/// top-priority value in a slot (the paper's fast path, §4.2.5, uses the top priority once).
-#[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
-pub(super) struct Reservation {
-    /// First slot this incarnation may lead at the top priority.
-    floor: u64,
-    state: ReservationState,
-}
-
-impl Reservation {
-    /// The largest reservation in the recovered records, if any. `None` for one through
-    /// `u64::MAX`: no slot lies past it, and the replica never writes it (it reserves
-    /// `slot + 4 · window` with `slot` at most `MAX_SLOT`), so its record is corrupt.
-    pub(super) fn recovered(through: Option<u64>) -> Option<Self> {
-        let floor = through.map_or(Some(0), |r| r.checked_add(1))?;
-        Some(Self { floor, state: ReservationState::Unreserved })
-    }
-
-    /// Whether `slot` is past every reservation recovered.
-    pub(super) fn may_lead(&self, slot: Slot) -> bool {
-        slot.0 >= self.floor
-    }
-
-    /// Leading `slot` at the top priority: past the latest reservation, a new one through
-    /// `slot + span`, to write before any request for it leaves.
-    pub(super) fn extend(&mut self, slot: Slot, span: u64) -> Option<u64> {
-        let new_through = slot.0 + span;
-        match &mut self.state {
-            ReservationState::Unreserved => {
-                self.state = ReservationState::Pending { through: new_through };
-                Some(new_through)
-            }
-            ReservationState::Pending { through } | ReservationState::Durable { through, .. } => {
-                if slot.0 <= *through {
-                    return None;
-                }
-                *through = new_through;
-                Some(new_through)
-            }
-        }
-    }
-
-    /// The reservation through `through` is durable.
-    pub(super) fn made_durable(&mut self, durable: u64) {
-        self.state = match self.state {
-            ReservationState::Unreserved => ReservationState::Durable { through: durable, durable },
-            ReservationState::Pending { through } => {
-                ReservationState::Durable { through: through.max(durable), durable }
-            }
-            ReservationState::Durable { through, durable: prev } => {
-                let d = prev.max(durable);
-                ReservationState::Durable { through: through.max(d), durable: d }
-            }
-        };
-    }
-
-    /// Whether a durable reservation covers `slot`.
-    pub(super) fn covers(&self, slot: Slot) -> bool {
-        matches!(self.state, ReservationState::Durable { durable, .. } if slot.0 <= durable)
-    }
-
-    /// What a checkpoint must keep: the latest reservation made, by this incarnation or
-    /// recovered.
-    pub(super) fn checkpoint(&self) -> Option<u64> {
-        match self.state {
-            ReservationState::Unreserved => self.floor.checked_sub(1),
-            ReservationState::Pending { through } | ReservationState::Durable { through, .. } => {
-                Some(through)
-            }
-        }
     }
 }
 

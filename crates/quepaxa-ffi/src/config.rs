@@ -14,6 +14,7 @@ use crate::{QPX_ERR_INVALID_ARGUMENT, QPX_OK, ffi_guard, ids_from, invalid, set_
 #[derive(Debug)]
 pub struct qpx_config {
     pub(crate) config: Config,
+    pub(crate) bootstrap: bool,
 }
 
 /// Largest batch of entries per slot, bytes (`u32`).
@@ -48,6 +49,15 @@ pub const QPX_CONFIG_TUNE_IN_FLIGHT_SLOTS: u32 = 12;
 /// `max_batch_bytes`; `0` resets to the default `2 * max_batch_bytes * max_in_flight_slots`)
 /// (ABI 0.13).
 pub const QPX_CONFIG_CONTENT_CACHE_BYTES: u32 = 13;
+/// Polling interval in nanoseconds for a non-voting/joining replica outside the latest epoch
+/// (`0` disables, the default) (ABI 1.2).
+pub const QPX_CONFIG_FOLLOW_INTERVAL_NS: u32 = 14;
+/// Per-group RTT probe emission when `QPX_CONFIG_PLACEMENT` is enabled: 1 on (the default),
+/// 0 off (ABI 1.2).
+pub const QPX_CONFIG_PROBE_PEER_RTT: u32 = 15;
+/// Allow bootstrapping a fresh cluster from zero durable records in `qpx_replica_new`: 1 on,
+/// 0 off (the default; requires `n_records > 0`, and `1` rejects `n_records > 0`) (ABI 1.2).
+pub const QPX_CONFIG_BOOTSTRAP: u32 = 16;
 
 /// Creates a configuration with default settings: `cluster_id` (16 bytes; messages from
 /// other clusters are dropped), this replica's `id`, the `members_len` configured members at
@@ -79,7 +89,7 @@ pub unsafe extern "C" fn qpx_config_new(
             ptr::copy_nonoverlapping(cluster_id, c.as_mut_ptr(), c.len());
             ptr::copy_nonoverlapping(seed, s.as_mut_ptr(), s.len());
         }
-        let cfg = Box::new(qpx_config { config: Config::new(c, NodeId(id), members, s) });
+        let cfg = Box::new(qpx_config { config: Config::new(c, NodeId(id), members, s), bootstrap: false });
         // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
         unsafe { out.write(Box::into_raw(cfg)) };
         QPX_OK
@@ -104,6 +114,7 @@ pub unsafe extern "C" fn qpx_config_set(cfg: *mut qpx_config, option: u32, value
         }
         // SAFETY: checked non-null and aligned; guaranteed live and exclusive by the caller.
         let Some(cfg) = (unsafe { cfg.as_mut() }) else { return invalid() };
+        let bootstrap = &mut cfg.bootstrap;
         let c = &mut cfg.config;
         let fits = match option {
             QPX_CONFIG_MAX_BATCH_BYTES => narrow(&mut c.max_batch_bytes, value),
@@ -152,6 +163,20 @@ pub unsafe extern "C" fn qpx_config_set(cfg: *mut qpx_config, option: u32, value
                 }
                 Err(_) => false,
             },
+            QPX_CONFIG_FOLLOW_INTERVAL_NS => {
+                c.follow_interval = value;
+                true
+            }
+            QPX_CONFIG_PROBE_PEER_RTT if value <= 1 => {
+                c.probe_peer_rtt = value == 1;
+                true
+            }
+            QPX_CONFIG_PROBE_PEER_RTT => false,
+            QPX_CONFIG_BOOTSTRAP if value <= 1 => {
+                *bootstrap = value == 1;
+                true
+            }
+            QPX_CONFIG_BOOTSTRAP => false,
             _ => {
                 set_last_error(&format!("unknown config option {option}"));
                 return QPX_ERR_INVALID_ARGUMENT;

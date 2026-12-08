@@ -4,7 +4,8 @@ use bytes::Bytes;
 use quepaxa::{DropReason, ProposalId, Slot, Timestamp};
 
 use super::{MultiAction, MultiShard};
-use crate::lifecycle::{MergeState, SplitState};
+use crate::lifecycle::{MergeState, SplitMarker, SplitState};
+use crate::routing::shard_for_group;
 use crate::types::{GroupId, GroupSpec, MultiError, SplitInit};
 
 impl MultiShard {
@@ -102,29 +103,94 @@ impl MultiShard {
         Ok(())
     }
 
-    /// Cancels any active or ready split state on `parent`.
+    /// Extracts a typed split completion marker once `parent` reaches [`SplitState::Ready`] for
+    /// `child`, clearing `parent`'s split state without calling [`MultiShard::cancel_split`].
+    ///
+    /// Use this on the parent's shard when completing a cross-shard split, then pass the returned
+    /// [`SplitMarker`] to [`MultiShard::complete_split_with_marker`] on the child's shard.
     ///
     /// # Errors
     ///
-    /// Returns [`MultiError::UnknownGroup`] if `parent` is not hosted on this shard.
+    /// Returns [`MultiError::Fenced`], [`MultiError::UnknownGroup`], or
+    /// [`MultiError::InvalidLifecycleState`] if `parent` is not in [`SplitState::Ready`] for
+    /// `child`.
+    pub fn take_split_marker(&mut self, parent: GroupId, child: GroupId) -> Result<SplitMarker, MultiError> {
+        if self.fenced {
+            return Err(MultiError::Fenced);
+        }
+        let Some(slot) = self.slots.get_mut(&parent) else {
+            return Err(MultiError::UnknownGroup(parent));
+        };
+        if slot.fenced {
+            return Err(MultiError::Fenced);
+        }
+        match &slot.split {
+            Some(SplitState::Ready { child: ready_child, split_slot, core_state })
+                if *ready_child == child =>
+            {
+                let marker = SplitMarker::new(parent, child, *split_slot, core_state.clone());
+                slot.split = None;
+                Ok(marker)
+            }
+            _ => Err(MultiError::InvalidLifecycleState(parent)),
+        }
+    }
+
+    /// Completes a cross-shard online split on the child shard using a [`SplitMarker`] obtained
+    /// from [`MultiShard::take_split_marker`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::InvalidLifecycleState`] if `marker.child() != child_spec.id`, or any
+    /// error from [`MultiShard::complete_split`].
+    pub fn complete_split_with_marker(
+        &mut self,
+        now: Timestamp,
+        marker: &SplitMarker,
+        child_spec: GroupSpec,
+        init: SplitInit,
+    ) -> Result<(), MultiError> {
+        if marker.child() != child_spec.id {
+            return Err(MultiError::InvalidLifecycleState(marker.parent()));
+        }
+        self.complete_split(now, Some(marker.parent()), child_spec, init)
+    }
+
+    /// Cancels a ready or empty split state on `parent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::UnknownGroup`] if `parent` is not hosted on this shard, or
+    /// [`MultiError::InvalidLifecycleState`] if a split barrier is currently in flight
+    /// (`SplitState::Proposed`).
     pub fn cancel_split(&mut self, parent: GroupId) -> Result<(), MultiError> {
         let Some(slot) = self.slots.get_mut(&parent) else {
             return Err(MultiError::UnknownGroup(parent));
         };
-        slot.split = None;
-        Ok(())
+        match slot.split {
+            None | Some(SplitState::Ready { .. }) => {
+                slot.split = None;
+                Ok(())
+            }
+            Some(SplitState::Proposed { .. }) => Err(MultiError::InvalidLifecycleState(parent)),
+        }
     }
 
     /// Begins a three-phase merge drain on `source` toward `target` (`FR-M12`).
     ///
-    /// Immediately blocks new proposals on `source` (`MultiError::GroupMerging`). Once all prior
-    /// in-flight proposals settle (`in_flight_props == 0`), submits `read_barrier(now)` and emits
+    /// Enforces a whole-group freeze barrier: immediately rejects all new proposals on `source`
+    /// (`MultiError::GroupMerging`). Once all prior in-flight proposals settle
+    /// (`in_flight_props == 0`), submits `read_barrier(now)` and emits
     /// `MultiAction::MergeDrainReady` when `Action::ReadReady` resolves.
+    ///
+    /// Validates `target` before entering merge state: rejects `target == source`, tombstoned
+    /// `target`, and local-shard missing, fenced, or merging `target`.
     ///
     /// # Errors
     ///
     /// Returns [`MultiError::Fenced`], [`MultiError::InvalidConfig`],
-    /// [`MultiError::UnknownGroup`], [`MultiError::LifecycleConflict`], or [`MultiError::Replica`].
+    /// [`MultiError::UnknownGroup`], [`MultiError::Tombstoned`],
+    /// [`MultiError::GroupMerging`], [`MultiError::LifecycleConflict`], or [`MultiError::Replica`].
     pub fn begin_merge_drain(
         &mut self,
         now: Timestamp,
@@ -138,15 +204,35 @@ impl MultiShard {
             return Err(MultiError::InvalidConfig("merge source and target must differ"));
         }
         self.now = self.now.max(now);
+        {
+            let Some(slot) = self.slots.get(&source) else {
+                return Err(MultiError::UnknownGroup(source));
+            };
+            if slot.fenced {
+                return Err(MultiError::Fenced);
+            }
+            if slot.split.is_some() || slot.merge.is_some() {
+                return Err(MultiError::LifecycleConflict(source));
+            }
+        }
+        if self.router.is_tombstoned(target, target.to_cluster_id()) {
+            return Err(MultiError::Tombstoned(target));
+        }
+        if shard_for_group(target, self.cfg.num_shards) == self.cfg.shard_id.0 as usize {
+            let Some(tslot) = self.slots.get(&target) else {
+                return Err(MultiError::UnknownGroup(target));
+            };
+            if tslot.fenced {
+                return Err(MultiError::Fenced);
+            }
+            if tslot.merge.is_some() {
+                return Err(MultiError::GroupMerging(target));
+            }
+        }
+
         let Some(slot) = self.slots.get_mut(&source) else {
             return Err(MultiError::UnknownGroup(source));
         };
-        if slot.fenced {
-            return Err(MultiError::Fenced);
-        }
-        if slot.split.is_some() || slot.merge.is_some() {
-            return Err(MultiError::LifecycleConflict(source));
-        }
 
         if slot.in_flight_props.is_empty() {
             let barrier_id = slot.replica.read_barrier(now)?;

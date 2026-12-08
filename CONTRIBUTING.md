@@ -19,10 +19,11 @@ Run the fast-lane verification suite before opening a pull request:
 
 Run individual lanes as needed:
 
-- `./scripts/check.sh lint` runs `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, standalone `quepaxa` and `quepaxa-multi` `clippy --tests`, `kv-tokio` `clippy` with `--features shuttle` (and `--features io-uring` on Linux), `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, and canary validation (`verification/canaries/*.patch` against `verification/canaries.tsv` and `git apply --check`).
-- `./scripts/check.sh test` runs `cargo nextest run` for workspace crates excluding `quepaxa-sim`, runs `quepaxa-sim` with `--cargo-profile sim`, runs `kv-tokio` Shuttle tests, runs `cargo test --workspace --doc`, and executes `quepaxa` examples (`cluster`, `restart`, `membership`).
+- `./scripts/check.sh lint` runs `cargo fmt --all --check`, `cargo clippy --workspace --exclude quepaxa-sim --all-targets -- -D warnings`, `RUSTFLAGS="--cfg=quepaxa_model" cargo clippy -p quepaxa-sim --all-targets -- -D warnings`, standalone `quepaxa` and `quepaxa-multi` `clippy --tests`, `kv-tokio` `clippy` with `--features shuttle` (and `--features io-uring` on Linux), `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude quepaxa-sim --no-deps`, and canary validation (`verification/canaries/*.patch` against `verification/canaries.tsv` and `git apply --check`).
+- `./scripts/check.sh test` runs `cargo nextest run --workspace --exclude quepaxa-sim` (without `quepaxa_model`), runs `quepaxa-sim` with `RUSTFLAGS="--cfg=quepaxa_model"` and `--cargo-profile sim`, runs `kv-tokio` Shuttle tests (and `io-uring` on Linux), runs `cargo test --workspace --exclude quepaxa-sim --doc`, and executes `quepaxa` examples (`cluster`, `restart`, `membership`).
 - `./scripts/check.sh no-std` builds `quepaxa` and `quepaxa-multi` for `--target thumbv7em-none-eabihf`.
 - `./scripts/check.sh deny` runs `cargo deny check`.
+- Packaging readiness: `cargo package --workspace --exclude kv-tokio --exclude quepaxa-sim --locked` and `cargo publish --dry-run --workspace --exclude kv-tokio --exclude quepaxa-sim`.
 
 ## Follow architecture and code budgets
 
@@ -41,11 +42,11 @@ See [`verification/README.md`](verification/README.md) for detailed tooling setu
 
 - Run seeded-bug canaries with `./verification/canaries.sh` (or `./verification/canaries.sh <name>`). Update affected patches and `verification/canaries.tsv` whenever you modify covered logic.
 - Run TLA+ model checking, TLAPS proofs, and Rust-to-TLA+ trace validation in [`verification/tla/README.md`](verification/tla/README.md) via `./verification/tla/run.sh`, `./verification/tla/prove.sh`, and `./verification/tla/traces.sh`.
-- Run Verus deductive proofs on Linux `x86_64` via `./verification/verus/prove.sh` ([`verification/verus/README.md`](verification/verus/README.md)).
+- Run Verus deductive proofs on Linux `x86_64` via `./verification/verus/prove.sh --strict-drift` ([`verification/verus/README.md`](verification/verus/README.md)).
 - Check `cargo-mutants` output against `verification/mutants-accepted.txt` using `./verification/mutants-check.sh <mutants.out/missed.txt>`.
 
 ## Format commits and pull requests
 
 - Write commit messages in Conventional Commits format (`type(scope): summary`), imperative English, at or below 72 characters.
 - Structure pull request descriptions with `Why`, `How`, and `Tests` sections listing exact commands and observed results.
-- Preserve Wire v4, Durable v4, CoreState v6, and C ABI 1.0 backwards compatibility ([`docs/formats.md`](docs/formats.md)). Additive, backwards-compatible changes bump minor versions.
+- Preserve Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI 1.2 backwards compatibility ([`docs/formats.md`](docs/formats.md), [`docs/durability.md`](docs/durability.md), [`docs/operations.md`](docs/operations.md)). Additive, backwards-compatible changes bump minor versions.

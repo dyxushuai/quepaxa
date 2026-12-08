@@ -20,7 +20,9 @@ mod placement;
 mod proposing;
 mod reads;
 mod recovery;
+mod reservation;
 mod retire;
+mod rules;
 mod snapshot;
 mod watch;
 
@@ -61,13 +63,13 @@ use crate::types::{NodeId, PersistId, Slot, Timestamp};
 /// Rule P phase of an [`Active`] proposer: waiting for referenced data batches or waiting
 /// for recorder answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) enum ProposerPhase {
     WaitingContent,
     Requesting { sent_at: Timestamp, resend_at: Timestamp },
 }
 
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 struct Active {
     prop: SlotProposer,
     batch: u64,
@@ -102,12 +104,16 @@ impl Active {
 }
 
 /// Work deferred until the next `Persist` is acknowledged.
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 enum Effect {
     ReservationDurable(u64),
     DecidedDurable(Slot),
     LocalReply(Body),
 }
+
+#[derive(Default)]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
+struct PeerIncarnations(BTreeMap<NodeId, u64>);
 
 /// One replica of a QuePaxa cluster: a recorder and a proposer for every slot of the log,
 /// with the decided log, leader schedule and durability bookkeeping around them.
@@ -118,7 +124,7 @@ enum Effect {
 /// the [crate docs](crate) have a runnable example.
 ///
 /// `Replica` is `Send + Sync` and is driven from one place at a time.
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub struct Replica {
     cfg: Config,
     me: NodeId,
@@ -181,8 +187,11 @@ pub struct Replica {
     last_slot_started: Option<Timestamp>,
     next_proposal: u64,
     next_alloc: u64,
-    /// The slots this incarnation may lead at the top priority (`recovery.rs`).
-    reservation: recovery::Reservation,
+    /// The slots this incarnation may lead at the top priority (`reservation.rs`).
+    reservation: reservation::Reservation,
+
+    /// Highest authenticated wire incarnation observed per known peer, seeded from `Dedup`.
+    peer_incarnations: Option<Box<PeerIncarnations>>,
 
     // Compaction cooldown and retirement.
     snapshot_asked: Option<Timestamp>,
@@ -242,6 +251,9 @@ impl Replica {
 
     /// Runs `e` now if nothing is waiting on storage, else once it is durable.
     fn after_durable(&mut self, e: Effect) {
+        if self.phase.fenced() {
+            return;
+        }
         if let Some(e) = self.gate.after_durable(e) {
             self.apply(e);
         }
@@ -323,15 +335,18 @@ fn any_run_can_coalesce(actions: &[Action]) -> bool {
         }
         for i in start..end {
             let Action::Send(oi) = &actions[i] else { continue };
+            if !oi.frame.tail().is_empty() {
+                continue;
+            }
             for action_j in &actions[i + 1..end] {
                 let Action::Send(oj) = action_j else { continue };
-                if oi.to == oj.to
-                    && oi.class() == oj.class()
-                    && oi.frame.tail().is_empty()
-                    && oj.frame.tail().is_empty()
-                {
-                    return true;
+                if oj.to != oi.to {
+                    continue;
                 }
+                if oi.class() != oj.class() || !oj.frame.tail().is_empty() {
+                    break;
+                }
+                return true;
             }
         }
         start = end;
@@ -372,7 +387,7 @@ fn coalesce_send_runs_slow(actions: &mut Vec<Action>, max_packet_bytes: usize) {
     *actions = out;
 }
 
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 impl Replica {
     /// Protocol-internal state for invariant checking in tests only.
     #[doc(hidden)]

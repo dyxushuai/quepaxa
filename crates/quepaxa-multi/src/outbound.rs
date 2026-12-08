@@ -21,7 +21,7 @@ pub struct OutboundBatch {
     pub frames: Vec<Frame>,
 }
 
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 impl core::hash::Hash for OutboundBatch {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.to.hash(state);
@@ -32,7 +32,7 @@ impl core::hash::Hash for OutboundBatch {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum ClassKey {
     Control = 0,
     Consensus = 1,
@@ -51,7 +51,7 @@ impl ClassKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 struct BatchKey {
     /// `false` for `High` priority so high-priority batches drain before `Normal` (`true`).
     normal_tier: bool,
@@ -61,7 +61,7 @@ struct BatchKey {
 
 /// Priority-ordered staging queue aggregating outbound frames by `(priority, to, class)`.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct OutboundQueue {
     batches: BTreeMap<BatchKey, OutboundBatch>,
 }

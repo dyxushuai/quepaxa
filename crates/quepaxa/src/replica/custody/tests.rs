@@ -4,8 +4,9 @@
 use alloc::vec::Vec;
 use bytes::Bytes;
 
+use super::fetch::FetchPhase;
 use super::fetch::{FetchTiming, ForwardStage};
-use super::{Custody, Disseminated, FetchPhase, FetchServe, ForwardTarget};
+use super::{Custody, Disseminated, FetchServe, ForwardTarget};
 use crate::api::{Action, Config, Input};
 use crate::batch::{self, DataId, Entry, Item, Kind, Piece, Ref};
 use crate::codec::Body;
@@ -14,7 +15,7 @@ use crate::crc::crc32c;
 use crate::dedup::Dedup;
 use crate::proposal::{Proposal, ValueKey};
 use crate::replica::Replica;
-use crate::replica::tests::{data_id, from_peer};
+use crate::replica::tests::{data_id, from_peer, msg_for};
 use crate::types::{MAX_SLOT, MAX_STEP, NodeId, ProposalId, Slot, Timestamp};
 
 fn mk_chunk(origin: u32, seq: u64, fill: u8) -> (DataId, Bytes, Ref) {
@@ -145,7 +146,7 @@ fn waiter_retention_compaction_and_fencing_invariants() {
     c.max_batch_bytes = 128;
     c.max_in_flight_slots = 1;
     c.inline_batch_bytes = 64;
-    let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(c, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     for a in out.drain(..) {
@@ -185,19 +186,19 @@ fn waiter_retention_compaction_and_fencing_invariants() {
         }),
         prev_agg: None,
     };
-    r.handle(Timestamp(3), from_peer(2, 0, reply)).unwrap();
+    r.handle(Timestamp(3), msg_for(&r, 2, reply)).unwrap();
     r.poll_actions(&mut out);
     out.clear();
     assert_eq!(r.custody.active_waiter_slot(id_a), Some(Slot(0)));
     assert_eq!(r.custody.active_waiter_slot(other_id), None);
 
-    r.handle(Timestamp(4), from_peer(2, 0, Body::Data { id: id_a, bytes: bytes_a })).unwrap();
+    r.handle(Timestamp(4), msg_for(&r, 2, Body::Data { id: id_a, bytes: bytes_a })).unwrap();
     r.poll_actions(&mut out);
     out.clear();
     assert!(r.proposers[&Slot(0)].is_waiting_content());
     assert!(r.custody.get(&id_a).is_some(), "id_a must stay kept for waiting proposer");
 
-    r.handle(Timestamp(5), from_peer(2, 0, Body::Data { id: id_b, bytes: bytes_b })).unwrap();
+    r.handle(Timestamp(5), msg_for(&r, 2, Body::Data { id: id_b, bytes: bytes_b })).unwrap();
     r.poll_actions(&mut out);
     out.clear();
     assert!(!r.proposers[&Slot(0)].is_waiting_content());
@@ -241,7 +242,7 @@ fn custody_missing_hint_ready_own_release_and_internal_retention() {
     };
 
     // 1. Empty / missing / mismatched / decided_hint / slot_ready guards.
-    assert!(!custody.has_mismatched_log());
+    assert!(!custody.has_unready_log());
     assert!(!custody.is_missing_slot(Slot(5)));
     assert_eq!(custody.decided_hint(Slot(5)), None);
     assert!(!custody.slot_ready(&val_m));
@@ -257,12 +258,13 @@ fn custody_missing_hint_ready_own_release_and_internal_retention() {
     assert!(custody.pin_and_take_unwritten(&[ref_m], Slot(5)).is_ok());
     assert!(custody.slot_ready(&val_m));
 
-    // note_mismatched_slot sets has_mismatched_log; raise_floor clears it.
-    custody.note_mismatched_slot(Slot(3));
-    assert!(custody.has_mismatched_log());
-    assert!(custody.has_unready_log());
-    custody.raise_floor(4, |_| true, &Dedup::default(), |_| false);
-    assert!(!custody.has_mismatched_log());
+    // evict_mismatched_refs evicts wrong bytes under a ref's DataId so re-fetch can replace them.
+    let bad_id = data_id(2, 99);
+    let bad_bytes = bytes_m.clone();
+    custody.stage_entry_batch(bad_id, bad_bytes.clone(), crc32c(&bad_bytes));
+    let bad_ref = Ref { id: bad_id, len: bad_bytes.len() as u32, crc: crc32c(&bad_bytes) ^ 0xDEAD_BEEF };
+    assert_eq!(custody.evict_mismatched_refs(&[bad_ref]), alloc::vec![bad_ref]);
+    assert_eq!(custody.get(&bad_id), None);
 
     // 2. release_committed_own retains uncommitted own batches and frees committed ones.
     let e_keep = Entry {
@@ -335,7 +337,7 @@ fn custody_missing_hint_ready_own_release_and_internal_retention() {
 #[test]
 fn on_request_counts_each_rejected_classification_and_mismatch_once() {
     let cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     for a in out.drain(..) {
@@ -404,10 +406,6 @@ fn custody_has_unready_log_park_step_boundary_and_partial_wake() {
     c.note_missing_slot(Slot(1), Some(NodeId(1)), alloc::vec![ref1]);
     assert!(c.has_unready_log());
     c.raise_floor(2, |_| true, &Dedup::default(), |_| false);
-    assert!(!c.has_unready_log());
-    c.note_mismatched_slot(Slot(3));
-    assert!(c.has_unready_log());
-    c.raise_floor(4, |_| true, &Dedup::default(), |_| false);
     assert!(!c.has_unready_log());
 
     let prop_with = |seq: u64, refs: &[Ref]| Proposal {

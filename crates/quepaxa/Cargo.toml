@@ -15,11 +15,6 @@ keywords = ["consensus", "paxos", "raft", "replication", "distributed"]
 [lints]
 workspace = true
 
-[features]
-# Test support only: makes `Replica` cloneable and fingerprintable for model checking.
-# Not part of the stable API.
-model = []
-
 [dependencies]
 bytes = { version = "1.12", default-features = false }
 

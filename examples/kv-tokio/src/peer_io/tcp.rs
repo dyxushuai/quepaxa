@@ -3,25 +3,31 @@
 
 use std::io::{self, IoSlice};
 use std::marker::PhantomData;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
+use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::{self as tmpsc, Sender};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio::sync::mpsc as tmpsc;
+#[cfg(all(test, not(feature = "shuttle")))]
+use tokio::sync::mpsc::Sender;
 
 #[cfg(all(test, not(feature = "shuttle")))]
 use super::MAX_FRAME;
 use super::router::InboundRouter;
-use super::tls::{TlsConfig, tls_server_name};
+use super::tls::peer_certs_match_node_id;
 use super::{
-    BULK_CHUNK, BULK_QUEUE, Backoff, DATA_QUEUE, DialMode, FramePacing, FrameSlab, MSG_QUEUE, PeerFrame,
-    PeerLink, Peers, Prefaced, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface,
+    BULK_CHUNK, BULK_QUEUE, Backoff, BulkItem, BulkPayload, DATA_QUEUE, DialMode, FramePacing, FrameSlab,
+    HI_DATA_QUEUE, HI_QUEUE, MSG_QUEUE, PEER_IDLE_READ_TIMEOUT, PeerFrame, PeerLink, Prefaced, PriorityRx,
+    QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_group_snapshot_chunk_hdr,
     encode_group_snapshot_req, encode_preface,
 };
+#[cfg(all(test, not(feature = "shuttle")))]
 use crate::node::Ev;
+
+#[cfg(all(test, not(feature = "shuttle")))]
+pub use super::tcp_net::{dial_tcp, spawn_turmoil_inbound, spawn_turmoil_inbound_routed};
+pub use super::tcp_net::{spawn_tcp_inbound, spawn_tcp_inbound_routed, tcp_peers};
 
 const MAX_BATCH_FRAMES: usize = 64;
 const MAX_BATCH_BYTES: usize = 256 << 10;
@@ -61,7 +67,8 @@ impl<W: AsyncWrite + Unpin> OutboundStream<W, Unprefaced> {
 
 struct WireFrameMeta {
     hdr: [u8; 5],
-    req: [u8; 24],
+    req: [u8; 40],
+    req_len: u8,
 }
 
 impl<W: AsyncWrite + Unpin> OutboundStream<W, Prefaced> {
@@ -69,28 +76,38 @@ impl<W: AsyncWrite + Unpin> OutboundStream<W, Prefaced> {
         let metas: Vec<WireFrameMeta> = batch
             .iter()
             .map(|frame| {
-                let req = match frame {
+                let mut req = [0u8; 40];
+                let req_len = match frame {
                     PeerFrame::GroupSnapshotRequest { cluster_id, slot } => {
-                        encode_group_snapshot_req(*cluster_id, *slot)
+                        req[..24].copy_from_slice(&encode_group_snapshot_req(*cluster_id, *slot));
+                        24
                     }
-                    _ => [0u8; 24],
+                    PeerFrame::GroupSnapshotChunk { cluster_id, through, offset, total_len, .. } => {
+                        req.copy_from_slice(&encode_group_snapshot_chunk_hdr(
+                            *cluster_id,
+                            *through,
+                            *offset,
+                            *total_len,
+                        ));
+                        40
+                    }
+                    _ => 0,
                 };
-                WireFrameMeta { hdr: frame.wire_header(), req }
+                WireFrameMeta { hdr: frame.wire_header(), req, req_len }
             })
             .collect();
         let mut slices = Vec::with_capacity(batch.len() * 3);
         for (meta, frame) in metas.iter().zip(batch) {
             slices.push(IoSlice::new(&meta.hdr));
-            if matches!(frame, PeerFrame::GroupSnapshotRequest { .. }) {
-                slices.push(IoSlice::new(&meta.req));
-            } else {
-                let (head, tail) = frame.as_slices();
-                if !head.is_empty() {
-                    slices.push(IoSlice::new(head));
-                }
-                if !tail.is_empty() {
-                    slices.push(IoSlice::new(tail));
-                }
+            if meta.req_len > 0 {
+                slices.push(IoSlice::new(&meta.req[..meta.req_len as usize]));
+            }
+            let (head, tail) = frame.as_slices();
+            if !head.is_empty() {
+                slices.push(IoSlice::new(head));
+            }
+            if !tail.is_empty() {
+                slices.push(IoSlice::new(tail));
             }
         }
         write_all_vectored_stalled(&mut self.writer, &mut slices).await
@@ -99,17 +116,12 @@ impl<W: AsyncWrite + Unpin> OutboundStream<W, Prefaced> {
 
     /// Sends a batch starting with `first`, coalescing any already-queued unpaced frames into one
     /// vectored write before flushing.
-    async fn send_batch(
-        &mut self,
-        rx: &mut tmpsc::Receiver<PeerFrame>,
-        first: PeerFrame,
-        pacing: FramePacing,
-    ) -> bool {
+    async fn send_batch(&mut self, rx: &mut PriorityRx, first: PeerFrame, pacing: FramePacing) -> bool {
         if pacing == FramePacing::Paced {
             if !send_paced_frame(&mut self.writer, &first).await {
                 return false;
             }
-            while let Ok(frame) = rx.try_recv() {
+            while let Some(frame) = rx.try_recv() {
                 if !send_paced_frame(&mut self.writer, &frame).await {
                     return false;
                 }
@@ -120,7 +132,7 @@ impl<W: AsyncWrite + Unpin> OutboundStream<W, Prefaced> {
         let mut total = first.payload_len();
         batch.push(first);
         while batch.len() < MAX_BATCH_FRAMES && total < MAX_BATCH_BYTES {
-            let Ok(frame) = rx.try_recv() else { break };
+            let Some(frame) = rx.try_recv() else { break };
             total += frame.payload_len();
             batch.push(frame);
         }
@@ -236,6 +248,10 @@ async fn send_paced_frame(w: &mut (impl AsyncWrite + Unpin), frame: &PeerFrame) 
         let req = encode_group_snapshot_req(*cluster_id, *slot);
         return send_paced_slice(w, &req).await;
     }
+    if let PeerFrame::GroupSnapshotChunk { cluster_id, through, offset, total_len, data } = frame {
+        let chdr = encode_group_snapshot_chunk_hdr(*cluster_id, *through, *offset, *total_len);
+        return send_paced_slice(w, &chdr).await && send_paced_slice(w, data).await;
+    }
     let (head, tail) = frame.as_slices();
     send_paced_slice(w, head).await && send_paced_slice(w, tail).await
 }
@@ -256,10 +272,24 @@ pub async fn outbound<S, C>(
 
 /// Keeps a connection to `peer`, optionally waiting until the first queued frame before
 /// dialing (`DialMode::Lazy`).
+#[cfg(all(test, not(feature = "shuttle")))]
 pub async fn outbound_with<S, C>(
     me: u32,
     connect: impl Fn() -> C,
-    mut rx: tmpsc::Receiver<PeerFrame>,
+    rx: tmpsc::Receiver<PeerFrame>,
+    pacing: FramePacing,
+    dial: DialMode,
+) where
+    S: AsyncWrite + Unpin,
+    C: Future<Output = io::Result<S>>,
+{
+    outbound_prioritized(me, connect, PriorityRx::new(None, rx), pacing, dial).await;
+}
+
+async fn outbound_prioritized<S, C>(
+    me: u32,
+    connect: impl Fn() -> C,
+    mut rx: PriorityRx,
     pacing: FramePacing,
     dial: DialMode,
 ) where
@@ -311,21 +341,111 @@ pub async fn outbound_with<S, C>(
     }
 }
 
-/// Starts four connections to a peer: `ctrl`, `msgs`, `data` unpaced, and `bulk` paced.
+async fn send_bulk_payload(w: &mut (impl AsyncWrite + Unpin), payload: &BulkPayload) -> bool {
+    match payload {
+        BulkPayload::Frame(frame) => send_paced_frame(w, frame).await && within_stall(w.flush()).await,
+        BulkPayload::Chunked { cluster_id, through, data, chunk_bytes } => {
+            let total_len = data.len() as u64;
+            let step = (*chunk_bytes).max(1);
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let end = (offset + step).min(data.len());
+                let frame = PeerFrame::GroupSnapshotChunk {
+                    cluster_id: *cluster_id,
+                    through: *through,
+                    offset: offset as u64,
+                    total_len,
+                    data: data.slice(offset..end),
+                };
+                if !send_paced_frame(w, &frame).await {
+                    return false;
+                }
+                offset = end;
+            }
+            within_stall(w.flush()).await
+        }
+    }
+}
+
+pub(super) async fn outbound_bulk_tracked<S, C>(
+    me: u32,
+    connect: impl Fn() -> C,
+    mut rx: tmpsc::Receiver<BulkItem>,
+) where
+    S: AsyncWrite + Unpin,
+    C: Future<Output = io::Result<S>>,
+{
+    let mut pending: Option<BulkItem> = None;
+    let mut backoff = Backoff::new();
+    loop {
+        let first = match pending.take() {
+            Some(item) => item,
+            None => match rx.recv().await {
+                Some(item) => item,
+                None => return,
+            },
+        };
+        if let Ok(Ok(w)) = tokio::time::timeout(STALL, connect()).await
+            && let Some(mut stream) = OutboundStream::new(w).send_hello(me).await
+        {
+            if send_bulk_payload(&mut stream.writer, &first.payload).await {
+                drop(first.guard);
+                backoff.reset();
+                while let Some(item) = rx.recv().await {
+                    if !send_bulk_payload(&mut stream.writer, &item.payload).await {
+                        break;
+                    }
+                    drop(item.guard);
+                    backoff.reset();
+                }
+            }
+        } else {
+            pending = Some(first);
+        }
+        if rx.is_closed() {
+            return;
+        }
+        backoff.sleep_and_step().await;
+    }
+}
+
+/// Starts four connections to a peer: `ctrl`, `msgs`, `data` unpaced (with high-priority queues),
+/// and `bulk` paced with permit guards (K9, K11).
 pub fn peer_link<S, C>(me: u32, connect: impl Fn() -> C + Clone + Send + 'static) -> PeerLink
 where
     S: AsyncWrite + Unpin + Send + 'static,
     C: Future<Output = io::Result<S>> + Send + 'static,
 {
-    let (ctrl, rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
-    let (msgs, rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
-    let (data, rx) = tmpsc::channel(DATA_QUEUE);
-    tokio::spawn(outbound_with(me, connect.clone(), rx, FramePacing::Unpaced, DialMode::Lazy));
-    let (bulk, rx) = tmpsc::channel(BULK_QUEUE);
-    tokio::spawn(outbound_with(me, connect, rx, FramePacing::Paced, DialMode::Lazy));
-    PeerLink::new(ctrl, msgs, data, bulk)
+    let (hi_ctrl, hi_ctrl_rx) = tmpsc::channel(HI_QUEUE);
+    let (ctrl, ctrl_rx) = tmpsc::channel(MSG_QUEUE);
+    tokio::spawn(outbound_prioritized(
+        me,
+        connect.clone(),
+        PriorityRx::new(Some(hi_ctrl_rx), ctrl_rx),
+        FramePacing::Unpaced,
+        DialMode::Lazy,
+    ));
+    let (hi_msgs, hi_msgs_rx) = tmpsc::channel(HI_QUEUE);
+    let (msgs, msgs_rx) = tmpsc::channel(MSG_QUEUE);
+    tokio::spawn(outbound_prioritized(
+        me,
+        connect.clone(),
+        PriorityRx::new(Some(hi_msgs_rx), msgs_rx),
+        FramePacing::Unpaced,
+        DialMode::Lazy,
+    ));
+    let (hi_data, hi_data_rx) = tmpsc::channel(HI_DATA_QUEUE);
+    let (data, data_rx) = tmpsc::channel(DATA_QUEUE);
+    tokio::spawn(outbound_prioritized(
+        me,
+        connect.clone(),
+        PriorityRx::new(Some(hi_data_rx), data_rx),
+        FramePacing::Unpaced,
+        DialMode::Lazy,
+    ));
+    let (bulk, bulk_rx) = tmpsc::channel(BULK_QUEUE);
+    tokio::spawn(outbound_bulk_tracked(me, connect, bulk_rx));
+    PeerLink::new_prioritized(hi_ctrl, ctrl, hi_msgs, msgs, hi_data, data, bulk)
 }
 
 #[cfg(all(test, not(feature = "shuttle")))]
@@ -335,100 +455,29 @@ pub async fn inbound(s: impl AsyncRead + Unpin, events: Sender<Ev>) {
 
 /// Reads inbound frames from `s` and dispatches them via `router`.
 pub async fn inbound_routed(s: impl AsyncRead + Unpin, router: InboundRouter) {
+    inbound_routed_checked(s, router, None, PEER_IDLE_READ_TIMEOUT).await;
+}
+
+/// Reads inbound frames with explicit peer cert SAN URI check and idle timeout (K7, K15).
+pub(crate) async fn inbound_routed_checked(
+    s: impl AsyncRead + Unpin,
+    router: InboundRouter,
+    peer_certs: Option<&[CertificateDer<'_>]>,
+    idle_timeout: Duration,
+) {
     let Some((from, mut stream)) = InboundStream::new(s).read_hello().await else {
         return;
     };
-    while let Ok(frame) = stream.read_frame().await {
+    if let Some(certs) = peer_certs
+        && !peer_certs_match_node_id(Some(certs), from)
+    {
+        return;
+    }
+    while let Ok(Ok(frame)) = tokio::time::timeout(idle_timeout, stream.read_frame()).await {
         if let Some(frame) = PeerFrame::decode(frame)
             && !router.dispatch(from, frame).await
         {
             return;
         }
     }
-}
-
-/// Connects to a peer over Tokio TCP with `TCP_NODELAY`.
-pub async fn dial_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
-    let s = TcpStream::connect(addr).await?;
-    let _ = s.set_nodelay(true);
-    Ok(s)
-}
-
-async fn dial_tcp_tls(
-    addr: SocketAddr,
-    connector: TlsConnector,
-    server_name: rustls::pki_types::ServerName<'static>,
-) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let s = dial_tcp(addr).await?;
-    connector.connect(server_name, s).await
-}
-
-/// Builds Tokio TCP (or mTLS-over-TCP) links for all peers in `addrs`.
-pub fn tcp_peers(
-    me: u32,
-    addrs: impl IntoIterator<Item = (u32, SocketAddr)>,
-    tls: Option<&TlsConfig>,
-) -> (Peers, Option<SocketAddr>) {
-    let mut peers = Peers::default();
-    let mut listen = None;
-    let connector = tls.map(|t| TlsConnector::from(t.client.clone()));
-    for (id, addr) in addrs {
-        if id == me {
-            listen = Some(addr);
-            continue;
-        }
-        let link = match (tls, &connector) {
-            (Some(cfg), Some(conn)) => {
-                let conn = conn.clone();
-                let sni = tls_server_name(cfg, addr);
-                peer_link(me, move || dial_tcp_tls(addr, conn.clone(), sni.clone()))
-            }
-            _ => peer_link(me, move || dial_tcp(addr)),
-        };
-        peers.insert(id, link);
-    }
-    (peers, listen)
-}
-
-/// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `events`.
-pub fn spawn_tcp_inbound(listener: TcpListener, events: Sender<Ev>, tls: Option<&TlsConfig>) {
-    spawn_tcp_inbound_routed(listener, InboundRouter::Single(events), tls);
-}
-
-/// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `router`.
-pub fn spawn_tcp_inbound_routed(listener: TcpListener, router: InboundRouter, tls: Option<&TlsConfig>) {
-    let acceptor = tls.map(|t| TlsAcceptor::from(t.server.clone()));
-    tokio::spawn(async move {
-        while let Ok((s, _)) = listener.accept().await {
-            let _ = s.set_nodelay(true);
-            let router = router.clone();
-            if let Some(acc) = acceptor.clone() {
-                tokio::spawn(async move {
-                    if let Ok(tls_stream) = tokio::time::timeout(STALL, acc.accept(s)).await
-                        && let Ok(tls_stream) = tls_stream
-                    {
-                        inbound_routed(tls_stream, router).await;
-                    }
-                });
-            } else {
-                tokio::spawn(inbound_routed(s, router));
-            }
-        }
-    });
-}
-
-/// Accepts incoming `turmoil` peer connections and feeds decoded frames into `events`.
-#[cfg(all(test, not(feature = "shuttle")))]
-pub fn spawn_turmoil_inbound(listener: turmoil::net::TcpListener, events: Sender<Ev>) {
-    spawn_turmoil_inbound_routed(listener, InboundRouter::Single(events));
-}
-
-/// Accepts incoming `turmoil` peer connections and feeds decoded frames into `router`.
-#[cfg(all(test, not(feature = "shuttle")))]
-pub fn spawn_turmoil_inbound_routed(listener: turmoil::net::TcpListener, router: InboundRouter) {
-    tokio::spawn(async move {
-        while let Ok((s, _)) = listener.accept().await {
-            tokio::spawn(inbound_routed(s, router.clone()));
-        }
-    });
 }

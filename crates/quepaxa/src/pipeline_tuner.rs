@@ -47,7 +47,7 @@ const REGIME_SHIFT_STREAK: u8 = 2;
 
 /// Deterministic, `no_std`, bounded-memory online tuner for `in_flight_slots`.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct PipelineTuner {
     ladder: [u32; MAX_LADDER],
     ladder_len: usize,
@@ -463,7 +463,7 @@ impl PipelineTuner {
         self.peers.max_lag_ns()
     }
 
-    #[cfg(any(test, feature = "model"))]
+    #[cfg(any(test, quepaxa_model))]
     pub(crate) fn check_invariants(&self) -> Result<(), alloc::string::String> {
         if !(1..=self.max_w).contains(&self.current) {
             return Err(alloc::format!("Q2: tuner current {} outside 1..={}", self.current, self.max_w));

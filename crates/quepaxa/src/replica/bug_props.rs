@@ -54,7 +54,11 @@ fn drain_persists(r: &mut Replica, out: &mut Vec<Action>, now: Timestamp) {
 }
 
 fn decode_fetches(out: &[Action]) -> Vec<(Slot, Vec<DataId>)> {
-    let wire = WireCtx { cluster_id: [3; 16], max_message_bytes: 1 << 20, max_value_bytes: 1 << 19 };
+    let wire = WireCtx {
+        cluster_id: super::tests::r_wire_id(),
+        max_message_bytes: 1 << 20,
+        max_value_bytes: 1 << 19,
+    };
     out.iter()
         .filter_map(|a| match a {
             Action::Send(o) => Some(crate::codec::Packet::decode(&o.frame.to_bytes(), &wire).ok()?.bodies),
@@ -331,7 +335,7 @@ proptest! {
         let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
         cfg.max_in_flight_slots = 8;
         cfg.tune_in_flight_slots = true;
-        let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         drain_persists(&mut r, &mut out, Timestamp(0));
@@ -345,10 +349,11 @@ proptest! {
         let lag0 = r.tuner.as_mut().unwrap().max_peer_lag_ns();
         let stale_data = Message {
             env: Envelope {
-                cluster_id: [3; 16],
+                cluster_id: r.wire_cluster_id(),
                 from: NodeId(1),
                 to: NodeId(0),
                 commit_index: 0,
+                from_incarnation: 1,
                 broadcast: false,
             },
             body: Body::Data { id: data_id(1, 77), bytes: batch::encode(&[]) },
@@ -481,7 +486,7 @@ proptest! {
         crc_xor in 1u32..=u32::MAX,
     ) {
         let c = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-        let mut r = Replica::new(c, [], Timestamp(0)).unwrap();
+        let mut r = Replica::bootstrap(c, Timestamp(0)).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         drain_persists(&mut r, &mut out, Timestamp(0));

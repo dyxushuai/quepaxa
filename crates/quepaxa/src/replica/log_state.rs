@@ -27,25 +27,25 @@ use crate::types::{MAX_SLOT, MAX_STEP, NodeId, ProposalId, Slot};
 
 pub(super) use replay::RecoveredLog;
 
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 struct Decision {
     proposal: Proposal,
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     digest: u64,
 }
 
 impl Decision {
     fn new(proposal: Proposal) -> Self {
-        #[cfg(feature = "model")]
+        #[cfg(quepaxa_model)]
         let digest = crate::inspect::fast_hash64(&proposal.value);
         Self {
             proposal,
-            #[cfg(feature = "model")]
+            #[cfg(quepaxa_model)]
             digest,
         }
     }
 
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     fn view(&self) -> crate::inspect::ProposalView {
         crate::inspect::ProposalView::with_digest(&self.proposal, self.digest)
     }
@@ -97,7 +97,6 @@ pub(super) struct EmittedSlot {
     pub(super) reconfigured: Vec<(u64, Slot, Vec<NodeId>)>,
     pub(super) superseded: Vec<ProposalId>,
     pub(super) items: Vec<batch::Item>,
-    pub(super) corrupt: bool,
 }
 
 /// Result of adopting a newer snapshot in [`LogState::install_snapshot`].
@@ -107,7 +106,7 @@ pub(super) struct InstalledSnapshot {
 }
 
 /// Encapsulated timing-free safety state for one [`Replica`](super::Replica).
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub(super) struct LogState {
     registers: BTreeMap<Slot, Register>,
     log: BTreeMap<Slot, Decision>,
@@ -116,7 +115,7 @@ pub(super) struct LogState {
     applied_schedule: Schedule,
     dedup: Dedup,
     was_member: bool,
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     decided_steps: BTreeMap<Slot, (Proposal, u32)>,
 }
 
@@ -136,7 +135,7 @@ impl LogState {
             applied_schedule: schedule,
             dedup,
             was_member,
-            #[cfg(feature = "model")]
+            #[cfg(quepaxa_model)]
             decided_steps: BTreeMap::new(),
         }
     }
@@ -221,7 +220,7 @@ impl LogState {
     pub(super) fn applied_epoch_and_position(&self, me: NodeId) -> (u64, u64) {
         let applied = Slot(self.watermarks.emitted);
         let (epoch, from) = self.applied_schedule.epoch();
-        let effective = if from <= applied.0 { epoch } else { epoch - 1 };
+        let effective = if from <= applied.0 { epoch } else { epoch.saturating_sub(1) };
         (effective, self.applied_schedule.position(me, applied))
     }
 
@@ -400,14 +399,13 @@ impl LogState {
         me: NodeId,
         incarnation: u64,
         expand: impl FnOnce(&Bytes) -> Result<Vec<batch::Item>, ()>,
-    ) -> Option<(Slot, ValueKey, EmittedSlot)> {
+    ) -> Option<Result<(Slot, ValueKey, EmittedSlot), Slot>> {
         let slot = Slot(self.watermarks.emitted);
         let d = self.log.get(&slot)?;
         let key = d.proposal.key;
-        let expanded = expand(&d.proposal.value);
-        let corrupt = expanded.is_err();
-        let changes = corrupt.then(|| batch::changes(&d.proposal.value));
-        let mut items = expanded.unwrap_or_default();
+        let Ok(mut items) = expand(&d.proposal.value) else {
+            return Some(Err(slot));
+        };
         let batch = if batch::is_hedge(&d.proposal.value) { BatchKind::Hedged } else { BatchKind::Normal };
         self.applied_schedule.observe(slot, key.origin, batch);
 
@@ -427,19 +425,13 @@ impl LogState {
                 None => {}
             }
         };
-        if let Some(changes) = changes {
-            for (k, payload) in changes {
-                apply_change(k, &payload);
-            }
-        } else {
-            for item in &items {
-                if item.kind == Kind::Reconfigure {
-                    apply_change(item.key(), &item.entry.payload);
-                }
+        for item in &items {
+            if item.kind == Kind::Reconfigure {
+                apply_change(item.key(), &item.entry.payload);
             }
         }
         items.retain(|i| self.dedup.first_time(i.entry.origin, i.entry.incarnation, i.entry.id));
         self.watermarks.advance_emitted();
-        Some((slot, key, EmittedSlot { reconfigured, superseded, items, corrupt }))
+        Some(Ok((slot, key, EmittedSlot { reconfigured, superseded, items })))
     }
 }

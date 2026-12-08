@@ -6,7 +6,7 @@ use crate::types::{GroupId, GroupPriority, GroupRole};
 
 /// Counters and gauges for one [`crate::MultiShard`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 #[non_exhaustive]
 pub struct MultiMetrics {
     /// Packets dropped because `peek_header` rejected them as malformed.
@@ -55,6 +55,8 @@ pub struct MultiMetrics {
     pub merges_aborted: u64,
     /// Times `rebalance_in_flight_slots` hit `active_groups >= total_budget` saturation.
     pub window_budget_saturated: u64,
+    /// Unhandled [`quepaxa::Action`] variants observed while draining a replica.
+    pub unknown_replica_actions: u64,
     /// Gauge: number of currently non-idle groups on this shard.
     pub active_groups: u64,
     /// Gauge: total live groups hosted on this shard.
@@ -62,8 +64,8 @@ pub struct MultiMetrics {
 }
 
 impl MultiMetrics {
-    /// Computes a deterministic 64-bit fingerprint of all counters and gauges (feature `model`).
-    #[cfg(feature = "model")]
+    /// Computes a deterministic 64-bit fingerprint of all counters and gauges (`quepaxa_model`).
+    #[cfg(quepaxa_model)]
     #[must_use]
     pub fn fingerprint(&self) -> u64 {
         let mut h = quepaxa::inspect::FastHasher::default();

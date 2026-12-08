@@ -65,6 +65,7 @@ fn watermark_invariants_hold_across_learn_emit_compact_and_snapshot() {
         .emit_next(NodeId(0), 1, |val| {
             batch::decode_expanded(val, |_| unreachable!("inline")).map_err(|_| ())
         })
+        .unwrap()
         .unwrap();
     assert_eq!(slot, Slot(0));
     assert_eq!(e0.items.len(), 1);
@@ -157,6 +158,7 @@ fn emit_slot_deduplicates_entries_and_updates_applied_schedule() {
             .emit_next(NodeId(0), 1, |val| {
                 batch::decode_expanded(val, |_| unreachable!("inline")).map_err(|_| ())
             })
+            .unwrap()
             .unwrap();
         assert_eq!(slot, Slot(s));
         assert_eq!(out.items.len(), usize::from(s == 0));
@@ -193,20 +195,14 @@ fn classify_request_and_high_water_cover_compacted_decided_window_and_registers(
 }
 
 #[test]
-fn compact_past_corrupt_mismatched_slot_keeps_floor_le_held() {
+fn emit_next_decode_failure_keeps_emitted_le_held() {
     let mut ls = fresh_state(NodeId(0));
     let p0 = app_proposal(0, 1, 0, b"corrupt");
     ls.learn_slot(Slot(0), p0);
     ls.advance_committed(NodeId(0), |_| {});
-    // Simulate a corrupt/mismatched slot where held stays at 0 while emit_slot skips it.
     assert_eq!(ls.held(), 0);
-    let (_, _, out) = ls.emit_next(NodeId(0), 1, |_| Err(())).unwrap();
-    assert!(out.corrupt);
-    assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (0, 1, 0, 1));
-
-    let core = ls.core_state([3; 16], members());
-    ls.compact(Slot(0), core, &members(), &members(), [3; 16]).unwrap();
-    assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (1, 1, 1, 1));
+    assert!(matches!(ls.emit_next(NodeId(0), 1, |_| Err(())), Some(Err(Slot(0)))));
+    assert_eq!((ls.floor(), ls.emitted(), ls.held(), ls.committed()), (0, 0, 0, 1));
     ls.check_invariants(NodeId(0)).unwrap();
 }
 

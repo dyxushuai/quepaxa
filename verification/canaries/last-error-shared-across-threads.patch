@@ -2,8 +2,9 @@ diff --git a/crates/quepaxa-ffi/src/lib.rs b/crates/quepaxa-ffi/src/lib.rs
 index f44c0bd..a085728 100644
 --- a/crates/quepaxa-ffi/src/lib.rs
 +++ b/crates/quepaxa-ffi/src/lib.rs
-@@ -228,10 +228,16 @@ pub struct qpx_replica {
-     poisoned: bool,
+@@ -268,10 +268,16 @@ pub struct qpx_replica {
+     busy: AtomicBool,
+     inner: UnsafeCell<ReplicaInner>,
  }
  
 -thread_local! {

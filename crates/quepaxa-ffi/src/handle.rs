@@ -1,31 +1,20 @@
 //! Handle lifecycle, panic-guard dispatch, and thread-local last error accessors.
 
+use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use quepaxa::{Error, Replica, Timestamp};
 
 use crate::{
-    QPX_ERR_INVALID_ARGUMENT, QPX_ERR_NOT_DRAINED, QPX_ERR_PANIC, QPX_ERR_POISONED, QPX_OK, code,
-    copy_out_bytes, ffi_guard, invalid, max_slice_len, note, qpx_bytes, qpx_config, qpx_replica,
-    set_last_error, valid_const, valid_mut, with_last_error,
+    QPX_ERR_BUSY, QPX_ERR_INVALID_ARGUMENT, QPX_ERR_NOT_DRAINED, QPX_ERR_PANIC, QPX_ERR_POISONED, QPX_OK,
+    ReplicaInner, code, copy_out_bytes, ffi_guard, invalid, max_slice_len, note, qpx_bytes, qpx_config,
+    qpx_replica, set_last_error, valid_const, valid_mut, with_last_error,
 };
 
-impl qpx_replica {
-    pub(crate) fn from_replica(replica: Replica) -> *mut Self {
-        let mut h = Box::new(Self {
-            replica,
-            queue: std::collections::VecDeque::new(),
-            current: None,
-            drained: false,
-            poisoned: false,
-        });
-        h.pull();
-        h.drained = h.queue.is_empty();
-        Box::into_raw(h)
-    }
-
+impl ReplicaInner {
     fn pull(&mut self) {
         let mut out = Vec::new();
         self.replica.poll_actions(&mut out);
@@ -33,26 +22,60 @@ impl qpx_replica {
     }
 }
 
-/// Runs `f` on a live handle, converting panics and poisoning.
-pub(crate) fn with(h: *mut qpx_replica, f: impl FnOnce(&mut qpx_replica) -> i32) -> i32 {
+impl qpx_replica {
+    pub(crate) fn from_replica(replica: Replica) -> *mut Self {
+        let mut inner = ReplicaInner {
+            replica,
+            queue: std::collections::VecDeque::new(),
+            current: None,
+            drained: false,
+            poisoned: false,
+        };
+        inner.pull();
+        inner.drained = inner.queue.is_empty();
+        Box::into_raw(Box::new(Self { busy: AtomicBool::new(false), inner: UnsafeCell::new(inner) }))
+    }
+}
+
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Runs `f` on a live handle, rejecting concurrent calls (`QPX_ERR_BUSY`) and converting
+/// panics and poisoning.
+pub(crate) fn with(h: *mut qpx_replica, f: impl FnOnce(&mut ReplicaInner) -> i32) -> i32 {
     set_last_error("");
     note(with_inner(h, f))
 }
 
-fn with_inner(h: *mut qpx_replica, f: impl FnOnce(&mut qpx_replica) -> i32) -> i32 {
+fn with_inner(h: *mut qpx_replica, f: impl FnOnce(&mut ReplicaInner) -> i32) -> i32 {
     if !valid_mut(h) {
         return invalid();
     }
-    // SAFETY: checked non-null and aligned; the caller passes a handle from `qpx_replica_new`
-    // that is not used concurrently.
-    let Some(h) = (unsafe { h.as_mut() }) else { return invalid() };
-    if h.poisoned {
+    // SAFETY: `h` is non-null, aligned, and points to a live `qpx_replica` from `qpx_replica_new`
+    // (caller contract: not concurrently freed). Only a shared `&qpx_replica` is formed before
+    // `busy` is acquired, avoiding any `&mut` alias under Stacked Borrows.
+    let handle = unsafe { &*h };
+    if handle.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        set_last_error("handle is busy: concurrent call on the same qpx_replica");
+        return QPX_ERR_BUSY;
+    }
+    let _guard = BusyGuard(&handle.busy);
+
+    // SAFETY: `busy` transitioned `false -> true` with `Acquire`, granting exclusive access to
+    // `inner` until `_guard` drops.
+    let inner = unsafe { &mut *handle.inner.get() };
+    if inner.poisoned {
         return QPX_ERR_POISONED;
     }
-    match catch_unwind(AssertUnwindSafe(|| f(h))) {
+    match catch_unwind(AssertUnwindSafe(|| f(inner))) {
         Ok(rc) => rc,
         Err(_) => {
-            h.poisoned = true;
+            inner.poisoned = true;
             QPX_ERR_PANIC
         }
     }
@@ -107,6 +130,9 @@ pub(crate) unsafe fn bytes_from(ptr: *const u8, len: usize) -> Option<Bytes> {
 /// Creates a replica with configuration `cfg` (copied; free it whenever) from
 /// `n_records` durable records (in persisted order).
 ///
+/// Restarting from empty storage (`n_records == 0`) requires `QPX_CONFIG_BOOTSTRAP = 1`, which
+/// calls `Replica::bootstrap` and rejects `n_records > 0` with `QPX_ERR_INVALID_ARGUMENT`.
+///
 /// # Safety
 /// `cfg` must come from `qpx_config_new`; `records` must point to `n_records` valid
 /// `qpx_bytes`; `out` must be writable. On success `*out` owns a handle to release with `qpx_replica_free`.
@@ -124,23 +150,32 @@ pub unsafe extern "C" fn qpx_replica_new(
         }
         // SAFETY: checked non-null and aligned; guaranteed live by the caller.
         let Some(cfg) = (unsafe { cfg.as_ref() }) else { return invalid() };
-        let config = cfg.config.clone();
-        let raw: &[qpx_bytes] = if n_records == 0 {
-            &[]
-        } else if !valid_const(records) || n_records > max_slice_len::<qpx_bytes>() {
-            return invalid();
-        } else {
-            // SAFETY: checked non-null, aligned, and within `isize::MAX` bytes; caller
-            // guarantees `n_records` valid `qpx_bytes` elements.
-            unsafe { slice::from_raw_parts(records, n_records) }
-        };
-        let mut durable = Vec::with_capacity(raw.len());
-        for r in raw {
-            // SAFETY: guaranteed by the caller.
-            let Some(b) = (unsafe { bytes_from(r.ptr, r.len) }) else { return invalid() };
-            durable.push(b);
+        if cfg.bootstrap && n_records > 0 {
+            set_last_error("QPX_CONFIG_BOOTSTRAP=1 requires n_records == 0");
+            return QPX_ERR_INVALID_ARGUMENT;
         }
-        match Replica::new(config, durable, Timestamp(now_ns)) {
+        let config = cfg.config.clone();
+        let res = if cfg.bootstrap {
+            Replica::bootstrap(config, Timestamp(now_ns))
+        } else {
+            let raw: &[qpx_bytes] = if n_records == 0 {
+                &[]
+            } else if !valid_const(records) || n_records > max_slice_len::<qpx_bytes>() {
+                return invalid();
+            } else {
+                // SAFETY: checked non-null, aligned, and within `isize::MAX` bytes; caller
+                // guarantees `n_records` valid `qpx_bytes` elements.
+                unsafe { slice::from_raw_parts(records, n_records) }
+            };
+            let mut durable = Vec::with_capacity(raw.len());
+            for r in raw {
+                // SAFETY: guaranteed by the caller.
+                let Some(b) = (unsafe { bytes_from(r.ptr, r.len) }) else { return invalid() };
+                durable.push(b);
+            }
+            Replica::new(config, durable, Timestamp(now_ns))
+        };
+        match res {
             Ok(replica) => {
                 // SAFETY: checked non-null and aligned above; caller guarantees it is writable.
                 unsafe { out.write(qpx_replica::from_replica(replica)) };
@@ -154,11 +189,18 @@ pub unsafe extern "C" fn qpx_replica_new(
 /// Releases a handle (null is ignored).
 ///
 /// # Safety
-/// `h` must come from `qpx_replica_new` and not be used afterwards.
+/// `h` must come from `qpx_replica_new` and not be used concurrently or afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_replica_free(h: *mut qpx_replica) {
     if valid_mut(h) {
         let _ = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(debug_assertions)]
+            {
+                // SAFETY: caller guarantees `h` came from `qpx_replica_new` and is not used
+                // concurrently; read `busy` via `&*h` before taking ownership with `Box::from_raw`.
+                let busy = unsafe { &*h }.busy.load(Ordering::Acquire);
+                debug_assert!(!busy, "qpx_replica_free called while another call is in flight");
+            }
             // SAFETY: the caller hands back ownership of a handle from `qpx_replica_new`.
             drop(unsafe { Box::from_raw(h) });
         }));
@@ -194,13 +236,16 @@ mod tests {
     #[test]
     fn a_panic_poisons_the_handle() {
         let cfg = Config::new([1; 16], NodeId(0), vec![NodeId(0)], [1; 32]);
-        let replica = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        let replica = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         let h = Box::into_raw(Box::new(qpx_replica {
-            replica,
-            queue: VecDeque::new(),
-            current: None,
-            drained: false,
-            poisoned: false,
+            busy: AtomicBool::new(false),
+            inner: UnsafeCell::new(ReplicaInner {
+                replica,
+                queue: VecDeque::new(),
+                current: None,
+                drained: false,
+                poisoned: false,
+            }),
         }));
         assert_eq!(with(h, |_| panic!("boom")), QPX_ERR_PANIC);
         assert_eq!(with(h, |_| QPX_OK), QPX_ERR_POISONED);
@@ -211,14 +256,17 @@ mod tests {
     #[test]
     fn parse_panic_in_mutate_with_clears_stale_error_and_poisons_handle() {
         let cfg = Config::new([1; 16], NodeId(0), vec![NodeId(0)], [1; 32]);
-        let mut replica = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        let mut replica = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         replica.poll_actions(&mut Vec::new());
         let h = Box::into_raw(Box::new(qpx_replica {
-            replica,
-            queue: VecDeque::new(),
-            current: None,
-            drained: true,
-            poisoned: false,
+            busy: AtomicBool::new(false),
+            inner: UnsafeCell::new(ReplicaInner {
+                replica,
+                queue: VecDeque::new(),
+                current: None,
+                drained: true,
+                poisoned: false,
+            }),
         }));
         // Seed a stale error from an earlier call on this thread.
         set_last_error("stale error from earlier call");
@@ -233,6 +281,45 @@ mod tests {
         assert_eq!(msg, "internal panic; handle poisoned");
         assert_eq!(mutate_with(h, || Some(()), |_, _| Ok(())), QPX_ERR_POISONED);
         // SAFETY: `h` came from `Box::into_raw` above.
+        unsafe { qpx_replica_free(h) };
+    }
+
+    #[test]
+    fn concurrent_call_returns_busy_and_releases_on_return() {
+        use std::sync::mpsc;
+
+        struct HandlePtr(*mut qpx_replica);
+        // SAFETY: test shares the pointer specifically to exercise the atomic busy guard.
+        unsafe impl Send for HandlePtr {}
+
+        let cfg = Config::new([1; 16], NodeId(0), vec![NodeId(0)], [1; 32]);
+        let replica = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
+        let h = qpx_replica::from_replica(replica);
+        let ptr = HandlePtr(h);
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t = std::thread::spawn(move || {
+            let h = ptr;
+            with(h.0, |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                QPX_OK
+            })
+        });
+
+        entered_rx.recv().unwrap();
+        let mut ci = 0u64;
+        // SAFETY: `h` is live while `t` is parked inside `with`.
+        assert_eq!(unsafe { crate::qpx_commit_index(h, &mut ci) }, QPX_ERR_BUSY);
+        assert!(with_last_error(|s| s.contains("busy")));
+        release_tx.send(()).unwrap();
+        assert_eq!(t.join().unwrap(), QPX_OK);
+
+        // Busy flag was released via RAII guard, so subsequent calls succeed.
+        // SAFETY: `h` is live and idle.
+        assert_eq!(unsafe { crate::qpx_commit_index(h, &mut ci) }, QPX_OK);
+        // SAFETY: `h` came from `from_replica` above.
         unsafe { qpx_replica_free(h) };
     }
 }

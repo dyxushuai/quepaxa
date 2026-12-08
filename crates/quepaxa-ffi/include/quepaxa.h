@@ -51,7 +51,9 @@
 // `qpx_recover_new_cluster`.
 // 1.0: C ABI 1.0 freeze (freezes the 0.14 layout, constants, and exported symbols).
 // 1.1: `qpx_is_idle`, `qpx_note_peer_rtt`.
-#define QPX_ABI_VERSION_MINOR 1
+// 1.2: `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_BOOTSTRAP`,
+// `QPX_ACTION_UNKNOWN`, concurrent-use `QPX_ERR_BUSY` guard.
+#define QPX_ABI_VERSION_MINOR 2
 
 // Success.
 #define QPX_OK 0
@@ -74,7 +76,7 @@
 // A durable record passed to `qpx_replica_new` is corrupt.
 #define QPX_ERR_CORRUPT_RECORD -3
 
-// Too many outstanding proposals.
+// Too many outstanding proposals, or handle already in use by a concurrent call.
 #define QPX_ERR_BUSY -4
 
 // The payload does not fit in one batch.
@@ -136,6 +138,9 @@
 // durably know every slot before it: it may shut down, unless a later change added it
 // back (ABI 0.6).
 #define QPX_ACTION_RETIRED 9
+
+// An unknown [`quepaxa::Action`] variant from a newer core release (ABI 1.2).
+#define QPX_ACTION_UNKNOWN 10
 
 // `flags` bit of `QPX_ACTION_PERSIST`: replace all earlier records.
 #define QPX_PERSIST_REPLACE 1
@@ -207,6 +212,18 @@
 // `max_batch_bytes`; `0` resets to the default `2 * max_batch_bytes * max_in_flight_slots`)
 // (ABI 0.13).
 #define QPX_CONFIG_CONTENT_CACHE_BYTES 13
+
+// Polling interval in nanoseconds for a non-voting/joining replica outside the latest epoch
+// (`0` disables, the default) (ABI 1.2).
+#define QPX_CONFIG_FOLLOW_INTERVAL_NS 14
+
+// Per-group RTT probe emission when `QPX_CONFIG_PLACEMENT` is enabled: 1 on (the default),
+// 0 off (ABI 1.2).
+#define QPX_CONFIG_PROBE_PEER_RTT 15
+
+// Allow bootstrapping a fresh cluster from zero durable records in `qpx_replica_new`: 1 on,
+// 0 off (the default; requires `n_records > 0`, and `1` rejects `n_records > 0`) (ABI 1.2).
+#define QPX_CONFIG_BOOTSTRAP 16
 
 // Network messages rejected (malformed, foreign or from non-members).
 #define QPX_METRIC_MESSAGES_REJECTED 1
@@ -333,7 +350,7 @@ typedef struct {
   qpx_bytes payload;
 } qpx_entry;
 
-// Decoded fixed Wire v4 packet header, for multi-group routing without decoding the body.
+// Decoded fixed Wire v5 packet header, for multi-group routing without decoding the body.
 typedef struct {
   // Cluster identifier (with any custom `leader_order` mixed in).
   uint8_t cluster_id[16];
@@ -345,7 +362,7 @@ typedef struct {
   uint32_t to;
   // Number of sub-messages carried in this packet (`1..=256`).
   uint16_t msg_count;
-  // Wire protocol version (`4`).
+  // Wire protocol version (`5`).
   uint8_t version;
   // Raw header flags byte (`bit 0 = broadcast`, `bit 1 = has_ext`, `bits 2..3 = outbound class`).
   uint8_t flags;
@@ -390,6 +407,9 @@ const char *qpx_status_str(int32_t status);
 // Creates a replica with configuration `cfg` (copied; free it whenever) from
 // `n_records` durable records (in persisted order).
 //
+// Restarting from empty storage (`n_records == 0`) requires `QPX_CONFIG_BOOTSTRAP = 1`, which
+// calls `Replica::bootstrap` and rejects `n_records > 0` with `QPX_ERR_INVALID_ARGUMENT`.
+//
 // # Safety
 // `cfg` must come from `qpx_config_new`; `records` must point to `n_records` valid
 // `qpx_bytes`; `out` must be writable. On success `*out` owns a handle to release with `qpx_replica_free`.
@@ -402,7 +422,7 @@ int32_t qpx_replica_new(const qpx_config *cfg,
 // Releases a handle (null is ignored).
 //
 // # Safety
-// `h` must come from `qpx_replica_new` and not be used afterwards.
+// `h` must come from `qpx_replica_new` and not be used concurrently or afterwards.
 void qpx_replica_free(qpx_replica *h);
 
 // Copies the description of the calling thread's most recent failing call (empty if the
@@ -667,9 +687,9 @@ int32_t qpx_emitted_index(qpx_replica *h, uint64_t *out);
 // `h` must be a live handle; `out_id` must be writable for 16 bytes.
 int32_t qpx_wire_cluster_id(qpx_replica *h, uint8_t *out_id);
 
-// Inspects a Wire v4 packet prefix without allocating or decoding sub-messages (ABI 0.14).
+// Inspects a Wire v5 packet prefix without allocating or decoding sub-messages (ABI 0.14).
 //
-// Returns `QPX_OK` on a valid Wire v4 header, `QPX_EMPTY` on a short, non-Wire-v4, or
+// Returns `QPX_OK` on a valid Wire v5 header, `QPX_EMPTY` on a short, non-Wire-v5, or
 // malformed prefix, or `QPX_ERR_INVALID_ARGUMENT` on invalid pointers/length.
 //
 // # Safety

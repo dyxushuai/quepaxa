@@ -44,6 +44,8 @@ pub enum Ev {
     },
     /// The writer thread has reports in `Written`.
     Written,
+    /// Graceful loop shutdown signal (K12).
+    Shutdown,
 }
 
 /// Default admission budget in full batches: 16 × `max_batch_bytes` (16 MiB at the default
@@ -209,6 +211,9 @@ impl Node {
             match inbox.recv(Some(Instant::now() + wait), &mut batch) {
                 Received::Events => {
                     for ev in batch.drain(..) {
+                        if matches!(ev, Ev::Shutdown) {
+                            return;
+                        }
                         self.on_event(ev);
                         if self.persist.should_flush_early() {
                             self.persist.flush();
@@ -258,22 +263,23 @@ impl Node {
             Ev::Peer { frame: PeerFrame::Msg(f), .. } => {
                 let _ = self.replica.handle(now, Input::Message(f.into_bytes()));
             }
-            Ev::Peer { from, frame: PeerFrame::SnapshotRequest } => {
-                if let Some(s) = self.snapshots.own_bytes() {
-                    self.peers.send(from, PeerFrame::Snapshot(s));
-                }
-            }
+            Ev::Peer { from, frame: PeerFrame::SnapshotRequest } => self.snapshots.send_to(from, &self.peers),
             Ev::Peer { from, frame: PeerFrame::Snapshot(bytes) } => {
                 if self.snapshots.expects_from(from) {
                     self.install(bytes);
                 }
             }
             Ev::Peer {
-                frame: PeerFrame::GroupSnapshotRequest { .. } | PeerFrame::GroupSnapshot { .. },
-                ..
-            } => {}
+                from,
+                frame: PeerFrame::GroupSnapshotChunk { cluster_id, through, offset, total_len, data },
+            } if cluster_id == [0u8; 16] && self.snapshots.expects_from(from) => {
+                if let Some(bytes) = self.snapshots.accept_chunk(through, offset, total_len, &data) {
+                    self.install(bytes);
+                }
+            }
+            Ev::Peer { .. } => {}
             Ev::Client { cmd, reply } => self.on_client(now, cmd, reply),
-            Ev::Written => {} // taken by `on_written`
+            Ev::Written | Ev::Shutdown => {} // `Written` taken by `on_written`; `Shutdown` handled in `run`
             Ev::SnapshotSaved { through, core, bytes, saved } => {
                 self.snapshots.finish_save();
                 match saved {
@@ -377,6 +383,13 @@ impl Node {
                     let _ = reply.send(refused(e));
                 }
             },
+            Cmd::Split { .. } | Cmd::Merge { .. } => {
+                let _ = reply.send(Reply::Text("ERR split/merge requires multi-group mode".to_owned()));
+            }
+            Cmd::Scoped { group: 1, inner } => self.on_client(now, *inner, reply),
+            Cmd::Scoped { group, .. } => {
+                let _ = reply.send(Reply::Text(format!("ERR unknown group {group} in single-group mode")));
+            }
         }
     }
 

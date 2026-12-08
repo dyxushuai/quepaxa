@@ -165,7 +165,7 @@ impl PartialEq for Frame {
 
 impl Eq for Frame {}
 
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 impl core::hash::Hash for Frame {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         state.write_usize(self.len());
@@ -287,7 +287,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     #[test]
     fn hash_is_invariant_to_split_boundary() {
         use core::hash::{Hash, Hasher};

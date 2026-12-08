@@ -135,7 +135,7 @@ impl Replica {
             self.actions.push(Action::Committed { id, slot: through });
         }
         self.proposers = self.proposers.split_off(&Slot(installed.next));
-        #[cfg(feature = "model")]
+        #[cfg(quepaxa_model)]
         self.probe_released();
         // The snapshot may carry this replica past its last led slot (`advance_committed`).
         if direct && !self.proposes_directly() {
@@ -160,7 +160,9 @@ impl Replica {
 
     fn raise_floor_side_effects(&mut self, next: u64) {
         self.seen = self.seen.split_off(&Slot(next));
+        self.unresolved = self.unresolved.split_off(&Slot(next));
         self.raise_floor_content(next);
+        self.prune_peer_incarnations();
         self.next_alloc = self.next_alloc.max(next);
         self.checkpoint();
     }

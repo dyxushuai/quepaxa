@@ -7,7 +7,16 @@ use crate::codec::reply_proposal;
 use crate::proposal::LEADER_PRIORITY;
 
 fn with_value(p: Proposal, value: &'static [u8]) -> Proposal {
-    Proposal { value: Bytes::from_static(value), ..p }
+    let item = Item {
+        entry: Entry {
+            origin: p.key.origin,
+            incarnation: p.key.incarnation,
+            id: ProposalId(p.key.seq),
+            payload: Bytes::from_static(value),
+        },
+        kind: Kind::App,
+    };
+    Proposal { value: batch::encode(&[item]), ..p }
 }
 
 fn sent(r: &mut Replica) -> Vec<(NodeId, Body)> {
@@ -53,9 +62,9 @@ fn a_decision_resolves_from_the_registers_first_value() {
     )
     .unwrap();
     sent(&mut r);
-    r.handle(Timestamp(2), from_peer(0, 1, Body::decided(Slot(0), p))).unwrap();
+    r.handle(Timestamp(2), from_peer(0, 1, Body::decided(Slot(0), p.clone()))).unwrap();
     assert!(catch_ups(&sent(&mut r)).is_empty());
-    assert_eq!(decided_value(&r, 0).as_deref(), Some(&b"first"[..]));
+    assert_eq!(decided_value(&r, 0), Some(p.value));
     assert!(r.unresolved.is_empty());
 }
 
@@ -72,9 +81,9 @@ fn a_decision_resolves_from_the_registers_previous_aggregate() {
     let reg = r.log_state.register(Slot(0)).unwrap();
     assert!(reg.first.as_ref().is_some_and(|f| f.key == q.key));
     assert!(reg.prev_agg.as_ref().is_some_and(|a| a.key == p.key));
-    r.handle(Timestamp(2), from_peer(0, 1, Body::decided(Slot(0), p))).unwrap();
+    r.handle(Timestamp(2), from_peer(0, 1, Body::decided(Slot(0), p.clone()))).unwrap();
     assert!(catch_ups(&sent(&mut r)).is_empty());
-    assert_eq!(decided_value(&r, 0).as_deref(), Some(&b"prev"[..]));
+    assert_eq!(decided_value(&r, 0), Some(p.value));
 }
 
 #[test]
@@ -112,9 +121,9 @@ fn a_decision_resolves_from_a_value_a_recorder_reported() {
     assert!(
         r.log_state.register(Slot(0)).is_none_or(|g| g.first.as_ref().is_none_or(|f| f.key != other.key))
     );
-    r.handle(Timestamp(3), from_peer(1, 0, Body::decided(Slot(0), other))).unwrap();
+    r.handle(Timestamp(3), from_peer(1, 0, Body::decided(Slot(0), other.clone()))).unwrap();
     assert!(catch_ups(&sent(&mut r)).is_empty());
-    assert_eq!(decided_value(&r, 0).as_deref(), Some(&b"theirs"[..]));
+    assert_eq!(decided_value(&r, 0), Some(other.value));
 }
 
 #[test]
@@ -132,10 +141,10 @@ fn an_unknown_value_is_caught_up_from_the_sender_and_retried_on_the_timer() {
     r.handle_timeout(due).unwrap();
     // The decider may be gone: the retry goes to the slot's next member.
     assert_eq!(catch_ups(&sent(&mut r)), [(NodeId(2), Slot(0))]);
-    let entries = Body::Entries { first: Slot(0), proposals: alloc::vec![p], content: Vec::new() };
+    let entries = Body::Entries { first: Slot(0), proposals: alloc::vec![p.clone()], content: Vec::new() };
     r.handle(due, from_peer(2, 1, entries)).unwrap();
     sent(&mut r);
-    assert_eq!(decided_value(&r, 0).as_deref(), Some(&b"unseen"[..]));
+    assert_eq!(decided_value(&r, 0), Some(p.value));
     assert!(r.unresolved.is_empty(), "learning the slot clears its retry");
     let later = due.after(r.cfg.retransmit_interval);
     r.handle_timeout(later).unwrap();
@@ -170,11 +179,11 @@ fn a_decision_far_ahead_is_asked_for_on_the_timer() {
     assert!(catch_ups(&sent(&mut r)).contains(&(NodeId(2), far)));
     r.handle(
         due,
-        from_peer(2, 1, Body::Entries { first: far, proposals: alloc::vec![p], content: Vec::new() }),
+        from_peer(2, 1, Body::Entries { first: far, proposals: alloc::vec![p.clone()], content: Vec::new() }),
     )
     .unwrap();
     sent(&mut r);
-    assert_eq!(decided_value(&r, far.0).as_deref(), Some(&b"far"[..]));
+    assert_eq!(decided_value(&r, far.0), Some(p.value));
     assert!(r.unresolved.is_empty());
 }
 

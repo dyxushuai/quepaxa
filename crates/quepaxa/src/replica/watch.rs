@@ -44,7 +44,7 @@ use crate::types::{NodeId, ProposalId, Timestamp};
 
 /// Whether this replica has stepped aside because its own disk stalled while others progress.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(in crate::replica) enum StepAside {
     #[default]
     Active,
@@ -59,7 +59,7 @@ impl StepAside {
 
 /// Suspicion state of a peer member.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum Suspicion {
     #[default]
     Alive,
@@ -70,7 +70,7 @@ enum Suspicion {
 
 /// Per-peer liveness, commit progress, and observed reply delay.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 struct PeerState {
     suspicion: Suspicion,
     heard: Option<Timestamp>,
@@ -81,7 +81,7 @@ struct PeerState {
 
 /// Whether the current forwarding target has answered since the first forward in this run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum Asked {
     Answered,
     Waiting { since: Timestamp },
@@ -89,7 +89,7 @@ enum Asked {
 
 /// Forwarding run to a single target: start, most recent forward, and unanswered clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 struct TargetRun {
     to: NodeId,
     since: Timestamp,
@@ -99,7 +99,7 @@ struct TargetRun {
 
 /// What a replica knows about the members it hands entries to, its disk health, and forwards.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct Watch {
     peers: BTreeMap<NodeId, PeerState>,
     target_run: Option<TargetRun>,
@@ -345,7 +345,7 @@ impl Watch {
         self.fwd.clear();
     }
 
-    #[cfg(any(test, feature = "model"))]
+    #[cfg(any(test, quepaxa_model))]
     pub(in crate::replica) fn check_invariants(
         &self,
         forwarded: impl Iterator<Item = (ProposalId, Timestamp)>,

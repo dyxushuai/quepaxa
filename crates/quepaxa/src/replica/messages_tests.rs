@@ -12,7 +12,7 @@ use crate::schedule::Schedule;
 fn started_replica(id: u32, members: &[u32]) -> Replica {
     let m: Vec<NodeId> = members.iter().copied().map(NodeId).collect();
     let cfg = Config::new([3; 16], NodeId(id), m, [id as u8 + 1; 32]);
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     let PersistId(pid) =
@@ -117,7 +117,7 @@ fn on_message_handles_broadcast_empty_bodies_and_per_packet_accounting() {
     let mut cfg_tuner =
         Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]);
     cfg_tuner.tune_in_flight_slots = true;
-    let mut r_tuned = Replica::new(cfg_tuner, [], Timestamp(0)).unwrap();
+    let mut r_tuned = Replica::bootstrap(cfg_tuner, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r_tuned.poll_actions(&mut out);
     r_tuned.handle(Timestamp(0), Input::Persisted(PersistId(0))).unwrap();
@@ -127,10 +127,11 @@ fn on_message_handles_broadcast_empty_bodies_and_per_packet_accounting() {
     // 1. FLAG_BROADCAST with wire `to != u32::MAX` is rejected.
     let bad_bcast = Message {
         env: Envelope {
-            cluster_id: [3; 16],
+            cluster_id: r.wire_cluster_id(),
             from: NodeId(1),
             to: NodeId(0),
             commit_index: 1,
+            from_incarnation: 1,
             broadcast: false,
         },
         body: Body::CatchUp { from: Slot(0) },
@@ -138,6 +139,7 @@ fn on_message_handles_broadcast_empty_bodies_and_per_packet_accounting() {
     .encode();
     let mut flipped = bad_bcast.to_vec();
     flipped[3] |= FLAG_BROADCAST;
+    crate::codec::seal_wire_crc(&mut flipped, &[]);
     r.handle(Timestamp(1), Input::Message(Bytes::from(flipped))).unwrap();
     assert_eq!(r.metrics().messages_rejected, 1);
 
@@ -146,25 +148,29 @@ fn on_message_handles_broadcast_empty_bodies_and_per_packet_accounting() {
     pkt.extend_from_slice(b"QP");
     pkt.push(WIRE_VERSION);
     pkt.push(0); // flags
-    pkt.extend_from_slice(&[3; 16]);
+    pkt.extend_from_slice(&[0u8; 4]); // crc placeholder
+    pkt.extend_from_slice(&r.wire_cluster_id());
     pkt.extend_from_slice(&NodeId(1).0.to_le_bytes());
     pkt.extend_from_slice(&NodeId(0).0.to_le_bytes());
     pkt.extend_from_slice(&5u64.to_le_bytes());
+    pkt.extend_from_slice(&1u64.to_le_bytes()); // from_incarnation
     pkt.extend_from_slice(&1u16.to_le_bytes()); // msg_count = 1
     pkt.push(0xFE); // unknown sub_kind
     pkt.push(0x00); // non-critical
     pkt.extend_from_slice(&3u32.to_le_bytes());
     pkt.extend_from_slice(&[1, 2, 3]);
+    crate::codec::seal_wire_crc(&mut pkt, &[]);
     r.handle(Timestamp(2), Input::Message(Bytes::from(pkt))).unwrap();
     assert_eq!(r.metrics().messages_rejected, 1, "unknown non-critical sub-messages must not reject");
 
     // 3. Unknown peer sending a multi-body packet checks `!known || request` per body.
     let mixed = Packet {
         env: Envelope {
-            cluster_id: [3; 16],
+            cluster_id: r.wire_cluster_id(),
             from: NodeId(7),
             to: NodeId(0),
             commit_index: 4,
+            from_incarnation: 1,
             broadcast: false,
         },
         bodies: alloc::vec![
@@ -181,10 +187,11 @@ fn on_message_handles_broadcast_empty_bodies_and_per_packet_accounting() {
     // 4. Known peer sending a multi-body packet invokes heard_from/watch once and tuner at most once.
     let multi = Packet {
         env: Envelope {
-            cluster_id: [3; 16],
+            cluster_id: r_tuned.wire_cluster_id(),
             from: NodeId(1),
             to: NodeId(0),
             commit_index: 9,
+            from_incarnation: 1,
             broadcast: false,
         },
         bodies: alloc::vec![Body::CatchUp { from: Slot(0) }, Body::CatchUp { from: Slot(0) }],
@@ -226,7 +233,7 @@ fn wire_cluster_id_and_core_state_cluster_id_are_enforced() {
     let members = alloc::vec![NodeId(0), NodeId(1), NodeId(2)];
     let mut cfg = Config::new([9; 16], NodeId(0), members.clone(), [1; 32]);
     cfg.leader_order = alloc::vec![NodeId(2), NodeId(1), NodeId(0)];
-    let r = Replica::new(cfg.clone(), [], Timestamp(0)).unwrap();
+    let r = Replica::bootstrap(cfg.clone(), Timestamp(0)).unwrap();
     assert_ne!(r.wire_cluster_id(), [9; 16]);
     assert_eq!(r.wire_cluster_id(), r.wire.cluster_id);
 

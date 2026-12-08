@@ -90,10 +90,11 @@
 // Panics across the C ABI are caught, but production code should not rely on that.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::atomic::AtomicBool;
 
 use quepaxa::{Action, Replica};
 
@@ -146,7 +147,9 @@ pub const QPX_ABI_VERSION_MAJOR: u32 = 1;
 /// `qpx_recover_new_cluster`.
 /// 1.0: C ABI 1.0 freeze (freezes the 0.14 layout, constants, and exported symbols).
 /// 1.1: `qpx_is_idle`, `qpx_note_peer_rtt`.
-pub const QPX_ABI_VERSION_MINOR: u32 = 1;
+/// 1.2: `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_BOOTSTRAP`,
+/// `QPX_ACTION_UNKNOWN`, concurrent-use `QPX_ERR_BUSY` guard.
+pub const QPX_ABI_VERSION_MINOR: u32 = 2;
 
 /// Success.
 pub const QPX_OK: i32 = 0;
@@ -162,7 +165,7 @@ pub const QPX_ERR_INVALID_ARGUMENT: i32 = -1;
 pub const QPX_ERR_INVALID_CONFIG: i32 = -2;
 /// A durable record passed to `qpx_replica_new` is corrupt.
 pub const QPX_ERR_CORRUPT_RECORD: i32 = -3;
-/// Too many outstanding proposals.
+/// Too many outstanding proposals, or handle already in use by a concurrent call.
 pub const QPX_ERR_BUSY: i32 = -4;
 /// The payload does not fit in one batch.
 pub const QPX_ERR_PAYLOAD_TOO_LARGE: i32 = -5;
@@ -207,6 +210,8 @@ pub const QPX_ACTION_RECONFIGURED: u32 = 8;
 /// durably know every slot before it: it may shut down, unless a later change added it
 /// back (ABI 0.6).
 pub const QPX_ACTION_RETIRED: u32 = 9;
+/// An unknown [`quepaxa::Action`] variant from a newer core release (ABI 1.2).
+pub const QPX_ACTION_UNKNOWN: u32 = 10;
 
 /// `flags` bit of `QPX_ACTION_PERSIST`: replace all earlier records.
 pub const QPX_PERSIST_REPLACE: u32 = 1;
@@ -247,15 +252,21 @@ impl qpx_bytes {
     }
 }
 
-/// An opaque replica handle.
 #[derive(Debug)]
-pub struct qpx_replica {
+pub(crate) struct ReplicaInner {
     replica: Replica,
     queue: VecDeque<Action>,
     current: Option<Action>,
     /// `qpx_poll` returned `QPX_EMPTY` since the last mutating call.
     drained: bool,
     poisoned: bool,
+}
+
+/// An opaque replica handle.
+#[derive(Debug)]
+pub struct qpx_replica {
+    busy: AtomicBool,
+    inner: UnsafeCell<ReplicaInner>,
 }
 
 thread_local! {

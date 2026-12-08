@@ -70,6 +70,7 @@ enum Step {
     Timeout(usize),
     Heal,
     Isolate(usize),
+    CutLink(usize, usize),
     Crash { node: usize, keep: usize },
 }
 
@@ -138,7 +139,7 @@ fn initial(cfg: &ModelConfig) -> Result<State, String> {
     let total = cfg.nodes + cfg.spares;
     let mut nodes = Vec::with_capacity(total);
     for i in 0..total {
-        let replica = Replica::new(config(cfg.nodes, i, 0, cfg.inline_batch_bytes), [], Timestamp(0))
+        let replica = Replica::bootstrap(config(cfg.nodes, i, 0, cfg.inline_batch_bytes), Timestamp(0))
             .map_err(|e| e.to_string())?;
         let mut node = MNode {
             replica,
@@ -167,6 +168,8 @@ fn initial(cfg: &ModelConfig) -> Result<State, String> {
         deviations: cfg.deviations,
         crashes: cfg.crashes,
         isolated: None,
+        directed_cuts: BTreeSet::new(),
+        asymmetric_partitions: cfg.asymmetric_partitions,
         down: None,
         inline_batch_bytes: cfg.inline_batch_bytes,
         drop_data_to: cfg.drop_data_to,
@@ -275,6 +278,7 @@ pub fn check(cfg: &ModelConfig) -> Result<ModelReport, String> {
         report.fetches += usize::from(metrics().any(|m| m.fetches > 0));
         report.fetch_retries += usize::from(metrics().any(|m| m.fetch_retries > 0));
         report.snapshots_installed += usize::from(state.nodes.iter().any(|n| n.installed_snapshot));
+        report.asymmetric_cuts += usize::from(!state.directed_cuts.is_empty());
         if report.states >= cfg.max_states {
             report.exhausted = false;
             break;

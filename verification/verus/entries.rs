@@ -1,5 +1,5 @@
-// crates/quepaxa/src/replica/entries.rs and entries/back.rs (`Entries`) ported to Verus
-// (verification/verus/prove.sh checks it).
+// crates/quepaxa/src/replica/entries.rs, entries/back.rs, and entries/batches.rs (`Entries`)
+// ported to Verus (verification/verus/prove.sh checks it).
 //
 // The port keeps the original's logic statement by statement, except where marked DEV.
 // Entries are small keys (origin, incarnation, id) with a membership-change flag; a batch's

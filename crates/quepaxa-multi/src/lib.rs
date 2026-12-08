@@ -80,7 +80,7 @@ mod types;
 mod window;
 
 pub use budget::{SnapshotBudget, SnapshotBudgetConfig, SnapshotPermit, SnapshotRequest};
-pub use lifecycle::{MergeState, SplitState, balanced_leader_order};
+pub use lifecycle::{MergeState, SplitMarker, SplitState, balanced_leader_order};
 pub use metrics::{GroupStats, MultiMetrics};
 pub use outbound::OutboundBatch;
 pub use persist::{GroupPersist, PersistBatch};
@@ -108,4 +108,5 @@ const _: () = {
     assert_send_sync::<MultiError>();
     assert_send_sync::<Router>();
     assert_send_sync::<RttCache>();
+    assert_send_sync::<SplitMarker>();
 };

@@ -24,7 +24,7 @@ const IDLE_PROBE_EVERY: u8 = 4;
 
 /// State of the in-flight follow poll, if any.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum Poll {
     #[default]
     Idle,
@@ -38,7 +38,7 @@ enum Poll {
 
 /// Log-following state of an outside replica (observer or pre-join replica).
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct Follow {
     /// When to send the next follow `CatchUp` if no voting member speaks sooner.
     next_at: Option<Timestamp>,

@@ -113,7 +113,7 @@ OnReply(m) ==
           ELSE IF Cardinality({r \in Recorders : got[r] # {}}) < Quorum
           THEN pst' = [pst EXCEPT ![p].replies = got]
           ELSE CASE s.step % 4 = 0 ->
-                      IF s.step = FirstStep /\ \A f \in firsts : f # Nil /\ f.prio = H
+                      IF s.step = FirstStep /\ p = Leader /\ \A f \in firsts : f # Nil /\ f.prio = H /\ f.key = s.p.key
                       THEN pst' = [pst EXCEPT ![p].replies = got,
                                               ![p].decided = CHOOSE f \in firsts : TRUE]
                       ELSE \E t \in next(IF firsts \ {Nil} = {} THEN s.p ELSE Max(firsts \ {Nil})) :

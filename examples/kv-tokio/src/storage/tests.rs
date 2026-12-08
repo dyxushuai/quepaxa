@@ -198,3 +198,34 @@ fn an_older_snapshot_never_replaces_a_newer_one() {
     assert!(!w.save(9, b"nine again").unwrap());
     assert_eq!(disk.load_snapshot().unwrap().as_deref(), Some(&b"nine"[..]));
 }
+
+#[test]
+fn k5_disk_recovers_out_of_order_sector_flush_in_tail_and_rejects_midlog_corruption() {
+    let dir = temp_dir("k5-sector-tail");
+    let log_path = dir.join("records.log");
+    let first_rec = vec![b'F'; SECTOR - HEADER];
+    {
+        let (mut disk, _) = Disk::open(&dir).unwrap();
+        disk.append(&[Frame::from_bytes(Bytes::from(first_rec.clone()))]).unwrap();
+    }
+    assert_eq!(fs::metadata(&log_path).unwrap().len() as usize, SECTOR);
+
+    // Append a 2-sector tail frame at SECTOR, then zero out ONLY its first sector (header sector)
+    // to model out-of-order sector flush in the active tail.
+    let second = frame(&[Frame::from_bytes(Bytes::from(vec![b'S'; 700]))]);
+    append_raw(&dir, &second);
+    let mut corrupted = fs::read(&log_path).unwrap();
+    corrupted[SECTOR..SECTOR * 2].fill(0);
+    fs::write(&log_path, &corrupted).unwrap();
+    let (_, records) = Disk::open(&dir).unwrap();
+    assert_eq!(records, vec![Bytes::from(first_rec)]);
+
+    // Mid-log corruption: a valid frame follows the corrupted sector -> MUST fail InvalidData.
+    let mut mid = fs::read(&log_path).unwrap();
+    let third = frame(&[Frame::from_bytes(Bytes::from_static(b"after-gap"))]);
+    mid.extend_from_slice(&vec![0u8; SECTOR]);
+    mid.extend_from_slice(&third);
+    fs::write(&log_path, &mid).unwrap();
+    let err = Disk::open(&dir).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}

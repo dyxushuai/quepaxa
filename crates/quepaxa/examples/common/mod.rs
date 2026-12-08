@@ -82,7 +82,7 @@ impl Cluster {
 
     /// Adds and starts a replica.
     pub fn add(&mut self, cfg: Config) {
-        let replica = Replica::new(cfg.clone(), [], Timestamp(self.now)).expect("valid config");
+        let replica = Replica::bootstrap(cfg.clone(), Timestamp(self.now)).expect("valid config");
         self.configs.push(cfg);
         self.nodes.push(Node {
             replica: Some(replica),

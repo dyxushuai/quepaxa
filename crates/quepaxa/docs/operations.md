@@ -76,7 +76,7 @@ cfg.hedge_max = 3_000 * MILLI;
 cfg.max_in_flight_slots = 32;
 cfg.tune_in_flight_slots = true;
 
-let mut replica = Replica::new(cfg, [], Timestamp(0))?;
+let mut replica = Replica::bootstrap(cfg, Timestamp(0))?;
 // Online tuning starts active concurrency at 1 when `tune_in_flight_slots` is enabled.
 assert_eq!(replica.in_flight_slots(), 1);
 // Operators can also adjust the active window manually within `1..=max_in_flight_slots`.
@@ -90,7 +90,7 @@ observer_cfg.retransmit_interval = 400 * MILLI;
 observer_cfg.hedge_max = 3_000 * MILLI;
 observer_cfg.follow_interval = observer_cfg.retransmit_interval;
 
-let observer = Replica::new(observer_cfg, [], Timestamp(0))?;
+let observer = Replica::bootstrap(observer_cfg, Timestamp(0))?;
 assert!(!observer.is_member());
 # Ok::<(), quepaxa::Error>(())
 ```
@@ -117,7 +117,7 @@ assert!(!observer.is_member());
    leader without changing the member set.
 5. **Split, merge, and recover clusters.** See
    [split, merge, and disaster recovery](crate::guide::membership#split-merge-and-disaster-recovery)
-   for Pattern A (`Replica::new` at `Slot(0)`) vs. Pattern B
+   for Pattern A (`Replica::bootstrap` at `Slot(0)`) vs. Pattern B
    ([`Replica::recover_new_cluster`](crate::Replica::recover_new_cluster)) splits and
    three-phase merge draining via [`Replica::read_barrier`](crate::Replica::read_barrier).
 
@@ -172,12 +172,12 @@ use std::collections::BTreeMap;
 #                         disk.clear();
 #                     }
 #                     disk.extend(records.into_iter().map(Frame::into_bytes));
-#                     for Outbound { to, frame } in then {
-#                         inbox.push((to, frame.into_bytes()));
+#                     for o in then {
+#                         inbox.push((o.to, o.frame.into_bytes()));
 #                     }
 #                     r.handle(Timestamp(now), Input::Persisted(id))?;
 #                 }
-#                 Action::Send(Outbound { to, frame }) => inbox.push((to, frame.into_bytes())),
+#                 Action::Send(o) => inbox.push((o.to, o.frame.into_bytes())),
 #                 other => observed.push((r.id(), other)),
 #             }
 #         }
@@ -219,10 +219,10 @@ obs_cfg.follow_interval = obs_cfg.retransmit_interval;
 let follow_interval = obs_cfg.follow_interval;
 
 let mut replicas = vec![
-    Replica::new(cfg0, [], Timestamp(0))?,
-    Replica::new(cfg1, [], Timestamp(0))?,
-    Replica::new(cfg2, [], Timestamp(0))?,
-    Replica::new(obs_cfg, [], Timestamp(0))?,
+    Replica::bootstrap(cfg0, Timestamp(0))?,
+    Replica::bootstrap(cfg1, Timestamp(0))?,
+    Replica::bootstrap(cfg2, Timestamp(0))?,
+    Replica::bootstrap(obs_cfg, Timestamp(0))?,
 ];
 let mut disks = vec![Vec::new(); 4];
 let mut now = 1_000_000_u64;
@@ -309,7 +309,7 @@ use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 #     Ok(())
 # }
 let cfg = Config::new(*b"metrics-demo-001", NodeId(0), vec![NodeId(0)], [99; 32]);
-let mut replica = Replica::new(cfg, [], Timestamp(0))?;
+let mut replica = Replica::bootstrap(cfg, Timestamp(0))?;
 let mut disk = Vec::new();
 settle_one(&mut replica, &mut disk)?;
 

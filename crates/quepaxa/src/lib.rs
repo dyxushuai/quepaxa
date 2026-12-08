@@ -25,7 +25,7 @@
 //! use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 //!
 //! let cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0)], [42; 32]);
-//! let mut replica = Replica::new(cfg, [], Timestamp(0))?;
+//! let mut replica = Replica::bootstrap(cfg, Timestamp(0))?;
 //! let mut disk = Vec::new();
 //! let mut actions = Vec::new();
 //!
@@ -83,11 +83,12 @@
 //!
 //! # Features and platforms
 //!
-//! No default features; the `model` feature is test support and not part of the API. The
+//! No default features; internal `--cfg quepaxa_model` test instrumentation is not a Cargo
+//! feature and is not part of the public API. The
 //! core builds for any target with `alloc`, including `wasm32-unknown-unknown` and
 //! `thumbv7em-none-eabihf`; it is tested on Linux, macOS and Windows. Minimum Rust: 1.89.
 //!
-//! Wire v4, Durable v4, CoreState v6, and the public Rust API follow Semantic Versioning for
+//! Wire v5, Durable v4, CoreState v7, and the public Rust API follow Semantic Versioning for
 //! `1.0`: minor versions remain backwards-compatible, and the changelog lists every release.
 #![no_std]
 #![warn(clippy::missing_errors_doc, clippy::missing_panics_doc)]
@@ -106,7 +107,7 @@ mod dedup;
 mod durable;
 mod frame;
 pub mod guide;
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 #[doc(hidden)]
 pub mod inspect;
 mod pipeline_tuner;
@@ -148,7 +149,7 @@ const _: () = {
     assert_send_sync::<Timestamp>();
     assert_send_sync::<ProposalId>();
     assert_send_sync::<PersistId>();
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     {
         assert_send_sync::<inspect::FastHasher>();
         assert_send_sync::<inspect::ProposalView>();

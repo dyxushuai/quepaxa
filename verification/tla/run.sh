@@ -16,22 +16,25 @@
 # Finally, trace validation (traces.sh) checks the Rust implementation against the specs.
 #
 # Needs cargo (plus Java 11+ or Docker only when checking `entries` or `content` liveness, or
-# with TLA_ENGINE=tlc). Usage: verification/tla/run.sh [part...], where a part
-# is quepaxa, membership, reads, entries, content, bugs or traces (all of them by default); nightly runs
-# them as parallel jobs, since together they outlast one job's time limit. TLA_WORKERS sets
-# worker count (auto by default); TLA_ENGINE selects auto|everystate|tlc.
+# with TLA_ENGINE=tlc / TLA_CROSS_CHECK=1 / cross-check). Usage: verification/tla/run.sh [part...],
+# where a part is quepaxa, membership, reads, entries, content, bugs, traces or cross-check
+# (all except cross-check by default); nightly runs them as parallel jobs, since together they
+# outlast one job's time limit. TLA_WORKERS sets worker count (auto by default); TLA_ENGINE selects
+# auto|everystate|tlc; TLA_CROSS_CHECK=1 compares exhaustive membership/reads distinct states
+# between everystate and Java TLC.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 seconds=${TLA_SECONDS:-120}
 bug_seconds=${TLA_BUG_SECONDS:-120}
 membership_seconds=${TLA_MEMBERSHIP_SECONDS:-1800}
+cross_check=${TLA_CROSS_CHECK:-0}
 source "$here/lib.sh"
 
 parts=("$@")
 [[ ${#parts[@]} -eq 0 ]] && parts=(quepaxa membership reads entries content bugs traces)
 for part in "${parts[@]}"; do
-  [[ $part =~ ^(quepaxa|membership|reads|entries|content|bugs|traces)$ ]] || { echo "unknown part: $part"; exit 2; }
+  [[ $part =~ ^(quepaxa|membership|reads|entries|content|bugs|traces|cross-check)$ ]] || { echo "unknown part: $part"; exit 2; }
 done
 runs() { [[ " ${parts[*]} " == *" $1 "* ]]; }
 
@@ -69,36 +72,82 @@ if runs quepaxa; then
     "$here/QuePaxa.tla" "$here/QuePaxaProof.tla" "$here/QuePaxaProof.cfg"
 fi
 
-runs membership && for cfg in Membership MembershipQuorum MembershipOrder; do
-  mkdir "$work/$cfg"
-  cp "$here/Membership.tla" "$here/$cfg.cfg" "$work/$cfg/"
-  out=$(tlc "$work/$cfg" "$membership_seconds" Membership -config "$cfg.cfg" 2>&1)
+extract_distinct_states() {
+  grep -oE '[0-9,]+ distinct states found' <<< "$1" | tail -1 | grep -oE '[0-9,]+' | tr -d ',' || true
+}
+
+# run_exhaustive_engine <engine> <label> <spec> <cfg> <files...>: runs exhaustive safety
+# check under the specified engine and sets `last_distinct_states`.
+run_exhaustive_engine() {
+  local eng=$1 label=$2 spec=$3 cfg=$4
+  local dir="$work/${cfg}-${eng}" out status raw count
+  rm -rf "${dir:?}"
+  mkdir "$dir"
+  cp "${@:5}" "$dir/"
+  out=$(TLA_ENGINE="$eng" tlc "$dir" "$membership_seconds" "$spec" -config "$cfg.cfg" 2>&1)
   status=$?
   if [[ $status -ne 0 ]] || ! grep -q "0 states left on queue" <<< "$out"; then
-    echo "FAIL    Membership.tla ($cfg.cfg): TLC ended with status $status:"
+    echo "FAIL    $label ($eng): TLC ended with status $status:"
     grep -E -A30 "violated|^Error" <<< "$out" | head -60; tail -5 <<< "$out"
     failed=1
-  else
-    echo "OK      Membership.tla ($cfg.cfg): exhaustive, $(grep -oE '[0-9,]+ distinct states found' <<< "$out" | tail -1)"
+    last_distinct_states=""
+    return 1
   fi
-done
+  raw=$(grep -oE '[0-9,]+ distinct states found' <<< "$out" | tail -1)
+  count=$(extract_distinct_states "$out")
+  echo "OK      $label ($eng): exhaustive, ${raw:-0 distinct states found}"
+  last_distinct_states=$count
+  return 0
+}
+
+exhaustive_safety_check() {
+  local label=$1 spec=$2 cfg=$3
+  local primary=${TLA_ENGINE:-auto}
+  [[ $primary == auto ]] && primary=everystate
+  last_distinct_states=""
+  run_exhaustive_engine "$primary" "$label" "$spec" "$cfg" "${@:4}" || return 1
+  local primary_count=$last_distinct_states
+  if [[ $cross_check -eq 1 ]]; then
+    local other=tlc
+    [[ $primary == tlc ]] && other=everystate
+    run_exhaustive_engine "$other" "$label" "$spec" "$cfg" "${@:4}" || return 1
+    local other_count=$last_distinct_states
+    if [[ -z $primary_count || -z $other_count || $primary_count != "$other_count" ]]; then
+      echo "FAIL    $label: distinct-state mismatch ($primary=$primary_count vs $other=$other_count)"
+      failed=1
+      return 1
+    fi
+    echo "OK      $label: distinct states cross-checked ($primary=$primary_count == $other=$other_count)"
+  fi
+  return 0
+}
+
+if runs membership; then
+  for cfg in Membership MembershipQuorum MembershipOrder; do
+    exhaustive_safety_check "Membership.tla ($cfg.cfg)" Membership "$cfg" \
+      "$here/Membership.tla" "$here/$cfg.cfg"
+  done
+fi
 
 if runs reads; then
   for cfg in ReadsFixed ReadsObserver; do
-    mkdir "$work/$cfg"
-    cp "$here/Membership.tla" "$here/Reads.tla" "$here/$cfg.cfg" "$work/$cfg/"
-    out=$(tlc "$work/$cfg" "$membership_seconds" Reads -config "$cfg.cfg" 2>&1)
-    status=$?
-    if [[ $status -ne 0 ]] || ! grep -q "0 states left on queue" <<< "$out"; then
-      echo "FAIL    Reads.tla ($cfg.cfg): TLC ended with status $status:"
-      grep -E -A30 "violated|^Error" <<< "$out" | head -60; tail -5 <<< "$out"
-      failed=1
-    else
-      echo "OK      Reads.tla ($cfg.cfg): exhaustive, $(grep -oE '[0-9,]+ distinct states found' <<< "$out" | tail -1)"
-    fi
+    exhaustive_safety_check "Reads.tla ($cfg.cfg)" Reads "$cfg" \
+      "$here/Membership.tla" "$here/Reads.tla" "$here/$cfg.cfg"
   done
   for cfg in Reads ReadsTwoChanges; do
     simulate_ok "Reads.tla ($cfg.cfg)" Reads "$cfg" "$here/Membership.tla" "$here/Reads.tla" "$here/$cfg.cfg"
+  done
+fi
+
+if runs cross-check; then
+  cross_check=1
+  for cfg in Membership MembershipQuorum MembershipOrder; do
+    exhaustive_safety_check "Membership.tla ($cfg.cfg)" Membership "$cfg" \
+      "$here/Membership.tla" "$here/$cfg.cfg"
+  done
+  for cfg in ReadsFixed ReadsObserver; do
+    exhaustive_safety_check "Reads.tla ($cfg.cfg)" Reads "$cfg" \
+      "$here/Membership.tla" "$here/Reads.tla" "$here/$cfg.cfg"
   done
 fi
 

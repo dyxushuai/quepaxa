@@ -5,9 +5,9 @@ use crate::ops::{self, Request};
 fn node(name: &str) -> Node {
     let dir = std::env::temp_dir().join(format!("kv-tokio-node-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let (disk, records) = Disk::open(&dir).unwrap();
+    let (disk, _records) = Disk::open(&dir).unwrap();
     let cfg = quepaxa::Config::new([1; 16], quepaxa::NodeId(0), vec![quepaxa::NodeId(0)], [2; 32]);
-    let replica = Replica::new(cfg, records, Timestamp(0)).unwrap();
+    let replica = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let (events, _) = tmpsc::channel(16);
     let mut n = Node::new(replica, disk, Peers::default(), u64::MAX, events);
     n.drain();
@@ -168,13 +168,13 @@ fn the_admission_bound_is_independent_of_in_flight_slots() {
 fn lowering_in_flight_slots_at_runtime_does_not_shed_admitted_writes() {
     let dir = std::env::temp_dir().join(format!("kv-tokio-node-lower-w-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let (disk, records) = Disk::open(&dir).unwrap();
+    let (disk, _records) = Disk::open(&dir).unwrap();
     let mut cfg = quepaxa::Config::new([1; 16], quepaxa::NodeId(0), vec![quepaxa::NodeId(0)], [2; 32]);
     cfg.max_batch_bytes = 1024;
     cfg.max_in_flight_slots = 8;
     let admit = admission_bytes(&cfg);
     assert_eq!(admit, 16 * 1024);
-    let replica = Replica::new(cfg, records, Timestamp(0)).unwrap();
+    let replica = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let (events, _) = tmpsc::channel(16);
     let mut n = Node::new(replica, disk, Peers::default(), u64::MAX, events);
     n.admit_up_to(admit);

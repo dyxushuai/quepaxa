@@ -23,7 +23,9 @@ fn check_accounting(s: &Store) {
         }
     }
     assert_eq!(s.loose, loose);
-    assert!(s.loose.values().all(|&n| n <= s.cap), "{:?} over {}", s.loose, s.cap);
+    assert!(s.loose.values().all(|&n| n <= s.cap as usize), "{:?} over {}", s.loose, s.cap);
+    let total: usize = s.loose.values().sum();
+    assert!(total <= s.global_cap as usize, "{} over {}", total, s.global_cap);
 }
 
 #[test]
@@ -282,4 +284,18 @@ fn insert_kept_with_crc_never_evicts_and_trims_on_release() {
     s.release(id(1, 1));
     assert_eq!(s.get(&id(1, 0)), None, "releasing trims oldest unpinned over cap");
     assert_eq!(s.get(&id(1, 1)), None, "releasing oversised unpinned batch trims it too");
+}
+
+#[test]
+fn global_cap_evicts_largest_origin_fairly() {
+    let mut s = Store::with_caps(30, 40);
+    // Origin 1 holds 30 B (within per-origin cap); origin 2 inserts 20 B -> total 50 > 40.
+    for seq in 0..3 {
+        assert!(s.insert(id(1, seq), batch(10, 1)));
+    }
+    assert!(s.insert(id(2, 0), batch(20, 2)));
+    // Eviction must target origin 1 (largest consumer: 30 B > 20 B), keeping origin 2 intact.
+    assert_eq!(s.get(&id(1, 0)), None);
+    assert!(s.get(&id(1, 1)).is_some() && s.get(&id(1, 2)).is_some() && s.get(&id(2, 0)).is_some());
+    check_accounting(&s);
 }

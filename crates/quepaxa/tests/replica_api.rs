@@ -8,7 +8,7 @@ use quepaxa::{Action, Config, DropReason, Error, Frame, Input, NodeId, PersistId
 
 #[test]
 fn fresh_replica_first_persists_its_incarnation() {
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let actions = drain(&mut r);
     assert!(
         matches!(&actions[..], [Action::Persist { id: PersistId(0), records, then, replace: false }] if records.len() == 1 && then.is_empty())
@@ -17,7 +17,7 @@ fn fresh_replica_first_persists_its_incarnation() {
 
 #[test]
 fn single_member_commits_a_proposal_only_after_it_is_durable() {
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
     let id = r.propose(T0, Bytes::from_static(b"x")).unwrap();
@@ -41,7 +41,7 @@ fn single_member_commits_a_proposal_only_after_it_is_durable() {
 #[test]
 fn restart_replays_committed_slots_from_durable_records() {
     let mut disk = Vec::new();
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     settle(&mut r, &mut disk);
     r.propose(T0, Bytes::from_static(b"x")).unwrap();
     settle(&mut r, &mut disk);
@@ -55,7 +55,7 @@ fn restart_replays_committed_slots_from_durable_records() {
 #[test]
 fn corrupt_durable_record_is_an_error_not_skipped() {
     let mut disk = Vec::new();
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     settle(&mut r, &mut disk);
     let mut bad = disk[0].to_vec();
     bad[3] ^= 0xFF;
@@ -65,20 +65,20 @@ fn corrupt_durable_record_is_an_error_not_skipped() {
 
 #[test]
 fn calling_again_before_draining_is_rejected() {
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     assert_eq!(r.handle_timeout(T0), Err(Error::NotDrained));
 }
 
 #[test]
 fn unknown_persist_id_is_rejected() {
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     drain(&mut r);
     assert_eq!(r.handle(T0, Input::Persisted(PersistId(5))), Err(Error::UnknownPersistId));
 }
 
 #[test]
 fn storage_failure_fences_and_drops_outstanding_proposals() {
-    let mut r = Replica::new(config(&[0, 1, 2]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0, 1, 2]), T0).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
     let id = r.propose(T0, Bytes::from_static(b"x")).unwrap();
@@ -94,7 +94,7 @@ fn backpressure_and_size_limits_are_enforced() {
     let mut cfg = config(&[0, 1, 2]);
     cfg.max_outstanding_proposals = 1;
     cfg.max_batch_bytes = 64;
-    let mut r = Replica::new(cfg, [], T0).unwrap();
+    let mut r = Replica::bootstrap(cfg, T0).unwrap();
     drain(&mut r);
     assert_eq!(r.propose(T0, Bytes::from(vec![0; 64])), Err(Error::PayloadTooLarge));
     r.propose(T0, Bytes::new()).unwrap();
@@ -103,7 +103,7 @@ fn backpressure_and_size_limits_are_enforced() {
     // The smallest valid batch still fits a read barrier.
     let mut cfg = config(&[0, 1, 2]);
     cfg.max_batch_bytes = 64;
-    let mut r = Replica::new(cfg, [], T0).unwrap();
+    let mut r = Replica::bootstrap(cfg, T0).unwrap();
     drain(&mut r);
     r.read_barrier(T0).unwrap();
 }
@@ -112,22 +112,22 @@ fn backpressure_and_size_limits_are_enforced() {
 fn invalid_configs_are_rejected() {
     let mut dup = config(&[0, 0]);
     dup.id = NodeId(0);
-    assert!(matches!(Replica::new(dup, [], T0), Err(Error::InvalidConfig(_))));
+    assert!(matches!(Replica::bootstrap(dup, T0), Err(Error::InvalidConfig(_))));
     // A replica outside the configured members is a joining replica, not an error.
     let mut crowd = config(&[0]);
     crowd.members = (0..1025).map(NodeId).collect();
-    assert!(matches!(Replica::new(crowd, [], T0), Err(Error::InvalidConfig(_))));
+    assert!(matches!(Replica::bootstrap(crowd, T0), Err(Error::InvalidConfig(_))));
     let mut nobody = config(&[0]);
     nobody.members.clear();
-    assert!(matches!(Replica::new(nobody, [], T0), Err(Error::InvalidConfig(_))));
+    assert!(matches!(Replica::bootstrap(nobody, T0), Err(Error::InvalidConfig(_))));
     let mut joiner = config(&[0, 1]);
     joiner.id = NodeId(7);
-    assert!(Replica::new(joiner, [], T0).is_ok());
+    assert!(Replica::bootstrap(joiner, T0).is_ok());
 }
 
 #[test]
 fn installing_a_stale_snapshot_reports_it_was_ignored() {
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
     let early = r.core_state(); // covers nothing yet
@@ -145,7 +145,7 @@ fn installing_a_stale_snapshot_reports_it_was_ignored() {
 
 #[test]
 fn compaction_rewrites_durable_state_once_and_restarts_from_the_snapshot() {
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
     let mut states = Vec::new();
@@ -206,13 +206,13 @@ fn configs_that_would_misbehave_at_runtime_are_rejected() {
     for tweak in bad {
         let mut cfg = config(&[0, 1, 2]);
         tweak(&mut cfg);
-        assert!(matches!(Replica::new(cfg, [], T0), Err(Error::InvalidConfig(_))));
+        assert!(matches!(Replica::bootstrap(cfg, T0), Err(Error::InvalidConfig(_))));
     }
 }
 
 #[test]
 fn garbage_network_input_is_counted_and_ignored() {
-    let mut r = Replica::new(config(&[0, 1, 2]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0, 1, 2]), T0).unwrap();
     drain(&mut r);
     r.handle(T0, Input::Message(Bytes::from_static(b"not a message"))).unwrap();
     assert!(drain(&mut r).is_empty());
@@ -221,7 +221,7 @@ fn garbage_network_input_is_counted_and_ignored() {
 
 #[test]
 fn read_barrier_covers_earlier_commits_without_a_log_entry() {
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
     let write = r.propose(T0, Bytes::from_static(b"x")).unwrap();
@@ -316,7 +316,7 @@ fn state_built_under_another_leader_order_is_refused() {
     // The same order restarts fine, and a fresh replica under the new order refuses the
     // snapshot as well.
     assert!(Replica::new(config(&[0, 1, 2]), disks[0].clone(), T0).is_ok());
-    let mut fresh = Replica::new(cfg, [], T0).unwrap();
+    let mut fresh = Replica::bootstrap(cfg, T0).unwrap();
     drain(&mut fresh);
     assert_eq!(fresh.install_snapshot(T0, Slot(0), state), Err(Error::InvalidCoreState));
 }
@@ -326,7 +326,7 @@ fn a_leader_order_must_list_every_member_once() {
     for order in [&[0, 1][..], &[0, 1, 1], &[0, 1, 2, 3], &[0, 1, 7]] {
         let mut cfg = config(&[0, 1, 2]);
         cfg.leader_order = order.iter().copied().map(NodeId).collect();
-        assert!(matches!(Replica::new(cfg, [], T0), Err(Error::InvalidConfig(_))), "{order:?}");
+        assert!(matches!(Replica::bootstrap(cfg, T0), Err(Error::InvalidConfig(_))), "{order:?}");
     }
 }
 
@@ -334,7 +334,7 @@ fn a_leader_order_must_list_every_member_once() {
 fn set_in_flight_slots_checks_bounds() {
     let mut cfg = config(&[0, 1, 2]);
     cfg.max_in_flight_slots = 8;
-    let mut r = Replica::new(cfg, [], T0).unwrap();
+    let mut r = Replica::bootstrap(cfg, T0).unwrap();
     assert_eq!(r.in_flight_slots(), 8);
     assert!(matches!(r.set_in_flight_slots(0), Err(Error::InvalidConfig(_))));
     assert!(matches!(r.set_in_flight_slots(9), Err(Error::InvalidConfig(_))));
@@ -352,7 +352,7 @@ fn online_tuner_starts_at_one_and_scales_on_saturation() {
     cfg.max_message_bytes = 4096;
     cfg.max_in_flight_slots = 8;
     cfg.tune_in_flight_slots = true;
-    let mut r = Replica::new(cfg, [], T0).unwrap();
+    let mut r = Replica::bootstrap(cfg, T0).unwrap();
     assert_eq!(r.in_flight_slots(), 1);
     assert_eq!(r.metrics().in_flight_slots, 1);
     assert_eq!(r.metrics().pipeline_adjustments, 0);
@@ -405,7 +405,7 @@ fn online_tuner_reclaims_down_to_one_after_burst_ends() {
     cfg.max_message_bytes = 4096;
     cfg.max_in_flight_slots = 8;
     cfg.tune_in_flight_slots = true;
-    let mut r = Replica::new(cfg, [], T0).unwrap();
+    let mut r = Replica::bootstrap(cfg, T0).unwrap();
     let mut actions = Vec::new();
     let mut now = 0u64;
     let ms = 1_000_000u64;

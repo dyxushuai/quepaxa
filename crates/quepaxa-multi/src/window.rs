@@ -8,7 +8,7 @@ use crate::types::GroupId;
 
 /// Cached physical node-to-peer RTT samples shared across all groups on a shard.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub struct RttCache {
     samples: BTreeMap<NodeId, (u64, Timestamp)>,
 }

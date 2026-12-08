@@ -1,8 +1,8 @@
 //! Per-shard multi-group KV apply state machine (`MultiApplier`).
 //!
 //! Each shard worker owns its own [`MultiApplier`] exclusively (zero cross-shard locks), keeping
-//! per-`GroupId` [`Kv`] state, applied slot watermarks, linearizable [`Pending`] client replies,
-//! and apply-site Split / Merge KV state transitions.
+//! per-`GroupId` [`Kv`] state, key-range boundaries, applied slot watermarks, linearizable
+//! [`Pending`] client replies, and deterministic apply-site Split / Absorb state transitions.
 
 use std::collections::BTreeMap;
 
@@ -13,8 +13,81 @@ use tokio::sync::oneshot;
 
 use crate::client::{Pending, Reply};
 use crate::kv::{self, Kv};
+use crate::multi_node::io_offload::{decode_group_meta, encode_group_meta};
 use crate::ops::{self, RangeReq, Request};
-use crate::storage::encode_snapshot;
+use crate::storage::{Snapshot, decode_snapshot, encode_snapshot};
+
+const MULTI_SNAP_MAGIC: [u8; 4] = *b"QMSN";
+
+/// Half-open `[start, end)` key range owned by one group (`end = None` means unbounded).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyRange {
+    pub start: Vec<u8>,
+    pub end: Option<Vec<u8>>,
+}
+
+impl KeyRange {
+    /// Whether `key` falls within `[start, end)`.
+    #[must_use]
+    pub fn contains(&self, key: &[u8]) -> bool {
+        key >= self.start.as_slice() && self.end.as_ref().is_none_or(|e| key < e.as_slice())
+    }
+
+    /// Whether a `Delete` range `(key, end)` falls completely within `[start, end)`.
+    #[must_use]
+    pub fn contains_delete_range(&self, key: &[u8], end: &[u8]) -> bool {
+        if end.is_empty() {
+            return self.contains(key);
+        }
+        if end == [0] {
+            return key >= self.start.as_slice() && self.end.is_none();
+        }
+        if end <= key {
+            return true;
+        }
+        key >= self.start.as_slice() && self.end.as_ref().is_none_or(|e| end <= e.as_slice())
+    }
+
+    /// Whether write request `req` targets only keys within `[start, end)`.
+    #[must_use]
+    pub fn allows_request(&self, req: &Request) -> bool {
+        match req {
+            Request::Range(_) => true,
+            Request::Put { key, .. } => self.contains(key),
+            Request::Delete { key, end, .. } => self.contains_delete_range(key, end),
+            Request::Txn { compares, success, failure } => {
+                compares.iter().all(|c| self.contains(&c.key))
+                    && success.iter().all(|r| self.allows_request(r))
+                    && failure.iter().all(|r| self.allows_request(r))
+            }
+            Request::Split { key, .. } => key.is_empty() || self.contains(key),
+            Request::Absorb { .. } => true,
+        }
+    }
+}
+
+/// Persisted per-group key range and idempotency metadata (`range.bin`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupMeta {
+    pub range: KeyRange,
+    pub completed_splits: BTreeMap<u64, u64>,
+    pub absorbed_sources: BTreeMap<u64, u64>,
+}
+
+/// Deterministic lifecycle transition emitted when a replicated `Split` or `Absorb` commits.
+#[derive(Clone, Debug)]
+pub enum CommitLifecycleEvent {
+    Split { parent: GroupId, child: GroupId, parent_meta: GroupMeta },
+    Absorb { target: GroupId, target_meta: GroupMeta },
+}
+
+/// Ready-to-create child group seed produced deterministically at `Request::Split` commit.
+#[derive(Clone, Debug)]
+pub struct ReadySplitSeed {
+    pub kv: Kv,
+    pub meta: GroupMeta,
+    pub members: Vec<NodeId>,
+}
 
 struct GroupApply {
     kv: Kv,
@@ -22,12 +95,14 @@ struct GroupApply {
     applied: u64,
     me: NodeId,
     min_live_incarnation: u64,
+    meta: GroupMeta,
 }
 
 /// Exclusive per-shard applier mapping every hosted [`GroupId`] to its local [`Kv`] state.
 #[derive(Default)]
 pub struct MultiApplier {
     groups: BTreeMap<GroupId, GroupApply>,
+    ready_splits: BTreeMap<(GroupId, GroupId), ReadySplitSeed>,
 }
 
 impl std::fmt::Debug for MultiApplier {
@@ -45,21 +120,51 @@ impl MultiApplier {
 
     /// Registers `group` with optional restored snapshot `(through, Kv)` state (`applied = through + 1`).
     pub fn register_group(&mut self, group: GroupId, me: NodeId, initial: Option<(u64, Kv)>) {
+        self.register_group_with_meta(group, me, initial, GroupMeta::default());
+    }
+
+    /// Registers `group` with restored snapshot and persisted [`GroupMeta`].
+    pub fn register_group_with_meta(
+        &mut self,
+        group: GroupId,
+        me: NodeId,
+        initial: Option<(u64, Kv)>,
+        meta: GroupMeta,
+    ) {
         let (applied, kv) = match initial {
             Some((through, kv)) => (through + 1, kv),
             None => (0, Kv::default()),
         };
         self.groups.insert(
             group,
-            GroupApply { kv, pending: Pending::default(), applied, me, min_live_incarnation: 1 },
+            GroupApply { kv, pending: Pending::default(), applied, me, min_live_incarnation: 1, meta },
         );
     }
 
     /// Registers a `SplitInit::Fresh` child group seeded with `seed_kv` starting at `Slot(0)`.
+    #[allow(dead_code, reason = "used directly in unit tests")]
     pub fn register_fresh_group(&mut self, group: GroupId, me: NodeId, seed_kv: Kv) {
+        self.register_fresh_group_with_meta(group, me, seed_kv, GroupMeta::default());
+    }
+
+    /// Registers a `SplitInit::Fresh` child group with `seed_kv` and `meta` starting at `Slot(0)`.
+    pub fn register_fresh_group_with_meta(
+        &mut self,
+        group: GroupId,
+        me: NodeId,
+        seed_kv: Kv,
+        meta: GroupMeta,
+    ) {
         self.groups.insert(
             group,
-            GroupApply { kv: seed_kv, pending: Pending::default(), applied: 0, me, min_live_incarnation: 1 },
+            GroupApply {
+                kv: seed_kv,
+                pending: Pending::default(),
+                applied: 0,
+                me,
+                min_live_incarnation: 1,
+                meta,
+            },
         );
     }
 
@@ -73,12 +178,30 @@ impl MultiApplier {
     /// Removes `group` and drops any local pending client handles.
     pub fn remove_group(&mut self, group: GroupId) {
         self.groups.remove(&group);
+        self.ready_splits.retain(|&(parent, _), _| parent != group);
     }
 
     /// Returns whether `group` is registered.
     #[must_use]
     pub fn contains_group(&self, group: GroupId) -> bool {
         self.groups.contains_key(&group)
+    }
+
+    /// Validates whether `req` falls within `group`'s owned key range (`None` if group unknown).
+    #[must_use]
+    pub fn validate_write_range(&self, group: GroupId, req: &Request) -> Option<bool> {
+        self.groups.get(&group).map(|g| g.meta.range.allows_request(req))
+    }
+
+    /// Validates whether `parent` can split at `split_key`.
+    #[must_use]
+    pub fn can_split(&self, parent: GroupId, split_key: &[u8]) -> Option<bool> {
+        self.groups.get(&parent).map(|g| split_key.is_empty() || g.meta.range.contains(split_key))
+    }
+
+    /// Takes the deterministic child seed produced by committing `Request::Split` on `parent`.
+    pub fn take_ready_split(&mut self, parent: GroupId, child: GroupId) -> Option<ReadySplitSeed> {
+        self.ready_splits.remove(&(parent, child))
     }
 
     /// Records a local proposal awaiting consensus outcome.
@@ -94,27 +217,103 @@ impl MultiApplier {
         }
     }
 
-    /// Applies committed `entries` at `slot` for `group` in exact slot order.
-    pub fn on_commit(&mut self, group: GroupId, slot: u64, entries: &[Entry]) {
+    /// Applies committed `entries` at `slot` for `group` in exact slot order, returning any
+    /// replicated `Split` / `Absorb` lifecycle transitions triggered at apply time.
+    pub fn on_commit(&mut self, group: GroupId, slot: u64, entries: &[Entry]) -> Vec<CommitLifecycleEvent> {
+        let mut events = Vec::new();
         let Some(g) = self.groups.get_mut(&group) else {
-            return;
+            return events;
         };
         if slot < g.applied {
-            return;
+            return events;
         }
         for e in entries {
             let Some(req) = Request::decode(&e.payload) else { continue };
-            let applied = ops::apply(&mut g.kv, &req);
-            if e.origin == g.me {
-                if g.pending.has_writes() && e.incarnation >= g.min_live_incarnation {
-                    g.min_live_incarnation = e.incarnation;
-                    g.pending.applied(slot, e.id, &e.payload, applied);
-                } else if !g.pending.has_writes() {
-                    g.min_live_incarnation = g.min_live_incarnation.max(e.incarnation.saturating_add(1));
+            match &req {
+                Request::Split { key, child, members } => {
+                    let child_id = GroupId(*child);
+                    let prev = g.meta.completed_splits.get(child).copied();
+                    let is_replay = prev == Some(slot);
+                    if prev.is_none() || is_replay {
+                        let child_kv = split_kv_state(&mut g.kv, key);
+                        if !is_replay {
+                            let child_end = if key.is_empty() {
+                                g.meta.range.end.clone()
+                            } else {
+                                let prev_end = g.meta.range.end.take();
+                                g.meta.range.end = Some(key.clone());
+                                prev_end
+                            };
+                            let child_start =
+                                if key.is_empty() { g.meta.range.start.clone() } else { key.clone() };
+                            let child_meta = GroupMeta {
+                                range: KeyRange { start: child_start, end: child_end },
+                                completed_splits: BTreeMap::new(),
+                                absorbed_sources: BTreeMap::new(),
+                            };
+                            let member_ids: Vec<NodeId> = members.iter().copied().map(NodeId).collect();
+                            self.ready_splits.insert(
+                                (group, child_id),
+                                ReadySplitSeed { kv: child_kv, meta: child_meta, members: member_ids },
+                            );
+                            g.meta.completed_splits.insert(*child, slot);
+                            events.push(CommitLifecycleEvent::Split {
+                                parent: group,
+                                child: child_id,
+                                parent_meta: g.meta.clone(),
+                            });
+                        }
+                    }
+                    if e.origin == g.me && g.pending.has_writes() {
+                        let applied =
+                            ops::Applied { revision: g.kv.revision(), response: ops::Response::Split };
+                        record_local_applied(g, slot, e, applied);
+                    }
+                }
+                Request::Absorb { source, entries: absorbed } => {
+                    let prev = g.meta.absorbed_sources.get(source).copied();
+                    let is_replay = prev == Some(slot);
+                    if prev.is_none() || is_replay {
+                        let applied = ops::apply(&mut g.kv, &req);
+                        if !is_replay {
+                            widen_range_for_absorb(&mut g.meta, *source, absorbed);
+                            g.meta.absorbed_sources.insert(*source, slot);
+                            events.push(CommitLifecycleEvent::Absorb {
+                                target: group,
+                                target_meta: g.meta.clone(),
+                            });
+                        }
+                        if e.origin == g.me && g.pending.has_writes() {
+                            record_local_applied(g, slot, e, applied);
+                        }
+                    } else if e.origin == g.me && g.pending.has_writes() {
+                        let applied =
+                            ops::Applied { revision: g.kv.revision(), response: ops::Response::Absorb };
+                        record_local_applied(g, slot, e, applied);
+                    }
+                }
+                _ => {
+                    if !g.meta.range.allows_request(&req) {
+                        if e.origin == g.me {
+                            if g.pending.has_writes() && e.incarnation >= g.min_live_incarnation {
+                                g.min_live_incarnation = e.incarnation;
+                                g.pending.rejected(slot, e.id, &e.payload, "key outside group range");
+                            } else if !g.pending.has_writes() {
+                                g.min_live_incarnation =
+                                    g.min_live_incarnation.max(e.incarnation.saturating_add(1));
+                            }
+                        }
+                        continue;
+                    }
+                    let applied = ops::apply(&mut g.kv, &req);
+                    if e.origin == g.me {
+                        record_local_applied(g, slot, e, applied);
+                    }
                 }
             }
         }
         g.applied = slot + 1;
+        events
     }
 
     /// Answers a local proposal that committed at `slot`.
@@ -138,62 +337,36 @@ impl MultiApplier {
     }
 
     /// Replaces `group`'s state with an installed peer/recovered snapshot through `through`.
-    pub fn install_snapshot(&mut self, group: GroupId, through: u64, kv: Kv) {
+    pub fn install_snapshot(&mut self, group: GroupId, through: u64, kv: Kv, meta: GroupMeta) {
         if let Some(g) = self.groups.get_mut(&group) {
             g.kv = kv;
             g.applied = through + 1;
+            g.meta = meta;
         }
     }
 
-    /// Encodes a durable snapshot payload (`encode_snapshot`) for `group` at `(through, core)`.
+    /// Snapshots `(Kv, GroupMeta)` in O(1) via CoW overlays for off-thread encoding/saving.
+    #[must_use]
+    pub fn snapshot_kv_and_meta(&mut self, group: GroupId) -> Option<(Kv, GroupMeta)> {
+        let g = self.groups.get_mut(&group)?;
+        Some((g.kv.snapshot(), g.meta.clone()))
+    }
+
+    /// Encodes a durable snapshot payload (`QMSN` + `GroupMeta` + `Snapshot`) for `group`.
+    #[allow(dead_code, reason = "used by direct unit tests and snapshot helpers")]
     #[must_use]
     pub fn encode_group_snapshot(&self, group: GroupId, through: u64, core: &[u8]) -> Option<Bytes> {
         let g = self.groups.get(&group)?;
-        Some(Bytes::from(encode_snapshot(through, core, &g.kv)))
+        Some(Bytes::from(encode_group_snapshot_from_kv(through, core, &g.kv, &g.meta)))
     }
 
-    /// Splits `parent`'s KV entries at `split_key`:
-    /// - When `split_key` is empty, clones `parent`'s state into a new [`Kv`].
-    /// - When `split_key` is non-empty, moves all keys `>= split_key` into the returned child
-    ///   [`Kv`] and retains only keys `< split_key` on `parent`.
-    pub fn split_kv(&mut self, parent: GroupId, split_key: &[u8]) -> Option<Kv> {
-        let g = self.groups.get_mut(&parent)?;
-        let rev = g.kv.revision();
-        if split_key.is_empty() {
-            let all: Vec<(Vec<u8>, kv::Entry)> = g.kv.iter().map(|(k, e)| (k.to_vec(), e.clone())).collect();
-            return Some(Kv::restore(rev, all));
-        }
-        let mut left = Vec::new();
-        let mut right = Vec::new();
-        for (k, e) in g.kv.iter() {
-            if k >= split_key {
-                right.push((k.to_vec(), e.clone()));
-            } else {
-                left.push((k.to_vec(), e.clone()));
-            }
-        }
-        g.kv = Kv::restore(rev, left);
-        Some(Kv::restore(rev, right))
-    }
-
-    /// Exports all key-value entries from `source` for merging into a target group.
+    /// Exports all key-value pairs from `source` in deterministic key order for replicated `Absorb`.
     #[must_use]
-    pub fn export_entries(&self, source: GroupId) -> Vec<(Vec<u8>, kv::Entry)> {
+    pub fn export_kv_pairs(&self, source: GroupId) -> Vec<(Vec<u8>, Vec<u8>)> {
         let Some(g) = self.groups.get(&source) else {
             return Vec::new();
         };
-        g.kv.iter().map(|(k, e)| (k.to_vec(), e.clone())).collect()
-    }
-
-    /// Imports merged key-value entries into `target`.
-    pub fn import_entries(&mut self, target: GroupId, entries: Vec<(Vec<u8>, kv::Entry)>) {
-        let Some(g) = self.groups.get_mut(&target) else {
-            return;
-        };
-        for (k, e) in entries {
-            let rev = g.kv.next_revision();
-            g.kv.put(&k, &e.value, rev);
-        }
+        g.kv.iter().map(|(k, e)| (k.to_vec(), e.value.to_vec())).collect()
     }
 
     /// Returns the number of hosted groups and total KV entries across all groups on this shard.
@@ -201,5 +374,84 @@ impl MultiApplier {
     pub fn counts(&self) -> (usize, usize) {
         let keys: usize = self.groups.values().map(|g| g.kv.len()).sum();
         (self.groups.len(), keys)
+    }
+
+    /// Returns hosted group ids and their key ranges for multi-group client routing.
+    #[must_use]
+    pub fn group_ranges(&self) -> Vec<(GroupId, KeyRange)> {
+        self.groups.iter().map(|(&gid, g)| (gid, g.meta.range.clone())).collect()
+    }
+}
+
+fn record_local_applied(g: &mut GroupApply, slot: u64, e: &Entry, applied: ops::Applied) {
+    if g.pending.has_writes() && e.incarnation >= g.min_live_incarnation {
+        g.min_live_incarnation = e.incarnation;
+        g.pending.applied(slot, e.id, &e.payload, applied);
+    } else if !g.pending.has_writes() {
+        g.min_live_incarnation = g.min_live_incarnation.max(e.incarnation.saturating_add(1));
+    }
+}
+
+fn split_kv_state(parent_kv: &mut Kv, split_key: &[u8]) -> Kv {
+    let rev = parent_kv.revision();
+    if split_key.is_empty() {
+        let all: Vec<(Vec<u8>, kv::Entry)> = parent_kv.iter().map(|(k, e)| (k.to_vec(), e.clone())).collect();
+        return Kv::restore(rev, all);
+    }
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for (k, e) in parent_kv.iter() {
+        if k >= split_key {
+            right.push((k.to_vec(), e.clone()));
+        } else {
+            left.push((k.to_vec(), e.clone()));
+        }
+    }
+    *parent_kv = Kv::restore(rev, left);
+    Kv::restore(rev, right)
+}
+
+fn widen_range_for_absorb(meta: &mut GroupMeta, source: u64, absorbed: &[(Vec<u8>, Vec<u8>)]) {
+    if meta.completed_splits.contains_key(&source) {
+        // Absorbing a previously split child restores the unbounded upper end.
+        meta.range.end = None;
+    }
+    for (k, _) in absorbed {
+        if k.as_slice() < meta.range.start.as_slice() {
+            meta.range.start = k.clone();
+        }
+        if let Some(end) = &meta.range.end
+            && k.as_slice() >= end.as_slice()
+        {
+            meta.range.end = None;
+        }
+    }
+}
+
+/// Encodes a multi-group snapshot (or fresh seed) carrying atomic `GroupMeta` bounds (`QMSN`).
+#[must_use]
+pub fn encode_group_snapshot_from_kv(through: u64, core: &[u8], kv: &Kv, meta: &GroupMeta) -> Vec<u8> {
+    let meta_bytes = encode_group_meta(meta);
+    let snap_bytes = encode_snapshot(through, core, kv);
+    let mut out = Vec::with_capacity(8 + meta_bytes.len() + snap_bytes.len());
+    out.extend_from_slice(&MULTI_SNAP_MAGIC);
+    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(&snap_bytes);
+    out
+}
+
+/// Decodes a multi-group `QMSN` snapshot (or plain `Snapshot` fallback with default metadata).
+#[must_use]
+pub fn decode_group_snapshot(bytes: &Bytes) -> Option<(Snapshot, GroupMeta)> {
+    if bytes.starts_with(&MULTI_SNAP_MAGIC) {
+        let len_bytes: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
+        let meta_len = u32::from_le_bytes(len_bytes) as usize;
+        let meta_end = 8usize.checked_add(meta_len)?;
+        let meta = decode_group_meta(bytes.get(8..meta_end)?)?;
+        let snap = decode_snapshot(&bytes.slice(meta_end..))?;
+        Some((snap, meta))
+    } else {
+        decode_snapshot(bytes).map(|snap| (snap, GroupMeta::default()))
     }
 }

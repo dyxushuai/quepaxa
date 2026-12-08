@@ -359,3 +359,19 @@ fn observer_serves_linearizable_reads_with_a_partition_or_crash() {
         assert!(report.served > 0 && report.exhausted, "{report:?}");
     }
 }
+
+/// Directed `(from, to)` asymmetric link cuts during concurrent writes stay linearizable and
+/// converge once healed.
+#[test]
+fn asymmetric_directed_partition_is_safe_and_serves() {
+    let cfg = ModelConfig {
+        asymmetric_partitions: true,
+        max_depth: depth(200),
+        max_states: budget(2_000_000),
+        ..ModelConfig::new(vec![0, 1], deviations(1), 0)
+    };
+    let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
+    println!("{report:?}");
+    assert!(report.asymmetric_cuts > 0, "{report:?}");
+    assert!(report.served > 0 && report.exhausted, "{report:?}");
+}

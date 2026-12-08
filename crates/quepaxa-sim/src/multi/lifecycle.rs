@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use quepaxa::{Config, Frame, NodeId, Slot, Timestamp};
 use quepaxa_multi::{
-    GroupId, GroupPriority, GroupRole, GroupSpec, MultiShard, SplitInit, balanced_leader_order,
+    GroupId, GroupPriority, GroupRole, GroupSpec, MultiError, MultiShard, SplitInit, balanced_leader_order,
     shard_for_group,
 };
 
@@ -167,14 +167,35 @@ impl MultiSim {
     }
 
     pub(crate) fn crash_node(&mut self, node_idx: usize) {
+        self.crash_node_inner(node_idx, false);
+    }
+
+    pub(crate) fn blackout(&mut self, targets: &[usize]) {
+        let victims: Vec<usize> = if targets.is_empty() {
+            (0..self.nodes.len()).filter(|&i| !self.nodes[i].crashed).collect()
+        } else {
+            targets.iter().copied().filter(|&i| i < self.nodes.len() && !self.nodes[i].crashed).collect()
+        };
+        if victims.is_empty() {
+            return;
+        }
+        self.blackouts += 1;
+        for i in victims {
+            self.crash_node_inner(i, true);
+        }
+    }
+
+    fn crash_node_inner(&mut self, node_idx: usize, allow_majority: bool) {
         if self.nodes[node_idx].crashed {
             return;
         }
         let crashed_voters = self.nodes.iter().take(self.cfg.nodes).filter(|n| n.crashed).count();
-        if node_idx < self.cfg.nodes && crashed_voters * 2 + 2 >= self.cfg.nodes {
+        if !allow_majority && node_idx < self.cfg.nodes && crashed_voters * 2 + 2 >= self.cfg.nodes {
             return;
         }
+        self.nodes[node_idx].buffered_persists.clear();
         let pending = std::mem::take(&mut self.nodes[node_idx].pending_batches);
+        let mut halted_groups = std::collections::BTreeSet::new();
         for pb in pending.into_values() {
             for gp in pb.groups {
                 if self.nodes[node_idx].tombstoned.contains(&gp.group) {
@@ -183,20 +204,54 @@ impl MultiSim {
                 if gp.replace {
                     let snap = self.nodes[node_idx].pending_replace_snaps.remove(&(gp.group, gp.persist_id));
                     if self.rng.below(2) == 0 {
+                        halted_groups.remove(&gp.group);
+                        self.nodes[node_idx].torn_tail_streams.remove(&gp.group);
                         self.nodes[node_idx]
                             .wal
                             .insert(gp.group, gp.records.into_iter().map(Frame::into_bytes).collect());
+                        if self.nodes[node_idx].wal.get(&gp.group).is_some_and(|w| !w.is_empty()) {
+                            self.nodes[node_idx].has_persisted_group.insert(gp.group);
+                        }
                         if let Some(s) = snap {
                             self.nodes[node_idx].wal_snap.insert(gp.group, s);
                         }
                     }
                 } else {
+                    if halted_groups.contains(&gp.group) {
+                        continue;
+                    }
                     let keep = self.rng.below(gp.records.len() as u64 + 1) as usize;
-                    self.nodes[node_idx]
-                        .wal
-                        .entry(gp.group)
-                        .or_default()
-                        .extend(gp.records.into_iter().take(keep).map(Frame::into_bytes));
+                    if keep < gp.records.len() {
+                        halted_groups.insert(gp.group);
+                    }
+                    let torn_candidate = (keep < gp.records.len()
+                        && self.cfg.torn_tail_per_mille > 0
+                        && self.chance(self.cfg.torn_tail_per_mille))
+                    .then(|| gp.records[keep].to_bytes());
+                    let node = &mut self.nodes[node_idx];
+                    let wal = node.wal.entry(gp.group).or_default();
+                    wal.extend(gp.records.into_iter().take(keep).map(Frame::into_bytes));
+                    let wal_nonempty = !wal.is_empty();
+                    let prefix = torn_candidate.as_ref().map(|_| wal.clone());
+                    if wal_nonempty {
+                        node.has_persisted_group.insert(gp.group);
+                    }
+                    if let (Some(torn_bytes), Some(prefix)) = (torn_candidate, prefix) {
+                        let (stream, bad_tail) = if self.rng.below(2) == 0 && torn_bytes.len() > 1 {
+                            let cut_bytes = 1 + self.rng.below((torn_bytes.len() - 1) as u64) as usize;
+                            (
+                                crate::disk::encode_with_torn_tail(&prefix, &torn_bytes, 4 + cut_bytes),
+                                torn_bytes.slice(..cut_bytes),
+                            )
+                        } else {
+                            let pos = self.rng.below(torn_bytes.len() as u64) as usize;
+                            let mut bad = torn_bytes.to_vec();
+                            bad[pos] ^= 0x5A;
+                            let bad = Bytes::from(bad);
+                            (crate::disk::encode_with_torn_tail(&prefix, &bad, 4 + bad.len()), bad)
+                        };
+                        self.nodes[node_idx].torn_tail_streams.insert(gp.group, (stream, bad_tail));
+                    }
                 }
             }
         }
@@ -224,6 +279,8 @@ impl MultiSim {
         let wal = self.nodes[node_idx].wal.clone();
         let wal_snap = self.nodes[node_idx].wal_snap.clone();
         let all_snaps = self.nodes[node_idx].snapshots.clone();
+        let has_persisted = self.nodes[node_idx].has_persisted_group.clone();
+        let torn_streams = std::mem::take(&mut self.nodes[node_idx].torn_tail_streams);
 
         for (gid, mut spec) in specs {
             for chunk in spec.config.seed.as_chunks_mut::<8>().0 {
@@ -233,10 +290,47 @@ impl MultiSim {
                 self.oracle.snapshot_installed(gid, node_idx, ws.through, ws.state.clone());
             }
             let sidx = shard_for_group(gid, self.cfg.shards_per_node);
-            let records = wal.get(&gid).cloned().unwrap_or_default();
-            new_shards[sidx]
-                .recover_group(Timestamp(self.now), spec, records)
-                .map_err(|e| format!("recover_group node {node_idx} group {}: {e}", gid.0))?;
+            let mut records = wal.get(&gid).cloned().unwrap_or_default();
+            if let Some((stream, bad_tail)) = torn_streams.get(&gid) {
+                let mut unstripped = records.clone();
+                unstripped.push(bad_tail.clone());
+                match new_shards[sidx].recover_group(Timestamp(self.now), spec.clone(), unstripped) {
+                    Err(MultiError::Replica(quepaxa::Error::CorruptRecord { index }))
+                        if index == records.len() => {}
+                    other => {
+                        return Err(format!(
+                            "node {node_idx} group {}: expected CorruptRecord at {}, got {other:?}",
+                            gid.0,
+                            records.len()
+                        ));
+                    }
+                }
+                let recovered = crate::disk::recover_byte_log(&spec.config, stream, Timestamp(self.now))
+                    .map_err(|e| format!("torn tail recovery node {node_idx} group {}: {e}", gid.0))?;
+                if recovered != records {
+                    return Err(format!(
+                        "node {node_idx} group {}: torn tail recovery prefix mismatch",
+                        gid.0
+                    ));
+                }
+                records = recovered;
+                self.torn_tails_recovered += 1;
+            }
+            if !has_persisted.contains(&gid) && records.is_empty() {
+                new_shards[sidx]
+                    .create_group(Timestamp(self.now), spec)
+                    .map_err(|e| format!("create_group node {node_idx} group {}: {e}", gid.0))?;
+            } else {
+                if records.is_empty() {
+                    return Err(format!(
+                        "amnesia on node {node_idx} group {}: durable WAL is empty after prior persist",
+                        gid.0
+                    ));
+                }
+                new_shards[sidx]
+                    .recover_group(Timestamp(self.now), spec, records)
+                    .map_err(|e| format!("recover_group node {node_idx} group {}: {e}", gid.0))?;
+            }
         }
 
         let n: &mut SimNode = &mut self.nodes[node_idx];
@@ -269,6 +363,7 @@ impl MultiSim {
         self.now = self.now.max(at);
         self.faults_on = false;
         self.cut.clear();
+        self.directed_cut.clear();
         for i in 0..self.nodes.len() {
             if self.nodes[i].crashed {
                 self.restart_node(i)?;

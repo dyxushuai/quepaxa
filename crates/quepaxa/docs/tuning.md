@@ -1,7 +1,7 @@
 # Configuration and tuning
 
 [`Config::new`](crate::Config::new) gives defaults for a LAN cluster. Every field is public;
-change what you need before [`Replica::new`](crate::Replica::new), which validates the result
+change what you need before [`Replica::bootstrap`](crate::Replica::bootstrap), which validates the result
 and returns [`Error::InvalidConfig`](crate::Error::InvalidConfig) with the reason otherwise.
 
 | Field | Default | What it controls |

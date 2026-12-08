@@ -18,7 +18,7 @@ proptest! {
         corrupt_incarnation in any::<bool>(),
         tail in proptest::collection::vec(any::<u8>(), 0..32),
     ) {
-        let mut r = Replica::new(base_cfg(0), [], Timestamp(0)).unwrap();
+        let mut r = Replica::bootstrap(base_cfg(0), Timestamp(0)).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         let first_persist = out
@@ -50,7 +50,7 @@ proptest! {
     fn q1_arbitrary_message_bytes_never_panic_replica(
         msgs in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..128), 1..16),
     ) {
-        let mut r = Replica::new(base_cfg(0), [], Timestamp(0)).unwrap();
+        let mut r = Replica::bootstrap(base_cfg(0), Timestamp(0)).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         r.handle(Timestamp(1), Input::Persisted(PersistId(0))).unwrap();
@@ -71,7 +71,7 @@ proptest! {
         through in 0u64..8,
         junk in proptest::collection::vec(any::<u8>(), 0..64),
     ) {
-        let mut r = Replica::new(base_cfg(0), [], Timestamp(0)).unwrap();
+        let mut r = Replica::bootstrap(base_cfg(0), Timestamp(0)).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         r.handle(Timestamp(1), Input::Persisted(PersistId(0))).unwrap();

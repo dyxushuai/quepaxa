@@ -68,7 +68,7 @@ use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Slot, Timestamp};
 # }
 let config = |seed| Config::new([7; 16], NodeId(0), vec![NodeId(0)], seed);
 let (mut disk, mut state) = (Vec::new(), Vec::new());
-let mut replica = Replica::new(config([1; 32]), [], Timestamp(0))?;
+let mut replica = Replica::bootstrap(config([1; 32]), Timestamp(0))?;
 settle(&mut replica, &mut disk);
 for payload in [&b"a"[..], b"b", b"c"] {
     replica.propose(Timestamp(0), Bytes::copy_from_slice(payload))?;

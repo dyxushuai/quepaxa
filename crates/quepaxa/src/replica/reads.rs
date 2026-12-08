@@ -35,7 +35,7 @@ use super::Replica;
 
 /// Reads waiting for a round, and the round in flight.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct Reads {
     queued: Vec<ProposalId>,
     round: Option<Round>,
@@ -45,7 +45,7 @@ pub(super) struct Reads {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 struct Round {
     number: u64,
     reads: Vec<ProposalId>,

@@ -23,7 +23,7 @@ use crate::types::{NodeId, ProposalId, Timestamp};
 
 /// A forward not yet acknowledged.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 struct Unacked {
     to: NodeId,
     /// The own entries it carried.
@@ -41,7 +41,7 @@ struct Unacked {
 
 /// Authoritative acknowledgement state of the latest forward carrying an own entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum ForwardAckState {
     Unacked { seq: u64, at: Timestamp },
     Acked,
@@ -49,7 +49,7 @@ enum ForwardAckState {
 
 /// Target-side forward acknowledgement coalescing state per peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum PeerAck {
     /// Acknowledged at `last_acked`; no pending sequences queued.
     Idle { last_acked: Timestamp },
@@ -58,7 +58,7 @@ enum PeerAck {
 }
 
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct Forwards {
     /// The number of the next forward.
     next: u64,
@@ -308,7 +308,7 @@ impl Forwards {
         }
     }
 
-    #[cfg(any(test, feature = "model"))]
+    #[cfg(any(test, quepaxa_model))]
     pub(super) fn check_invariants(
         &self,
         forwarded: impl Iterator<Item = (ProposalId, Timestamp)>,

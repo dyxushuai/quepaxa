@@ -7,11 +7,11 @@ use bytes::Bytes;
 
 use super::entries::Own;
 use super::log_state::{CatchUpSlots, RequestTarget};
+use super::rules::{self, RuleRState};
 use super::{Effect, Replica};
 use crate::api::{Action, DropReason};
 use crate::batch::{self, Kind};
 use crate::codec::{Body, DecodeError, reply_proposal};
-use crate::content::PinError;
 use crate::durable::Record;
 use crate::proposal::{Proposal, ValueKey};
 use crate::types::{NodeId, ProposalId, Slot, Timestamp};
@@ -40,13 +40,16 @@ impl Replica {
                 if !refs.is_empty() && self.log_state.register_would_change(slot, step, &proposal) {
                     // Rule R (#172): apply a changing record only while holding every referenced
                     // data batch, writing its `Data` record ahead of `Recorder`.
-                    let Ok(missing) = self.custody.check_refs(&refs) else {
-                        self.metrics.messages_rejected += 1;
-                        return;
-                    };
-                    if !missing.is_empty() {
-                        self.park_request(slot, from, step, proposal, &missing);
-                        return;
+                    match rules::check_rule_r(&self.custody, &refs) {
+                        RuleRState::Reject => {
+                            self.metrics.messages_rejected += 1;
+                            return;
+                        }
+                        RuleRState::Park(missing) => {
+                            self.park_request(slot, from, step, proposal, &missing);
+                            return;
+                        }
+                        RuleRState::Ready => {}
                     }
                     let _ = self.pin_and_write_ref_list(&refs, slot);
                 }
@@ -141,7 +144,12 @@ impl Replica {
             self.learn(slot, Proposal { priority, key, value }, false, Some(from), true);
             return;
         }
-        if !self.log_state.is_valid_slot(slot) || self.unresolved.contains_key(&slot) {
+        let committed = self.log_state.committed();
+        if !self.log_state.is_valid_slot(slot)
+            || slot.0 < committed
+            || slot.0 > committed + 4 * self.window()
+            || self.unresolved.contains_key(&slot)
+        {
             return;
         }
         // Tracked even far ahead: bulk catch-up stops a slot short of the peers' commit
@@ -216,14 +224,11 @@ impl Replica {
         let refs = batch::refs(&proposal.value);
         let missing = if refs.is_empty() {
             Vec::new()
+        } else if let Ok(missing) = self.pin_and_write_ref_list(&refs, slot) {
+            missing
         } else {
-            match self.pin_and_write_ref_list(&refs, slot) {
-                Ok(missing) => missing,
-                Err(()) => {
-                    self.custody.note_mismatched_slot(slot);
-                    Vec::new()
-                }
-            }
+            self.custody.evict_mismatched_refs(&refs);
+            self.pin_and_write_ref_list(&refs, slot).unwrap_or_default()
         };
         self.gate.write(Record::encode_decided(slot, &proposal));
         if let Some(a) = self.proposers.remove(&slot) {
@@ -250,7 +255,9 @@ impl Replica {
         // A decision is already durable at a majority of recorders, so it is applied before
         // its local record is: a replica that crashes first learns it again from peers.
         self.emit_commits();
-        self.after_durable(Effect::DecidedDurable(slot));
+        if !self.phase.fenced() {
+            self.after_durable(Effect::DecidedDurable(slot));
+        }
     }
 
     /// Announces `slot` decided to every known replica in the current or pending epoch.
@@ -288,6 +295,10 @@ impl Replica {
         if advanced {
             self.last_committed_at = Some(now);
             self.catch_up.advanced(committed, outside);
+            self.unresolved = self.unresolved.split_off(&Slot(committed));
+            let entries = &self.entries;
+            self.custody.prune_parked_below(committed, |id| entries.contains_ref(id));
+            self.prune_peer_incarnations();
         }
         if !outside {
             self.follow.stop();
@@ -323,34 +334,35 @@ impl Replica {
 
     pub(super) fn emit_commits(&mut self) {
         loop {
-            if self.custody.has_unready_log()
-                && let Some((slot, key, value)) = self.log_state.peek_emittable()
-                && self.custody.is_missing_slot(slot)
-            {
+            if let Some((slot, key, value)) = self.log_state.peek_emittable() {
                 let refs = batch::refs(value);
-                let missing: Vec<_> = refs
-                    .iter()
-                    .copied()
-                    .filter(|r| self.custody.check_ref(*r) == Err(PinError::Missing))
-                    .collect();
-                if !missing.is_empty() {
-                    let target = self.custody.decided_hint(slot).unwrap_or(key.origin);
-                    self.custody.note_missing_slot(slot, Some(target), refs);
-                    let grace = self.fetch_grace(target);
-                    self.fetch_refs_after(slot, target, &missing, grace);
-                    break;
+                if !refs.is_empty() {
+                    let missing = match self.custody.check_refs(&refs) {
+                        Ok(missing) => missing,
+                        Err(()) => self.custody.evict_mismatched_refs(&refs),
+                    };
+                    if !missing.is_empty() {
+                        let target = self.custody.decided_hint(slot).unwrap_or(key.origin);
+                        self.custody.note_missing_slot(slot, Some(target), refs);
+                        let grace = self.fetch_grace(target);
+                        self.fetch_refs_after(slot, target, &missing, grace);
+                        break;
+                    }
                 }
             }
             let custody = &self.custody;
-            let Some((slot, key, emitted)) = self
+            let (slot, key, emitted) = match self
                 .log_state
                 .emit_next(self.me, self.incarnation, |value| Self::expand_batch(custody, value))
-            else {
-                break;
+            {
+                None => break,
+                Some(Err(_)) => {
+                    self.metrics.corrupt_batches += 1;
+                    self.fence();
+                    break;
+                }
+                Some(Ok(ok)) => ok,
             };
-            if emitted.corrupt {
-                self.metrics.corrupt_batches += 1;
-            }
             for (epoch, from, members) in emitted.reconfigured {
                 self.actions.push(Action::Reconfigured { epoch, from, members });
             }

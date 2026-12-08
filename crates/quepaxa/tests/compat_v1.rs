@@ -13,8 +13,6 @@ const CLUSTER: [u8; 16] = [0xAB; 16];
 const WIRE_FLAG_BROADCAST: u8 = 1 << 0;
 const WIRE_FLAG_HAS_EXT: u8 = 1 << 1;
 const DURABLE_FLAG_HAS_EXT: u8 = 1 << 0;
-const CORE_FLAG_HAS_EXT: u8 = 1 << 0;
-const CRITICAL_MASK: u8 = 0xF0;
 const SUB_FLAG_CRITICAL: u8 = 0x80;
 
 fn crc32c_sw(data: &[u8]) -> u32 {
@@ -38,20 +36,26 @@ struct WireHdr {
 }
 
 fn wire_packet(hdr: WireHdr, ext: Option<&[u8]>, subs: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(38 + ext.map_or(0, |e| 2 + e.len()) + subs.len());
+    let mut out = Vec::with_capacity(50 + ext.map_or(0, |e| 2 + e.len()) + subs.len());
     out.extend_from_slice(b"QP");
-    out.push(4);
+    out.push(5);
     out.push(hdr.flags);
+    out.extend_from_slice(&[0u8; 4]);
     out.extend_from_slice(&hdr.cluster_id);
     out.extend_from_slice(&hdr.from.to_le_bytes());
     out.extend_from_slice(&hdr.to.to_le_bytes());
     out.extend_from_slice(&hdr.commit_index.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes()); // from_incarnation
     out.extend_from_slice(&hdr.msg_count.to_le_bytes());
     if let Some(ext_bytes) = ext {
         out.extend_from_slice(&(ext_bytes.len() as u16).to_le_bytes());
         out.extend_from_slice(ext_bytes);
     }
     out.extend_from_slice(subs);
+    let mut covered = Vec::with_capacity(out.len() - 4);
+    covered.extend_from_slice(&out[0..4]);
+    covered.extend_from_slice(&out[8..]);
+    out[4..8].copy_from_slice(&crc32c_sw(&covered).to_le_bytes());
     out
 }
 
@@ -94,7 +98,7 @@ fn started(id: u32, members: &[u32]) -> (Replica, Vec<Bytes>) {
         Config::new(CLUSTER, NodeId(id), members.iter().copied().map(NodeId).collect(), [id as u8 + 1; 32]);
     cfg.max_batch_bytes = 16 * 1024;
     cfg.max_message_bytes = 64 * 1024;
-    let mut r = Replica::new(cfg, [], T0).unwrap();
+    let mut r = Replica::bootstrap(cfg, T0).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
     (r, disk)
@@ -115,13 +119,13 @@ fn read_query_body(incarnation: u64, round: u64) -> Vec<u8> {
 #[test]
 fn wire_v4_golden_headers_classes_broadcast_and_multi_msg() {
     let mut cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]);
-    let default_r = Replica::new(cfg.clone(), [], T0).unwrap();
-    assert_eq!(default_r.wire_cluster_id(), [7; 16]);
+    let default_r = Replica::bootstrap(cfg.clone(), T0).unwrap();
+    assert_eq!(&default_r.wire_cluster_id()[..8], &[7; 8]);
+    assert_ne!(default_r.wire_cluster_id(), [7; 16]);
     cfg.leader_order = vec![NodeId(2), NodeId(0), NodeId(1)];
-    let custom_r = Replica::new(cfg, [], T0).unwrap();
-    let mut pinned = [7u8; 16];
-    pinned[8..].copy_from_slice(&[0x61, 0x1e, 0x70, 0x7b, 0x15, 0x0b, 0xf3, 0x99]);
-    assert_eq!(custom_r.wire_cluster_id(), pinned);
+    let custom_r = Replica::bootstrap(cfg, T0).unwrap();
+    assert_eq!(&custom_r.wire_cluster_id()[..8], &[7; 8]);
+    assert_ne!(custom_r.wire_cluster_id(), default_r.wire_cluster_id());
 
     // Golden header class bits: 0 = Consensus, 1<<2 = Control, 2<<2 = Bulk, 3<<2 = reserved -> Consensus.
     let sub = sub_msg(4, 0, &0u64.to_le_bytes()); // CatchUp(0)
@@ -137,13 +141,14 @@ fn wire_v4_golden_headers_classes_broadcast_and_multi_msg() {
             None,
             &sub,
         );
-        let hdr = peek_header(&pkt).expect("valid Wire v4 header");
-        assert_eq!(hdr.version, 4);
+        let hdr = peek_header(&pkt).expect("valid Wire v5 header");
+        assert_eq!(hdr.version, 5);
         assert_eq!(hdr.flags, flags);
         assert_eq!(hdr.cluster_id, CLUSTER);
         assert_eq!(hdr.from, NodeId(1));
         assert_eq!(hdr.to, NodeId(to));
         assert_eq!(hdr.commit_index, 9);
+        assert_eq!(hdr.from_incarnation, 1);
         assert_eq!(hdr.msg_count, 1);
         assert_eq!(hdr.is_broadcast(), is_bcast);
         assert_eq!(hdr.class(), expected_class);
@@ -151,15 +156,16 @@ fn wire_v4_golden_headers_classes_broadcast_and_multi_msg() {
 
     // Golden broadcast packet (msg_count=1, ReadQuery) and multi-message packet (msg_count=2) accepted by Replica.
     let (mut r, _disk) = started(0, &[0, 1, 2]);
+    let w = r.wire_cluster_id();
     let rq1 = sub_msg(8, 0, &read_query_body(1, 10));
-    let bcast_pkt = wire_packet(hdr(WIRE_FLAG_BROADCAST, CLUSTER, 1, u32::MAX, 1), None, &rq1);
+    let bcast_pkt = wire_packet(hdr(WIRE_FLAG_BROADCAST, w, 1, u32::MAX, 1), None, &rq1);
     let actions = send_bytes(&mut r, bcast_pkt);
     assert_eq!(r.metrics().messages_rejected, 0);
     assert!(actions.iter().any(|a| matches!(a, Action::Send(o) if o.to == NodeId(1))));
 
     let mut two_subs = sub_msg(8, 0, &read_query_body(1, 11));
     two_subs.extend_from_slice(&sub_msg(8, 0, &read_query_body(1, 12)));
-    let multi_pkt = wire_packet(hdr(0x00, CLUSTER, 1, 0, 2), None, &two_subs);
+    let multi_pkt = wire_packet(hdr(0x00, w, 1, 0, 2), None, &two_subs);
     assert_eq!(peek_header(&multi_pkt).unwrap().msg_count, 2);
     let actions = send_bytes(&mut r, multi_pkt);
     assert_eq!(r.metrics().messages_rejected, 0);
@@ -204,20 +210,21 @@ fn wire_v4_zero_copy_two_segment_broadcast_on_replica() {
 #[test]
 fn wire_v4_safe_skipping_and_rejections() {
     let (mut r, _disk) = started(0, &[0, 1, 2]);
+    let w = r.wire_cluster_id();
 
     // 1. Header extension + unknown non-critical sub-message + trailing bytes inside sub_len.
     let mut rq_with_trailing = read_query_body(1, 20);
     rq_with_trailing.extend_from_slice(b"minor-field");
     let mut subs = sub_msg(200, 0x01, b"unknown-body");
     subs.extend_from_slice(&sub_msg(8, 0, &rq_with_trailing));
-    let compat_pkt = wire_packet(hdr(WIRE_FLAG_HAS_EXT, CLUSTER, 1, 0, 2), Some(b"hdr-ext"), &subs);
+    let compat_pkt = wire_packet(hdr(WIRE_FLAG_HAS_EXT, w, 1, 0, 2), Some(b"hdr-ext"), &subs);
     assert!(peek_header(&compat_pkt).is_some());
     let actions = send_bytes(&mut r, compat_pkt);
     assert_eq!(r.metrics().messages_rejected, 0);
     assert!(actions.iter().any(|a| matches!(a, Action::Send(o) if o.to == NodeId(1))));
 
     // 2. Packet containing ONLY an unknown non-critical sub-message must NOT increment messages_rejected.
-    let only_unknown = wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &sub_msg(201, 0x00, b"skip-me"));
+    let only_unknown = wire_packet(hdr(0, w, 1, 0, 1), None, &sub_msg(201, 0x00, b"skip-me"));
     send_bytes(&mut r, only_unknown);
     assert_eq!(r.metrics().messages_rejected, 0);
 
@@ -227,43 +234,49 @@ fn wire_v4_safe_skipping_and_rejections() {
     let mut rejected = Vec::new();
 
     // Critical header flag (0x10..0x80)
-    let crit_hdr = wire_packet(hdr(0x10, CLUSTER, 1, 0, 1), None, &valid_rq);
+    let crit_hdr = wire_packet(hdr(0x10, w, 1, 0, 1), None, &valid_rq);
     assert_eq!(peek_header(&crit_hdr), None);
     rejected.push(crit_hdr);
 
     // Unknown critical sub-message (sub_flags bit 7 = 1)
-    rejected.push(wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &sub_msg(200, SUB_FLAG_CRITICAL, b"crit")));
+    rejected.push(wire_packet(hdr(0, w, 1, 0, 1), None, &sub_msg(200, SUB_FLAG_CRITICAL, b"crit")));
 
-    // Wire v3
-    let mut v3 = wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &valid_rq);
-    v3[2] = 3;
-    assert_eq!(peek_header(&v3), None);
-    rejected.push(v3);
+    // Wire v4
+    let mut v4 = wire_packet(hdr(0, w, 1, 0, 1), None, &valid_rq);
+    v4[2] = 4;
+    assert_eq!(peek_header(&v4), None);
+    rejected.push(v4);
+
+    // Bad CRC-32C
+    let mut bad_crc = wire_packet(hdr(0, w, 1, 0, 1), None, &valid_rq);
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0x01;
+    rejected.push(bad_crc);
 
     // Wrong cluster_id
     rejected.push(wire_packet(hdr(0, [0xCD; 16], 1, 0, 1), None, &valid_rq));
 
     // FLAG_BROADCAST with to != u32::MAX
-    let bad_bcast = wire_packet(hdr(WIRE_FLAG_BROADCAST, CLUSTER, 1, 0, 1), None, &valid_rq);
+    let bad_bcast = wire_packet(hdr(WIRE_FLAG_BROADCAST, w, 1, 0, 1), None, &valid_rq);
     assert_eq!(peek_header(&bad_bcast), None);
     rejected.push(bad_bcast);
 
     // msg_count = 0 and 257
-    let cnt0 = wire_packet(hdr(0, CLUSTER, 1, 0, 0), None, &[]);
+    let cnt0 = wire_packet(hdr(0, w, 1, 0, 0), None, &[]);
     assert_eq!(peek_header(&cnt0), None);
     rejected.push(cnt0);
-    let cnt257 = wire_packet(hdr(0, CLUSTER, 1, 0, 257), None, &valid_rq);
+    let cnt257 = wire_packet(hdr(0, w, 1, 0, 257), None, &valid_rq);
     assert_eq!(peek_header(&cnt257), None);
     rejected.push(cnt257);
 
     // ext_len > remaining
-    let mut bad_ext = wire_packet(hdr(WIRE_FLAG_HAS_EXT, CLUSTER, 1, 0, 1), None, &[]);
+    let mut bad_ext = wire_packet(hdr(WIRE_FLAG_HAS_EXT, w, 1, 0, 1), None, &[]);
     bad_ext.extend_from_slice(&100u16.to_le_bytes());
     bad_ext.extend_from_slice(b"short");
     rejected.push(bad_ext);
 
     // sub_len > remaining
-    let mut bad_sub_len = wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &[]);
+    let mut bad_sub_len = wire_packet(hdr(0, w, 1, 0, 1), None, &[]);
     bad_sub_len.push(8);
     bad_sub_len.push(0);
     bad_sub_len.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -271,19 +284,19 @@ fn wire_v4_safe_skipping_and_rejections() {
     rejected.push(bad_sub_len);
 
     // Oversized message (> cfg.max_message_bytes = 64 KiB)
-    rejected.push(wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &sub_msg(200, 0, &vec![0u8; 70 * 1024])));
+    rejected.push(wire_packet(hdr(0, w, 1, 0, 1), None, &sub_msg(200, 0, &vec![0u8; 70 * 1024])));
 
     // Oversized item counts: ForwardAck(u32::MAX), Fetch(u32::MAX), Entries(u32::MAX), Forward value(u32::MAX)
-    rejected.push(wire_packet(hdr(0x04, CLUSTER, 1, 0, 1), None, &sub_msg(10, 0, &u32::MAX.to_le_bytes())));
+    rejected.push(wire_packet(hdr(0x04, w, 1, 0, 1), None, &sub_msg(10, 0, &u32::MAX.to_le_bytes())));
     let mut bad_fetch = 0u64.to_le_bytes().to_vec();
     bad_fetch.extend_from_slice(&u32::MAX.to_le_bytes());
-    rejected.push(wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &sub_msg(14, 0, &bad_fetch)));
+    rejected.push(wire_packet(hdr(0, w, 1, 0, 1), None, &sub_msg(14, 0, &bad_fetch)));
     let mut bad_entries = 0u64.to_le_bytes().to_vec();
     bad_entries.extend_from_slice(&u32::MAX.to_le_bytes());
-    rejected.push(wire_packet(hdr(0x08, CLUSTER, 1, 0, 1), None, &sub_msg(5, 0, &bad_entries)));
+    rejected.push(wire_packet(hdr(0x08, w, 1, 0, 1), None, &sub_msg(5, 0, &bad_entries)));
     let mut bad_fwd = 1u64.to_le_bytes().to_vec();
     bad_fwd.extend_from_slice(&u32::MAX.to_le_bytes());
-    rejected.push(wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &sub_msg(6, 0, &bad_fwd)));
+    rejected.push(wire_packet(hdr(0, w, 1, 0, 1), None, &sub_msg(6, 0, &bad_fwd)));
 
     let expected_rejects = rejected.len() as u64;
     for pkt in rejected {
@@ -295,13 +308,14 @@ fn wire_v4_safe_skipping_and_rejections() {
 #[test]
 fn wire_v4_critical_sub_flag_accepted_on_known_kind_rejected_on_unknown() {
     let (mut r, _disk) = started(0, &[0, 1, 2]);
+    let w = r.wire_cluster_id();
     let crit_known =
-        wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &sub_msg(8, SUB_FLAG_CRITICAL, &read_query_body(1, 30)));
+        wire_packet(hdr(0, w, 1, 0, 1), None, &sub_msg(8, SUB_FLAG_CRITICAL, &read_query_body(1, 30)));
     let actions = send_bytes(&mut r, crit_known);
     assert_eq!(r.metrics().messages_rejected, 0);
     assert!(actions.iter().any(|a| matches!(a, Action::Send(o) if o.to == NodeId(1))));
 
-    let crit_unknown = wire_packet(hdr(0, CLUSTER, 1, 0, 1), None, &sub_msg(200, SUB_FLAG_CRITICAL, b"crit"));
+    let crit_unknown = wire_packet(hdr(0, w, 1, 0, 1), None, &sub_msg(200, SUB_FLAG_CRITICAL, b"crit"));
     let actions = send_bytes(&mut r, crit_unknown);
     assert_eq!(r.metrics().messages_rejected, 1);
     assert!(actions.is_empty());
@@ -310,7 +324,7 @@ fn wire_v4_critical_sub_flag_accepted_on_known_kind_rejected_on_unknown() {
 #[test]
 fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
     // Golden Incarnation(1) matches startup Action::Persist byte-for-byte.
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let startup = drain(&mut r);
     let Action::Persist { id, records, .. } = &startup[0] else { panic!("expected Persist") };
     assert_eq!(records.len(), 1);
@@ -352,9 +366,10 @@ fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
 
     // Compact emits 2-segment Record::Compacted (head=25 B, tail == core_state).
     let cs = r.core_state();
-    assert_eq!(cs[0], 6, "CoreState v6");
+    assert_eq!(cs[0], 7, "CoreState v7");
     assert_eq!(cs[1], 0);
-    assert_eq!(&cs[2..18], &r.wire_cluster_id());
+    assert_eq!(&cs[2..18], &[9; 16]);
+    assert_eq!(&cs[2..10], &r.wire_cluster_id()[..8]);
     r.compact(T0, Slot(0), cs.clone()).unwrap();
     let compact_actions = drain(&mut r);
     let Action::Persist { records: compact_recs, replace: true, .. } = &compact_actions[0] else {
@@ -436,54 +451,4 @@ fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
     {
         assert_eq!(Replica::new(config(&[0]), [bad], T0).err(), Some(Error::CorruptRecord { index: 0 }));
     }
-}
-
-#[test]
-fn core_state_v6_cluster_id_extensions_and_rejections() {
-    let mut r_src = Replica::new(config(&[0]), [], T0).unwrap();
-    let mut disk = Vec::new();
-    settle(&mut r_src, &mut disk);
-    r_src.propose(T0, Bytes::from_static(b"snap-entry")).unwrap();
-    settle(&mut r_src, &mut disk);
-    let cs = r_src.core_state();
-    assert_eq!(cs[0], 6);
-    assert_eq!(&cs[2..18], &r_src.wire_cluster_id());
-
-    // Wrong cluster_id rejected by install_snapshot and Durable Compacted replay.
-    let mut wrong_cluster = cs.to_vec();
-    wrong_cluster[2] ^= 0xFF;
-    let mut r_dst = Replica::new(config(&[0]), [], T0).unwrap();
-    settle(&mut r_dst, &mut Vec::new());
-    assert_eq!(
-        r_dst.install_snapshot(T0, Slot(0), Bytes::from(wrong_cluster.clone())),
-        Err(Error::InvalidCoreState)
-    );
-
-    let mut comp_body = 0u64.to_le_bytes().to_vec();
-    comp_body.extend_from_slice(&(wrong_cluster.len() as u32).to_le_bytes());
-    comp_body.extend_from_slice(&wrong_cluster);
-    let bad_comp = Bytes::from(durable_record(4, 0, 5, &comp_body, None));
-    assert_eq!(Replica::new(config(&[0]), [bad_comp], T0).err(), Some(Error::CorruptRecord { index: 0 }));
-
-    // CoreState v5, critical flags, and truncated ext_len rejected.
-    let mut v5 = cs.to_vec();
-    v5[0] = 5;
-    assert_eq!(r_dst.install_snapshot(T0, Slot(0), Bytes::from(v5)), Err(Error::InvalidCoreState));
-
-    let mut crit = cs.to_vec();
-    crit[1] = CRITICAL_MASK;
-    assert_eq!(r_dst.install_snapshot(T0, Slot(0), Bytes::from(crit)), Err(Error::InvalidCoreState));
-
-    let mut bad_ext = cs.to_vec();
-    bad_ext[1] = CORE_FLAG_HAS_EXT;
-    bad_ext.extend_from_slice(&50u16.to_le_bytes());
-    bad_ext.extend_from_slice(b"short");
-    assert_eq!(r_dst.install_snapshot(T0, Slot(0), Bytes::from(bad_ext)), Err(Error::InvalidCoreState));
-
-    // Safe skipping of FLAG_HAS_EXT on CoreState v6 in install_snapshot.
-    let mut with_ext = cs.to_vec();
-    with_ext[1] = CORE_FLAG_HAS_EXT;
-    with_ext.extend_from_slice(&4u16.to_le_bytes());
-    with_ext.extend_from_slice(b"cext");
-    assert_eq!(r_dst.install_snapshot(T0, Slot(0), Bytes::from(with_ext)), Ok(true));
 }

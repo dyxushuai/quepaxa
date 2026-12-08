@@ -22,7 +22,7 @@
 
 mod back;
 mod batches;
-#[cfg(any(test, feature = "model"))]
+#[cfg(any(test, quepaxa_model))]
 mod checks;
 #[cfg(test)]
 mod tests;
@@ -36,17 +36,8 @@ use crate::dedup::Dedup;
 use crate::proposal::ValueKey;
 use crate::types::{NodeId, ProposalId, Slot, Timestamp};
 
-#[cfg(test)]
-pub(super) struct BatchView {
-    pub(super) seq: u64,
-    pub(super) key: ValueKey,
-    pub(super) slot: Option<u64>,
-    pub(super) handed: bool,
-    pub(super) entries: Vec<(NodeId, u64, ProposalId)>,
-}
-
 /// A batch this replica proposes, in at most one slot at a time until it is decided.
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub(super) struct LocalBatch {
     pub(super) key: ValueKey,
     pub(super) value: Bytes,
@@ -100,6 +91,8 @@ pub(super) struct Own {
     /// Whether it was hedged: its commit latency is not an ordinary one.
     pub(super) hedged: bool,
     pub(super) at: At,
+    /// Encoded weight in bytes when submitted.
+    bytes: u32,
     /// A copy of it went outside `at` and the batches in a slot: re-queued from a batch it
     /// had already left (#187 D2), handed back by a deputy (D3), or kept by a batch out of
     /// its slot (D4).
@@ -107,7 +100,7 @@ pub(super) struct Own {
 }
 
 /// `at` and `copied` follow from the queues, or from history: not part of the fingerprint.
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 impl core::hash::Hash for Own {
     fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
         (self.since, self.kind, self.hedged).hash(h);
@@ -122,12 +115,15 @@ pub(super) struct Left {
     pub(super) own: Own,
 }
 
-#[cfg_attr(feature = "model", derive(Clone))]
+#[cfg_attr(quepaxa_model, derive(Clone))]
 pub(super) struct Entries {
     me: NodeId,
     incarnation: u64,
     pending: VecDeque<Piece>,
     relayed: VecDeque<Piece>,
+    pending_bytes: u32,
+    relayed_bytes: u32,
+    own_bytes: u32,
     oldest_pending: Option<Timestamp>,
     oldest_relayed: Option<Timestamp>,
     forwarded: BTreeMap<ProposalId, (Item, Timestamp)>,
@@ -145,16 +141,16 @@ pub(super) struct Entries {
     /// dedup state grew or was replaced while one waited.
     prune_due: bool,
     /// Own entries that entered and left, for E2 (`checks.rs`).
-    #[cfg(any(test, feature = "model"))]
+    #[cfg(any(test, quepaxa_model))]
     flow: (u64, u64),
     /// Suspected entry combinations seen, for verification only (`checks.rs`).
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     pub(super) probes: checks::Probes,
 }
 
 /// The counters follow from the rest, or from history (`prune_due`), and the probes only
 /// count: none of them is part of the replica's fingerprint, so exploring sees the same states.
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 impl core::hash::Hash for Entries {
     fn hash<H: core::hash::Hasher>(&self, h: &mut H) {
         (&self.pending, &self.relayed, &self.forwarded, &self.batches, &self.own, self.next_batch).hash(h);
@@ -183,6 +179,9 @@ impl Entries {
             incarnation,
             pending: VecDeque::new(),
             relayed: VecDeque::new(),
+            pending_bytes: 0,
+            relayed_bytes: 0,
+            own_bytes: 0,
             oldest_pending: None,
             oldest_relayed: None,
             forwarded: BTreeMap::new(),
@@ -194,9 +193,9 @@ impl Entries {
             foreign: 0,
             changes: 0,
             prune_due: false,
-            #[cfg(any(test, feature = "model"))]
+            #[cfg(any(test, quepaxa_model))]
             flow: (0, 0),
-            #[cfg(feature = "model")]
+            #[cfg(quepaxa_model)]
             probes: checks::Probes::default(),
         }
     }
@@ -222,8 +221,9 @@ impl Entries {
     /// Own entry `id` leaves `own`.
     fn leave(&mut self, id: ProposalId) -> Option<Left> {
         let own = self.own.remove(&id)?;
+        self.own_bytes = self.own_bytes.saturating_sub(own.bytes);
         self.changes -= usize::from(own.kind == Kind::Reconfigure);
-        #[cfg(any(test, feature = "model"))]
+        #[cfg(any(test, quepaxa_model))]
         {
             self.flow.1 += 1;
         }
@@ -234,12 +234,14 @@ impl Entries {
 
     fn push_pending(&mut self, p: Piece) {
         self.changes += usize::from(piece_is_change(&p));
+        self.pending_bytes = self.pending_bytes.saturating_add(batch::piece_weight(&p) as u32);
         self.pending.push_back(p);
     }
 
     fn push_relayed(&mut self, p: Piece) {
         self.changes += usize::from(piece_is_change(&p));
         self.foreign += usize::from(piece_origin(&p) != self.me);
+        self.relayed_bytes = self.relayed_bytes.saturating_add(batch::piece_weight(&p) as u32);
         self.relayed.push_back(p);
     }
 
@@ -247,12 +249,17 @@ impl Entries {
         let p = if relayed { self.relayed.pop_front() } else { self.pending.pop_front() }?;
         self.changes -= usize::from(piece_is_change(&p));
         self.foreign -= usize::from(relayed && piece_origin(&p) != self.me);
+        let w = batch::piece_weight(&p) as u32;
         if relayed {
+            self.relayed_bytes = self.relayed_bytes.saturating_sub(w);
             if self.relayed.is_empty() {
                 self.oldest_relayed = None;
             }
-        } else if self.pending.is_empty() {
-            self.oldest_pending = None;
+        } else {
+            self.pending_bytes = self.pending_bytes.saturating_sub(w);
+            if self.pending.is_empty() {
+                self.oldest_pending = None;
+            }
         }
         Some(p)
     }
@@ -262,6 +269,11 @@ impl Entries {
     /// Own proposals awaiting commit.
     pub(super) fn own_len(&self) -> usize {
         self.own.len()
+    }
+
+    /// Total encoded weight in bytes of own proposals awaiting commit.
+    pub(super) fn own_bytes(&self) -> usize {
+        self.own_bytes as usize
     }
 
     /// Whether no local proposals, queued pieces, forwards, or local batches remain.
@@ -359,9 +371,11 @@ impl Entries {
 
     /// `propose` and the like queued an entry of this replica's.
     pub(super) fn submit(&mut self, now: Timestamp, item: Item) {
-        let own = Own { since: now, kind: item.kind, hedged: false, at: At::Pending, copied: false };
+        let bytes = batch::piece_weight(&Piece::Entry(item.clone())) as u32;
+        let own = Own { since: now, kind: item.kind, hedged: false, at: At::Pending, bytes, copied: false };
         self.own.insert(item.entry.id, own);
-        #[cfg(any(test, feature = "model"))]
+        self.own_bytes = self.own_bytes.saturating_add(bytes);
+        #[cfg(any(test, quepaxa_model))]
         {
             self.flow.0 += 1;
         }
@@ -376,21 +390,24 @@ impl Entries {
 
     /// A follower handed pieces (inline entries and references) to this replica: into
     /// `pending` (to hand on, or as the leader) or `relayed` (as a deputy), unless that
-    /// queue would exceed `cap`. An own entry among them is a copy.
-    pub(super) fn received(
+    /// queue would exceed `cap` or `bytes_cap`. An own entry among them is a copy.
+    pub(super) fn received_capped(
         &mut self,
         pieces: Vec<Piece>,
         to_pending: bool,
         cap: usize,
+        bytes_cap: usize,
         now: Timestamp,
     ) -> bool {
-        #[cfg(feature = "model")]
+        #[cfg(quepaxa_model)]
         {
             let own = pieces.iter().filter(|p| matches!(p, Piece::Entry(i) if self.mine(i)));
             self.probes.d3 += own.count() as u64;
         }
         let queued = if to_pending { self.pending.len() } else { self.relayed.len() };
-        if queued + pieces.len() > cap {
+        let incoming_bytes: usize = pieces.iter().map(batch::piece_weight).sum();
+        let queued_bytes = if to_pending { self.pending_bytes } else { self.relayed_bytes } as usize;
+        if queued + pieces.len() > cap || queued_bytes.saturating_add(incoming_bytes) > bytes_cap {
             return false; // the origin hedges
         }
         for p in &pieces {
@@ -402,16 +419,19 @@ impl Entries {
             }
         }
         self.changes += pieces.iter().filter(|p| piece_is_change(p)).count();
+        let add = incoming_bytes.min(u32::MAX as usize) as u32;
         if to_pending {
             if self.pending.is_empty() && !pieces.is_empty() {
                 self.oldest_pending = Some(now);
             }
+            self.pending_bytes = self.pending_bytes.saturating_add(add);
             self.pending.extend(pieces);
         } else {
             if self.relayed.is_empty() && !pieces.is_empty() {
                 self.oldest_relayed = Some(now);
             }
             self.foreign += pieces.iter().filter(|p| piece_origin(p) != self.me).count();
+            self.relayed_bytes = self.relayed_bytes.saturating_add(add);
             self.relayed.extend(pieces);
         }
         true
@@ -425,6 +445,7 @@ impl Entries {
             return Vec::new();
         }
         let mut pieces: Vec<Piece> = self.pending.drain(..).collect();
+        self.pending_bytes = 0;
         self.oldest_pending = None;
         self.changes -= pieces.iter().filter(|p| piece_is_change(p)).count();
         let (me, inc) = (self.me, self.incarnation);
@@ -449,7 +470,7 @@ impl Entries {
             let earlier = self.forwarded.insert(id, (i.clone(), now));
             if let Some((_, old_at)) = earlier {
                 self.forwarded_by_time.remove(&(old_at, id));
-                #[cfg(feature = "model")]
+                #[cfg(quepaxa_model)]
                 if old_at < now {
                     self.probes.d2_restarts += 1;
                 }

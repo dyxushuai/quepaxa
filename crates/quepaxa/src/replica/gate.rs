@@ -15,7 +15,7 @@ use crate::codec::coalesce_outbound;
 use crate::frame::Frame;
 use crate::types::PersistId;
 
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 struct InFlight<E> {
     id: u64,
     effects: Vec<E>,
@@ -23,14 +23,14 @@ struct InFlight<E> {
 }
 
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 enum IncarnationDurability {
     Pending,
     Durable { last_acked: u64 },
 }
 
 #[derive(Default)]
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 enum PendingWrites {
     #[default]
     Empty,
@@ -62,7 +62,7 @@ impl PendingWrites {
     }
 }
 
-#[cfg_attr(feature = "model", derive(Clone, Hash))]
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub(super) struct Gate<E> {
     next_persist: u64,
     durability: IncarnationDurability,
@@ -355,6 +355,7 @@ mod tests {
                 from: NodeId(0),
                 to: NodeId(1),
                 commit_index: slot,
+                from_incarnation: 1,
                 broadcast: false,
             };
             Outbound {

@@ -294,3 +294,40 @@ fn read_members_union_excludes_retired_past_epochs() {
     assert_eq!(s.read_members_union(Slot(from - 1)), &ids(&[0, 1, 2, 3]));
     assert_eq!(s.read_members_union(Slot(from)), &ids(&[1, 2, 3]));
 }
+
+#[test]
+fn decode_rejects_oversized_history_and_epoch_zero_with_positive_from() {
+    use bytes::BufMut;
+    // Count n > LAG + 1 must be rejected before allocating history (40-byte header).
+    let mut oversized = alloc::vec::Vec::new();
+    oversized.put_u64_le(0); // epoch
+    oversized.put_u64_le(0); // epoch_from
+    oversized.put_u64_le(0); // generation
+    oversized.put_u32_le(0); // streak
+    oversized.put_u64_le(0); // quiet_until
+    oversized.put_u32_le(LAG as u32 + 2);
+    let oversized = bytes::Bytes::from(oversized);
+    assert_eq!(
+        Schedule::decode(&mut crate::wire::Reader::new(&oversized), &ids(&[0, 1, 2])).err(),
+        Some(crate::wire::DecodeError::BadTag)
+    );
+
+    // epoch == 0 && epoch_from > 0 must be rejected.
+    let mut bad_epoch = alloc::vec::Vec::new();
+    bad_epoch.put_u64_le(0); // epoch == 0
+    bad_epoch.put_u64_le(1); // epoch_from > 0
+    bad_epoch.put_u64_le(1); // generation >= epoch
+    bad_epoch.put_u32_le(0); // streak < ROTATE_AFTER
+    bad_epoch.put_u64_le(0); // quiet_until
+    bad_epoch.put_u32_le(1); // n == 1
+    bad_epoch.put_u64_le(0); // at == 0
+    bad_epoch.put_u32_le(3); // len
+    for n in 0..3u32 {
+        bad_epoch.put_u32_le(n);
+    }
+    let bad_epoch = bytes::Bytes::from(bad_epoch);
+    assert_eq!(
+        Schedule::decode(&mut crate::wire::Reader::new(&bad_epoch), &ids(&[0, 1, 2])).err(),
+        Some(crate::wire::DecodeError::BadTag)
+    );
+}

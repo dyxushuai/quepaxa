@@ -55,7 +55,7 @@ fn settle(n: &mut Node, inbox: &mut Inbox) {
 /// the apply thread has stopped.
 fn writes(count: usize, max_unwritten: u64, log: MemLog) -> Outcome {
     let cfg = Config::new([1; 16], NodeId(0), vec![NodeId(0)], [2; 32]);
-    let replica = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let replica = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let (events, rx) = tmpsc::channel(1);
     events.try_send(Ev::Written).unwrap();
     let mut inbox = Inbox::new(rx);
@@ -154,13 +154,15 @@ fn concurrent_snapshot_saves_keep_the_newest() {
 fn the_apply_handoff_keeps_the_order_under_every_schedule() {
     dfs(|| {
         let me = NodeId(0);
-        let entry = |id, value: &[u8]| quepaxa::Entry {
-            origin: me,
-            incarnation: 1,
-            id: ProposalId(id),
-            payload: Bytes::from(
-                Request::Put { key: b"k".to_vec(), value: value.to_vec(), prev_kv: false }.encode(),
-            ),
+        let entry = |id, value: &[u8]| {
+            quepaxa::Entry::new(
+                me,
+                1,
+                ProposalId(id),
+                Bytes::from(
+                    Request::Put { key: b"k".to_vec(), value: value.to_vec(), prev_kv: false }.encode(),
+                ),
+            )
         };
         let (events, _rx) = tmpsc::channel(1);
         let applier = Applier::new(me, 1, SnapshotWriter::new(&std::env::temp_dir()), events);

@@ -9,7 +9,7 @@ use quepaxa::{Action, Replica, Slot};
 #[test]
 fn reads_do_not_make_compacted_dedup_state_grow_with_completed_writes() {
     for read_every in [1, 1000] {
-        let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+        let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
         let mut disk = Vec::new();
         settle(&mut r, &mut disk);
         r.propose(T0, Bytes::new()).unwrap();

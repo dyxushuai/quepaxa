@@ -1,7 +1,7 @@
 diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.rs
 --- a/crates/quepaxa/src/replica/log.rs
 +++ b/crates/quepaxa/src/replica/log.rs
-@@ -37,7 +37,7 @@ impl Replica {
+@@ -38,7 +38,7 @@ impl Replica {
              RequestTarget::OutOfWindow => return,
              RequestTarget::Active => {
                  let refs = batch::refs(&proposal.value);
@@ -9,4 +9,4 @@ diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.
 +                if false && !refs.is_empty() && self.log_state.register_would_change(slot, step, &proposal) {
                      // Rule R (#172): apply a changing record only while holding every referenced
                      // data batch, writing its `Data` record ahead of `Recorder`.
-                     let Ok(missing) = self.custody.check_refs(&refs) else {
+                     match rules::check_rule_r(&self.custody, &refs) {

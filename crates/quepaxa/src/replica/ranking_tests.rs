@@ -118,7 +118,7 @@ fn leader(me: u32, order: &[u32]) -> Replica {
     let mut cfg = Config::new([3; 16], NodeId(me), members.clone(), [9; 32]);
     cfg.leader_order = members;
     cfg.placement = true;
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     r.handle(Timestamp(0), Input::Persisted(PersistId(0))).unwrap();

@@ -125,7 +125,7 @@ impl Cluster {
         let mut replicas: Vec<Option<Replica>> = Vec::with_capacity(n);
         for (i, cfg) in cfgs.iter().enumerate() {
             if start_live[i] {
-                replicas.push(Some(Replica::new(cfg.clone(), [], Timestamp(0)).expect("valid cfg")));
+                replicas.push(Some(Replica::bootstrap(cfg.clone(), Timestamp(0)).expect("valid cfg")));
             } else {
                 replicas.push(None);
             }

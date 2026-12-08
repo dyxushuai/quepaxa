@@ -3,14 +3,14 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use bytes::Bytes;
-use quepaxa::{Replica, Slot, Timestamp};
+use quepaxa::{DropReason, PersistId, Replica, Slot, Timestamp};
 
-use super::{GroupSlot, MultiShard};
+use super::{GroupSlot, MultiAction, MultiShard};
 use crate::routing::shard_for_group;
 use crate::types::{GroupId, GroupRole, GroupSpec, MultiError};
 
 impl MultiShard {
-    /// Creates a fresh group on this shard (`Replica::new(spec.config, [], now)`).
+    /// Creates a fresh group on this shard (`Replica::bootstrap(spec.config, now)`).
     ///
     /// # Errors
     ///
@@ -18,7 +18,7 @@ impl MultiShard {
     /// [`MultiError::ClusterIdMismatch`], [`MultiError::Tombstoned`],
     /// [`MultiError::GroupAlreadyExists`], or [`MultiError::Replica`].
     pub fn create_group(&mut self, now: Timestamp, spec: GroupSpec) -> Result<(), MultiError> {
-        self.register_group(now, spec, |cfg, ts| Replica::new(cfg, [], ts), false)
+        self.register_group(now, spec, Replica::bootstrap, false)
     }
 
     /// Recovers an existing group from its durable records (`Replica::new(spec.config, durable, now)`).
@@ -113,7 +113,7 @@ impl MultiShard {
             deferred_poll_at: None,
             in_dirty: false,
             staged_actions: VecDeque::new(),
-            last_acked_persist: None,
+            next_persist_id: 0,
             in_flight_props: BTreeMap::new(),
             outstanding_bytes: 0,
             pending_reads: BTreeSet::new(),
@@ -172,6 +172,12 @@ impl MultiShard {
         self.shard_outstanding_proposals =
             self.shard_outstanding_proposals.saturating_sub(slot.in_flight_props.len());
         self.shard_outstanding_bytes = self.shard_outstanding_bytes.saturating_sub(slot.outstanding_bytes);
+        for &id in slot.in_flight_props.keys() {
+            self.detached_actions.push_back(MultiAction::Dropped { group, id, reason: DropReason::Fenced });
+        }
+        for &id in &slot.pending_reads {
+            self.detached_actions.push_back(MultiAction::Dropped { group, id, reason: DropReason::Fenced });
+        }
         self.metrics.groups_removed += 1;
         self.metrics.total_groups = self.slots.len() as u64;
         Ok(())
@@ -251,9 +257,7 @@ impl MultiShard {
         if !slot.fenced {
             slot.fenced = true;
             slot.deferred_poll_at = None;
-            let pid = slot
-                .last_acked_persist
-                .map_or(quepaxa::PersistId(0), |p| quepaxa::PersistId(p.0.saturating_add(1)));
+            let pid = PersistId(slot.next_persist_id);
             let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed(pid));
             self.persist_table.remove_pending_for(group);
             self.drain_group_actions(group);

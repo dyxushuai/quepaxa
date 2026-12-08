@@ -69,7 +69,7 @@ pub(crate) fn decode_change(b: &bytes::Bytes) -> Option<(u64, Vec<NodeId>)> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct Schedule {
     /// `(first slot it applies to, order)`, ascending; the first entry starts at slot 0.
     history: Vec<(u64, Vec<NodeId>)>,
@@ -286,8 +286,9 @@ impl Schedule {
         let epoch = r.u64()?;
         let epoch_from = r.u64()?;
         let generation = r.u64()?;
-        // Every epoch came from an applied change, which advanced the generation.
-        if generation < epoch {
+        // Every epoch came from an applied change, which advanced the generation; epoch 0 has
+        // epoch_from == 0.
+        if (epoch == 0 && epoch_from > 0) || generation < epoch {
             return Err(DecodeError::BadTag);
         }
         let streak = r.u32()?;
@@ -296,7 +297,10 @@ impl Schedule {
         }
         let quiet_until = r.u64()?;
         let n = r.u32()? as usize;
-        let mut history = Vec::new();
+        if n == 0 || n > (LAG as usize + 1) {
+            return Err(DecodeError::BadTag);
+        }
+        let mut history = Vec::with_capacity(n);
         for _ in 0..n {
             let from = r.u64()?;
             // Until the first change, every order is a permutation of the configured members.

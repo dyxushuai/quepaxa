@@ -303,10 +303,10 @@ mod tests {
     #[test]
     fn failed_report_fences_pipeline_and_discards_gated_messages() {
         let mut p = Persister::new();
-        let msg = quepaxa::Outbound {
-            to: quepaxa::NodeId(1),
-            frame: Frame::from_bytes(bytes::Bytes::from_static(b"gated")),
-        };
+        let msg = quepaxa::Outbound::new(
+            quepaxa::NodeId(1),
+            Frame::from_bytes(bytes::Bytes::from_static(b"gated")),
+        );
         p.queue(PersistId(1), vec![Frame::from_bytes(bytes::Bytes::from_static(b"r1"))], vec![msg], false);
         p.push_test_report(PersistId(1), false);
         let outcomes = p.drain_outcomes();

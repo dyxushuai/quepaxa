@@ -9,6 +9,7 @@
 mod actions;
 mod config;
 pub mod custody;
+pub mod disk;
 pub mod invariants;
 mod kv;
 pub mod model;
@@ -54,6 +55,9 @@ enum Event {
     Kill {
         node: usize,
     },
+    Blackout {
+        targets: Vec<usize>,
+    },
     Reorder,
     Tick,
 }
@@ -93,6 +97,10 @@ struct Node {
     emit_stuck: Option<(u64, u64)>,
     /// Durable application snapshot (survives crashes).
     snapshot: Option<Snapshot>,
+    /// Whether this node has persisted at least one durable record (`Replica::new` vs `bootstrap`).
+    has_persisted: bool,
+    /// Simulated byte-level torn tail `(stream, unstripped_bad_tail)` injected on crash.
+    torn_tail_stream: Option<(Vec<u8>, Bytes)>,
     /// Latest peer snapshot installed (its `through`).
     installed: Option<u64>,
     /// Local proposals of the current incarnation awaiting `Committed`.
@@ -117,6 +125,7 @@ pub struct Sim {
     queue: BinaryHeap<std::cmp::Reverse<(u64, u64, Event)>>,
     nodes: Vec<Node>,
     cut: BTreeSet<usize>,
+    directed_cut: BTreeSet<(usize, usize)>,
     faults_on: bool,
     /// The agreed log, as first committed by any replica.
     ledger: invariants::Ledger,
@@ -174,6 +183,8 @@ impl Sim {
                 next_commit: 0,
                 emit_stuck: None,
                 snapshot: None,
+                has_persisted: false,
+                torn_tail_stream: None,
                 installed: None,
                 outstanding: HashMap::new(),
                 incarnation_payloads: HashMap::new(),
@@ -191,6 +202,7 @@ impl Sim {
             queue: BinaryHeap::new(),
             nodes,
             cut: BTreeSet::new(),
+            directed_cut: BTreeSet::new(),
             faults_on: true,
             ledger: invariants::Ledger::default(),
             report: Report {
@@ -212,6 +224,9 @@ impl Sim {
         };
         if let Some((node, at)) = sim.cfg.kill {
             sim.push(at * MS, Event::Kill { node });
+        }
+        for (at, targets) in sim.cfg.blackouts.clone() {
+            sim.push(at * MS, Event::Blackout { targets });
         }
         if let Some((_, at, _)) = sim.cfg.reorder {
             sim.push(at * MS, Event::Reorder);
@@ -323,6 +338,7 @@ impl Sim {
     fn heal(&mut self) {
         self.faults_on = false;
         self.cut.clear();
+        self.directed_cut.clear();
         self.progress.clear();
         self.trace.line(format!("{} heal", self.now));
         for i in 0..self.nodes.len() {
@@ -390,8 +406,32 @@ impl Sim {
 
     fn start(&mut self, i: usize) {
         let cfg = self.config(i);
+        if let Some((stream, unstripped_tail)) = self.nodes[i].torn_tail_stream.take() {
+            if let Err(e) = disk::assert_unstripped_tail_rejected(
+                &cfg,
+                &self.nodes[i].durable,
+                unstripped_tail,
+                Timestamp(self.now),
+            ) {
+                panic!("{}", self.fail(&e));
+            }
+            let recovered = disk::recover_byte_log(&cfg, &stream, Timestamp(self.now))
+                .unwrap_or_else(|e| panic!("{}", self.fail(&format!("torn tail recovery failed: {e}"))));
+            assert_eq!(
+                recovered,
+                self.nodes[i].durable,
+                "{}",
+                self.fail("torn tail recovery altered committed prefix")
+            );
+            self.report.torn_tails_recovered += 1;
+        }
         let records = self.nodes[i].durable.clone();
-        let replica = Replica::new(cfg, records, Timestamp(self.now)).expect("durable records must recover");
+        let replica = if !self.nodes[i].has_persisted && records.is_empty() {
+            Replica::bootstrap(cfg, Timestamp(self.now)).expect("fresh bootstrap must succeed")
+        } else {
+            assert!(!records.is_empty(), "{}", self.fail(&format!("amnesia on n{i}: durable records empty")));
+            Replica::new(cfg, records, Timestamp(self.now)).expect("durable records must recover")
+        };
         let node = &mut self.nodes[i];
         node.replica = Some(replica);
         node.generation += 1;
@@ -438,12 +478,35 @@ impl Sim {
                 }
             } else {
                 let keep = self.rng.below(first.records.len() as u64 + 1) as usize;
+                let torn_candidate = (keep < first.records.len()
+                    && self.cfg.torn_tail_per_mille > 0
+                    && self.chance(self.cfg.torn_tail_per_mille))
+                .then(|| first.records[keep].to_bytes());
                 let prev = self.nodes[i].durable.len();
                 self.nodes[i].durable.extend(first.records.into_iter().take(keep).map(Frame::into_bytes));
                 self.custody.on_append(i, &self.nodes[i].durable[prev..]).map_err(|e| self.fail(&e))?;
+                if let Some(torn_bytes) = torn_candidate {
+                    let (stream, bad_tail) = if self.rng.below(2) == 0 && torn_bytes.len() > 1 {
+                        let cut_bytes = 1 + self.rng.below((torn_bytes.len() - 1) as u64) as usize;
+                        (
+                            disk::encode_with_torn_tail(&self.nodes[i].durable, &torn_bytes, 4 + cut_bytes),
+                            torn_bytes.slice(..cut_bytes),
+                        )
+                    } else {
+                        let pos = self.rng.below(torn_bytes.len() as u64) as usize;
+                        let mut bad = torn_bytes.to_vec();
+                        bad[pos] ^= 0x5A;
+                        let bad = Bytes::from(bad);
+                        (disk::encode_with_torn_tail(&self.nodes[i].durable, &bad, 4 + bad.len()), bad)
+                    };
+                    self.nodes[i].torn_tail_stream = Some((stream, bad_tail));
+                }
             }
         }
         let node = &mut self.nodes[i];
+        if !node.durable.is_empty() {
+            node.has_persisted = true;
+        }
         node.generation += 1;
         node.disk_busy_until = self.now;
         node.disk_next_group = None;
@@ -511,6 +574,11 @@ impl Sim {
                 }
             }
             Event::Kill { node } => self.crash(node)?,
+            Event::Blackout { targets } => {
+                if self.faults_on {
+                    self.blackout(&targets)?;
+                }
+            }
             Event::Reorder => self.reorder()?,
             Event::Deliver { to, bytes } if self.cpu_cost(to).is_some() => {
                 // Queued behind the messages before it, each handled once in arrival order;
@@ -546,6 +614,9 @@ impl Sim {
                 };
                 if let Err(e) = custody_check {
                     return Err(self.fail(&e));
+                }
+                if !n.durable.is_empty() {
+                    n.has_persisted = true;
                 }
                 for out in p.then {
                     self.net_send(node, &out);
@@ -620,6 +691,9 @@ impl Sim {
             return self.member();
         }
         let live: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].replica.is_some()).collect();
+        if live.is_empty() {
+            return self.member();
+        }
         live[self.rng.below(live.len() as u64) as usize]
     }
 
@@ -719,10 +793,70 @@ impl Sim {
             self.cut.clear();
             self.trace.line(format!("{} heal-partition", self.now));
         }
-        // Keep a majority up so the fault phase still makes progress.
-        let down = self.members.iter().filter(|&&m| self.nodes[m].replica.is_none()).count();
-        if down < (n - 1) / 2 && self.chance(self.cfg.crash) {
-            let i = self.member();
+        if self.cfg.asymmetric_partition > 0 && n > 2 {
+            if self.directed_cut.is_empty() && self.chance(self.cfg.asymmetric_partition) {
+                let from = self.member();
+                let mut to = self.member();
+                while to == from {
+                    to = self.member();
+                }
+                self.directed_cut.insert((from, to));
+                self.trace.line(format!("{} directed-cut {from}->{to}", self.now));
+            } else if !self.directed_cut.is_empty() && self.chance(40) {
+                self.directed_cut.clear();
+                self.trace.line(format!("{} heal-directed-cut", self.now));
+            }
+        }
+        if self.cfg.blackout > 0 && self.chance(self.cfg.blackout) {
+            if self.rng.below(2) == 0 {
+                self.blackout(&[])?;
+            } else {
+                let mut pool = self.members.clone();
+                let maj = n / 2 + 1;
+                while pool.len() > maj {
+                    let idx = self.rng.below(pool.len() as u64) as usize;
+                    pool.swap_remove(idx);
+                }
+                self.blackout(&pool)?;
+            }
+        } else {
+            // Keep a majority up so the fault phase still makes progress.
+            let down = self.members.iter().filter(|&&m| self.nodes[m].replica.is_none()).count();
+            if down < (n - 1) / 2 && self.chance(self.cfg.crash) {
+                let i = self.member();
+                self.crash(i)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn blackout(&mut self, targets: &[usize]) -> Result<(), String> {
+        let victims: Vec<usize> = if targets.is_empty() {
+            (0..self.nodes.len())
+                .filter(|&i| {
+                    self.nodes[i].replica.is_some()
+                        && !self.nodes[i].retired
+                        && self.cfg.kill.is_none_or(|(k, at)| !(k == i && self.now >= at * MS))
+                })
+                .collect()
+        } else {
+            targets
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    i < self.nodes.len()
+                        && self.nodes[i].replica.is_some()
+                        && !self.nodes[i].retired
+                        && self.cfg.kill.is_none_or(|(k, at)| !(k == i && self.now >= at * MS))
+                })
+                .collect()
+        };
+        if victims.is_empty() {
+            return Ok(());
+        }
+        self.trace.line(format!("{} blackout {victims:?}", self.now));
+        self.report.blackouts += 1;
+        for i in victims {
             self.crash(i)?;
         }
         Ok(())

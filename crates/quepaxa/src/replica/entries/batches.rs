@@ -51,7 +51,7 @@ impl Entries {
         self.batches.get(&key.seq).filter(|b| b.key == key).map(|b| &b.value)
     }
 
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     pub(in crate::replica) fn batch_count(&self) -> usize {
         self.batches.len()
     }

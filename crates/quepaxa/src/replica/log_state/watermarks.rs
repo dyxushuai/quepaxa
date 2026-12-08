@@ -9,7 +9,7 @@ use crate::types::Slot;
 /// Explicit compaction state: `floor == 0` iff no compaction/snapshot has been adopted, and
 /// `floor > 0` iff a validated `CoreState` covering `0..next` is retained.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) enum SnapshotFloor {
     Zero,
     Compacted { next: NonZeroU64, core_state: Bytes },
@@ -38,7 +38,7 @@ impl SnapshotFloor {
 /// - `floor <= held <= committed`
 /// - `emitted <= held` whenever no corrupt-content slot was skipped during emission.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub(super) struct Watermarks {
     pub(super) floor: SnapshotFloor,
     pub(super) emitted: u64,

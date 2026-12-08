@@ -94,7 +94,7 @@ fn build_old_cluster_checkpoint() -> (Slot, Bytes, Bytes) {
     let members = [0u32, 1, 2];
     let mut replicas: Vec<Replica> = members
         .iter()
-        .map(|&id| Replica::new(mk_cfg(old_cid, id, &members, &members), [], T0).unwrap())
+        .map(|&id| Replica::bootstrap(mk_cfg(old_cid, id, &members, &members), T0).unwrap())
         .collect();
     let mut disks = vec![Vec::new(); members.len()];
     drive_cluster(&mut replicas, &mut disks, &members, T0);
@@ -425,7 +425,7 @@ fn reused_node_id_across_multiple_old_incarnations_commits_without_dedup_collisi
     cfg.max_outstanding_proposals = 4;
 
     let mut disk = Vec::new();
-    let mut r = Replica::new(cfg.clone(), [], T0).unwrap();
+    let mut r = Replica::bootstrap(cfg.clone(), T0).unwrap();
     settle(&mut r, &mut disk);
 
     // Commit entries across 5 incarnations (> INCARNATIONS_KEPT = 4) so `dedup` retains 2..=5.

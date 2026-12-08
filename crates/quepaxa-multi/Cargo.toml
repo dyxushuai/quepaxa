@@ -15,10 +15,6 @@ keywords = ["consensus", "paxos", "multi-group", "replication", "no-std"]
 [lints]
 workspace = true
 
-[features]
-# Test support only: enables deterministic state fingerprinting for multi-group simulation.
-model = ["quepaxa/model"]
-
 [dependencies]
 bytes = { version = "1.12", default-features = false }
 quepaxa = { path = "../quepaxa", version = "1.0.0-rc.2" }

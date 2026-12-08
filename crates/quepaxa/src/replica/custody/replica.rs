@@ -110,6 +110,10 @@ impl Replica {
         proposal: Proposal,
         missing: &[Ref],
     ) {
+        let committed = self.log_state.committed();
+        if slot.0 < committed || slot.0 >= committed + 4 * self.window() {
+            return;
+        }
         let kept = {
             let entries = &self.entries;
             self.custody.park_request(slot, from, step, proposal, |id| entries.contains_ref(id))
@@ -168,6 +172,10 @@ impl Replica {
     }
 
     pub(in crate::replica) fn on_data(&mut self, _from: NodeId, id: DataId, bytes: Bytes) {
+        if !self.is_known_sender(id.origin) {
+            self.metrics.messages_rejected += 1;
+            return;
+        }
         let Ok(wakeups) = self.custody.on_data(id, bytes, self.log_state.dedup()) else {
             self.metrics.messages_rejected += 1;
             return;
@@ -175,8 +183,9 @@ impl Replica {
         self.metrics.messages_rejected += wakeups.rejected;
         for rf in wakeups.ready_forwards {
             let cap = self.forward_cap();
+            let bcap = self.forward_bytes_cap();
             let to_pending = matches!(rf.target, ForwardTarget::Pending);
-            if self.entries.received(rf.live_pieces, to_pending, cap, self.now) {
+            if self.entries.received_capped(rf.live_pieces, to_pending, cap, bcap, self.now) {
                 for live_id in rf.live_refs {
                     self.custody.keep_entry_ref(live_id);
                 }
@@ -232,12 +241,15 @@ impl Replica {
         let map: BTreeMap<DataId, Bytes> = content.into_iter().collect();
         for (i, p) in proposals.into_iter().enumerate() {
             let Some(slot) = first.0.checked_add(i as u64) else { break };
-            for r in batch::refs(&p.value) {
-                if let Some(bytes) = map.get(&r.id)
-                    && bytes.len() == r.len as usize
-                    && crc32c(bytes) == r.crc
-                {
-                    self.custody.stage_entry_batch(r.id, bytes.clone(), r.crc);
+            if self.log_state.can_learn(Slot(slot)) {
+                for r in batch::refs(&p.value) {
+                    if self.is_known_sender(r.id.origin)
+                        && let Some(bytes) = map.get(&r.id)
+                        && bytes.len() == r.len as usize
+                        && crc32c(bytes) == r.crc
+                    {
+                        self.custody.stage_entry_batch(r.id, bytes.clone(), r.crc);
+                    }
                 }
             }
             self.learn(Slot(slot), p, false, Some(from), false);
@@ -292,7 +304,7 @@ impl Replica {
         custody.raise_floor(next, |origin| schedule.knows(origin), dedup, |id| entries.contains_ref(id));
     }
 
-    #[cfg(any(test, feature = "model"))]
+    #[cfg(any(test, quepaxa_model))]
     pub(in crate::replica) fn check_fetch_slots(&self) -> Result<(), alloc::string::String> {
         self.custody.check_fetch_slots()
     }

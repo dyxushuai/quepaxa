@@ -20,7 +20,7 @@ Public APIs in `crates/quepaxa` and `crates/quepaxa-multi` forbid Raft-family te
 | `DataId` | Tuple `(origin: NodeId, incarnation: u64, seq: u64)` identifying an out-of-line data batch referenced by `ENTRY_REF` (`Config::inline_batch_bytes`). | None |
 | Epoch | Contiguous range of slots sharing one member set and initial leader order (`Epoch 0` comes from `Config`). Only `Action::Reconfigured` increments `epoch`, taking effect at `decided_slot + 64`. | `raft_term` (banned in public API) |
 | Generation | Monotonic count of schedule changes (applied reconfigurations and missed-slot rotations) used to reject stale changes with `DropReason::Superseded`. | None |
-| Incarnation | Per-replica monotonic restart counter (`Record::Incarnation`), incremented on each `Replica::new` recovery so new `ProposalId`s and top-priority `Reservation`s never collide with pre-crash state. | None |
+| Incarnation | Per-replica monotonic restart counter (`Record::Incarnation`), initialized at `1` on `Replica::bootstrap` and incremented on each `Replica::new` recovery so new `ProposalId`s and top-priority `Reservation`s never collide with pre-crash state. | None |
 | Reservation | Durable fence (`Record::Reservation { through }`) persisted before a preferred proposer uses `LEADER_PRIORITY` up to slot `through`. | None |
 | Hedging | Speculative proposal of forwarded entries by a follower when the target has not committed them: after `δ` (or `busy_delay` = `max(δ, min(4 * δ, hedge_max))` when another slot decided since the forward, measured from that decision if acknowledged), bounded at `4 * hedge_max` after the forward or disk recovery. | Election timeout |
 | Step-aside | Action where a target whose own disk stalls (`4 * δ`, capped at `hedge_max`, while peers still decide) stops acknowledging forwards and routes entries to the next member until its disk recovers. | Leader step-down |
@@ -36,8 +36,8 @@ Public APIs in `crates/quepaxa` and `crates/quepaxa-multi` forbid Raft-family te
 |---|---|
 | `GroupId` | `u64` logical consensus group identifier encoded in `cluster_id[0..8]` little-endian for `quepaxa-multi` routing. |
 | Shard (`MultiShard`) | Single-owner partition (`ShardId(u32)`) running a lock-free `quepaxa_multi::MultiShard` loop over its assigned groups (`shard_for_group`). |
-| `Router` | Zero-copy packet classifier inspecting the 38-byte Wire v4 header (`quepaxa::peek_header`) and mapping `cluster_id` to `(GroupId, ShardId)`. |
-| `PersistBatch` | Coalesced cross-group durability request (`BatchPersistId`, per-group `GroupPersist` records, and gated `then` frames) flushed in one group-commit sync. |
-| `SnapshotBudget` | Bounded permit allocator (`max_concurrent`, `max_inflight_bytes`, FIFO queue) isolating background neighbor snapshot transfers from foreground latency. |
+| `Router` | Zero-copy packet classifier inspecting the 50-byte Wire v5 header (`quepaxa::peek_header`) and mapping `cluster_id` to `(GroupId, ShardId)`. |
+| `PersistBatch` | Coalesced cross-group durability request (`BatchPersistId`, per-group `GroupPersist` records, and gated `then` frames) flushed in one group-commit sync and acknowledged in strict per-group FIFO order (Scheme A). |
+| `SnapshotBudget` | Bounded permit allocator (`max_concurrent`, `max_inflight_bytes`, bounded FIFO waiter queue deduplicated by `(group, peer)`) isolating background neighbor snapshot transfers from foreground latency. |
 | `SplitState` and `MergeState` | Deterministic apply-site lifecycle state machines in `quepaxa-multi` for online range splits and three-phase group merges (`Replica::read_barrier` drain before retiring source). |
 | `QWAL` | Segmented, 512-byte sector-aligned group-commit write-ahead log (`wal-<seq:016>.seg`) in `examples/kv-tokio/src/wal` (`VectoredSyncBackend` and Linux `IoUringBackend`). |

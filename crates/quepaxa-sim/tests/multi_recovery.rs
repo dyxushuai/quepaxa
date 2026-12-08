@@ -62,12 +62,16 @@ fn snapshot_needed_budget_install_and_recover_group_cluster_batches() {
     let members = vec![NodeId(0), NodeId(1), NodeId(2)];
 
     // Peers 0 and 1 run standalone Replicas, commit entries, and compact at `through`.
-    let mut p0 =
-        Replica::new(Config::new(gid.to_cluster_id(), NodeId(0), members.clone(), [1; 32]), [], Timestamp(0))
-            .unwrap();
-    let mut p1 =
-        Replica::new(Config::new(gid.to_cluster_id(), NodeId(1), members.clone(), [2; 32]), [], Timestamp(0))
-            .unwrap();
+    let mut p0 = Replica::bootstrap(
+        Config::new(gid.to_cluster_id(), NodeId(0), members.clone(), [1; 32]),
+        Timestamp(0),
+    )
+    .unwrap();
+    let mut p1 = Replica::bootstrap(
+        Config::new(gid.to_cluster_id(), NodeId(1), members.clone(), [2; 32]),
+        Timestamp(0),
+    )
+    .unwrap();
     let mut net = std::collections::VecDeque::<(u32, Bytes)>::new();
     let drive_two =
         |p0: &mut Replica, p1: &mut Replica, net: &mut std::collections::VecDeque<(u32, Bytes)>| {
@@ -164,8 +168,7 @@ fn snapshot_needed_budget_install_and_recover_group_cluster_batches() {
         .expect("expected SnapshotNeeded from compacted peer");
     assert!(snap_slot <= through);
 
-    let mut budget =
-        SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 8192 });
+    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig::new(1, 8192));
     let permit = budget
         .request(SnapshotRequest { group: gid, peer, through, estimated_bytes: 4096 })
         .expect("budget must grant permit");
@@ -176,9 +179,8 @@ fn snapshot_needed_budget_install_and_recover_group_cluster_batches() {
 
     // UnknownGroupMessage + recover_group_cluster + propose_batch.
     let g_new = GroupId(201);
-    let mut pkt_r = Replica::new(
+    let mut pkt_r = Replica::bootstrap(
         Config::new(GroupId(999).to_cluster_id(), NodeId(0), vec![NodeId(0), NodeId(1)], [8; 32]),
-        [],
         Timestamp(0),
     )
     .unwrap();

@@ -88,7 +88,7 @@ fn ack_all_persists(r: &mut Replica, disk: &mut Vec<Bytes>, now: Timestamp) -> V
 #[test]
 fn is_idle_and_next_deadline_none_across_single_and_three_member_lifecycle() {
     // 1-member lifecycle: new -> persist -> propose -> read_barrier -> compact -> recover_new_cluster.
-    let mut r1 = Replica::new(mk_cfg(*b"idle-single-0001", 0, &[0]), [], T0).unwrap();
+    let mut r1 = Replica::bootstrap(mk_cfg(*b"idle-single-0001", 0, &[0]), T0).unwrap();
     let mut d1 = Vec::new();
     assert!(!r1.is_idle(), "unread startup Persist must not be idle");
 
@@ -142,7 +142,7 @@ fn is_idle_and_next_deadline_none_across_single_and_three_member_lifecycle() {
     let init = [0u32, 1, 2, 3];
     let mut rs: Vec<Replica> = init
         .iter()
-        .map(|&id| Replica::new(mk_cfg(*b"idle-three-00003", id, &init), [], T0).unwrap())
+        .map(|&id| Replica::bootstrap(mk_cfg(*b"idle-three-00003", id, &init), T0).unwrap())
         .collect();
     let mut disks = vec![Vec::new(); 4];
     assert!(rs.iter().all(|r| !r.is_idle()));
@@ -198,7 +198,7 @@ fn is_idle_handles_placement_cooldown_observer_polling_and_storage_failure() {
         .map(|&id| {
             let mut cfg = mk_cfg(*b"idle-place-00004", id, &members);
             cfg.placement = true;
-            Replica::new(cfg, [], T0).unwrap()
+            Replica::bootstrap(cfg, T0).unwrap()
         })
         .collect();
     let mut disks = vec![Vec::new(); 3];
@@ -236,14 +236,14 @@ fn is_idle_handles_placement_cooldown_observer_polling_and_storage_failure() {
     // Active non-voting observer polling keeps `is_idle() == false` and `next_deadline().is_some()`.
     let mut obs_cfg = mk_cfg(*b"idle-place-00004", 10, &members);
     obs_cfg.follow_interval = 50 * MS;
-    let mut obs = Replica::new(obs_cfg, [], T0).unwrap();
+    let mut obs = Replica::bootstrap(obs_cfg, T0).unwrap();
     let mut obs_disk = Vec::new();
     ack_all_persists(&mut obs, &mut obs_disk, T0);
     assert!(!obs.is_idle(), "actively polling observer must not be idle");
     assert!(obs.next_deadline().is_some());
 
     // Input::StorageFailed: fenced replica has `is_idle() == false` AND `next_deadline() == None`.
-    let mut f = Replica::new(mk_cfg(*b"idle-fence-00005", 0, &[0]), [], T0).unwrap();
+    let mut f = Replica::bootstrap(mk_cfg(*b"idle-fence-00005", 0, &[0]), T0).unwrap();
     let mut f_disk = Vec::new();
     ack_all_persists(&mut f, &mut f_disk, T0);
     assert!(f.is_idle());
@@ -278,7 +278,7 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
                 let mut cfg = mk_cfg(*b"rtt-probe-000006", id, &members);
                 cfg.placement = true;
                 cfg.probe_peer_rtt = probe_peer_rtt;
-                Replica::new(cfg, [], T0).unwrap()
+                Replica::bootstrap(cfg, T0).unwrap()
             })
             .collect();
         let mut disks = vec![Vec::new(); 3];
@@ -309,7 +309,7 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
     let mut cfg = mk_cfg(*b"rtt-inject-00007", 0, &members);
     cfg.placement = true;
     cfg.probe_peer_rtt = false;
-    let mut r = Replica::new(cfg, [], T0).unwrap();
+    let mut r = Replica::bootstrap(cfg, T0).unwrap();
     let mut d = Vec::new();
     ack_all_persists(&mut r, &mut d, T0);
 
@@ -354,7 +354,7 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
         c.probe_peer_rtt = false;
         c.retransmit_interval = 10 * MS;
         c.hedge_max = SEC;
-        let mut rep = Replica::new(c, [], T0).unwrap();
+        let mut rep = Replica::bootstrap(c, T0).unwrap();
         let mut disk = Vec::new();
         ack_all_persists(&mut rep, &mut disk, T0);
         rep
@@ -403,13 +403,13 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
 
 #[test]
 fn replica_and_public_api_type_sizes_stay_bounded() {
-    #[cfg(not(feature = "model"))]
+    #[cfg(not(quepaxa_model))]
     assert!(
         core::mem::size_of::<Replica>() <= 2496,
         "Replica size {} exceeded 2496-byte budget",
         core::mem::size_of::<Replica>()
     );
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     assert!(
         core::mem::size_of::<Replica>() <= 2624,
         "Replica (model) size {} exceeded 2624-byte budget",
@@ -427,7 +427,7 @@ fn non_member_note_peer_rtt_does_not_seed_cold_request_rtt() {
     cfg.placement = false;
     cfg.retransmit_interval = 100 * MS;
     cfg.hedge_max = SEC;
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut disk = Vec::new();
     ack_all_persists(&mut r, &mut disk, Timestamp(0));
 

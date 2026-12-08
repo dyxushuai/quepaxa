@@ -1,16 +1,19 @@
-// crates/quepaxa/src/content.rs (`Store` loose cap, pin non-eviction, checkpoint written)
-// and active-waiter fetch custody (`Replica::raise_floor_content` / `fetch_refs_after`), ported
-// to Verus (verification/verus/prove.sh checks it).
+// crates/quepaxa/src/content.rs (`Store` loose cap, pin non-eviction, mismatch eviction,
+// checkpoint written) and active-waiter fetch custody (`Replica::raise_floor_content` /
+// `fetch_refs_after`), ported to Verus (verification/verus/prove.sh checks it).
 //
 // Proved:
 // (a) `loose_total` equals the exact sum of `len` over unpinned entries (`!kept && slot < floor`)
-//     and stays `<= cap` after every `insert`, `keep`, `release`, and `raise_floor`;
+//     and stays `<= cap` after every `insert`, `keep`, `release`, `evict_mismatched`, and
+//     `raise_floor`;
 // (b) no pinned entry (`kept || slot >= floor`) is ever evicted by `insert`, `release`, or `raise_floor`;
 // (c) `mark_checkpointed` marks `written` true iff `slot >= floor` without evicting pinned batches;
 // (d) `raise_floor_fetches` syncs every fetch slot to its lowest active waiter (`waiter_slot >= floor`),
 //     never dropping an active waiter whose previous stale slot fell below `floor` (#Bug Q1).
 //
 // DEV: modeled on one origin's entries in a `Vec` with distinct `id: u64` keys for solver tractability.
+// `Store::with_caps` also enforces a `global_cap` across origins, and `Replica::emit_commits`
+// fences on persistent batch decode failure instead of committing an empty batch.
 use vstd::prelude::*;
 
 verus! {
@@ -391,6 +394,37 @@ impl Store {
         if was_unpinned {
             self.loose = self.loose + h.len;
             self.trim();
+        }
+    }
+
+    pub fn evict_mismatched(&mut self, id: u64)
+        requires old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).floor == old(self).floor,
+            forall|pid: u64| pid != id && has_pinned(old(self).batches@, pid, old(self).floor)
+                ==> has_pinned(final(self).batches@, pid, final(self).floor),
+    {
+        let Some(idx) = self.find(id) else { return };
+        let h = self.batches[idx];
+        let ghost old_seq = self.batches@;
+        if !h.pinned_exec(self.floor) {
+            proof { lemma_sum_loose_entry_le(old_seq, idx as int, self.floor); }
+            self.loose = self.loose - h.len;
+        }
+        self.batches.remove(idx);
+        proof {
+            lemma_sum_loose_remove(old_seq, idx as int, self.floor);
+            assert forall|pid: u64| pid != id && has_pinned(old_seq, pid, self.floor)
+                implies has_pinned(self.batches@, pid, self.floor) by {
+                let k = choose|k: int| 0 <= k < old_seq.len() && old_seq[k].id == pid && old_seq[k].pinned(self.floor);
+                assert(k != idx as int);
+                if k < idx as int {
+                    assert(self.batches@[k] == old_seq[k]);
+                } else {
+                    assert(self.batches@[k - 1] == old_seq[k]);
+                }
+            }
         }
     }
 

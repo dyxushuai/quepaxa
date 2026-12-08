@@ -14,10 +14,12 @@ fn a_member_is_replaced_and_the_removed_replica_exits_by_itself() {
     for k in 0..10 {
         assert_eq!(c.request(1, &format!("PUT k{k} v{k}")), "OK");
     }
+    // Public client port must refuse admin commands (K7).
+    assert!(c.request_once(1, "RECONFIGURE 1,2,3").starts_with("ERR"));
     // A replica without an address would be decided all the same and never reached.
-    assert!(c.request_once(1, "RECONFIGURE 1,2,9").starts_with("ERR unknown replica 9"));
+    assert!(c.admin_request_once(1, "RECONFIGURE 1,2,9").starts_with("ERR unknown replica 9"));
     // Replace 0 with 3, which becomes the preferred leader.
-    assert_eq!(c.request(1, "RECONFIGURE 1,2,3 LEADERS 3,1,2"), "OK");
+    assert_eq!(c.admin_request(1, "RECONFIGURE 1,2,3 LEADERS 3,1,2"), "OK");
     // The change takes effect 64 slots after it is decided.
     for k in 10..80 {
         assert_eq!(c.request(1 + k % 2, &format!("PUT k{k} v{k}")), "OK");
@@ -42,7 +44,7 @@ fn a_non_voting_observer_follows_and_reads_across_reconfigurations() {
 
     // Reorder the voting leaders: observer 3 was never a voting member, so it must stay
     // running (never exit on Retired) and continue following and serving reads.
-    assert_eq!(c.request(0, "LEADERS 2,1,0"), "OK");
+    assert_eq!(c.admin_request(0, "LEADERS 2,1,0"), "OK");
     for k in 10..85 {
         assert_eq!(c.request(k % 3, &format!("PUT o{k} val{k}")), "OK");
     }

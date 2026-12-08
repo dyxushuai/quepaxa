@@ -42,7 +42,7 @@ static void enqueue(uint32_t to, qpx_bytes head, qpx_bytes tail) {
   net[net_len].len = total;
   qpx_packet_header hdr;
   assert(qpx_peek_header(net[net_len].data, total, &hdr) == QPX_OK);
-  assert(hdr.version == 4);
+  assert(hdr.version == 5);
   assert(memcmp(hdr.cluster_id, expected_wire_id, 16) == 0);
   assert(hdr.msg_count >= 1);
   assert(hdr.outbound_class >= QPX_OUTBOUND_CONTROL && hdr.outbound_class <= QPX_OUTBOUND_BULK);
@@ -99,8 +99,8 @@ static void drain(qpx_replica **r, int i) {
 }
 
 int main(void) {
-  assert(QPX_ABI_VERSION_MAJOR == 1 && QPX_ABI_VERSION_MINOR == 1);
-  assert(qpx_abi_version() == 0x00010001u);
+  assert(QPX_ABI_VERSION_MAJOR == 1 && QPX_ABI_VERSION_MINOR == 2);
+  assert(qpx_abi_version() == 0x00010002u);
   assert(qpx_abi_version() == ((QPX_ABI_VERSION_MAJOR << 16) | QPX_ABI_VERSION_MINOR));
   uint32_t members[N] = {0, 1, 2};
   qpx_replica *r[N];
@@ -111,6 +111,7 @@ int main(void) {
     check(qpx_config_new((const uint8_t *)"c-smoke-cluster!", (uint32_t)i, members, N, seed, &cfg),
           "qpx_config_new");
     check(qpx_config_set(cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 16), "qpx_config_set");
+    check(qpx_config_set(cfg, QPX_CONFIG_BOOTSTRAP, 1), "qpx_config_set bootstrap");
     check(qpx_replica_new(cfg, NULL, 0, 0, &r[i]), "qpx_replica_new");
     qpx_config_free(cfg); /* the replica keeps its own copy */
     uint8_t idle = 1;
@@ -223,6 +224,7 @@ int main(void) {
   check(qpx_config_new((const uint8_t *)"c-smoke-cluster!", 2, members, N, snap_seed, &snap_cfg),
         "qpx_config_new snap");
   check(qpx_config_set(snap_cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 16), "qpx_config_set snap");
+  check(qpx_config_set(snap_cfg, QPX_CONFIG_BOOTSTRAP, 1), "qpx_config_set snap bootstrap");
   qpx_replica *r_snap = NULL;
   check(qpx_replica_new(snap_cfg, NULL, 0, 0, &r_snap), "qpx_replica_new snap");
   qpx_config_free(snap_cfg);

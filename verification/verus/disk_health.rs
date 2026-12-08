@@ -1,5 +1,6 @@
-// crates/quepaxa/src/replica/disk.rs, with the step-aside latch of watch.rs (`check_aside`)
-// and the hold in `late` (`late_at`), ported to Verus (verification/verus/prove.sh checks it).
+// crates/quepaxa/src/replica/watch/disk.rs, with the step-aside latch of watch.rs
+// (`check_aside`) and the hold in watch/replica.rs (`late`), ported to Verus
+// (verification/verus/prove.sh checks it).
 //
 // The port keeps the original's logic statement by statement, except where marked DEV.
 // Timestamps are u64 nanoseconds. Ghost history records every event the replica feeds the

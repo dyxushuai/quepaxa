@@ -3,15 +3,19 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IoSlice};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use quepaxa::{Frame, PersistId};
 use quepaxa_multi::{GroupId, PersistBatch, ShardId};
 
 use super::format::{
-    BatchGroupRef, EncodedBatch, FLAG_INTERNAL, FLAG_RELOCATION, SECTOR_SIZE, WalRecovery, recover_dir,
-    scan_segment_for_groups, segment_file_name,
+    BatchGroupRef, EncodedBatch, FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, GROUP_SUBHEADER_LEN,
+    SECTOR_SIZE, WalRecovery, segment_file_name,
 };
+use super::recovery::{
+    create_dir_durably, create_preallocated_segment, recover_dir, scan_segment_for_groups, sync_dir,
+};
+use super::tombstones::save_tombstones;
 use super::vectored::{self, WalBackend};
 
 /// Configuration for [`WalWriter`] and [`super::WalEngine`].
@@ -66,6 +70,8 @@ pub struct WalMetrics {
     pub gc_relocated_groups: u64,
     /// Relocation batches written by GC.
     pub gc_relocated_batches: u64,
+    /// Number of non-fatal `maybe_gc` errors isolated from already-synced batches.
+    pub gc_failures: u64,
     /// Currently live segment files on disk.
     pub live_segments: usize,
 }
@@ -82,12 +88,14 @@ pub struct WalWriter<B: WalBackend> {
     group_pins: BTreeMap<GroupId, u64>,
     group_max_seg: BTreeMap<GroupId, u64>,
     seg_pin_counts: BTreeMap<u64, usize>,
+    tombstones: BTreeSet<GroupId>,
     next_internal_batch: u64,
     batches_submitted: u64,
     segments_created: u64,
     segments_deleted: u64,
     gc_relocated_groups: u64,
     gc_relocated_batches: u64,
+    gc_failures: u64,
 }
 
 impl<B: WalBackend> WalWriter<B> {
@@ -145,26 +153,49 @@ impl<B: WalBackend> WalWriter<B> {
                 group_pins: rec.group_pins.clone(),
                 group_max_seg: rec.group_max_seg.clone(),
                 seg_pin_counts,
+                tombstones: rec.tombstones.clone(),
                 next_internal_batch: 1,
                 batches_submitted: 0,
                 segments_created,
                 segments_deleted: 0,
                 gc_relocated_groups: 0,
                 gc_relocated_batches: 0,
+                gc_failures: 0,
             },
             rec,
         ))
     }
 
+    /// Returns whether `batch` contains any non-removed write for a tombstoned group (K16).
+    #[must_use]
+    pub fn batch_has_tombstone(&self, batch: &PersistBatch) -> bool {
+        batch.groups.iter().any(|g| self.tombstones.contains(&g.group))
+    }
+
+    /// Records a GC failure isolated from batch durability acks.
+    pub fn note_gc_failure(&mut self) {
+        self.gc_failures += 1;
+    }
+
     /// Writes one or more shard [`PersistBatch`]es in a single physical `write + fdatasync`
-    /// transaction, rotating segments and running GC when needed.
+    /// transaction without running segment GC (isolating GC errors from durability acks, K6).
     ///
     /// # Errors
     ///
-    /// Returns [`io::Error`] if encoding, segment rotation, or `write_batch_and_sync` fails.
-    pub fn write_coalesced(&mut self, batches: &[(ShardId, PersistBatch)]) -> io::Result<()> {
+    /// Returns [`io::Error`] if a group is tombstoned, or encoding, rotation, or disk sync fails.
+    pub fn write_coalesced_no_gc(&mut self, batches: &[(ShardId, PersistBatch)]) -> io::Result<()> {
         if batches.is_empty() {
             return Ok(());
+        }
+        for (_, batch) in batches {
+            for g in &batch.groups {
+                if self.tombstones.contains(&g.group) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("cannot write WAL batch for tombstoned group {:?}", g.group),
+                    ));
+                }
+            }
         }
         let mut encoded = Vec::with_capacity(batches.len());
         let mut total_aligned = 0usize;
@@ -205,15 +236,35 @@ impl<B: WalBackend> WalWriter<B> {
                 self.note_group_written(g.group, g.replace, seg);
             }
         }
-        self.maybe_gc()
+        Ok(())
     }
 
-    /// Appends a durable `GroupRemoved` marker and clears any segment pin held by `group`.
+    /// Writes one or more shard [`PersistBatch`]es in a single physical `write + fdatasync`
+    /// transaction, rotating segments and running isolated GC when needed.
     ///
     /// # Errors
     ///
-    /// Returns [`io::Error`] if writing, syncing, or GC fails.
+    /// Returns [`io::Error`] if a group is tombstoned or writing/syncing the batch fails.
+    #[allow(dead_code, reason = "used by WAL unit and regression tests")]
+    pub fn write_coalesced(&mut self, batches: &[(ShardId, PersistBatch)]) -> io::Result<()> {
+        self.write_coalesced_no_gc(batches)?;
+        if self.maybe_gc().is_err() {
+            self.gc_failures += 1;
+        }
+        Ok(())
+    }
+
+    /// Appends a durable `GroupRemoved` marker, updates `tombstones.bin`, and clears pins (K3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if persisting `tombstones.bin` or writing/syncing the marker fails.
     pub fn mark_group_removed(&mut self, group: GroupId) -> io::Result<()> {
+        let mut next_tombstones = self.tombstones.clone();
+        next_tombstones.insert(group);
+        save_tombstones(&self.cfg.dir, &next_tombstones)?;
+        self.tombstones = next_tombstones;
+
         let bid = self.next_internal_batch;
         self.next_internal_batch += 1;
         let entry =
@@ -229,7 +280,10 @@ impl<B: WalBackend> WalWriter<B> {
             self.decrement_pin(old_seq);
         }
         self.group_max_seg.remove(&group);
-        self.maybe_gc()
+        if self.maybe_gc().is_err() {
+            self.gc_failures += 1;
+        }
+        Ok(())
     }
 
     /// Forces segment GC until live segment count is at most `cfg.gc_segment_threshold`.
@@ -238,11 +292,12 @@ impl<B: WalBackend> WalWriter<B> {
     ///
     /// Returns [`io::Error`] if reading, relocating, syncing, or unlinking fails.
     pub fn maybe_gc(&mut self) -> io::Result<()> {
+        let initial_head = self.head_seq;
         while self.segments.len() > self.cfg.gc_segment_threshold {
             let Some(&oldest_seq) = self.segments.front() else {
                 break;
             };
-            if oldest_seq == self.head_seq {
+            if oldest_seq == self.head_seq || oldest_seq > initial_head {
                 break;
             }
             let pinned: BTreeSet<GroupId> =
@@ -274,6 +329,7 @@ impl<B: WalBackend> WalWriter<B> {
             segments_deleted: self.segments_deleted,
             gc_relocated_groups: self.gc_relocated_groups,
             gc_relocated_batches: self.gc_relocated_batches,
+            gc_failures: self.gc_failures,
             live_segments: self.segments.len(),
         }
     }
@@ -304,50 +360,122 @@ impl<B: WalBackend> WalWriter<B> {
         }
     }
 
-    fn relocate_pinned_groups(&mut self, pinned: &BTreeSet<GroupId>) -> io::Result<()> {
+    pub(crate) fn relocate_pinned_groups(&mut self, pinned: &BTreeSet<GroupId>) -> io::Result<()> {
         let max_seg =
             pinned.iter().filter_map(|g| self.group_max_seg.get(g).copied()).max().unwrap_or(self.head_seq);
         let mut accum: BTreeMap<GroupId, Vec<bytes::Bytes>> = BTreeMap::new();
+        let mut pending_reloc: BTreeMap<GroupId, Vec<bytes::Bytes>> = BTreeMap::new();
         for &seq in &self.segments {
             if seq > max_seg {
                 break;
             }
-            scan_segment_for_groups(&self.cfg.dir.join(segment_file_name(seq)), pinned, &mut accum)?;
+            scan_segment_for_groups(
+                &self.cfg.dir.join(segment_file_name(seq)),
+                pinned,
+                &mut accum,
+                &mut pending_reloc,
+            )?;
         }
-        if accum.is_empty() {
-            return Ok(());
-        }
-
         let frames_by_group: Vec<(GroupId, Vec<Frame>)> = accum
             .into_iter()
+            .filter(|(g, recs)| !self.tombstones.contains(g) && !recs.is_empty())
             .map(|(g, recs)| (g, recs.into_iter().map(Frame::from_bytes).collect()))
             .collect();
-        let refs: Vec<BatchGroupRef<'_>> = frames_by_group
-            .iter()
-            .map(|(g, recs)| BatchGroupRef {
-                group: *g,
-                persist_id: PersistId(0),
-                replace: true,
-                removed: false,
-                records: recs,
-            })
-            .collect();
+        if frames_by_group.is_empty() {
+            return Ok(());
+        }
+        let max_reloc_bytes = (self.cfg.segment_size / 2).clamp(4096, 8 * 1024 * 1024) as usize;
+        let mut chunks: Vec<Vec<(usize, bool, usize, usize)>> = Vec::new();
+        let mut cur_refs: Vec<(usize, bool, usize, usize)> = Vec::new();
+        let mut cur_bytes = 0usize;
+        for (g_idx, (_, recs)) in frames_by_group.iter().enumerate() {
+            let (mut rec_start, mut first) = (0usize, true);
+            while rec_start < recs.len() {
+                let (mut rec_end, mut est) = (rec_start, GROUP_SUBHEADER_LEN);
+                while rec_end < recs.len() {
+                    let rec_sz = 4usize.saturating_add(recs[rec_end].len());
+                    if rec_end > rec_start && cur_bytes + est + rec_sz > max_reloc_bytes {
+                        break;
+                    }
+                    if rec_end == rec_start
+                        && !cur_refs.is_empty()
+                        && cur_bytes + est + rec_sz > max_reloc_bytes
+                    {
+                        chunks.push(std::mem::take(&mut cur_refs));
+                        cur_bytes = 0;
+                    }
+                    est = est.saturating_add(rec_sz);
+                    rec_end += 1;
+                    if cur_bytes + est >= max_reloc_bytes {
+                        break;
+                    }
+                }
+                cur_refs.push((g_idx, first, rec_start, rec_end));
+                cur_bytes = cur_bytes.saturating_add(est);
+                first = false;
+                rec_start = rec_end;
+                if cur_bytes >= max_reloc_bytes {
+                    chunks.push(std::mem::take(&mut cur_refs));
+                    cur_bytes = 0;
+                }
+            }
+        }
+        if !cur_refs.is_empty() {
+            chunks.push(cur_refs);
+        }
+        let multi = chunks.len() > 1;
+        let flags = if multi { FLAG_RELOCATION | FLAG_RELOC_PARTIAL } else { FLAG_RELOCATION };
+        let mut first_seq: BTreeMap<GroupId, u64> = BTreeMap::new();
+        for chunk in &chunks {
+            let refs: Vec<BatchGroupRef<'_>> = chunk
+                .iter()
+                .map(|&(g_idx, replace, s, e)| BatchGroupRef {
+                    group: frames_by_group[g_idx].0,
+                    persist_id: PersistId(0),
+                    replace,
+                    removed: false,
+                    records: &frames_by_group[g_idx].1[s..e],
+                })
+                .collect();
+            let seg = self.write_internal_reloc_batch(flags, refs)?;
+            for &(g_idx, _, _, _) in chunk {
+                first_seq.entry(frames_by_group[g_idx].0).or_insert(seg);
+            }
+        }
+        if multi {
+            let commit_refs: Vec<BatchGroupRef<'_>> = frames_by_group
+                .iter()
+                .map(|(gid, _)| BatchGroupRef {
+                    group: *gid,
+                    persist_id: PersistId(0),
+                    replace: false,
+                    removed: false,
+                    records: &[],
+                })
+                .collect();
+            self.write_internal_reloc_batch(FLAG_RELOCATION, commit_refs)?;
+        }
+        let head = self.head_seq;
+        for (gid, _) in &frames_by_group {
+            self.note_group_written(*gid, true, first_seq[gid]);
+            self.group_max_seg.insert(*gid, head);
+        }
+        self.gc_relocated_groups += frames_by_group.len() as u64;
+        Ok(())
+    }
+
+    fn write_internal_reloc_batch(&mut self, flags: u16, refs: Vec<BatchGroupRef<'_>>) -> io::Result<u64> {
         let bid = self.next_internal_batch;
         self.next_internal_batch += 1;
-        let enc = EncodedBatch::encode(ShardId(u32::MAX), bid, FLAG_RELOCATION, refs)?;
+        let enc = EncodedBatch::encode(ShardId(u32::MAX), bid, flags, refs)?;
         if self.head_offset > 0 && self.head_offset + (enc.aligned_len() as u64) > self.cfg.segment_size {
             self.rotate_segment(self.cfg.segment_size.max(enc.aligned_len() as u64))?;
         }
         let slices = enc.io_slices();
         let written = self.backend.write_batch_and_sync(&self.head_file, self.head_offset, &slices)?;
         self.head_offset += written as u64;
-        let head = self.head_seq;
-        for (g, _) in &frames_by_group {
-            self.note_group_written(*g, true, head);
-        }
-        self.gc_relocated_groups += frames_by_group.len() as u64;
         self.gc_relocated_batches += 1;
-        Ok(())
+        Ok(self.head_seq)
     }
 
     fn rotate_segment(&mut self, min_size: u64) -> io::Result<()> {
@@ -361,38 +489,4 @@ impl<B: WalBackend> WalWriter<B> {
         self.segments_created += 1;
         Ok(())
     }
-}
-
-fn create_preallocated_segment(dir: &Path, seq: u64, size: u64) -> io::Result<File> {
-    let path = dir.join(segment_file_name(seq));
-    let file = OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
-    file.set_len(size)?;
-    file.sync_all()?;
-    sync_dir(dir)?;
-    Ok(file)
-}
-
-fn create_dir_durably(dir: &Path) -> io::Result<()> {
-    let dir = std::path::absolute(dir)?;
-    let created: Vec<PathBuf> = dir.ancestors().take_while(|d| !d.exists()).map(Path::to_path_buf).collect();
-    fs::create_dir_all(&dir)?;
-    for parent in dir.ancestors().skip(1) {
-        match sync_dir(parent) {
-            Err(e)
-                if e.kind() == io::ErrorKind::PermissionDenied
-                    && !created.iter().any(|c| c.parent() == Some(parent)) => {}
-            r => r?,
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
 }

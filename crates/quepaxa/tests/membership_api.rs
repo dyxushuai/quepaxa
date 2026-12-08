@@ -187,7 +187,7 @@ fn a_removed_replica_added_back_while_away_does_not_retire_on_a_stale_view() {
         let mut cfg = config(&[0, 1, 2]);
         cfg.id = NodeId(id);
         (cfg.max_batch_bytes, cfg.max_message_bytes) = (64, 1152);
-        Replica::new(cfg, [], T0).unwrap()
+        Replica::bootstrap(cfg, T0).unwrap()
     };
     let mut rs: Vec<Replica> = (0..4).map(small).collect();
     run_without(&mut rs, &[]);
@@ -538,7 +538,7 @@ fn a_restarted_replica_keeps_asking_until_a_majority_answers() {
         (cfg.id, cfg.seed) = (NodeId(id), [seed; 32]);
         cfg
     };
-    let mut rs: Vec<Replica> = (0..5).map(|i| Replica::new(five(i, 1), [], T0).unwrap()).collect();
+    let mut rs: Vec<Replica> = (0..5).map(|i| Replica::bootstrap(five(i, 1), T0).unwrap()).collect();
     let mut disks = vec![Vec::new(); 5];
     let run = |rs: &mut Vec<Replica>, disks: &mut Vec<Vec<Bytes>>, down: &[usize]| {
         let mut queue = std::collections::VecDeque::new();
@@ -659,7 +659,7 @@ fn a_restarted_replica_counts_answers_against_the_membership_it_catches_up_into(
 fn a_restarted_single_member_goes_quiet() {
     // Nobody to ask where the log is: no catch-up timer either.
     let mut durable = Vec::new();
-    let mut r = Replica::new(config(&[0]), [], T0).unwrap();
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     settle(&mut r, &mut durable);
     let mut r = Replica::new(config(&[0]), durable.clone(), T0).unwrap();
     settle(&mut r, &mut durable);

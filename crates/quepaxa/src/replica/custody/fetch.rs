@@ -4,13 +4,38 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use bytes::Bytes;
 
-use super::{Custody, FetchPhase, ForwardTarget, InFlightFetch, Parked, PendingForward};
+use super::{Custody, ForwardTarget, Parked};
 use crate::batch::{self, DataId, Piece, Ref};
 use crate::content::PinError;
 use crate::crc::crc32c;
 use crate::dedup::Dedup;
 use crate::proposal::Proposal;
 use crate::types::{NodeId, Slot, Timestamp};
+
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
+pub(super) struct PendingForward {
+    pub(super) from: NodeId,
+    pub(super) seq: u64,
+    pub(super) target: ForwardTarget,
+    pub(super) pieces: Vec<Piece>,
+    pub(super) expires_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(quepaxa_model, derive(Hash))]
+pub(super) enum FetchPhase {
+    Grace { send_at: Timestamp },
+    Sent { attempt: u32, retry_at: Timestamp },
+}
+
+#[cfg_attr(quepaxa_model, derive(Clone, Hash))]
+pub(super) struct InFlightFetch {
+    pub(super) slot: Slot,
+    pub(super) len: u32,
+    pub(super) crc: u32,
+    pub(super) first: NodeId,
+    pub(super) phase: FetchPhase,
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::replica) struct FetchTiming {
@@ -182,8 +207,7 @@ impl Custody {
                             }
                         }
                         Err(()) => {
-                            self.missing_log.remove(&slot);
-                            self.mismatched_log.insert(slot);
+                            self.evict_mismatched_refs(&refs);
                         }
                     }
                 }
@@ -399,7 +423,7 @@ impl Custody {
         fetches.chain(staged).min()
     }
 
-    #[cfg(any(test, feature = "model"))]
+    #[cfg(any(test, quepaxa_model))]
     pub(in crate::replica) fn check_fetch_slots(&self) -> Result<(), alloc::string::String> {
         for (&id, f) in &self.fetches {
             if f.slot.0 > crate::types::MAX_SLOT {

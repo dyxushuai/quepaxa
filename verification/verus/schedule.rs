@@ -12,8 +12,9 @@
 // nothing, and each change, carrying the generation it was computed from, installs at most
 // once. The generation and epoch never overflow.
 // Assumed: slots stay at most MAX_SLOT (the replica rejects larger ones), and a schedule
-// restored from a snapshot satisfies `inv` for the slots it covers (Schedule::fits, checked
-// when the snapshot's core state is decoded).
+// restored from a snapshot satisfies `inv` for the slots it covers (Schedule::fits and
+// bounded history length `1..=LAG + 1` with `epoch == 0 ==> epoch_from == 0`, checked
+// when CoreState v7 is decoded).
 //
 // Nodes are u32. Departures from the original's code, forced by what
 // vstd specifies, are marked DEV; VERIFICATION.md lists them. When schedule.rs changes,

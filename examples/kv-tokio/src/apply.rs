@@ -14,7 +14,6 @@ use crate::client::{Pending, Reply};
 use crate::kv::Kv;
 use crate::node::Ev;
 use crate::ops::{self, RangeReq, Request};
-use crate::peer_io::MAX_FRAME;
 use crate::storage::{SnapshotWriter, encode_snapshot};
 use crate::sync::mpsc::Receiver;
 use crate::sync::thread;
@@ -109,9 +108,7 @@ impl Applier {
     }
 
     /// Takes a snapshot (only the shard pointers are copied here) and encodes and writes it
-    /// on its own thread, so neither apply nor consensus waits for the fsync. Snapshots too
-    /// large for one peer frame are not saved (the log keeps growing instead), so a lagging
-    /// replica can always fetch the latest one.
+    /// on its own thread, so neither apply nor consensus waits for the fsync.
     fn snapshot(&mut self, through: u64, core: Bytes) {
         let kv = self.kv.snapshot();
         let (writer, events) = (self.snapshots.clone(), self.events.clone());
@@ -119,11 +116,7 @@ impl Applier {
             let bytes = Bytes::from(encode_snapshot(through, &core, &kv));
             // Unshare the shards now: until then writes to them wait in overlays.
             drop(kv);
-            let saved = if bytes.len() + 1 > MAX_FRAME {
-                Err(format!("{} bytes exceed the peer frame limit", bytes.len()))
-            } else {
-                writer.save(through, &bytes).map_err(|e| e.to_string())
-            };
+            let saved = writer.save(through, &bytes).map_err(|e| e.to_string());
             let _ = events.blocking_send(Ev::SnapshotSaved { through, core, bytes, saved });
         });
     }

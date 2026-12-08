@@ -89,7 +89,7 @@ fn split_pattern_a_starts_fresh_child_at_slot_zero_despite_parent_emit_skew() {
     let members = [0u32, 1, 2];
 
     let mut parent: Vec<Replica> =
-        members.iter().map(|&id| Replica::new(mk_cfg(parent_cid, id, &members), [], T0).unwrap()).collect();
+        members.iter().map(|&id| Replica::bootstrap(mk_cfg(parent_cid, id, &members), T0).unwrap()).collect();
     let mut p_disks = vec![Vec::new(); 3];
     drive_cluster(&mut parent, &mut p_disks, T0);
 
@@ -151,7 +151,7 @@ fn split_pattern_a_starts_fresh_child_at_slot_zero_despite_parent_emit_skew() {
     // Pattern A: every replica builds its child directly at Slot(0) from deterministic state at
     // `split_slot`, unaffected by parent `emitted_index` skew.
     let mut child: Vec<Replica> =
-        members.iter().map(|&id| Replica::new(mk_cfg(child_cid, id, &members), [], T1).unwrap()).collect();
+        members.iter().map(|&id| Replica::bootstrap(mk_cfg(child_cid, id, &members), T1).unwrap()).collect();
     let mut c_disks = vec![Vec::new(); 3];
     drive_cluster(&mut child, &mut c_disks, T1);
     for c in &child {
@@ -180,7 +180,7 @@ fn split_pattern_b_requires_synchronized_through_and_preserves_dedup_floor() {
     let members = [0u32, 1, 2];
 
     let mut parent: Vec<Replica> =
-        members.iter().map(|&id| Replica::new(mk_cfg(parent_cid, id, &members), [], T0).unwrap()).collect();
+        members.iter().map(|&id| Replica::bootstrap(mk_cfg(parent_cid, id, &members), T0).unwrap()).collect();
     let mut p_disks = vec![Vec::new(); 3];
     drive_cluster(&mut parent, &mut p_disks, T0);
 
@@ -248,10 +248,10 @@ fn merge_three_phase_drain_and_single_node_retirement() {
     let members = [0u32, 1, 2];
 
     let mut src: Vec<Replica> =
-        members.iter().map(|&id| Replica::new(mk_cfg(src_cid, id, &members), [], T0).unwrap()).collect();
+        members.iter().map(|&id| Replica::bootstrap(mk_cfg(src_cid, id, &members), T0).unwrap()).collect();
     let mut src_disks = vec![Vec::new(); 3];
     let mut dst: Vec<Replica> =
-        members.iter().map(|&id| Replica::new(mk_cfg(dst_cid, id, &members), [], T0).unwrap()).collect();
+        members.iter().map(|&id| Replica::bootstrap(mk_cfg(dst_cid, id, &members), T0).unwrap()).collect();
     let mut dst_disks = vec![Vec::new(); 3];
 
     drive_cluster(&mut src, &mut src_disks, T0);
@@ -318,7 +318,7 @@ fn merge_three_phase_drain_and_single_node_retirement() {
     let live = [0u32, 1, 2, 3];
     let mut live_rs: Vec<Replica> = live
         .iter()
-        .map(|&id| Replica::new(mk_cfg(*b"single-retire-03", id, &live), [], T0).unwrap())
+        .map(|&id| Replica::bootstrap(mk_cfg(*b"single-retire-03", id, &live), T0).unwrap())
         .collect();
     let mut live_disks = vec![Vec::new(); 4];
     drive_cluster(&mut live_rs, &mut live_disks, T0);
@@ -343,7 +343,7 @@ fn install_snapshot_resolves_covered_app_reconfigure_and_read_barrier() {
     let cid = *b"snap-barrier-001";
     let members = [0u32, 1, 2];
     let mut rs: Vec<Replica> =
-        members.iter().map(|&id| Replica::new(mk_cfg(cid, id, &members), [], T0).unwrap()).collect();
+        members.iter().map(|&id| Replica::bootstrap(mk_cfg(cid, id, &members), T0).unwrap()).collect();
     let mut disks = vec![Vec::new(); 3];
     drive_cluster(&mut rs, &mut disks, T0);
 

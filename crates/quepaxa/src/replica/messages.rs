@@ -35,13 +35,20 @@ impl Replica {
             from: self.me,
             to,
             commit_index: self.log_state.held(),
+            from_incarnation: self.incarnation,
             broadcast: false,
         };
         Outbound { to, frame: Message { env, body }.encode_frame() }
     }
 
     pub(super) fn encode_broadcast(&self, body: &Body) -> Frame {
-        Message::encode_broadcast_frame(self.wire.cluster_id, self.me, self.log_state.held(), body)
+        Message::encode_broadcast_frame(
+            self.wire.cluster_id,
+            self.me,
+            self.incarnation,
+            self.log_state.held(),
+            body,
+        )
     }
 
     /// A send that does not depend on durable state.
@@ -141,7 +148,33 @@ impl Replica {
     }
 
     #[inline]
-    fn is_known_sender(&self, from: NodeId) -> bool {
+    fn check_peer_incarnation(&mut self, from: NodeId, inc: u64) -> bool {
+        if let Some(map) = &self.peer_incarnations
+            && let Some(&prev) = map.0.get(&from)
+            && inc < prev
+        {
+            self.metrics.messages_rejected += 1;
+            return false;
+        }
+        self.peer_incarnations.get_or_insert_with(Default::default).0.insert(from, inc);
+        true
+    }
+
+    pub(super) fn prune_peer_incarnations(&mut self) {
+        for (origin, inc) in self.log_state.dedup().max_incarnations() {
+            let map = &mut self.peer_incarnations.get_or_insert_with(Default::default).0;
+            let e = map.entry(origin).or_insert(inc);
+            *e = (*e).max(inc);
+        }
+        if let Some(map) = &mut self.peer_incarnations {
+            map.0.retain(|&id, _| {
+                self.log_state.dedup().has_origin(id) || self.log_state.schedule().knows(id)
+            });
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_known_sender(&self, from: NodeId) -> bool {
         self.outside() || self.cfg.members.contains(&from) || self.log_state.schedule().knows(from)
     }
 
@@ -257,6 +290,9 @@ impl Replica {
             }
             return;
         }
+        if !self.check_peer_incarnation(from, env.from_incarnation) {
+            return;
+        }
         let outside = self.outside();
         let committed = self.log_state.committed();
         self.note_packet_heard(from, env.commit_index, committed, Self::should_tune_commit(&body));
@@ -282,6 +318,9 @@ impl Replica {
                     self.metrics.messages_rejected += 1;
                 }
             }
+            return;
+        }
+        if !self.check_peer_incarnation(from, env.from_incarnation) {
             return;
         }
         let outside = self.outside();
@@ -346,7 +385,7 @@ impl Replica {
                 break;
             }
         }
-        #[cfg(feature = "model")]
+        #[cfg(quepaxa_model)]
         self.probe_entries();
     }
 }

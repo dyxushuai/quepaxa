@@ -1,4 +1,4 @@
-//! Where entries are, checked at call boundaries (tests and feature `model` only; #187).
+//! Where entries are, checked at call boundaries (tests and `--cfg quepaxa_model` only; #187).
 //!
 //! `Entries::check` asserts E1, E2, E4 and E5, and `Replica::check_entries` adds E6;
 //! `Probes` counts the combinations suspected reachable (D1-D4) without asserting them, for
@@ -52,9 +52,9 @@ impl Replica {
             .check(may_hold_pending, self.log_state.dedup())
             .map_err(|e| format!("n{}: {e}", self.me.0))?;
         self.log_state.check_invariants(self.me).map_err(|e| format!("n{}: {e}", self.me.0))?;
-        if !self.custody.has_mismatched_log() && self.log_state.emitted() > self.log_state.held() {
+        if self.log_state.emitted() > self.log_state.held() {
             return Err(format!(
-                "n{}: L1: emitted {} > held {} without mismatched log",
+                "n{}: L1: emitted {} > held {}",
                 self.me.0,
                 self.log_state.emitted(),
                 self.log_state.held()
@@ -78,7 +78,7 @@ impl Replica {
 
     /// Own entries of this incarnation both waiting to be handed on (or handed on) and in a
     /// local batch that is in a slot.
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     fn queued_and_slotted(&self) -> BTreeSet<ProposalId> {
         let (me, inc) = (self.me, self.incarnation);
         let e = &self.entries;
@@ -97,7 +97,7 @@ impl Replica {
 
     /// D1: counts own entries that newly sit both with the target (or on their way to it) and
     /// in a slotted batch; at the end of every `pump`.
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     pub(in crate::replica) fn probe_entries(&mut self) {
         let now = self.queued_and_slotted();
         let p = &mut self.entries.probes;
@@ -107,7 +107,7 @@ impl Replica {
 
     /// D4: entries of batches a snapshot released from their slot that another local batch
     /// still proposes in a slot.
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     pub(in crate::replica) fn probe_released(&mut self) {
         let e = &self.entries;
         let slotted: BTreeSet<_> =
@@ -123,7 +123,7 @@ impl Replica {
     }
 
     /// The suspected combinations counted so far (also in `inspect`, which costs more).
-    #[cfg(feature = "model")]
+    #[cfg(quepaxa_model)]
     #[doc(hidden)]
     pub fn entry_probes(&self) -> crate::inspect::EntryProbes {
         let p = &self.entries.probes;
@@ -276,10 +276,10 @@ impl Entries {
     }
 }
 
-/// Counts of the suspected combinations (feature `model`); never part of the replica's
+/// Counts of the suspected combinations (`--cfg quepaxa_model`); never part of the replica's
 /// fingerprint (`Entries` hashes without them), so exploring and storm detection see the
 /// same states as without them.
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 #[derive(Clone, Default)]
 pub(in crate::replica) struct Probes {
     pub(in crate::replica) d1: u64,
@@ -322,6 +322,6 @@ impl Entries {
     pub(in crate::replica) fn insert_own(&mut self, id: ProposalId, since: Timestamp, kind: Kind) {
         self.changes += usize::from(kind == Kind::Reconfigure);
         self.flow.0 += 1;
-        self.own.insert(id, Own { since, kind, hedged: false, at: At::Pending, copied: false });
+        self.own.insert(id, Own { since, kind, hedged: false, at: At::Pending, bytes: 0, copied: false });
     }
 }

@@ -1,11 +1,21 @@
 use super::*;
-use crate::api::Outbound;
+use crate::api::{Outbound, outbound_class};
 use crate::proposal::tests::prop;
+
+#[path = "codec/prop_tests.rs"]
+mod prop_tests;
 
 const CTX: WireCtx = WireCtx { cluster_id: [0xAB; 16], max_message_bytes: 1 << 20, max_value_bytes: 1 << 19 };
 
 fn env() -> Envelope {
-    Envelope { cluster_id: [0xAB; 16], from: NodeId(1), to: NodeId(2), commit_index: 9, broadcast: false }
+    Envelope {
+        cluster_id: [0xAB; 16],
+        from: NodeId(1),
+        to: NodeId(2),
+        commit_index: 9,
+        from_incarnation: 1,
+        broadcast: false,
+    }
 }
 
 fn hex(s: &str) -> Vec<u8> {
@@ -13,9 +23,8 @@ fn hex(s: &str) -> Vec<u8> {
     s.chunks(2).map(|c| u8::from_str_radix(core::str::from_utf8(c).unwrap(), 16).unwrap()).collect()
 }
 
-// Wire v4: magic("QP") | ver(4) | flags | cluster_id(16) | from(4) | to(4) | commit(8) | msg_count(2)
-const ENVELOPE_HEX: &str =
-    "5150 04 FF abababababababababababababababab 01000000 02000000 0900000000000000 0100";
+// Wire v5: magic("QP") | ver(5) | flags | crc(4) | cluster_id(16) | from(4) | to(4) | commit(8) | inc(8) | msg_count(2)
+const ENVELOPE_HEX: &str = "5150 05 FF 00000000 abababababababababababababababab 01000000 02000000 0900000000000000 0100000000000000 0100";
 
 fn golden(flags: &str, kind: &str, body_hex: &str) -> Vec<u8> {
     let body = hex(body_hex);
@@ -24,6 +33,7 @@ fn golden(flags: &str, kind: &str, body_hex: &str) -> Vec<u8> {
     out.push(0); // sub_flags
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(&body);
+    seal_wire_crc(&mut out, &[]);
     out
 }
 
@@ -136,6 +146,7 @@ fn peek_header_and_two_segment_broadcast_frames_work() {
     let frame = Message::encode_broadcast_frame(
         [0xAB; 16],
         NodeId(1),
+        1,
         9,
         &Body::Data { id: did, bytes: payload.clone() },
     );
@@ -146,6 +157,7 @@ fn peek_header_and_two_segment_broadcast_frames_work() {
     assert!(hdr.is_broadcast());
     assert_eq!(hdr.class(), OutboundClass::Bulk);
     assert_eq!(hdr.to, NodeId(u32::MAX));
+    assert_eq!(hdr.from_incarnation, 1);
     assert_eq!(hdr.msg_count, 1);
 
     let full = frame.to_bytes();
@@ -155,25 +167,30 @@ fn peek_header_and_two_segment_broadcast_frames_work() {
     assert!(decoded.env.broadcast);
     assert_eq!(decoded.env.to, NodeId(u32::MAX));
 
-    // Reject broadcast with non-MAX `to`, critical flags, msg_count=0/257, or v3.
+    // Reject broadcast with non-MAX `to`, critical flags, msg_count=0/257, bad CRC, or v4.
     let mut bad = full[..HEADER_LEN].to_vec();
-    bad[24..28].copy_from_slice(&2u32.to_le_bytes());
+    bad[28..32].copy_from_slice(&2u32.to_le_bytes());
     assert_eq!(peek_header(&bad), None);
     let mut bad_full = full.to_vec();
-    bad_full[24..28].copy_from_slice(&2u32.to_le_bytes());
+    bad_full[28..32].copy_from_slice(&2u32.to_le_bytes());
+    seal_wire_crc(&mut bad_full, &[]);
     assert_eq!(Packet::decode(&Bytes::from(bad_full), &CTX), Err(DecodeError::BadTag));
+
+    let mut bad_crc = full.to_vec();
+    bad_crc[HEADER_LEN] ^= 0x01;
+    assert_eq!(Packet::decode(&Bytes::from(bad_crc), &CTX), Err(DecodeError::BadChecksum));
 
     let mut crit = full[..HEADER_LEN].to_vec();
     crit[3] |= 0x10;
     assert_eq!(peek_header(&crit), None);
     let mut zero_cnt = full[..HEADER_LEN].to_vec();
-    zero_cnt[36..38].copy_from_slice(&0u16.to_le_bytes());
+    zero_cnt[48..50].copy_from_slice(&0u16.to_le_bytes());
     assert_eq!(peek_header(&zero_cnt), None);
-    zero_cnt[36..38].copy_from_slice(&257u16.to_le_bytes());
+    zero_cnt[48..50].copy_from_slice(&257u16.to_le_bytes());
     assert_eq!(peek_header(&zero_cnt), None);
-    let mut v3 = full[..HEADER_LEN].to_vec();
-    v3[2] = 3;
-    assert_eq!(peek_header(&v3), None);
+    let mut v4 = full[..HEADER_LEN].to_vec();
+    v4[2] = 4;
+    assert_eq!(peek_header(&v4), None);
 }
 
 #[test]
@@ -182,7 +199,7 @@ fn forward_compat_skips_extensions_unknown_submessages_and_trailing_fields() {
     let known = request().encode();
     let mut v = known[..HEADER_LEN].to_vec();
     v[3] |= FLAG_HAS_EXT;
-    v[36..38].copy_from_slice(&2u16.to_le_bytes());
+    v[48..50].copy_from_slice(&2u16.to_le_bytes());
     v.extend_from_slice(&3u16.to_le_bytes());
     v.extend_from_slice(b"ext");
     // Unknown non-critical sub-message (kind=200, flags=0x01, body="abcd")
@@ -197,6 +214,7 @@ fn forward_compat_skips_extensions_unknown_submessages_and_trailing_fields() {
         u32::from_le_bytes([v[sub_start + 2], v[sub_start + 3], v[sub_start + 4], v[sub_start + 5]]);
     v[sub_start + 2..sub_start + 6].copy_from_slice(&(old_len + 3).to_le_bytes());
     v.extend_from_slice(b"xyz");
+    seal_wire_crc(&mut v, &[]);
 
     let pkt = Packet::decode(&Bytes::from(v.clone()), &CTX).unwrap();
     assert_eq!(pkt.bodies, alloc::vec![request().body]);
@@ -204,6 +222,7 @@ fn forward_compat_skips_extensions_unknown_submessages_and_trailing_fields() {
     // Known sub-message with SUB_FLAG_CRITICAL set must decode cleanly.
     let mut crit_known = known.to_vec();
     crit_known[HEADER_LEN + 1] = SUB_FLAG_CRITICAL;
+    seal_wire_crc(&mut crit_known, &[]);
     let crit_bytes = Bytes::from(crit_known);
     assert_eq!(
         Packet::decode(&crit_bytes, &CTX),
@@ -217,10 +236,12 @@ fn forward_compat_skips_extensions_unknown_submessages_and_trailing_fields() {
     crit_sub.push(SUB_FLAG_CRITICAL);
     crit_sub.extend_from_slice(&1u32.to_le_bytes());
     crit_sub.push(0);
+    seal_wire_crc(&mut crit_sub, &[]);
     assert_eq!(Packet::decode(&Bytes::from(crit_sub.clone()), &CTX), Err(DecodeError::UnknownKind));
 
     // Only unknown non-critical sub-message decodes cleanly to empty bodies.
     crit_sub[HEADER_LEN + 1] = 0;
+    seal_wire_crc(&mut crit_sub, &[]);
     let empty_bytes = Bytes::from(crit_sub);
     assert_eq!(decode_fast(&empty_bytes, &CTX), Ok(DecodedPacket::Empty));
     let empty_pkt = Packet::decode(&empty_bytes, &CTX).unwrap();
@@ -228,18 +249,21 @@ fn forward_compat_skips_extensions_unknown_submessages_and_trailing_fields() {
 
     // Multi-message packets whose unknown non-critical sub-messages leave 1 or 0 bodies in decode_fast.
     let mut one_known = known[..HEADER_LEN].to_vec();
-    one_known[36..38].copy_from_slice(&2u16.to_le_bytes());
+    one_known[48..50].copy_from_slice(&2u16.to_le_bytes());
     one_known.extend_from_slice(&[0xfe, 0, 1, 0, 0, 0, 0]);
     one_known.extend_from_slice(&known[HEADER_LEN..]);
+    seal_wire_crc(&mut one_known, &[]);
     assert_eq!(decode_fast(&Bytes::from(one_known), &CTX), Ok(DecodedPacket::One(env(), request().body)));
 
     let mut two_unknown = known[..HEADER_LEN].to_vec();
-    two_unknown[36..38].copy_from_slice(&2u16.to_le_bytes());
+    two_unknown[48..50].copy_from_slice(&2u16.to_le_bytes());
     two_unknown.extend_from_slice(&[0xfe, 0, 1, 0, 0, 0, 0, 0xfe, 0, 1, 0, 0, 0, 0]);
+    seal_wire_crc(&mut two_unknown, &[]);
     assert_eq!(decode_fast(&Bytes::from(two_unknown), &CTX), Ok(DecodedPacket::Empty));
 
     // Critical header flag fails BadTag.
     v[3] |= 0x20;
+    seal_wire_crc(&mut v, &[]);
     assert_eq!(Packet::decode(&Bytes::from(v), &CTX), Err(DecodeError::BadTag));
 }
 
@@ -251,17 +275,19 @@ fn pre_allocation_and_bounds_checks_reject_malformed_inputs() {
         Err(DecodeError::WrongCluster)
     );
 
-    let mut v3 = bytes.to_vec();
-    v3[2] = 3;
-    assert_eq!(Message::decode(&Bytes::from(v3), &CTX), Err(DecodeError::BadVersion));
+    let mut v4 = bytes.to_vec();
+    v4[2] = 4;
+    assert_eq!(Message::decode(&Bytes::from(v4), &CTX), Err(DecodeError::BadVersion));
 
     let mut oversize_val = bytes.to_vec();
     let n = oversize_val.len();
     oversize_val[n - 6..n - 2].copy_from_slice(&u32::MAX.to_le_bytes());
+    seal_wire_crc(&mut oversize_val, &[]);
     assert_eq!(Message::decode(&Bytes::from(oversize_val), &CTX), Err(DecodeError::Truncated));
 
     let mut trailing = bytes.to_vec();
     trailing.push(0);
+    seal_wire_crc(&mut trailing, &[]);
     assert_eq!(Message::decode(&Bytes::from(trailing), &CTX), Err(DecodeError::Trailing));
 
     let tight_val = WireCtx { max_value_bytes: 1, ..CTX };
@@ -281,7 +307,25 @@ fn pre_allocation_and_bounds_checks_reject_malformed_inputs() {
     let mut fv = fetch.encode().to_vec();
     let fn_pos = fv.len() - 24;
     fv[fn_pos..fn_pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    seal_wire_crc(&mut fv, &[]);
     assert_eq!(Message::decode(&Bytes::from(fv), &CTX), Err(DecodeError::Truncated));
+
+    // Kills `replace + with - in decode_body` for Entries content checked_u32_count(DATA_ID_LEN + 4):
+    // nc = 2 with 32 content bytes (< 2 * 24 = 48, == 2 * 16) must fail Truncated before reading
+    // the oversized value length (8 > max_value_bytes = 4).
+    let mut sub_body = alloc::vec![0u8; 8 + 4 + 4 + 20 + 4 + 8];
+    sub_body[12..16].copy_from_slice(&2u32.to_le_bytes()); // nc = 2
+    sub_body[36..40].copy_from_slice(&8u32.to_le_bytes()); // value len = 8 > max_value_bytes
+    let mut ent = bytes[..HEADER_LEN].to_vec();
+    ent.push(5); // KIND_ENTRIES
+    ent.push(0);
+    ent.extend_from_slice(&(sub_body.len() as u32).to_le_bytes());
+    ent.extend_from_slice(&sub_body);
+    seal_wire_crc(&mut ent, &[]);
+    assert_eq!(
+        Message::decode(&Bytes::from(ent), &WireCtx { max_value_bytes: 4, ..CTX }),
+        Err(DecodeError::Truncated)
+    );
 }
 
 #[test]
@@ -292,7 +336,7 @@ fn outbound_class_and_coalesce_outbound_preserve_order_and_limits() {
     };
     let bcast = |to: u32, body: &Body| Outbound {
         to: NodeId(to),
-        frame: Message::encode_broadcast_frame([0xAB; 16], NodeId(1), 9, body),
+        frame: Message::encode_broadcast_frame([0xAB; 16], NodeId(1), 1, 9, body),
     };
     let did = DataId { origin: NodeId(3), incarnation: 4, seq: 5 };
     let big_data = Body::Data { id: did, bytes: Bytes::from(alloc::vec![7u8; 2048]) };
@@ -309,32 +353,38 @@ fn outbound_class_and_coalesce_outbound_preserve_order_and_limits() {
 
     let items = alloc::vec![
         mk(2, 5, Body::CatchUp { from: Slot(1) }),
-        bcast(3, &Body::Compacted { through: Slot(2) }), // single item for peer 3 -> stays broadcast
-        mk(2, 6, ack.clone()),                           // Control for peer 2
-        mk(2, 9, Body::CatchUp { from: Slot(2) }),       // coalesced with first Consensus for peer 2
-        raw.clone(),                                     // standalone flushes Consensus for peer 2 first
-        mk(2, 10, Body::CatchUp { from: Slot(3) }),      // new Consensus group after standalone
-        bcast(2, &big_data),                             // >1024 B Bulk stays standalone 2-segment
+        bcast(3, &Body::Compacted { through: Slot(2) }),
+        mk(2, 9, Body::CatchUp { from: Slot(2) }),
+        mk(2, 6, ack.clone()),
+        raw.clone(),
+        mk(2, 10, Body::CatchUp { from: Slot(3) }),
+        bcast(2, &big_data),
     ];
     assert!(has_coalesce_pair(&items));
     let out = coalesce_outbound(items, 64 * 1024);
-    // Expected order: [peer2 Consensus(2), peer3 bcast(1), peer2 Control(1), raw, peer2 Consensus(1), peer2 Bulk(big)]
     assert_eq!(out.len(), 6);
     assert!(matches!(decode_fast(&out[0].frame.to_bytes(), &CTX), Ok(DecodedPacket::Many(_))));
     let p0 = Packet::decode(&out[0].frame.to_bytes(), &CTX).unwrap();
     assert_eq!(p0.env.commit_index, 9);
     assert_eq!(p0.bodies.len(), 2);
     assert!(peek_header(out[1].frame.head()).unwrap().is_broadcast());
+    assert_eq!(out[2].class(), OutboundClass::Control);
     assert_eq!(out[3].frame.head(), b"x");
     assert!(!out[5].frame.tail().is_empty());
-    assert_eq!(out[2].class(), OutboundClass::Control);
     assert_eq!(outbound_class(&out[5].frame), OutboundClass::Bulk);
     assert_eq!(outbound_class(&Frame::from_bytes(Bytes::from_static(b"bad"))), OutboundClass::Consensus);
     assert_eq!(
         outbound_class(&Frame::from_bytes(Bytes::from_static(b"QP\x03\x04"))),
         OutboundClass::Consensus
     );
-    assert_eq!(outbound_class(&Frame::from_bytes(Bytes::from_static(b"QP\x04\x04"))), OutboundClass::Control);
+    assert_eq!(outbound_class(&Frame::from_bytes(Bytes::from_static(b"QP\x05\x04"))), OutboundClass::Control);
+
+    // Consensus Forward never overtakes Bulk Data for the same peer.
+    let fwd = mk(2, 1, Body::Forward { seq: 1, batch: Bytes::from_static(b"a") });
+    let small_data = mk(2, 1, Body::Data { id: did, bytes: Bytes::from_static(b"b") });
+    let no_overtake = alloc::vec![fwd.clone(), small_data.clone(), fwd.clone()];
+    assert!(!has_coalesce_pair(&no_overtake));
+    assert_eq!(coalesce_outbound(no_overtake, 64 * 1024).len(), 3);
 }
 
 #[test]
@@ -344,13 +394,13 @@ fn data_and_record_request_split_and_coalesce_boundary() {
         Message { env: env(), body: Body::Data { id: did, bytes: Bytes::from(alloc::vec![1u8; len]) } }
             .encode_frame()
     };
-    let data_1024 = mk_data(COALESCE_MAX_FRAME_BYTES - 68);
+    let data_1024 = mk_data(COALESCE_MAX_FRAME_BYTES - 80);
     assert_eq!(data_1024.len(), COALESCE_MAX_FRAME_BYTES);
     assert!(data_1024.tail().is_empty());
     let out_1024 = Outbound { to: NodeId(2), frame: data_1024 };
     assert_eq!(coalesce_outbound(alloc::vec![out_1024.clone(), out_1024], 64 * 1024).len(), 1);
 
-    let data_1025 = mk_data(COALESCE_MAX_FRAME_BYTES - 67);
+    let data_1025 = mk_data(COALESCE_MAX_FRAME_BYTES - 79);
     assert_eq!(data_1025.len(), COALESCE_MAX_FRAME_BYTES + 1);
     assert!(!data_1025.tail().is_empty());
 
@@ -360,11 +410,11 @@ fn data_and_record_request_split_and_coalesce_boundary() {
         Message { env: env(), body: Body::RecordRequest { slot: Slot(6), step: 4, proposal: p } }
             .encode_frame()
     };
-    let req_1024 = mk_req(COALESCE_MAX_FRAME_BYTES - 88);
+    let req_1024 = mk_req(COALESCE_MAX_FRAME_BYTES - 100);
     assert_eq!(req_1024.len(), COALESCE_MAX_FRAME_BYTES);
     assert!(req_1024.tail().is_empty());
 
-    let req_1025 = mk_req(COALESCE_MAX_FRAME_BYTES - 87);
+    let req_1025 = mk_req(COALESCE_MAX_FRAME_BYTES - 99);
     assert_eq!(req_1025.len(), COALESCE_MAX_FRAME_BYTES + 1);
     assert!(!req_1025.tail().is_empty());
 }
@@ -392,9 +442,15 @@ fn reader_and_coalesce_boundary_edge_cases() {
     assert_eq!(coalesce_outbound(alloc::vec![f1.clone(), f1.clone()], exact_cap - 1).len(), 2);
     let f3 = Outbound {
         to: NodeId(2),
-        frame: Message { env: Envelope { from: NodeId(99), ..env() }, body }.encode_frame(),
+        frame: Message { env: Envelope { from: NodeId(99), ..env() }, body: body.clone() }.encode_frame(),
     };
     assert_eq!(coalesce_outbound(alloc::vec![f1.clone(), f3], 64 * 1024).len(), 2);
+    let f_inc2 = Outbound {
+        to: NodeId(2),
+        frame: Message { env: Envelope { from_incarnation: 2, ..env() }, body }.encode_frame(),
+    };
+    assert!(!has_coalesce_pair(&[f1.clone(), f_inc2.clone()]));
+    assert_eq!(coalesce_outbound(alloc::vec![f1.clone(), f_inc2], 64 * 1024).len(), 2);
     assert_eq!(coalesce_outbound(alloc::vec![f1; MAX_BATCH_MESSAGES + 1], 64 * 1024).len(), 2);
 }
 
@@ -405,96 +461,4 @@ fn elided_value_resolves_only_against_the_same_key() {
     assert_eq!(elided.value, None);
     assert_eq!(elided.clone().resolve(&mine), Some(mine.clone()));
     assert_eq!(elided.resolve(&prop(9, 2, 0)), None);
-}
-
-fn arb_prop() -> impl proptest::strategy::Strategy<Value = Proposal> {
-    use proptest::prelude::*;
-    (any::<u64>(), any::<u32>(), any::<u64>(), any::<u64>(), proptest::collection::vec(any::<u8>(), 0..64))
-        .prop_map(|(priority, o, i, s, v)| Proposal {
-            priority,
-            key: ValueKey { origin: NodeId(o), incarnation: i, seq: s },
-            value: Bytes::from(v),
-        })
-}
-
-fn arb_wire() -> impl proptest::strategy::Strategy<Value = Option<WireProposal>> {
-    use proptest::prelude::*;
-    proptest::option::of((arb_prop(), any::<bool>()).prop_map(|(p, elide)| WireProposal {
-        priority: p.priority,
-        key: p.key,
-        value: (!elide).then_some(p.value),
-    }))
-}
-
-proptest::proptest! {
-    #[test]
-    fn request_and_reply_round_trip(
-        slot: u64, step: u32, rs: u32, from: u32, to: u32, ci: u64,
-        p in arb_prop(), f in arb_wire(), a in arb_wire()
-    ) {
-        let env = Envelope { from: NodeId(from), to: NodeId(to), commit_index: ci, ..env() };
-        let req = Message { env, body: Body::RecordRequest { slot: Slot(slot), step, proposal: p } };
-        proptest::prop_assert_eq!(Message::decode(&req.encode(), &CTX).unwrap(), req);
-        let rep = Message { env, body: Body::RecordReply { slot: Slot(slot), req_step: rs, step, first: f, prev_agg: a } };
-        proptest::prop_assert_eq!(Message::decode(&rep.encode(), &CTX).unwrap(), rep);
-    }
-
-    #[test]
-    fn all_bodies_round_trip(from: u64, round: u64, ps in proptest::collection::vec(arb_prop(), 0..4)) {
-        let batch = ps.first().map(|p| p.value.clone()).unwrap_or_default();
-        for body in [
-            Body::CatchUp { from: Slot(from) },
-            Body::Decided { slot: Slot(from), priority: round, key: ValueKey { origin: NodeId(round as u32), incarnation: from, seq: round } },
-            Body::Forward { seq: round, batch },
-            Body::Compacted { through: Slot(from) },
-            Body::ReadQuery { incarnation: from, round },
-            Body::ReadReply { incarnation: from, round, high: Slot(from) },
-            Body::ForwardAck { seqs: alloc::vec![from, round] },
-            Body::RttProbe { incarnation: 2, sent: from, commit: round, table: alloc::vec![(NodeId(round as u32), from)] },
-            Body::RttReply { incarnation: 2, sent: round },
-            Body::Data { id: DataId { origin: NodeId(round as u32), incarnation: from, seq: round }, bytes: ps.first().map(|p| p.value.clone()).unwrap_or_default() },
-            Body::Fetch { slot: Slot(from), ids: ps.iter().map(|p| DataId { origin: p.key.origin, incarnation: p.key.incarnation, seq: p.key.seq }).collect() },
-            Body::Entries { first: Slot(from), proposals: ps.clone(), content: ps.iter().map(|p| (DataId { origin: p.key.origin, incarnation: p.key.incarnation, seq: p.key.seq }, p.value.clone())).collect() },
-        ] {
-            let m = Message { env: env(), body };
-            proptest::prop_assert_eq!(Message::decode(&m.encode(), &CTX).unwrap(), m);
-        }
-    }
-}
-
-#[test]
-fn decode_never_panics_on_arbitrary_input() {
-    bolero::check!().for_each(|input: &[u8]| {
-        let _ = peek_header(input);
-        let _ = decode_fast(&Bytes::copy_from_slice(input), &CTX);
-    });
-}
-
-#[test]
-fn decode_never_panics_on_mutated_content_messages() {
-    let did = DataId { origin: NodeId(3), incarnation: 4, seq: 5 };
-    let content = alloc::vec![(did, Bytes::from_static(b"hi")), (did, Bytes::new())];
-    let entries = Body::Entries { first: Slot(6), proposals: alloc::vec![prop(9, 1, 0)], content };
-    let fetch = Body::Fetch { slot: Slot(6), ids: alloc::vec![did, did] };
-    let bases: Vec<Vec<u8>> =
-        [entries, fetch].into_iter().map(|body| Message { env: env(), body }.encode().to_vec()).collect();
-    bolero::check!().with_type::<(bool, u16, u8, u8)>().for_each(|&(which, pos, val, cut)| {
-        let mut v = bases[usize::from(which)].clone();
-        let i = pos as usize % v.len();
-        v[i] = val;
-        v.truncate(v.len().saturating_sub(cut as usize % 4));
-        let _ = decode_fast(&Bytes::from(v), &CTX);
-    });
-}
-
-#[test]
-fn decode_never_panics_on_mutated_valid_messages() {
-    let base = request().encode().to_vec();
-    bolero::check!().with_type::<(u16, u8, u8)>().for_each(|&(pos, val, cut)| {
-        let mut v = base.clone();
-        let i = pos as usize % v.len();
-        v[i] = val;
-        v.truncate(v.len().saturating_sub(cut as usize % 4));
-        let _ = decode_fast(&Bytes::from(v), &CTX);
-    });
 }

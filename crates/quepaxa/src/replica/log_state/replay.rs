@@ -15,7 +15,7 @@ use crate::core_state::CoreState;
 use crate::dedup::Dedup;
 use crate::durable::Record;
 use crate::frame::Frame;
-use crate::replica::recovery;
+use crate::replica::reservation::Reservation;
 use crate::schedule::Schedule;
 use crate::types::{MAX_SLOT, MAX_STEP, NodeId, Slot};
 
@@ -24,7 +24,7 @@ pub(in crate::replica) struct RecoveredLog {
     pub(in crate::replica) log_state: LogState,
     pub(in crate::replica) content: Store,
     pub(in crate::replica) incarnation: u64,
-    pub(in crate::replica) reservation: recovery::Reservation,
+    pub(in crate::replica) reservation: Reservation,
     pub(in crate::replica) missing_decided: Vec<Slot>,
     pub(in crate::replica) started_slots: Vec<Slot>,
 }
@@ -49,7 +49,7 @@ fn check_state(
 
 impl LogState {
     /// Replays durable records into a consistent [`LogState`], content [`Store`],
-    /// incarnation, and leader [`Reservation`](recovery::Reservation).
+    /// incarnation, and leader [`Reservation`].
     pub(in crate::replica) fn recover(
         cfg: &Config,
         durable: impl IntoIterator<Item = Bytes>,
@@ -110,7 +110,7 @@ impl LogState {
             ));
         }
 
-        let reservation = recovery::Reservation::recovered(reservation.map(|(t, _)| t))
+        let reservation = Reservation::recovered(reservation.map(|(t, _)| t))
             .ok_or(Error::CorruptRecord { index: reservation.map_or(0, |(_, i)| i) })?;
 
         let floor_state = match snapshot
@@ -154,7 +154,7 @@ impl LogState {
             applied_schedule: schedule,
             dedup,
             was_member,
-            #[cfg(feature = "model")]
+            #[cfg(quepaxa_model)]
             decided_steps: BTreeMap::new(),
         };
 
@@ -227,7 +227,7 @@ impl LogState {
         let floor = Slot(next);
         self.log = self.log.split_off(&floor);
         self.registers = self.registers.split_off(&floor);
-        #[cfg(feature = "model")]
+        #[cfg(quepaxa_model)]
         {
             self.decided_steps = self.decided_steps.split_off(&floor);
         }

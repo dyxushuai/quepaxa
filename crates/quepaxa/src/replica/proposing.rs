@@ -16,10 +16,10 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use super::custody::ForwardTarget;
+use super::rules::{self, FilteredForward, RulePState};
 use super::{Active, ProposerPhase, Replica};
 use crate::batch::{self, Kind, Piece};
 use crate::codec::{Body, WireProposal};
-use crate::content::PinError;
 use crate::durable::Record;
 use crate::proposal::{LEADER_PRIORITY, Proposal};
 use crate::proposer::{Progress, Reply, SlotProposer};
@@ -79,7 +79,7 @@ impl Replica {
                 {
                     self.note_request_rtt(self.now.0.saturating_sub(sent_at.0), resent);
                 }
-                #[cfg(feature = "model")]
+                #[cfg(quepaxa_model)]
                 self.log_state.record_decided_step(slot, &p, req_step);
                 self.learn(slot, p, true, Some(from), true);
             }
@@ -97,25 +97,21 @@ impl Replica {
         }) else {
             return;
         };
-        if !refs.is_empty() {
-            match self.custody.pin_for_proposer(slot, &refs, |id| self.entries.contains_ref(id)) {
-                Err(()) => {
-                    if let Some(a) = self.proposers.remove(&slot) {
-                        self.lost_slot(a.batch, self.me, a.started);
-                    }
-                    return;
+        match rules::check_rule_p(&mut self.custody, slot, &refs, |id| self.entries.contains_ref(id)) {
+            RulePState::LostSlot => {
+                if let Some(a) = self.proposers.remove(&slot) {
+                    self.lost_slot(a.batch, self.me, a.started);
                 }
-                Ok(missing) if !missing.is_empty() => {
-                    if let Some(a) = self.proposers.get_mut(&slot) {
-                        a.phase = ProposerPhase::WaitingContent;
-                    }
-                    self.fetch_refs(slot, holder, &missing);
-                    return;
-                }
-                Ok(_) => {}
+                return;
             }
-        } else {
-            self.custody.drop_proposer(slot, |id| self.entries.contains_ref(id));
+            RulePState::WaitingContent(missing) => {
+                if let Some(a) = self.proposers.get_mut(&slot) {
+                    a.phase = ProposerPhase::WaitingContent;
+                }
+                self.fetch_refs(slot, holder, &missing);
+                return;
+            }
+            RulePState::Ready => {}
         }
         let (me, now, h_ready) = (self.me, self.now, self.reservation.covers(slot));
         let resent = resend.then(|| self.proposers.get_mut(&slot).map(|a| a.prop.resent())).flatten();
@@ -174,40 +170,16 @@ impl Replica {
     /// Every forward taken is acknowledged by its number (`forwards.rs`). Inline entries
     /// already committed are dropped: a forward sent again may carry some.
     pub(super) fn on_forward(&mut self, from: NodeId, seq: u64, bytes: &bytes::Bytes) {
-        let Ok(mut pieces) = batch::decode_pieces(bytes) else {
+        let Ok(raw_pieces) = batch::decode_pieces(bytes) else {
             self.metrics.messages_rejected += 1;
             return;
         };
-        let mut refs = Vec::new();
-        let mut missing = Vec::new();
-        for p in &pieces {
-            if let Piece::Ref(r) = *p {
-                match self.custody.check_ref(r) {
-                    Ok(()) => {}
-                    Err(PinError::Missing) => missing.push(r),
-                    Err(PinError::Mismatch) => {
-                        self.metrics.messages_rejected += 1;
-                        return;
-                    }
-                }
-            }
-        }
-        pieces.retain(|p| match *p {
-            Piece::Entry(ref i) => {
-                let (o, inc, id) = i.key();
-                !self.log_state.dedup().contains(o, inc, id)
-            }
-            Piece::Ref(r) => {
-                if self.custody.ref_all_committed(self.log_state.dedup(), r) {
-                    false
-                } else {
-                    if self.custody.check_ref(r).is_ok() {
-                        refs.push(r.id);
-                    }
-                    true
-                }
-            }
-        });
+        let Ok(FilteredForward { pieces, missing, refs }) =
+            rules::filter_forward_pieces(raw_pieces, self.log_state.dedup(), &self.custody)
+        else {
+            self.metrics.messages_rejected += 1;
+            return;
+        };
         // Stepped aside, this replica hands them on (`watch.rs`); so it does for a follower
         // that has not yet seen this replica stop leading, whose entries belong to the new
         // leader, not to a deputy.
@@ -225,7 +197,8 @@ impl Replica {
             return;
         }
         let cap = self.forward_cap();
-        if self.entries.received(pieces, to_pending, cap, self.now) {
+        let bcap = self.forward_bytes_cap();
+        if self.entries.received_capped(pieces, to_pending, cap, bcap, self.now) {
             for id in refs {
                 self.custody.keep_entry_ref(id);
             }
@@ -235,6 +208,10 @@ impl Replica {
 
     pub(super) fn forward_cap(&self) -> usize {
         self.cfg.max_outstanding_proposals as usize * self.log_state.committed_members().len()
+    }
+
+    pub(super) fn forward_bytes_cap(&self) -> usize {
+        self.cfg.outstanding_bytes_cap()
     }
 
     /// Starts as many slots as the window allows, after handing entries to the target if
@@ -468,12 +445,11 @@ impl Replica {
     fn start(&mut self, slot: Slot, seq: u64) {
         let Some((key, value)) = self.entries.start(seq, slot) else { return };
         let proposal = Proposal { priority: 0, key, value };
-        let leader = self.log_state.schedule().leader(slot) == self.me && self.reservation.may_lead(slot);
-        let role = if leader {
-            crate::proposer::ProposerRole::Leader
-        } else {
-            crate::proposer::ProposerRole::Follower
-        };
+        let (leader, role) = rules::proposer_role(
+            self.log_state.schedule().leader(slot) == self.me,
+            self.reservation.may_lead(slot),
+            self.log_state.is_slot_occupied(slot),
+        );
         if leader && let Some(through) = self.reservation.extend(slot, 4 * self.window()) {
             self.gate.write(Record::Reservation { through: Slot(through) }.encode());
             self.after_durable(super::Effect::ReservationDurable(through));

@@ -42,7 +42,7 @@ impl Loopback {
         let members = alloc::vec![NodeId(0), NodeId(1), NodeId(2)];
         let mk = |id: u32| {
             let cfg = Config::new(CLUSTER, NodeId(id), members.clone(), [id as u8 + 1; 32]);
-            Replica::new(cfg, [], Timestamp(0)).unwrap()
+            Replica::bootstrap(cfg, Timestamp(0)).unwrap()
         };
         let mut lb = Self {
             rs: [mk(0), mk(1), mk(2)],
@@ -202,6 +202,7 @@ fn lagging_leader_skips_slots_already_decided_by_peers() {
             from: NodeId(1),
             to: NodeId(0),
             commit_index: 100,
+            from_incarnation: 1,
             broadcast: false,
         };
         Input::Message(Message { env, body }.encode())
@@ -310,6 +311,7 @@ fn outgoing_leader_hands_on_forwards_from_lagging_follower_during_pending_rotati
             from: NodeId(1),
             to: NodeId(0),
             commit_index: slot + 1,
+            from_incarnation: 1,
             broadcast: false,
         };
         let body = Body::Entries { first: Slot(slot), proposals: alloc::vec![p], content: Vec::new() };
@@ -334,6 +336,7 @@ fn outgoing_leader_hands_on_forwards_from_lagging_follower_during_pending_rotati
         from: NodeId(2),
         to: NodeId(0),
         commit_index: 5,
+        from_incarnation: 1,
         broadcast: false,
     };
     let body = Body::Forward { seq: 0, batch: batch::encode(&[item]) };

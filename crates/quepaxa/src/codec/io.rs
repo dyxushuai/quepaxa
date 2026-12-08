@@ -9,9 +9,47 @@ use super::{
 };
 use crate::api::Outbound;
 use crate::batch::DataId;
+use crate::crc::{crc32c, crc32c_append2};
 use crate::frame::Frame;
 use crate::proposal::{Proposal, ValueKey};
 use crate::types::{NodeId, Slot};
+
+const fn crc32c_const_prefix(flags: u8) -> u32 {
+    let bytes = [MAGIC[0], MAGIC[1], WIRE_VERSION, flags];
+    let mut c = !0u32;
+    let mut i = 0;
+    while i < 4 {
+        c ^= bytes[i] as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 };
+            k += 1;
+        }
+        i += 1;
+    }
+    !c
+}
+
+const PREFIX_CRCS_V5: [u32; 16] = {
+    let mut t = [0u32; 16];
+    let mut f = 0;
+    while f < 16 {
+        t[f] = crc32c_const_prefix(f as u8);
+        f += 1;
+    }
+    t
+};
+
+#[inline]
+pub(super) fn prefix_crc_v5(flags: u8, prefix: &[u8]) -> u32 {
+    if (flags as usize) < PREFIX_CRCS_V5.len() { PREFIX_CRCS_V5[flags as usize] } else { crc32c(prefix) }
+}
+
+#[inline]
+pub(crate) fn seal_wire_crc(head: &mut [u8], tail: &[u8]) {
+    let crc = crc32c_append2(prefix_crc_v5(head[3], &head[0..4]), &head[8..], tail);
+    head[4..8].copy_from_slice(&crc.to_le_bytes());
+}
 
 const KIND_RECORD_REQUEST: u8 = 1;
 const KIND_RECORD_REPLY: u8 = 2;
@@ -309,7 +347,7 @@ fn is_coalesce_eligible(frame: &Frame) -> bool {
         && head[0..2] == MAGIC
         && head[2] == WIRE_VERSION
         && (head[3] & (FLAG_HAS_EXT | CRITICAL_MASK)) == 0
-        && u16::from_le_bytes([head[36], head[37]]) == 1
+        && u16::from_le_bytes([head[48], head[49]]) == 1
 }
 
 fn build_coalesced(mut group: Vec<Outbound>) -> Outbound {
@@ -323,11 +361,13 @@ fn build_coalesced(mut group: Vec<Outbound>) -> Outbound {
     out.put_slice(&MAGIC);
     out.put_u8(WIRE_VERSION);
     out.put_u8(first.class().encode_wire_bits());
-    out.put_slice(&first.frame.head()[4..24]);
+    out.put_u32_le(0);
+    out.put_slice(&first.frame.head()[8..28]);
     out.put_u32_le(to.0);
-    out.put_slice(&last.frame.head()[28..36]);
+    out.put_slice(&last.frame.head()[32..48]);
     out.put_u16_le(group.len() as u16);
     group.iter().for_each(|o| out.put_slice(&o.frame.head()[HEADER_LEN..]));
+    seal_wire_crc(&mut out, &[]);
     Outbound { to, frame: Frame::from_bytes(Bytes::from(out)) }
 }
 
@@ -339,7 +379,8 @@ struct OpenGroup {
 }
 
 /// Returns `true` if `items` contains at least two eligible frames in a contiguous run for
-/// the same `(to, class, sender)` that may coalesce. Zero heap allocations.
+/// the same `(to, class, sender, incarnation)` that may coalesce without crossing another
+/// outbound class to the same peer. Zero heap allocations.
 #[inline]
 pub(crate) fn has_coalesce_pair(items: &[Outbound]) -> bool {
     for i in 0..items.len().saturating_sub(1) {
@@ -349,26 +390,28 @@ pub(crate) fn has_coalesce_pair(items: &[Outbound]) -> bool {
             if item_j.to != to {
                 continue;
             }
-            let (c, sender) = match info {
+            let (c, sender, inc) = match info {
                 Some(v) => v,
                 None if !is_coalesce_eligible(&items[i].frame) => break,
-                None => *info.insert((items[i].class().encode_wire_bits(), &items[i].frame.head()[4..24])),
+                None => *info.insert((
+                    items[i].class().encode_wire_bits(),
+                    &items[i].frame.head()[8..28],
+                    &items[i].frame.head()[40..48],
+                )),
             };
-            if item_j.class().encode_wire_bits() == c {
-                if !is_coalesce_eligible(&item_j.frame) {
-                    break;
-                }
-                if &item_j.frame.head()[4..24] == sender {
-                    return true;
-                }
+            if item_j.class().encode_wire_bits() != c || !is_coalesce_eligible(&item_j.frame) {
+                break;
+            }
+            if &item_j.frame.head()[8..28] == sender && &item_j.frame.head()[40..48] == inc {
+                return true;
             }
         }
     }
     false
 }
 
-/// Coalesces small unextended single-message Wire v4 [`Outbound`] frames per `(to, class)`
-/// while preserving first-seen group order and per-`(to, class)` FIFO order.
+/// Coalesces small unextended single-message Wire v5 [`Outbound`] frames per `(to, class)`
+/// while flushing any open group for `to` of another class so consensus never overtakes bulk.
 pub(crate) fn coalesce_outbound(items: Vec<Outbound>, max_packet_bytes: usize) -> Vec<Outbound> {
     if !has_coalesce_pair(&items) {
         return items;
@@ -378,14 +421,23 @@ pub(crate) fn coalesce_outbound(items: Vec<Outbound>, max_packet_bytes: usize) -
     let mut groups: Vec<OpenGroup> = Vec::new();
 
     for item in items {
-        let key = (item.to, item.class().encode_wire_bits());
+        let item_class = item.class().encode_wire_bits();
+        if let Some(other_pos) = groups.iter().position(|g| g.key.0 == item.to && g.key.1 != item_class) {
+            let g = groups.swap_remove(other_pos);
+            slots[g.slot_idx] = Some(build_coalesced(g.items));
+        }
+        let key = (item.to, item_class);
         let open_pos = groups.iter().position(|g| g.key == key);
         if is_coalesce_eligible(&item.frame) {
             if let Some(pos) = open_pos {
                 let g = &mut groups[pos];
-                let same_sender = g.items[0].frame.head()[4..24] == item.frame.head()[4..24];
+                let same_sender_inc = g.items[0].frame.head()[8..28] == item.frame.head()[8..28]
+                    && g.items[0].frame.head()[40..48] == item.frame.head()[40..48];
                 let sub_len = item.frame.len() - HEADER_LEN;
-                if same_sender && g.items.len() < MAX_BATCH_MESSAGES && g.total_bytes + sub_len <= max_bytes {
+                if same_sender_inc
+                    && g.items.len() < MAX_BATCH_MESSAGES
+                    && g.total_bytes + sub_len <= max_bytes
+                {
                     g.total_bytes += sub_len;
                     g.items.push(item);
                     continue;

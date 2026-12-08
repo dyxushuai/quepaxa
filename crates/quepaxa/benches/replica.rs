@@ -9,7 +9,7 @@ use quepaxa::{Action, Config, Input, NodeId, Outbound, Replica, Slot, Timestamp,
 
 fn replica(id: u32, n: u32) -> Replica {
     let cfg = Config::new([5; 16], NodeId(id), (0..n).map(NodeId).collect(), [id as u8 + 1; 32]);
-    Replica::new(cfg, [], Timestamp(0)).unwrap()
+    Replica::bootstrap(cfg, Timestamp(0)).unwrap()
 }
 
 /// Delivers every action between `rs` instantly (persists complete at once) until quiet;
@@ -216,7 +216,7 @@ fn verify_five_member_broadcast_zero_copy(payload_len: usize) {
 fn verify_multi_slot_coalesce_and_fence() {
     let mut cfg = Config::new([5; 16], NodeId(0), (0..5).map(NodeId).collect(), [1; 32]);
     cfg.max_in_flight_slots = 16;
-    let mut r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     for a in out.drain(..) {
