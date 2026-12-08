@@ -123,26 +123,33 @@ impl Replica {
         let Some(a) = self.proposers.get_mut(&slot) else { return };
         a.phase = ProposerPhase::Requesting { sent_at: now, resend_at: now.after(wait) };
         let step = a.prop.step();
-        let mut reqs: Vec<(NodeId, Proposal)> =
-            a.prop.requests().filter(|(j, _)| !(resend && *j == me)).map(|(j, p)| (j, p.clone())).collect();
-        let same = (!step.is_multiple_of(4)
-            || reqs.iter().all(|(j, p)| *j == me || (step == 4 && p.priority == LEADER_PRIORITY)))
-            && reqs.windows(2).all(|w| w[0].1.priority == w[1].1.priority && w[0].1.key == w[1].1.key);
-        if same && let Some((last_j, proposal)) = reqs.pop() {
+        let first = a.prop.requests().find(|(j, _)| !(resend && *j == me));
+        let same = first.is_some_and(|(_, p0)| {
+            a.prop.requests().filter(|(j, _)| !(resend && *j == me)).all(|(j, p)| {
+                (!step.is_multiple_of(4) || j == me || (step == 4 && p.priority == LEADER_PRIORITY))
+                    && p.priority == p0.priority
+                    && p.key == p0.key
+            })
+        });
+        if same && let Some((_, first_p)) = first {
+            let proposal = first_p.clone();
+            let mut peers: Vec<NodeId> =
+                a.prop.requests().filter(|(j, _)| !(resend && *j == me)).map(|(j, _)| j).collect();
             let gate = step == 4 && proposal.priority == LEADER_PRIORITY && !h_ready;
-            let has_me = last_j == me || reqs.iter().any(|(j, _)| *j == me);
             let body = Body::RecordRequest { slot, step, proposal };
-            let peers = reqs.into_iter().map(|(j, _)| j).chain(core::iter::once(last_j));
-            if gate {
-                self.hold_broadcast(peers.filter(|&j| j != me), &body);
-                if has_me {
-                    self.send(me, body);
-                }
-            } else {
-                self.broadcast(peers, body);
+            if !gate {
+                return self.broadcast(peers, body);
+            }
+            let has_me = peers.contains(&me);
+            peers.retain(|&j| j != me);
+            self.hold_broadcast(peers, &body);
+            if has_me {
+                self.send(me, body);
             }
             return;
         }
+        let reqs: Vec<(NodeId, Proposal)> =
+            a.prop.requests().filter(|(j, _)| !(resend && *j == me)).map(|(j, p)| (j, p.clone())).collect();
         for (j, proposal) in reqs {
             // The leader's own top-priority proposal (only ever sent at the first step) may
             // leave only once its reservation is durable; later phases may forward it freely.

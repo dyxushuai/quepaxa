@@ -11,7 +11,7 @@ pub(crate) use crate::api::outbound_class;
 #[cfg(test)]
 pub(crate) use io::has_coalesce_pair;
 use io::{DATA_ID_LEN, decode_body, write_sub_message};
-pub(crate) use io::{coalesce_outbound, put_data_id, put_head, put_opt_proposal};
+pub(crate) use io::{coalesce_outbound, put_data_id, put_head, put_opt_proposal, put_value};
 
 use alloc::vec::Vec;
 use bytes::{BufMut, Bytes};
@@ -216,12 +216,14 @@ pub(crate) struct Message {
     pub body: Body,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Packet {
     pub env: Envelope,
     pub bodies: Vec<Body>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DecodedPacket {
     Empty,
@@ -346,7 +348,10 @@ impl Message {
 }
 
 #[inline]
-fn decode_header<'a>(buf: &'a Bytes, ctx: &WireCtx) -> Result<(Envelope, usize, Reader<'a>), DecodeError> {
+pub(crate) fn decode_header<'a>(
+    buf: &'a Bytes,
+    ctx: &WireCtx,
+) -> Result<(Envelope, usize, Reader<'a>), DecodeError> {
     if buf.len() > ctx.max_message_bytes as usize {
         return Err(DecodeError::TooLarge);
     }
@@ -361,9 +366,7 @@ fn decode_header<'a>(buf: &'a Bytes, ctx: &WireCtx) -> Result<(Envelope, usize, 
     if flags & CRITICAL_MASK != 0 {
         return Err(DecodeError::BadTag);
     }
-    let mut cluster_id = [0u8; 16];
-    cluster_id.copy_from_slice(r.take(16)?);
-    if cluster_id != ctx.cluster_id {
+    if r.take(16)? != ctx.cluster_id {
         return Err(DecodeError::WrongCluster);
     }
     let from = NodeId(r.u32()?);
@@ -381,11 +384,11 @@ fn decode_header<'a>(buf: &'a Bytes, ctx: &WireCtx) -> Result<(Envelope, usize, 
         let ext_len = r.u16()? as usize;
         r.take(ext_len)?;
     }
-    Ok((Envelope { cluster_id, from, to, commit_index, broadcast }, msg_count, r))
+    Ok((Envelope { cluster_id: ctx.cluster_id, from, to, commit_index, broadcast }, msg_count, r))
 }
 
 #[inline]
-fn decode_one_sub(r: &mut Reader<'_>, ctx: &WireCtx) -> Result<Option<Body>, DecodeError> {
+pub(crate) fn decode_one_sub(r: &mut Reader<'_>, ctx: &WireCtx) -> Result<Option<Body>, DecodeError> {
     let sub_kind = r.u8()?;
     let sub_flags = r.u8()?;
     let sub_len = r.u32()? as usize;
@@ -397,11 +400,12 @@ fn decode_one_sub(r: &mut Reader<'_>, ctx: &WireCtx) -> Result<Option<Body>, Dec
     }
 }
 
-fn decode_multi(r: &mut Reader<'_>, msg_count: usize, ctx: &WireCtx) -> Result<Vec<Body>, DecodeError> {
-    r.checked_count(msg_count, 6)?;
-    let mut bodies = Vec::with_capacity(msg_count);
-    for _ in 0..msg_count {
-        if let Some(b) = decode_one_sub(r, ctx)? {
+#[cold]
+pub(crate) fn decode_multi(r: &mut Reader<'_>, n: usize, c: &WireCtx) -> Result<Vec<Body>, DecodeError> {
+    r.checked_count(n, 6)?;
+    let mut bodies = Vec::with_capacity(n);
+    for _ in 0..n {
+        if let Some(b) = decode_one_sub(r, c)? {
             bodies.push(b);
         }
     }
@@ -409,25 +413,18 @@ fn decode_multi(r: &mut Reader<'_>, msg_count: usize, ctx: &WireCtx) -> Result<V
     Ok(bodies)
 }
 
-/// Decodes a Wire v4 packet without heap-allocating `Vec<Body>` for single-message packets.
-#[inline]
+#[cfg(test)]
 pub(crate) fn decode_fast(buf: &Bytes, ctx: &WireCtx) -> Result<DecodedPacket, DecodeError> {
-    let (env, msg_count, mut r) = decode_header(buf, ctx)?;
-    if msg_count == 1 {
-        let body = decode_one_sub(&mut r, ctx)?;
-        r.finish()?;
-        return Ok(body.map_or(DecodedPacket::Empty, |b| DecodedPacket::One(env, b)));
-    }
-    let mut bodies = decode_multi(&mut r, msg_count, ctx)?;
-    Ok(match bodies.len() {
+    let mut pkt = Packet::decode(buf, ctx)?;
+    Ok(match pkt.bodies.len() {
         0 => DecodedPacket::Empty,
-        1 => bodies.pop().map_or(DecodedPacket::Empty, |b| DecodedPacket::One(env, b)),
-        _ => DecodedPacket::Many(Packet { env, bodies }),
+        1 => pkt.bodies.pop().map_or(DecodedPacket::Empty, |b| DecodedPacket::One(pkt.env, b)),
+        _ => DecodedPacket::Many(pkt),
     })
 }
 
+#[cfg(test)]
 impl Packet {
-    #[cfg(test)]
     pub fn encode_frame(&self) -> Frame {
         debug_assert!(!self.bodies.is_empty() && self.bodies.len() <= MAX_BATCH_MESSAGES);
         if self.bodies.len() == 1 {
@@ -444,7 +441,6 @@ impl Packet {
         Frame::from_bytes(Bytes::from(out))
     }
 
-    #[cfg(test)]
     pub fn decode(buf: &Bytes, ctx: &WireCtx) -> Result<Self, DecodeError> {
         let (env, msg_count, mut r) = decode_header(buf, ctx)?;
         if msg_count == 1 {

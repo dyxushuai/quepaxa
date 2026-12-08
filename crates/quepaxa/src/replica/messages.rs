@@ -5,10 +5,12 @@ use bytes::Bytes;
 
 use super::Replica;
 use crate::api::Outbound;
-use crate::codec::{Body, DecodedPacket, Envelope, Message, decode_fast};
+use crate::codec::{Body, Envelope, Message, decode_header, decode_multi, decode_one_sub};
 use crate::frame::Frame;
 use crate::types::{NodeId, Slot};
+use crate::wire::Reader;
 
+#[derive(Clone, Copy)]
 enum BroadcastDelivery {
     Immediate,
     Gated,
@@ -78,19 +80,20 @@ impl Replica {
         mode: BroadcastDelivery,
     ) {
         let mut shared: Option<Frame> = None;
+        let mut pending: Option<NodeId> = None;
         let mut deliver_self = false;
         for peer in peers {
             if peer == self.me {
                 debug_assert!(!deliver_self, "duplicate self in broadcast peers");
                 deliver_self = true;
-            } else {
+            } else if let Some(prev) = pending.replace(peer) {
                 let frame = shared.get_or_insert_with(|| self.encode_broadcast(&body)).clone();
-                let out = Outbound { to: peer, frame };
-                match mode {
-                    BroadcastDelivery::Immediate => self.gate.send(out, &mut self.actions),
-                    BroadcastDelivery::Gated => self.gate.send_after_durable(out, &mut self.actions),
-                }
+                self.deliver_broadcast(prev, frame, mode);
             }
+        }
+        if let Some(last) = pending {
+            let frame = shared.unwrap_or_else(|| self.encode_broadcast(&body));
+            self.deliver_broadcast(last, frame, mode);
         }
         if deliver_self {
             match mode {
@@ -100,18 +103,35 @@ impl Replica {
         }
     }
 
-    /// Holds a `FLAG_BROADCAST` send behind pending writes for all non-self targets.
-    pub(super) fn hold_broadcast(&mut self, peers: impl IntoIterator<Item = NodeId>, body: &Body) {
-        let mut shared: Option<Frame> = None;
-        for peer in peers {
-            debug_assert_ne!(peer, self.me, "hold_broadcast must not target self");
-            if peer != self.me {
-                let frame = shared.get_or_insert_with(|| self.encode_broadcast(body)).clone();
-                self.gate.hold(Outbound { to: peer, frame });
-            }
+    #[inline]
+    fn deliver_broadcast(&mut self, to: NodeId, frame: Frame, mode: BroadcastDelivery) {
+        let out = Outbound { to, frame };
+        match mode {
+            BroadcastDelivery::Immediate => self.gate.send(out, &mut self.actions),
+            BroadcastDelivery::Gated => self.gate.send_after_durable(out, &mut self.actions),
         }
     }
 
+    /// Holds a `FLAG_BROADCAST` send behind pending writes for all non-self targets.
+    pub(super) fn hold_broadcast(&mut self, peers: impl IntoIterator<Item = NodeId>, body: &Body) {
+        let mut shared: Option<Frame> = None;
+        let mut pending: Option<NodeId> = None;
+        for peer in peers {
+            debug_assert_ne!(peer, self.me, "hold_broadcast must not target self");
+            if peer != self.me
+                && let Some(prev) = pending.replace(peer)
+            {
+                let frame = shared.get_or_insert_with(|| self.encode_broadcast(body)).clone();
+                self.gate.hold(Outbound { to: prev, frame });
+            }
+        }
+        if let Some(last) = pending {
+            let frame = shared.unwrap_or_else(|| self.encode_broadcast(body));
+            self.gate.hold(Outbound { to: last, frame });
+        }
+    }
+
+    #[inline]
     fn accept_envelope(&mut self, env: Envelope) -> bool {
         if (!env.broadcast && env.to != self.me) || env.from == self.me {
             self.metrics.messages_rejected += 1;
@@ -120,10 +140,12 @@ impl Replica {
         true
     }
 
+    #[inline]
     fn is_known_sender(&self, from: NodeId) -> bool {
         self.outside() || self.cfg.members.contains(&from) || self.log_state.schedule().knows(from)
     }
 
+    #[inline]
     fn should_tune_commit(body: &Body) -> bool {
         !matches!(
             body,
@@ -159,6 +181,7 @@ impl Replica {
         }
     }
 
+    #[inline]
     fn dispatch_body(&mut self, from: NodeId, commit_index: u64, committed: u64, outside: bool, body: Body) {
         let (is_entries, non_empty_entries) = match &body {
             Body::Entries { proposals, .. } => (true, !proposals.is_empty()),
@@ -198,58 +221,75 @@ impl Replica {
     }
 
     pub(super) fn on_message(&mut self, bytes: &Bytes) {
-        let Ok(pkt) = decode_fast(bytes, &self.wire) else {
+        let Ok((env, msg_count, mut r)) = decode_header(bytes, &self.wire) else {
             self.metrics.messages_rejected += 1;
             return;
         };
-        match pkt {
-            DecodedPacket::Empty => {}
-            DecodedPacket::One(env, body) => {
-                if !self.accept_envelope(env) {
-                    return;
-                }
-                let from = env.from;
-                // A replica outside the latest epoch it knows (joining, removed, or added back) may
-                // have lost every replica it knows to later changes: only members of an epoch it has
-                // not learned yet can tell it the log, so it listens to anyone in the cluster.
-                if !self.is_known_sender(from) {
-                    // Anyone may read, disseminate or fetch: a joining or removed replica exchanges
-                    // these with members it may not know yet.
-                    if is_request(&body) {
-                        self.inbox.push_back((from, body));
-                    } else {
-                        self.metrics.messages_rejected += 1;
-                    }
-                    return;
-                }
-                let outside = self.outside();
-                let committed = self.log_state.committed();
-                self.note_packet_heard(from, env.commit_index, committed, Self::should_tune_commit(&body));
-                self.dispatch_body(from, env.commit_index, committed, outside, body);
+        if msg_count != 1 {
+            self.on_message_multi(env, &mut r, msg_count);
+            return;
+        }
+        let Ok(maybe_body) = decode_one_sub(&mut r, &self.wire) else {
+            self.metrics.messages_rejected += 1;
+            return;
+        };
+        if r.finish().is_err() {
+            self.metrics.messages_rejected += 1;
+            return;
+        }
+        let Some(body) = maybe_body else {
+            return;
+        };
+        if !self.accept_envelope(env) {
+            return;
+        }
+        let from = env.from;
+        // A replica outside the latest epoch it knows (joining, removed, or added back) may
+        // have lost every replica it knows to later changes: only members of an epoch it has
+        // not learned yet can tell it the log, so it listens to anyone in the cluster.
+        if !self.is_known_sender(from) {
+            // Anyone may read, disseminate or fetch: a joining or removed replica exchanges
+            // these with members it may not know yet.
+            if is_request(&body) {
+                self.inbox.push_back((from, body));
+            } else {
+                self.metrics.messages_rejected += 1;
             }
-            DecodedPacket::Many(packet) => {
-                if !self.accept_envelope(packet.env) || packet.bodies.is_empty() {
-                    return;
-                }
-                let from = packet.env.from;
-                if !self.is_known_sender(from) {
-                    for body in packet.bodies {
-                        if is_request(&body) {
-                            self.inbox.push_back((from, body));
-                        } else {
-                            self.metrics.messages_rejected += 1;
-                        }
-                    }
-                    return;
-                }
-                let outside = self.outside();
-                let committed = self.log_state.committed();
-                let tune = packet.bodies.iter().any(Self::should_tune_commit);
-                self.note_packet_heard(from, packet.env.commit_index, committed, tune);
-                for body in packet.bodies {
-                    self.dispatch_body(from, packet.env.commit_index, committed, outside, body);
+            return;
+        }
+        let outside = self.outside();
+        let committed = self.log_state.committed();
+        self.note_packet_heard(from, env.commit_index, committed, Self::should_tune_commit(&body));
+        self.dispatch_body(from, env.commit_index, committed, outside, body);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn on_message_multi(&mut self, env: Envelope, r: &mut Reader<'_>, msg_count: usize) {
+        let Ok(bodies) = decode_multi(r, msg_count, &self.wire) else {
+            self.metrics.messages_rejected += 1;
+            return;
+        };
+        if bodies.is_empty() || !self.accept_envelope(env) {
+            return;
+        }
+        let from = env.from;
+        if !self.is_known_sender(from) {
+            for body in bodies {
+                if is_request(&body) {
+                    self.inbox.push_back((from, body));
+                } else {
+                    self.metrics.messages_rejected += 1;
                 }
             }
+            return;
+        }
+        let outside = self.outside();
+        let committed = self.log_state.committed();
+        let tune = bodies.iter().any(Self::should_tune_commit);
+        self.note_packet_heard(from, env.commit_index, committed, tune);
+        for body in bodies {
+            self.dispatch_body(from, env.commit_index, committed, outside, body);
         }
     }
 

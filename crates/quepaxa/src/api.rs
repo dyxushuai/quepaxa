@@ -43,6 +43,7 @@ pub enum OutboundClass {
 }
 
 impl OutboundClass {
+    #[inline]
     pub(crate) fn encode_wire_bits(self) -> u8 {
         (match self {
             Self::Consensus => 0,
@@ -51,6 +52,7 @@ impl OutboundClass {
         }) << 2
     }
 
+    #[inline]
     pub(crate) fn from_wire_flags(flags: u8) -> Self {
         match (flags >> 2) & 0x03 {
             1 => Self::Control,
@@ -61,6 +63,7 @@ impl OutboundClass {
 }
 
 /// Traffic class of an encoded frame, inspected from its Wire v4 header flags.
+#[inline]
 pub(crate) fn outbound_class(frame: &crate::frame::Frame) -> OutboundClass {
     let head = frame.head();
     if head.len() < 4 || head[0..2] != crate::wire::MAGIC || head[2] != crate::wire::WIRE_VERSION {
@@ -81,6 +84,7 @@ pub struct Outbound {
 
 impl Outbound {
     /// Traffic class of this message, for transports that separate streams per peer.
+    #[inline]
     #[must_use]
     pub fn class(&self) -> OutboundClass {
         outbound_class(&self.frame)
