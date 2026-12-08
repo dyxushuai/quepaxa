@@ -444,7 +444,7 @@ LEMMA DeliverStep ==
     <3>f. (s.step + 1) - 1 = s.step /\ s.step + 1 \in Nat /\ s.step + 1 > s.step BY <1>6
     <3>g. ~(Cardinality(QG) < Quorum) BY <2>9, <2>c
     \* The cases of OnReply once a quorum answered.
-    <3>1. CASE s.step % 4 = 0 /\ s.step = FirstStep /\ \A f \in firsts : f # Nil /\ f.prio = H
+    <3>1. CASE s.step % 4 = 0 /\ s.step = FirstStep /\ q = Leader /\ \A f \in firsts : f # Nil /\ f.prio = H /\ f.key = s.p.key
       <4> DEFINE D == [G EXCEPT !.decided = CHOOSE f \in firsts : TRUE]
       <4>0. pst' = [pst EXCEPT ![q].replies = got, ![q].decided = CHOOSE f \in firsts : TRUE]
         BY <1>0, <1>12, <3>g, <3>1 DEF Deliver, OnReply
@@ -461,7 +461,7 @@ LEMMA DeliverStep ==
       <4>7. msgs' = msgs \ {m} BY <1>1, <4>1, <1>2, <1>5, <4>3
       <4>8. UNCHANGED <<reg, rec, seen>> BY <1>1
       <4> QED BY <1>0, <1>1, <1>2, <4>1, <4>3, <4>4, <4>5, <4>6, <4>7, <4>8, SameStep
-    <3>2. CASE s.step % 4 = 0 /\ ~(s.step = FirstStep /\ \A f \in firsts : f # Nil /\ f.prio = H)
+    <3>2. CASE s.step % 4 = 0 /\ ~(s.step = FirstStep /\ q = Leader /\ \A f \in firsts : f # Nil /\ f.prio = H /\ f.key = s.p.key)
       <4> DEFINE cur == Max(firsts)
       <4>1. firsts \ {Nil} = firsts BY <3>b
       <4>a. (IF firsts \ {Nil} = {} THEN s.p ELSE Max(firsts \ {Nil})) = cur BY <4>1, <3>a

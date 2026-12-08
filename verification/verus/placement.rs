@@ -1,5 +1,5 @@
-// crates/quepaxa/src/placement_policy.rs, ported to Verus: leader placement's state machine
-// (verification/verus/prove.sh checks it).
+// crates/quepaxa/src/replica/placement/policy.rs, ported to Verus: leader placement's state
+// machine (verification/verus/prove.sh checks it).
 //
 // Every transition (`new`, `on_order_applied`, `on_restart`, `sample`, `on_submitted`,
 // `on_resolved`, `decide`) keeps `inv` and states what it changes, so the properties below

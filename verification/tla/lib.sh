@@ -23,6 +23,13 @@ ensure_everystate() {
   if [[ -x $everystate_bin ]]; then
     return 0
   fi
+  local path_es
+  if path_es=$(command -v everystate 2>/dev/null) && [[ -x $path_es ]]; then
+    if "$path_es" --version 2>/dev/null | grep -qF "${es_version#v}"; then
+      everystate_bin=$path_es
+      return 0
+    fi
+  fi
   local os arch asset es_sha256 tmp
   os=$(uname -s)
   arch=$(uname -m)

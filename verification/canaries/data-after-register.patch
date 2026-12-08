@@ -1,9 +1,12 @@
 diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.rs
 --- a/crates/quepaxa/src/replica/log.rs
 +++ b/crates/quepaxa/src/replica/log.rs
-@@ -48,14 +48,18 @@ impl Replica {
-                         self.park_request(slot, from, step, proposal, &missing);
-                         return;
+@@ -48,17 +48,21 @@ impl Replica {
+                         RuleRState::Park(missing) => {
+                             self.park_request(slot, from, step, proposal, &missing);
+                             return;
+                         }
+                         RuleRState::Ready => {}
                      }
 -                    let _ = self.pin_and_write_ref_list(&refs, slot);
                  }

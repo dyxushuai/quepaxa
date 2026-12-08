@@ -1,12 +1,13 @@
 diff --git a/crates/quepaxa/src/replica/messages.rs b/crates/quepaxa/src/replica/messages.rs
 --- a/crates/quepaxa/src/replica/messages.rs
 +++ b/crates/quepaxa/src/replica/messages.rs
-@@ -27,7 +27,7 @@ impl Replica {
+@@ -34,7 +34,7 @@ impl Replica {
              cluster_id: self.wire.cluster_id,
              from: self.me,
              to,
 -            commit_index: self.log_state.held(),
 +            commit_index: self.log_state.committed(),
+             from_incarnation: self.incarnation,
              broadcast: false,
          };
          Outbound { to, frame: Message { env, body }.encode_frame() }

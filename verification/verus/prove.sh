@@ -121,23 +121,32 @@ sha256=624018662868563a7bec0dd07be5e4dd0c3d61124b4b55105765884bf2d4d1a0
 toolchain=1.98.1-x86_64-unknown-linux-gnu
 url=https://github.com/verus-lang/verus/releases/download/release/$version/verus-$version-x86-linux.zip
 # The digest in the path: a new pin never reuses an install of another archive.
-tools=$root/target/verus-${sha256:0:12}
-work=$root/target/verus-work
+target_base=${CARGO_TARGET_DIR:-$root/target}
+tools=$target_base/verus-${sha256:0:12}
+work=$target_base/verus-work
+verus_bin=${VERUS_BIN:-}
 
-if [[ ! -x $tools/verus ]]; then
-  mkdir -p "$root/target"
-  curl -fsSL -o "$tools.zip.part" "$url"
-  [[ $(sha256sum "$tools.zip.part" | cut -d' ' -f1) == "$sha256" ]] || {
-    echo "Verus archive checksum mismatch"; rm -f "$tools.zip.part"; exit 1; }
-  rm -rf "$tools.unpack" && mkdir "$tools.unpack"
-  unzip -q "$tools.zip.part" -d "$tools.unpack"
-  rm -rf "$tools" && mv "$tools.unpack/verus-x86-linux" "$tools"
-  rm -rf "$tools.unpack" "$tools.zip.part"
+if [[ -z $verus_bin ]]; then
+  if [[ -x $tools/verus ]]; then
+    verus_bin=$tools/verus
+  elif [[ -n ${HOME:-} && -x $HOME/.local/share/verus-$version/verus-x86-linux/verus ]]; then
+    verus_bin=$HOME/.local/share/verus-$version/verus-x86-linux/verus
+  else
+    mkdir -p "$target_base"
+    curl -fsSL -o "$tools.zip.part" "$url"
+    [[ $(sha256sum "$tools.zip.part" | cut -d' ' -f1) == "$sha256" ]] || {
+      echo "Verus archive checksum mismatch"; rm -f "$tools.zip.part"; exit 1; }
+    rm -rf "$tools.unpack" && mkdir "$tools.unpack"
+    unzip -q "$tools.zip.part" -d "$tools.unpack"
+    rm -rf "$tools" && mv "$tools.unpack/verus-x86-linux" "$tools"
+    rm -rf "$tools.unpack" "$tools.zip.part"
+    verus_bin=$tools/verus
+  fi
 fi
 rustup run "$toolchain" rustc --version >/dev/null 2>&1 ||
   rustup toolchain install "$toolchain" --profile minimal
 
-verus() { "$tools/verus" --crate-type=lib "$@"; }
+verus() { "$verus_bin" --crate-type=lib "$@"; }
 
 verus "$here/gate.rs"
 verus "$here/dedup.rs"
@@ -210,7 +219,8 @@ bugs=(
   entries received-forgets-foreign       's/^            self\.foreign = self\.foreign \+ f;$//'
   entries lost-slot-ignores-handed       's/^        let handed = b\.handed;$/        let handed = false;/'
   entries step-aside-forgets-handed      's/^                self\.set_handed\(j\);$//'
-  recovery restart-leads-below-its-reservation 's/let leader = leads \&\& self\.res\.may_lead\(slot\);/let leader = leads;/'
+  recovery restart-leads-below-its-reservation 's/let leader = leads \&\& self\.res\.may_lead\(slot\) \&\& !occupied;/let leader = leads \&\& !occupied;/'
+  recovery occupied-slot-leads-at-top-priority   's/let leader = leads \&\& self\.res\.may_lead\(slot\) \&\& !occupied;/let leader = leads \&\& self.res.may_lead(slot);/'
   recovery restart-ignores-the-reservation     's/match Reservation::recovered\(recovered\) \{/match Reservation::recovered(None) {/'
   recovery recovered-reservation-saturates     's/if r < u64::MAX \{ r \+ 1 \} else \{ return None; \}/if r < u64::MAX { r + 1 } else { r }/'
   recovery top-request-not-held                's/let gate = step == 4 \&\& top \&\& !h_ready \&\& !to_me;/let gate = false;/'
@@ -224,6 +234,7 @@ bugs=(
   recovery timer-ignores-the-read-mark         's/c\.retry_with\(committed, outside, window, last_committed, now, interval, read_from\)/c.retry_with(committed, outside, window, last_committed, now, interval, None)/'
   recovery page-from-another-peer-moves-it     's/Some\(\(p, _\)\) => p == from,/Some((p, _)) => true,/'
   recovery outside-skips-single-slot-lag       's/if outside \{ self\.ahead > committed \} else /if false { self.ahead > committed } else /'
+  recovery voting-skips-single-slot-quiet-lag  's/ \|\| \(last_committed\.is_some\(\) && self\.ahead_of\(committed\)\)//'
   recovery defer-fires-before-interval         '/pub fn deadline_with/,/^    \}/ s/\(None, Some\(t\)\) => after_exec\(t, interval\),/(None, Some(_)) => now,/'
   recovery data-fires-speculative-catch-up     's/if !outside && is_data \{/if false {/'
   recovery requested-forgets-to-clear-defer    '/pub fn requested/,/^    \}/ s/^        self\.defer_since = None;$//'
@@ -234,6 +245,7 @@ bugs=(
   content  raise-floor-drops-active-fetch      's/fetches\.set\(i, Fetch \{ id: f\.id, slot: ws \}\);/if f.slot < floor { fetches.remove(i); continue; } fetches.set(i, Fetch { id: f.id, slot: ws });/'
   content  evict-pinned-batch                  's/if !h\.pinned_exec\(self\.floor\) && h\.len > 0 \{/if h.len > 0 {/'
   content  insert-kept-forgets-unloose           '/pub fn insert_kept/,/^    \}/ s/self\.loose = self\.loose - h\.len;//'
+  content  evict-mismatched-forgets-unloose      '/pub fn evict_mismatched/,/^    \}/ s/self\.loose = self\.loose - h\.len;//'
 )
 mkdir -p "$work"
 status=0

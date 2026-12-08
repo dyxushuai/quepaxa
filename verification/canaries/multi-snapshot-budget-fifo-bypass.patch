@@ -1,12 +1,13 @@
 diff --git a/crates/quepaxa-multi/src/budget.rs b/crates/quepaxa-multi/src/budget.rs
 --- a/crates/quepaxa-multi/src/budget.rs
 +++ b/crates/quepaxa-multi/src/budget.rs
-@@ -78,7 +78,7 @@ impl SnapshotBudget {
-     /// `max_inflight_bytes` permit; otherwise queues the request in FIFO order and returns
-     /// `None`.
+@@ -99,8 +99,8 @@ impl SnapshotBudget {
+     /// Grants immediately if no waiter is queued ahead and both `max_concurrent` and
+     /// `max_inflight_bytes` permit; otherwise queues the request in FIFO order (deduplicating
+     /// queued entries by `(group, peer)` and honoring `max_waiters`) and returns `None`.
      pub fn request(&mut self, req: SnapshotRequest) -> Option<SnapshotPermit> {
 -        if self.waiters.is_empty() && self.can_admit(req.estimated_bytes) {
 +        if self.can_admit(req.estimated_bytes) {
              return Some(self.grant(req));
          }
-         self.waiters.push_back(req);
+         self.enqueue_waiter(req);

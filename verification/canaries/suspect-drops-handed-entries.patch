@@ -1,12 +1,14 @@
 diff --git a/crates/quepaxa/src/replica/entries/back.rs b/crates/quepaxa/src/replica/entries/back.rs
 --- a/crates/quepaxa/src/replica/entries/back.rs
 +++ b/crates/quepaxa/src/replica/entries/back.rs
-@@ -176,8 +176,7 @@ impl Entries {
+@@ -196,10 +196,7 @@ impl Entries {
                  }
              }
              hedged += 1;
 -            self.changes += usize::from(super::is_change(&e));
--            self.pending.push_front(Piece::Entry(e));
+-            let piece = Piece::Entry(e);
+-            self.pending_bytes = self.pending_bytes.saturating_add(batch::piece_weight(&piece) as u32);
+-            self.pending.push_front(piece);
 +            let _ = e;
          }
          hedged

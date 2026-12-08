@@ -1,7 +1,9 @@
-// crates/quepaxa/src/replica/recovery.rs (`Phase`, `CatchUp`, `Reservation`), with
-// `read_catch_up_from` (reads.rs) and the lines of `Replica::start`, `send_requests`,
-// `apply`, `on_message` (messages.rs), `advance_committed` (log.rs), `earliest_timer` /
-// `fire_timers` (proposing.rs) and `checkpoint` that use them, ported to Verus
+// crates/quepaxa/src/replica/recovery.rs (`Phase`, `CatchUp`),
+// crates/quepaxa/src/replica/reservation.rs (`Reservation`), and
+// crates/quepaxa/src/replica/rules.rs (`proposer_role`), with
+// `read_catch_up_from` (reads.rs) and the lines of `Replica::start` / `earliest_timer` /
+// `fire_timers` (proposing.rs), `send_requests`, `apply`, `on_message` (messages.rs),
+// `advance_committed` (log.rs), and `checkpoint` that use them, ported to Verus
 // (verification/verus/prove.sh checks it).
 //
 // The port keeps the original's logic statement by statement, except where marked DEV.
@@ -37,8 +39,8 @@
 //     `advanced()`, `requested()`, and `installed()`.
 //
 // Departures from the original's code, forced by what vstd specifies, are marked DEV;
-// VERIFICATION.md lists them. When recovery.rs, or those lines of reads.rs, proposing.rs,
-// mod.rs and snapshot.rs, change, port the change here.
+// VERIFICATION.md lists them. When recovery.rs, reservation.rs, rules.rs, or those lines
+// of reads.rs, proposing.rs, mod.rs and snapshot.rs, change, port the change here.
 use vstd::prelude::*;
 
 verus! {
@@ -349,6 +351,10 @@ impl CatchUp {
         }
     }
 
+    pub open spec fn deadline_behind_spec(self, committed: u64, outside: bool, last_committed: Option<u64>) -> bool {
+        self.behind_spec(committed, outside) || (last_committed is Some && self.ahead > committed)
+    }
+
     pub open spec fn deadline_with_spec(
         self,
         committed: u64,
@@ -358,7 +364,8 @@ impl CatchUp {
         now: u64,
         interval: u64,
     ) -> Option<u64> {
-        if !self.behind_spec(committed, outside) || (self.request is None && self.peer is None) {
+        let behind = self.deadline_behind_spec(committed, outside, last_committed);
+        if !behind || (self.request is None && self.peer is None) {
             None
         } else if outside {
             Some(match self.request {
@@ -534,7 +541,9 @@ impl CatchUp {
         requires self.inv(),
         ensures
             r == self.deadline_with_spec(committed, outside, window, last_committed, now, interval),
-            r is Some <==> self.behind_spec(committed, outside),
+            r is Some <==> self.deadline_behind_spec(committed, outside, last_committed),
+            self.behind_spec(committed, outside) ==> r is Some,
+            last_committed is Some && self.ahead > committed ==> r is Some,
             outside && self.behind_spec(committed, true) && self.request is None ==> r == Some(now),
             self.request matches Some((_, t)) ==> (outside && self.behind_spec(committed, true) ==> r == Some(after(t, interval))),
             r matches Some(d) ==> (!outside ==> d >= self.timer_spec(now, interval)),
@@ -543,9 +552,10 @@ impl CatchUp {
             r matches Some(d) ==> self.due_spec(d, interval),
             r matches Some(d) ==> self.deadline_with_spec(committed, outside, window, last_committed, d, interval) == Some(d),
     {
-        // DEV: `or(map(..)).is_none()`, `map_or`, and `max` as matches/branches.
+        // DEV: `or(map(..)).is_none()`, `map_or`, `is_some_and`, and `max` as matches/branches.
+        let behind = self.behind(committed, outside) || (last_committed.is_some() && self.ahead_of(committed));
         let known = self.request.is_some() || self.peer.is_some();
-        if !self.behind(committed, outside) || !known {
+        if !behind || !known {
             return None;
         }
         if outside {
@@ -584,14 +594,14 @@ impl CatchUp {
         requires self.inv(),
         ensures
             !self.due_spec(now, interval) ==> r is None,
-            self.behind_spec(committed, outside) ==> (
+            self.deadline_behind_spec(committed, outside, last_committed) ==> (
                 r is Some <==> self.deadline_with_spec(committed, outside, window, last_committed, now, interval).unwrap() <= now
             ),
-            self.behind_spec(committed, outside) && r is Some ==> r == self.peer,
-            !self.behind_spec(committed, outside) ==> (
+            self.deadline_behind_spec(committed, outside, last_committed) && r is Some ==> r == self.peer,
+            !self.deadline_behind_spec(committed, outside, last_committed) ==> (
                 r == if self.due_spec(now, interval) { read_from } else { None }
             ),
-            self.defer_since matches Some(ds) ==> (!outside && self.behind_spec(committed, false) && now < after(ds, interval) ==> r is None),
+            self.defer_since matches Some(ds) ==> (!outside && self.deadline_behind_spec(committed, false, last_committed) && now < after(ds, interval) ==> r is None),
     {
         if let Some(due) = self.deadline_with(committed, outside, window, last_committed, now, interval) {
             if due <= now {
@@ -785,7 +795,7 @@ pub fn fire_catch_up(
     requires c.inv(),
     ensures
         !c.due_spec(now, interval) ==> r is None,
-        c.behind_spec(committed, outside) ==> (
+        c.deadline_behind_spec(committed, outside, last_committed) ==> (
             r is Some <==> c.deadline_with_spec(
                 committed,
                 outside,
@@ -795,12 +805,12 @@ pub fn fire_catch_up(
                 interval,
             ).unwrap() <= now
         ),
-        !c.behind_spec(committed, outside) ==> (
+        !c.deadline_behind_spec(committed, outside, last_committed) ==> (
             r is Some <==> c.due_spec(now, interval) && round is Some && below_mark(outside, round.unwrap()@, committed)
         ),
-        r matches Some(p) ==> (c.behind_spec(committed, outside) && c.peer == Some(p))
+        r matches Some(p) ==> (c.deadline_behind_spec(committed, outside, last_committed) && c.peer == Some(p))
             || exists|i: int| #[trigger] highest(round.unwrap()@, i) && round.unwrap()@[i].0 == p,
-        c.behind_spec(committed, outside) && r is Some ==> r == c.peer,
+        c.deadline_behind_spec(committed, outside, last_committed) && r is Some ==> r == c.peer,
         c.defer_since matches Some(ds) ==> (!outside && now < after(ds, interval) ==> r is None),
         outside && c.due_spec(now, interval) ==> (
             r is Some <==> c.behind_spec(committed, true)
@@ -1231,21 +1241,25 @@ impl Host {
         }
     }
 
-    /// `Replica::start`'s use of the reservation: whether this replica proposes `slot` at
-    /// the top priority (`leads`: it leads the slot in the schedule; `span` is four windows).
-    pub fn start(&mut self, slot: u64, leads: bool, span: u64) -> (leader: bool)
+    /// `Replica::start`'s use of `rules::proposer_role` and `Reservation`: whether this
+    /// replica proposes `slot` at the top priority (`leads`: it leads the slot in the
+    /// schedule; `occupied`: slot is already registered or decided, so must start as Follower;
+    /// `span` is four windows).
+    pub fn start(&mut self, slot: u64, leads: bool, occupied: bool, span: u64) -> (leader: bool)
         requires old(self).inv(), (slot as int + span as int) < u64::MAX - 1,
         ensures
             final(self).inv(),
             final(self).escaped_before == old(self).escaped_before,
             final(self).reserved_before == old(self).reserved_before,
-            leader ==> leads && final(self).top@.contains(slot),
+            leader ==> leads && !occupied && final(self).top@.contains(slot),
+            occupied ==> !leader,
+            !leader ==> final(self).top == old(self).top,
             // (a): past every reservation durable before the crash, and every slot an
             // earlier incarnation sent at the top priority.
             leader ==> forall|r: int| #[trigger] old(self).reserved_before@.contains(r) ==> r < slot,
             leader ==> forall|e: u64| #[trigger] old(self).escaped_before@.contains(e) ==> e < slot,
     {
-        let leader = leads && self.res.may_lead(slot);
+        let leader = leads && self.res.may_lead(slot) && !occupied;
         if leader {
             let ghost before = *self;
             if let Some(through) = self.res.extend(slot, span) {

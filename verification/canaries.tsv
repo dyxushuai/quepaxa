@@ -1,33 +1,33 @@
 # name	environment	command	expected failure (extended regex)
-skip-phase3-adoption	-	cargo nextest run --release -p quepaxa-sim --test model_check	G3 value lock
+skip-phase3-adoption	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check	G3 value lock
 decide-on-any-aggregate	-	cargo nextest run -p quepaxa slot_sim	G1 violated
-local-reply-before-persist	-	cargo nextest run --release -p quepaxa-sim --test model_check	G5 unique H
-remote-reply-before-persist	QPX_SIM_SEEDS=2000	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	agreement|G[1345] |G6[ab] |not in the log
-send-before-incarnation-durable	-	cargo nextest run --release -p quepaxa-sim --test model_check	not logged there
-no-commit-dedup	QPX_SIM_SEEDS=300	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	committed twice
-checkpoint-drops-registers	QPX_SIM_SEEDS=2000	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	agreement|G[1345] |G6[ab] |not in the log
-local-read-barrier	QPX_SIM_SEEDS=300	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	linearizability
-read-mark-from-registers-only	QPX_SIM_SEEDS=300	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	linearizability|stale read
-read-ignores-an-epoch	QPX_SIM_MEMBERSHIP_SEEDS=400	cargo nextest run --release -p quepaxa-sim --test replica_sim membership_changes	linearizability|stale read
-leader-reuses-h-after-restart	-	cargo nextest run --release -p quepaxa-sim --test model_check	G5 unique H|G4 fast-path lock|G1
-reconfiguration-takes-effect-early	QPX_SIM_MEMBERSHIP_SEEDS=100	cargo nextest run --release -p quepaxa-sim --test replica_sim membership	G[1345] |G6[ab] |agreement|InvalidCoreState|linearizability|did not converge|L4: applied_schedule does not fit
+local-reply-before-persist	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check	G5 unique H
+remote-reply-before-persist	QPX_SIM_SEEDS=2000 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	agreement|G[1345] |G6[ab] |not in the log
+send-before-incarnation-durable	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check	not logged there
+no-commit-dedup	QPX_SIM_SEEDS=300 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	committed twice
+checkpoint-drops-registers	QPX_SIM_SEEDS=2000 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	agreement|G[1345] |G6[ab] |not in the log
+local-read-barrier	QPX_SIM_SEEDS=300 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	linearizability
+read-mark-from-registers-only	QPX_SIM_SEEDS=300 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	linearizability|stale read
+read-ignores-an-epoch	QPX_SIM_MEMBERSHIP_SEEDS=400 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim membership_changes	linearizability|stale read
+leader-reuses-h-after-restart	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check	G5 unique H|G4 fast-path lock|G1
+reconfiguration-takes-effect-early	QPX_SIM_MEMBERSHIP_SEEDS=100 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim membership	G[1345] |G6[ab] |agreement|InvalidCoreState|linearizability|did not converge|L4: applied_schedule does not fit
 reconfiguration-applied-twice	-	cargo nextest run --no-fail-fast -p quepaxa schedule	late duplicate
 stale-change-applied	-	cargo nextest run --no-fail-fast -p quepaxa schedule	stale change
-proposer-uses-configured-members	QPX_SIM_MEMBERSHIP_SEEDS=100	cargo nextest run --release -p quepaxa-sim --test replica_sim membership	did not converge|G[1345] |G6[ab] |agreement
+proposer-uses-configured-members	QPX_SIM_MEMBERSHIP_SEEDS=100 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim membership	did not converge|G[1345] |G6[ab] |agreement
 retire-without-the-new-majority	-	cargo nextest run -p quepaxa --lib caught_up_majority	retired with only one of three
 trace-phase0-adopts-the-first-reply	-	verification/tla/traces.sh	REJECTED
 retire-without-the-barrier	-	cargo nextest run -p quepaxa --test membership_api added_back_after	retired although it was added back
-suspect-forwards-to-the-leader	-	cargo nextest run --release -p quepaxa-sim --test leader_loss	writes stalled|p99 [0-9]+ ms after the kill
-silence-ignores-the-forward-time	-	cargo nextest run --release -p quepaxa-sim --test leader_loss	writes hedged
+suspect-forwards-to-the-leader	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test leader_loss	writes stalled|p99 [0-9]+ ms after the kill
+silence-ignores-the-forward-time	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test leader_loss	writes hedged
 hedge-a-busy-leader	-	cargo nextest run --no-fail-fast -p quepaxa a_leader_that_keeps_deciding_is_not_hedged_around	hedged around a busy leader
-stuck-leader-keeps-its-entries	-	cargo nextest run --release -p quepaxa-sim --test disk_faults leader	waited out the stall
-step-aside-on-a-shared-disk	QPX_SIM_SEEDS=4	cargo nextest run --release -p quepaxa-sim --test disk_faults shared_disk_stall	hedging stretched it
+stuck-leader-keeps-its-entries	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test disk_faults leader	waited out the stall
+step-aside-on-a-shared-disk	QPX_SIM_SEEDS=4 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test disk_faults shared_disk_stall	hedging stretched it
 slow-disk-held-as-stuck	-	cargo nextest run --no-fail-fast -p quepaxa a_disk_that_keeps_completing_writes	hedged after|left: SharedStall
 hedge-held-on-a-forecast	-	cargo nextest run --no-fail-fast -p quepaxa a_hedge_stays_scheduled_until_the_disk_is_actually_stuck	the hedge is scheduled
-hedge-deadline-left-in-the-past	-	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	timer storm: n[0-9]+ keeps firing
-ack-left-due-while-aside	-	cargo nextest run --release -p quepaxa-sim --test disk_faults stalled_leader_disk	timer storm: n[0-9]+ keeps firing
-suspect-drops-handed-entries	-	cargo nextest run --release -p quepaxa-sim --test model_check deputy	liveness: (nothing left to run|still busy|settled)|E1: own entry ProposalId\([0-9]+\) is not at
-late-entries-never-hedged	-	cargo nextest run --release -p quepaxa-sim --test replica_sim writes_commit_within_the_bound	no progress: n[0-9]+.s write ProposalId|did not converge
+hedge-deadline-left-in-the-past	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	timer storm: n[0-9]+ keeps firing
+ack-left-due-while-aside	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test disk_faults stalled_leader_disk	timer storm: n[0-9]+ keeps firing
+suspect-drops-handed-entries	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check deputy	liveness: (nothing left to run|still busy|settled)|E1: own entry ProposalId\([0-9]+\) is not at
+late-entries-never-hedged	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim writes_commit_within_the_bound	no progress: n[0-9]+.s write ProposalId|did not converge
 peer-frame-whole-deadline	-	cargo test -p kv-tokio --bin kv-tokio turmoil_tests::a_large_frame_on_a_slow_draining_link	the connection was given up after [0-9]+ bytes
 peer-link-no-stall-redial	-	cargo test -p kv-tokio --bin kv-tokio turmoil_tests::a_held_link_is_redialed	a held link was not redialed within STALL
 last-error-shared-across-threads	-	cargo nextest run -p quepaxa-ffi --test c_abi	another thread's failure leaked into this one
@@ -39,8 +39,8 @@ leader-proposes-past-handover	-	cargo nextest run --no-fail-fast -p quepaxa next
 stale-member-ranked-first	-	cargo nextest run --no-fail-fast -p quepaxa ranking_tests	a stale member is never placed first
 placement-ignores-the-hold	-	cargo nextest run --no-fail-fast -p quepaxa ranking_tests	within the hold
 hedge-on-a-shared-disk-stall	-	cargo nextest run --no-fail-fast -p quepaxa watch_tests	not hedged past
-quorum-of-the-configured-size	QPX_SIM_MEMBERSHIP_SEEDS=100	cargo nextest run --release -p quepaxa-sim --test replica_sim membership_changes	G[1345] |G6[ab] |agreement|did not converge|no progress
-change-keeps-the-cluster-size	-	cargo nextest run --release -p quepaxa-sim --test model_check a_cluster_grown	which no change asked for
+quorum-of-the-configured-size	QPX_SIM_MEMBERSHIP_SEEDS=100 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim membership_changes	G[1345] |G6[ab] |agreement|did not converge|no progress
+change-keeps-the-cluster-size	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check a_cluster_grown	which no change asked for
 placement-excluded-member-tracked	-	cargo nextest run --no-fail-fast -p quepaxa placement_policy	an excluded member is never tracked
 placement-explores-a-demoted-member	-	cargo nextest run --no-fail-fast -p quepaxa placement_policy	1 was demoted too recently
 placement-measures-an-idle-tenure	-	cargo nextest run --no-fail-fast -p quepaxa placement_policy	an idle stretch counted as measured
@@ -51,17 +51,17 @@ placement-tenure-from-clock-zero	-	cargo nextest run --no-fail-fast -p quepaxa p
 has-work-ignores-relayed	-	cargo nextest run --no-fail-fast -p quepaxa watch_tests	its deputy proposes the entry
 route-forgets-the-place	-	cargo nextest run --no-fail-fast -p quepaxa proposing_tests	E1: own entry ProposalId\([0-9]+\) is not at
 lost-slot-reproposes-handed-entries	-	cargo nextest run --no-fail-fast -p quepaxa proposing_tests	nothing proposed here while stepped aside
-decided-resolves-any-key	QPX_SIM_SEEDS=300	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	G1 agreement|agreement broken
+decided-resolves-any-key	QPX_SIM_SEEDS=300 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	G1 agreement|agreement broken
 evict-referenced	-	cargo nextest run --no-fail-fast -p quepaxa content::tests	evicted while pinned|a_pinned_batch_is_never_evicted
 replay-register-without-data	-	cargo nextest run --no-fail-fast -p quepaxa content_tests	CorruptRecord \{ index: 1 \}
 resend-at-a-fixed-period	-	cargo nextest run --no-fail-fast -p quepaxa resends_of_a_step_back_off_up_to_hedge_max	doubling to hedge_max
 hedge-without-a-hard-bound	-	cargo nextest run --no-fail-fast -p quepaxa an_acknowledged_entry_is_hedged_by_4_hedge_max	not hedged by the hard bound
-record-without-content	-	cargo nextest run --release -p quepaxa-sim --test model_check	G6a content custody
-data-after-register	QPX_SIM_SEEDS=40	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	G6a content custody
-checkpoint-drops-data	QPX_SIM_SEEDS=40	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	G6[ab] content custody|CorruptRecord|did not converge
-fetch-once	-	cargo nextest run --release -p quepaxa-sim --test model_check	liveness:|did not emit|not served|emitted|fetch_retries: 0
+record-without-content	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check	G6a content custody
+data-after-register	QPX_SIM_SEEDS=40 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	G6a content custody
+checkpoint-drops-data	QPX_SIM_SEEDS=40 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim crash_heavy	G6[ab] content custody|CorruptRecord|did not converge
+fetch-once	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check	liveness:|did not emit|not served|emitted|fetch_retries: 0
 retire-on-committed	-	cargo nextest run --no-fail-fast -p quepaxa content_tests	envelope must report held
 multi-router-tombstone-bypass	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test mutant_kills shard_for_distributes	assertion failed: r\.is_tombstoned
 multi-window-over-budget	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test mutant_kills window_coordinator_and_rtt_cache	left: \(GroupId\(1\), [0-9]+\)|assertion `left == right` failed
 multi-snapshot-budget-fifo-bypass	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test multi_shard snapshot_budget_oversized	budget\.request\(small_tail\)\.is_none\(\)
-multi-shard-idle-deadline-leak	-	cargo nextest run --release -p quepaxa-sim --test multi_group same_seed_multi_sim	violates `is_idle\(\) ==> next_deadline\(\)\.is_none\(\)`
+multi-shard-idle-deadline-leak	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test multi_group same_seed_multi_sim	violates `is_idle\(\) ==> next_deadline\(\)\.is_none\(\)`

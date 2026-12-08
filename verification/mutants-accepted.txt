@@ -18,7 +18,6 @@ crates/quepaxa/src/batch/wire.rs: replace < with <= in refs
 crates/quepaxa/src/replica/watch/replica.rs: replace < with <= in Replica::earliest_forwarded_late_at
 crates/quepaxa/src/replica/watch/replica.rs: replace <= with > in Replica::earliest_forwarded_hedge_at
 crates/quepaxa/src/codec.rs: replace | with ^ in write_header
-crates/quepaxa/src/codec/io.rs: replace + with - in decode_body
 crates/quepaxa/src/codec/io.rs: replace | with ^ in is_coalesce_eligible
 crates/quepaxa/src/frame.rs: replace < with <= in <impl PartialEq for Frame>::eq
 crates/quepaxa/src/pipeline_tuner/scoring.rs: replace < with <= in update_min_rtt
