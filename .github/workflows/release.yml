@@ -25,16 +25,15 @@ jobs:
           - { os: windows-2025, target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         if: matrix.zig
         with:
           tool: cargo-zigbuild
-      - uses: mlugg/setup-zig@v2
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         if: matrix.zig
       - name: Build (Linux artifacts require only glibc 2.28)
         shell: bash
@@ -57,7 +56,7 @@ jobs:
           ls "$name/lib"
           test -n "$(ls "$name/lib")"
           tar czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-${{ matrix.target }}
           path: "*.tar.gz"
@@ -65,12 +64,11 @@ jobs:
   android:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android, i686-linux-android
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-ndk
       - name: Build all Android ABIs (NDK r28+, 16 KB pages)
@@ -87,7 +85,7 @@ jobs:
           cp crates/quepaxa-ffi/include/quepaxa.h "$name/include/"
           cp LICENSE-MIT LICENSE-APACHE README.md "$name/"
           tar czf "$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android
           path: "*.tar.gz"
@@ -95,11 +93,10 @@ jobs:
   ios:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
-      - uses: Swatinem/rust-cache@v2
       - name: Build and assemble an XCFramework
         run: |
           for t in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
@@ -116,28 +113,68 @@ jobs:
             -output "$name/QuePaxa.xcframework"
           cp LICENSE-MIT LICENSE-APACHE README.md "$name/"
           zip -qr "$name.zip" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ios
           path: "*.zip"
 
+  verify:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Tag matches crate version
+        if: github.event_name == 'push'
+        run: test "${GITHUB_REF_NAME#v}" = "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="quepaxa") | .version')"
+      - name: Verify both CI and Nightly passed on target commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for w in ci.yml nightly.yml; do
+            ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${w}/runs?head_sha=${GITHUB_SHA}&status=completed&per_page=100" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
+            if [ "$ok" -lt 1 ]; then
+              echo "::error::${w} has no successful completed run for commit ${GITHUB_SHA}" >&2
+              exit 1
+            fi
+            echo "Verified ${w} passed on ${GITHUB_SHA}"
+          done
+      - name: Verify workspace packaging and publish dry-run
+        run: |
+          cargo package --workspace --exclude kv-tokio --exclude quepaxa-sim --locked
+          cargo publish --dry-run --workspace --exclude kv-tokio --exclude quepaxa-sim
+
   publish:
     if: github.event_name == 'push'
-    needs: [native, android, ios]
+    needs: [verify, native, android, ios]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: write
-      id-token: write # crates.io trusted publishing
+      id-token: write # crates.io trusted publishing and build provenance
+      attestations: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: The tag matches the crate version
         run: test "${GITHUB_REF_NAME#v}" = "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="quepaxa") | .version')"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/*
       - name: Which crates still need publishing
         id: pending
         run: |
@@ -157,7 +194,7 @@ jobs:
           echo "to publish: ${pending:- none}"
       # Trusted publishing is only needed (and only configured) when something is left to
       # publish; a crate's first release is published by hand with a token.
-      - uses: rust-lang/crates-io-auth-action@v1
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
         if: steps.pending.outputs.crates != ''
         id: auth
       - name: Publish to crates.io

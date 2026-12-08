@@ -11,8 +11,9 @@ cd "$(dirname "$0")/.."
 
 lint() {
   cargo fmt --all --check
-  cargo clippy --workspace --all-targets -- -D warnings
-  # Check quepaxa and quepaxa-multi standalone (without workspace feature unification enabling `model`).
+  cargo clippy --workspace --exclude quepaxa-sim --all-targets -- -D warnings
+  RUSTFLAGS="${RUSTFLAGS:-} --cfg=quepaxa_model" cargo clippy -p quepaxa-sim --all-targets -- -D warnings
+  # Check quepaxa and quepaxa-multi standalone without model instrumentation.
   cargo clippy -p quepaxa --tests -- -D warnings
   cargo clippy -p quepaxa-multi --tests -- -D warnings
   # kv-tokio's shuttle build swaps std::sync for shuttle's.
@@ -20,7 +21,7 @@ lint() {
   if [ "$(uname -s)" = "Linux" ]; then
     cargo clippy -p kv-tokio --all-targets --features io-uring -- -D warnings
   fi
-  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude quepaxa-sim --no-deps
   # Keep canary patches synchronized and applicable cleanly on every PR.
   for patch in verification/canaries/*.patch; do
     name=$(basename "$patch" .patch)
@@ -40,12 +41,12 @@ lint() {
 }
 
 tests() {
-  cargo nextest run --workspace --no-fail-fast --no-tests=pass -E 'not package(quepaxa-sim)'
-  cargo test --workspace --doc
+  cargo nextest run --workspace --exclude quepaxa-sim --no-fail-fast --no-tests=pass
+  cargo test --workspace --exclude quepaxa-sim --doc
   # The documented examples assert their results.
   for e in cluster restart membership; do cargo run -q -p quepaxa --example "$e"; done
   # Simulations and model checking run optimized with debug assertions kept ([profile.sim]).
-  cargo nextest run --cargo-profile sim -p quepaxa-sim --no-fail-fast
+  RUSTFLAGS="${RUSTFLAGS:-} --cfg=quepaxa_model" cargo nextest run --cargo-profile sim -p quepaxa-sim --no-fail-fast
   cargo nextest run -p kv-tokio --features shuttle --bin kv-tokio --no-fail-fast
   if [ "$(uname -s)" = "Linux" ]; then
     cargo nextest run -p kv-tokio --features io-uring --bin kv-tokio --no-fail-fast -E 'test(io_uring)'
