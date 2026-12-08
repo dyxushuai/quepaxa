@@ -5,8 +5,8 @@ use std::cmp::Reverse;
 use bytes::Bytes;
 use quepaxa::{DropReason, Frame, NodeId, Slot, Timestamp, peek_header};
 use quepaxa_multi::{
-    GroupId, MultiAction, MultiError, OutboundBatch, PersistBatch, SnapshotRequest, shard_for,
-    shard_for_group,
+    BatchPersistId, GroupId, MultiAction, MultiError, OutboundBatch, PersistBatch, SnapshotRequest,
+    shard_for, shard_for_group,
 };
 
 use super::{GroupSnap, MS, MultiEvent, MultiSim};
@@ -134,15 +134,33 @@ impl MultiSim {
         );
     }
 
+    fn is_directed_cut(&self, from: usize, to: usize) -> bool {
+        self.directed_cut.contains(&(from, to))
+            || self.cfg.directed_cuts.as_ref().is_some_and(|rules| {
+                rules.iter().any(|&(f, t, at, ms)| {
+                    f == from && t == to && (at * MS..(at + ms) * MS).contains(&self.now)
+                })
+            })
+    }
+
     fn net_send_batch(&mut self, from: usize, batch: OutboundBatch) {
         let to = batch.to.0 as usize;
         if to >= self.nodes.len() {
             return;
         }
+        let drop_rate = self
+            .cfg
+            .drop_matrix
+            .as_ref()
+            .and_then(|m| m.get(from))
+            .and_then(|row| row.get(to))
+            .copied()
+            .unwrap_or(self.cfg.drop_per_mille);
         for frame in batch.frames {
             if self.faults_on
                 && (self.cut.contains(&from) != self.cut.contains(&to)
-                    || self.chance(self.cfg.drop_per_mille))
+                    || self.is_directed_cut(from, to)
+                    || self.chance(drop_rate))
             {
                 continue;
             }
@@ -189,6 +207,79 @@ impl MultiSim {
         }
     }
 
+    fn commit_persist_to_wal(&mut self, node: usize, shard: usize, pb: PersistBatch) {
+        for gp in pb.groups {
+            let fenced = self.nodes[node].shards[shard].group_stats(gp.group).is_some_and(|s| s.fenced);
+            if self.nodes[node].tombstoned.contains(&gp.group) || fenced {
+                self.nodes[node].pending_replace_snaps.remove(&(gp.group, gp.persist_id));
+                continue;
+            }
+            if gp.replace
+                && let Some(snap) = self.nodes[node].pending_replace_snaps.remove(&(gp.group, gp.persist_id))
+            {
+                self.nodes[node].wal_snap.insert(gp.group, snap);
+            }
+            let has_records = !gp.records.is_empty();
+            let wal = self.nodes[node].wal.entry(gp.group).or_default();
+            if gp.replace {
+                wal.clear();
+            }
+            wal.extend(gp.records.into_iter().map(Frame::into_bytes));
+            if has_records || !wal.is_empty() {
+                self.nodes[node].has_persisted_group.insert(gp.group);
+            }
+        }
+    }
+
+    fn try_complete_persist(&mut self, node: usize, shard: usize, pb: PersistBatch) -> Result<bool, String> {
+        let batch_id = pb.id;
+        match self.nodes[node].shards[shard].handle_persisted(Timestamp(self.now), batch_id) {
+            Ok(()) => {
+                self.commit_persist_to_wal(node, shard, pb);
+                Ok(true)
+            }
+            Err(MultiError::OutOfOrderPersist { expected, got, .. }) => {
+                if expected >= got {
+                    return Err(format!(
+                        "OutOfOrderPersist invariant violated on node {node} shard {shard}: expected {expected:?} < got {got:?}"
+                    ));
+                }
+                self.ooo_persist_probed += 1;
+                self.nodes[node].buffered_persists.insert((shard, batch_id), pb);
+                Ok(false)
+            }
+            Err(e) => Err(format!("handle_persisted: {e}")),
+        }
+    }
+
+    fn drain_buffered_persists(&mut self, node: usize, shard: usize) -> Result<(), String> {
+        loop {
+            let ready_ids: Vec<BatchPersistId> = self.nodes[node]
+                .buffered_persists
+                .range((shard, BatchPersistId(0))..)
+                .take_while(|&(&(s, _), _)| s == shard)
+                .map(|(&(_, id), _)| id)
+                .collect();
+            if ready_ids.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for bid in ready_ids {
+                let Some(pb) = self.nodes[node].buffered_persists.remove(&(shard, bid)) else {
+                    continue;
+                };
+                if self.try_complete_persist(node, shard, pb)? {
+                    self.drain_shard(node, shard);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn dispatch(&mut self, ev: MultiEvent) -> Result<(), String> {
         match ev {
             MultiEvent::Deliver { to_node, bytes } => {
@@ -219,29 +310,12 @@ impl MultiSim {
                     self.nodes[node].shards[shard]
                         .handle_storage_failed(Timestamp(self.now), batch_id)
                         .map_err(|e| format!("handle_storage_failed: {e}"))?;
-                } else {
-                    for gp in pb.groups {
-                        if self.nodes[node].tombstoned.contains(&gp.group) {
-                            self.nodes[node].pending_replace_snaps.remove(&(gp.group, gp.persist_id));
-                            continue;
-                        }
-                        if gp.replace
-                            && let Some(snap) =
-                                self.nodes[node].pending_replace_snaps.remove(&(gp.group, gp.persist_id))
-                        {
-                            self.nodes[node].wal_snap.insert(gp.group, snap);
-                        }
-                        let wal = self.nodes[node].wal.entry(gp.group).or_default();
-                        if gp.replace {
-                            wal.clear();
-                        }
-                        wal.extend(gp.records.into_iter().map(Frame::into_bytes));
-                    }
-                    self.nodes[node].shards[shard]
-                        .handle_persisted(Timestamp(self.now), batch_id)
-                        .map_err(|e| format!("handle_persisted: {e}"))?;
+                    self.drain_shard(node, shard);
+                    self.drain_buffered_persists(node, shard)?;
+                } else if self.try_complete_persist(node, shard, pb)? {
+                    self.drain_shard(node, shard);
+                    self.drain_buffered_persists(node, shard)?;
                 }
-                self.drain_shard(node, shard);
             }
             MultiEvent::Timer { node, shard, generation, at } => {
                 if self.nodes[node].crashed || self.nodes[node].generation != generation {
@@ -301,6 +375,11 @@ impl MultiSim {
             MultiEvent::Restart { node } => {
                 self.restart_node(node)?;
             }
+            MultiEvent::Blackout { targets } => {
+                if self.faults_on {
+                    self.blackout(&targets);
+                }
+            }
             MultiEvent::Tick => {
                 if self.faults_on {
                     self.on_tick()?;
@@ -327,7 +406,34 @@ impl MultiSim {
                 self.cut.clear();
             }
         }
-        if self.chance(self.cfg.crash_per_mille) {
+        if self.cfg.asymmetric_partition_per_mille > 0
+            && self.nodes.len() > 1
+            && self.chance(self.cfg.asymmetric_partition_per_mille)
+        {
+            if self.directed_cut.is_empty() {
+                let from = self.rng.below(self.nodes.len() as u64) as usize;
+                let mut to = self.rng.below(self.nodes.len() as u64) as usize;
+                while to == from {
+                    to = self.rng.below(self.nodes.len() as u64) as usize;
+                }
+                self.directed_cut.insert((from, to));
+            } else {
+                self.directed_cut.clear();
+            }
+        }
+        if self.cfg.blackout_per_mille > 0 && self.chance(self.cfg.blackout_per_mille) {
+            if self.rng.below(2) == 0 {
+                self.blackout(&[]);
+            } else {
+                let mut pool: Vec<usize> = (0..self.cfg.nodes).collect();
+                let maj = self.cfg.nodes / 2 + 1;
+                while pool.len() > maj {
+                    let idx = self.rng.below(pool.len() as u64) as usize;
+                    pool.swap_remove(idx);
+                }
+                self.blackout(&pool);
+            }
+        } else if self.chance(self.cfg.crash_per_mille) {
             let victim = self.rng.below(self.nodes.len() as u64) as usize;
             if self.cfg.absent_node != Some(victim) {
                 self.crash_node(victim);

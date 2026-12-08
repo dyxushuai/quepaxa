@@ -89,6 +89,21 @@ pub struct SimConfig {
     /// Override per-replica `Config::inline_batch_bytes` (`None` draws deterministically from
     /// `{64, 256, u32::MAX}` per `(seed, node)`).
     pub inline_batch_bytes: Option<u32>,
+    /// Optional `(from, to)` one-way packet loss probability per mille (`0..=1000`), overriding
+    /// `drop` for configured edges.
+    pub drop_matrix: Option<Vec<Vec<u32>>>,
+    /// Optional scheduled directed partitions `(from, to, at_ms, duration_ms)` dropping packets
+    /// from `from` to `to` while keeping the reverse direction open.
+    pub directed_cuts: Option<Vec<(usize, usize, u64, u64)>>,
+    /// Probability per tick (per mille) of toggling a random `(from, to)` asymmetric partition.
+    pub asymmetric_partition: u32,
+    /// Probability per tick (per mille) of a simultaneous cluster-wide / majority `blackout` crash.
+    pub blackout: u32,
+    /// Scheduled simultaneous blackouts `(at_ms, targets)` (`targets` empty crashes all live
+    /// non-retired nodes).
+    pub blackouts: Vec<(u64, Vec<usize>)>,
+    /// Probability (per mille) on crash of leaving a byte-level torn tail in the virtual WAL.
+    pub torn_tail_per_mille: u32,
 }
 
 /// Draws `Config::inline_batch_bytes` per replica per seed from `{64, 256, u32::MAX}` so
@@ -116,7 +131,9 @@ impl SimConfig {
     /// shorter than the fault phase.
     #[must_use]
     pub fn progress_bound_ms(&self) -> Option<u64> {
-        (self.drop <= 50).then_some(8 * (self.hedge_max_ms + 5 * self.retransmit_ms))
+        let matrix_ok = self.drop_matrix.as_ref().is_none_or(|m| m.iter().flatten().all(|&d| d <= 50));
+        (self.drop <= 50 && matrix_ok && self.blackout == 0 && self.blackouts.is_empty())
+            .then_some(8 * (self.hedge_max_ms + 5 * self.retransmit_ms))
     }
 
     /// Long fsyncs, frequent crashes and heavy loss: maximizes the window in which a reply
@@ -173,6 +190,12 @@ impl SimConfig {
             tune_in_flight_slots: false,
             propose_schedule: None,
             inline_batch_bytes: None,
+            drop_matrix: None,
+            directed_cuts: None,
+            asymmetric_partition: 0,
+            blackout: 0,
+            blackouts: Vec::new(),
+            torn_tail_per_mille: 0,
         }
     }
 }
@@ -232,6 +255,10 @@ pub struct Report {
     pub entry_probes: quepaxa::inspect::EntryProbes,
     /// Total message bytes each replica sent over the network.
     pub bytes_sent: Vec<u64>,
+    /// Simultaneous cluster-wide or majority blackouts injected.
+    pub blackouts: usize,
+    /// Byte-level torn-tail crash logs verified and recovered cleanly.
+    pub torn_tails_recovered: usize,
 }
 
 /// Bounds of one delay-bounded model-checking exploration.
@@ -292,6 +319,8 @@ pub struct ModelConfig {
     /// Each replica snapshots and compacts as soon as it commits a slot, serving
     /// `SnapshotNeeded` out of band.
     pub compact_on_commit: bool,
+    /// Explore `(from, to)` asymmetric directed link cuts as deviations.
+    pub asymmetric_partitions: bool,
 }
 
 impl ModelConfig {
@@ -319,6 +348,7 @@ impl ModelConfig {
             crash_after_warmup: None,
             crash_on_parked: None,
             compact_on_commit: false,
+            asymmetric_partitions: false,
         }
     }
 }
@@ -357,4 +387,6 @@ pub struct ModelReport {
     pub fetch_retries: usize,
     /// States in which some replica had installed a peer snapshot after `Compacted`.
     pub snapshots_installed: usize,
+    /// Visited states with an active `(from, to)` asymmetric directed partition.
+    pub asymmetric_cuts: usize,
 }

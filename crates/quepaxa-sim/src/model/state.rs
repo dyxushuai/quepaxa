@@ -16,6 +16,8 @@ pub(super) struct State {
     pub(super) deviations: u32,
     pub(super) crashes: u32,
     pub(super) isolated: Option<usize>,
+    pub(super) directed_cuts: BTreeSet<(usize, usize)>,
+    pub(super) asymmetric_partitions: bool,
     pub(super) down: Option<usize>,
     pub(super) inline_batch_bytes: u32,
     pub(super) drop_data_to: Option<usize>,
@@ -73,7 +75,7 @@ impl State {
             (self.down, self.crash_on_parked, &self.warmup, &self.epochs, self.change, self.rival_change),
             self.deviations,
             self.crashes,
-            self.isolated,
+            (self.isolated, &self.directed_cuts),
             &*self.ledger,
             &*self.history,
             &self.read_at,
@@ -85,6 +87,13 @@ impl State {
     pub(super) fn isolate(&mut self, node: usize) {
         self.isolated = Some(node);
         self.events.retain(|e| !matches!(e, Event::Deliver { from, to, .. } if *from == node || *to == node));
+    }
+
+    pub(super) fn cut_link(&mut self, from_node: usize, to_node: usize) {
+        self.directed_cuts.insert((from_node, to_node));
+        self.events.retain(
+            |e| !matches!(e, Event::Deliver { from, to, .. } if *from == from_node && *to == to_node),
+        );
     }
 
     fn kill_node(&mut self, node: usize) {
@@ -130,6 +139,7 @@ impl State {
         }
         if self.isolated != Some(from)
             && self.isolated != Some(to)
+            && !self.directed_cuts.contains(&(from, to))
             && self.down != Some(from)
             && self.down != Some(to)
         {
@@ -193,11 +203,12 @@ impl State {
                 .filter(|(id, _)| !acked.contains(id))
                 .map(|(_, p)| p)
                 .collect();
-            n.replica = Replica::new(
-                config(total, node, n.starts, inline_batch_bytes),
-                n.durable.clone(),
-                Timestamp(n.now),
-            )
+            let rcfg = config(total, node, n.starts, inline_batch_bytes);
+            n.replica = if n.durable.is_empty() {
+                Replica::bootstrap(rcfg, Timestamp(n.now))
+            } else {
+                Replica::new(rcfg, n.durable.clone(), Timestamp(n.now))
+            }
             .map_err(|e| e.to_string())?;
             (n.starts, lost)
         };

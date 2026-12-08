@@ -285,10 +285,11 @@ fn apply_site_split_and_three_phase_merge_preserve_kv_state() {
     let _ = nodes[1].propose(Timestamp(11), parent, Bytes::from_static(b"k1:b")).unwrap();
     step_cluster(&mut nodes, Timestamp(11));
 
-    // Exercise cancel_split first, then real split.
+    // Exercise cancel_split rejection while Proposed, valid cancel once Ready, then real split.
     let _ = nodes[0].begin_split(Timestamp(12), parent, child, Bytes::from_static(b"SPLIT:cancel")).unwrap();
+    assert_eq!(nodes[0].cancel_split(parent), Err(MultiError::InvalidLifecycleState(parent)));
+    let _ = step_cluster(&mut nodes, Timestamp(12));
     nodes[0].cancel_split(parent).unwrap();
-    step_cluster(&mut nodes, Timestamp(12));
 
     let _ = nodes[0].begin_split(Timestamp(15), parent, child, Bytes::from_static(b"SPLIT:101")).unwrap();
     let split_seen = step_cluster(&mut nodes, Timestamp(15));
@@ -377,7 +378,7 @@ fn hot_group_isolation_snapshot_budget_observer_and_window_rebalance() {
     );
 
     // SnapshotBudget fair FIFO admission & byte cap.
-    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 512 });
+    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig::new(1, 512));
     let p1 = budget
         .request(SnapshotRequest {
             group: GroupId(10),

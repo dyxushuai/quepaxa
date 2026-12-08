@@ -54,6 +54,9 @@ pub(crate) enum MultiEvent {
     Restart {
         node: usize,
     },
+    Blackout {
+        targets: Vec<usize>,
+    },
     Tick,
 }
 
@@ -74,6 +77,9 @@ pub(crate) struct SimNode {
     pub(crate) live_specs: BTreeMap<GroupId, GroupSpec>,
     pub(crate) tombstoned: BTreeSet<GroupId>,
     pub(crate) pending_batches: BTreeMap<(usize, BatchPersistId), PersistBatch>,
+    pub(crate) buffered_persists: BTreeMap<(usize, BatchPersistId), PersistBatch>,
+    pub(crate) has_persisted_group: BTreeSet<GroupId>,
+    pub(crate) torn_tail_streams: BTreeMap<GroupId, (Vec<u8>, Bytes)>,
     pub(crate) timer_at: Vec<Option<Timestamp>>,
     pub(crate) snapshots: BTreeMap<GroupId, GroupSnap>,
     pub(crate) snapshot_budget: SnapshotBudget,
@@ -95,6 +101,7 @@ pub struct MultiSim {
     pub(crate) queue: BinaryHeap<Reverse<(u64, u64, MultiEvent)>>,
     pub(crate) nodes: Vec<SimNode>,
     pub(crate) cut: BTreeSet<usize>,
+    pub(crate) directed_cut: BTreeSet<(usize, usize)>,
     pub(crate) faults_on: bool,
     pub(crate) oracle: MultiGroupOracle,
     pub(crate) group_members: BTreeMap<GroupId, Vec<NodeId>>,
@@ -109,6 +116,9 @@ pub struct MultiSim {
     pub(crate) crashes: u64,
     pub(crate) storage_failures: u64,
     pub(crate) unknown_group_msgs: u64,
+    pub(crate) ooo_persist_probed: u64,
+    pub(crate) blackouts: u64,
+    pub(crate) torn_tails_recovered: u64,
 }
 
 impl std::fmt::Debug for MultiSim {
@@ -148,6 +158,9 @@ impl MultiSim {
                 live_specs: BTreeMap::new(),
                 tombstoned: BTreeSet::new(),
                 pending_batches: BTreeMap::new(),
+                buffered_persists: BTreeMap::new(),
+                has_persisted_group: BTreeSet::new(),
+                torn_tail_streams: BTreeMap::new(),
                 timer_at: vec![None; cfg.shards_per_node],
                 snapshots: BTreeMap::new(),
                 snapshot_budget: SnapshotBudget::new(cfg.snapshot_budget),
@@ -165,6 +178,7 @@ impl MultiSim {
             queue: BinaryHeap::new(),
             nodes,
             cut: BTreeSet::new(),
+            directed_cut: BTreeSet::new(),
             faults_on: true,
             oracle: MultiGroupOracle::new(total_nodes),
             group_members: BTreeMap::new(),
@@ -179,6 +193,9 @@ impl MultiSim {
             crashes: 0,
             storage_failures: 0,
             unknown_group_msgs: 0,
+            ooo_persist_probed: 0,
+            blackouts: 0,
+            torn_tails_recovered: 0,
             cfg,
         };
 
@@ -194,6 +211,9 @@ impl MultiSim {
             sim.cut.insert(absent);
         }
         if sim.cfg.fault_phase_ms > 0 {
+            for (at, targets) in sim.cfg.blackouts.clone() {
+                sim.push(at * MS, MultiEvent::Blackout { targets });
+            }
             sim.push(sim.cfg.tick_ms * MS, MultiEvent::Tick);
         }
         sim
@@ -308,6 +328,7 @@ impl MultiSim {
     pub fn settle_until_idle(&mut self, max_ms: u64) -> Result<(), String> {
         self.faults_on = false;
         self.cut.clear();
+        self.directed_cut.clear();
         let limit = self.now + max_ms * MS;
         while let Some(&Reverse((at, _, _))) = self.queue.peek() {
             if at > limit {
@@ -397,6 +418,9 @@ impl MultiSim {
             timer_wakeups: self.timer_wakeups,
             crashes: self.crashes,
             storage_failures: self.storage_failures,
+            ooo_persist_probed: self.ooo_persist_probed,
+            blackouts: self.blackouts,
+            torn_tails_recovered: self.torn_tails_recovered,
         }
     }
 }

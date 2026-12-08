@@ -55,6 +55,20 @@ pub struct MultiSimConfig {
     pub absent_node: Option<usize>,
     /// Whether to exercise `note_peer_rtt` and `rebalance_in_flight_slots`.
     pub enable_window_rebalance: bool,
+    /// Optional `(from, to)` one-way packet loss probability per mille (`0..=1000`), overriding
+    /// `drop_per_mille` for configured edges.
+    pub drop_matrix: Option<Vec<Vec<u32>>>,
+    /// Optional scheduled directed partitions `(from, to, at_ms, duration_ms)`.
+    pub directed_cuts: Option<Vec<(usize, usize, u64, u64)>>,
+    /// Probability per tick (per mille) of toggling a random `(from, to)` asymmetric partition.
+    pub asymmetric_partition_per_mille: u32,
+    /// Probability per tick (per mille) of a simultaneous cluster-wide / majority `blackout`.
+    pub blackout_per_mille: u32,
+    /// Scheduled simultaneous blackouts `(at_ms, targets)` (`targets` empty crashes all live
+    /// nodes).
+    pub blackouts: Vec<(u64, Vec<usize>)>,
+    /// Probability (per mille) on crash of leaving a byte-level torn tail in a group's WAL.
+    pub torn_tail_per_mille: u32,
 }
 
 impl MultiSimConfig {
@@ -80,13 +94,19 @@ impl MultiSimConfig {
             straggler_retained_slots: 12,
             max_ops_per_group_turn: 32,
             max_observer_polls_per_tick: 8,
-            snapshot_budget: SnapshotBudgetConfig { max_concurrent: 2, max_inflight_bytes: 256 * 1024 },
+            snapshot_budget: SnapshotBudgetConfig::new(2, 256 * 1024),
             hot_group: None,
             inject_junk_packets: false,
             enable_compaction: true,
             enable_split_merge: false,
             absent_node: None,
             enable_window_rebalance: true,
+            drop_matrix: None,
+            directed_cuts: None,
+            asymmetric_partition_per_mille: 0,
+            blackout_per_mille: 0,
+            blackouts: Vec::new(),
+            torn_tail_per_mille: 0,
         }
     }
 
@@ -148,4 +168,10 @@ pub struct MultiSimReport {
     pub crashes: u64,
     /// Total simulated storage failures (`handle_storage_failed`).
     pub storage_failures: u64,
+    /// Out-of-order completions probed under Scheme A (`MultiError::OutOfOrderPersist`).
+    pub ooo_persist_probed: u64,
+    /// Simultaneous cluster-wide or majority blackouts injected.
+    pub blackouts: u64,
+    /// Byte-level torn-tail group WALs verified and recovered cleanly.
+    pub torn_tails_recovered: u64,
 }

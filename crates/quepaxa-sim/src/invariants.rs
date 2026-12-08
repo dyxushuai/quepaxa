@@ -589,7 +589,7 @@ mod tests {
         let mut cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]);
         cfg.max_in_flight_slots = 8;
         cfg.tune_in_flight_slots = true;
-        let r = Replica::new(cfg, [], Timestamp(0)).unwrap();
+        let r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         assert_eq!(check_replica(&r), Ok(()));
     }
 }

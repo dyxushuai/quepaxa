@@ -58,7 +58,7 @@ impl State {
             (None, Some(i)) => Some(Step::Timeout(i)),
             (None, None) if !self.events.is_empty() => Some(Step::Run(0)),
             // A partition that outlives all other activity heals.
-            (None, None) if self.isolated.is_some() => Some(Step::Heal),
+            (None, None) if self.isolated.is_some() || !self.directed_cuts.is_empty() => Some(Step::Heal),
             (None, None) => None,
         };
         let default_run = match default {
@@ -107,6 +107,13 @@ impl State {
                 && self.crash_on_parked.is_none()
             {
                 steps.push((Step::Isolate(i), true));
+                if self.asymmetric_partitions {
+                    for j in 0..self.nodes.len() {
+                        if i != j && !self.directed_cuts.contains(&(i, j)) {
+                            steps.push((Step::CutLink(i, j), true));
+                        }
+                    }
+                }
             }
         }
         steps
@@ -179,10 +186,15 @@ impl State {
             }
             Step::Heal => {
                 self.isolated = None;
+                self.directed_cuts.clear();
                 Ok(())
             }
             Step::Isolate(node) => {
                 self.isolate(node);
+                Ok(())
+            }
+            Step::CutLink(from, to) => {
+                self.cut_link(from, to);
                 Ok(())
             }
             Step::Crash { node, keep } => self.crash(node, keep),
@@ -194,6 +206,7 @@ impl State {
 /// nothing is pending (no events, no timers): liveness once the network is whole again.
 pub(super) fn settle(mut st: State, max: usize) -> Result<(), String> {
     st.isolated = None;
+    st.directed_cuts.clear();
     st.silenced = None;
     st.slow_disk = None;
     st.slow_net = None;

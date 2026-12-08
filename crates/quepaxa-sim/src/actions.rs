@@ -9,11 +9,38 @@ use quepaxa::{Action, Entry, NodeId, Outbound, Replica, Slot, Timestamp};
 use super::{Event, MS, PendingPersist, Sim, Snapshot, invariants};
 
 impl Sim {
+    fn is_directed_cut(&self, from: usize, to: usize) -> bool {
+        self.directed_cut.contains(&(from, to))
+            || self.cfg.directed_cuts.as_ref().is_some_and(|rules| {
+                rules.iter().any(|&(f, t, at, ms)| {
+                    f == from && t == to && (at * MS..(at + ms) * MS).contains(&self.now)
+                })
+            })
+    }
+
+    fn has_directed_cut_with_members(&self, node: usize) -> bool {
+        self.members.iter().any(|&m| {
+            m != node
+                && !self.cut.contains(&m)
+                && (self.is_directed_cut(node, m) || self.is_directed_cut(m, node))
+        })
+    }
+
     pub(crate) fn net_send(&mut self, from: usize, out: &Outbound) {
         self.report.bytes_sent[from] += out.frame.len() as u64;
         let to = out.to.0 as usize;
+        let drop_rate = self
+            .cfg
+            .drop_matrix
+            .as_ref()
+            .and_then(|m| m.get(from))
+            .and_then(|row| row.get(to))
+            .copied()
+            .unwrap_or(self.cfg.drop);
         if self.faults_on
-            && (self.cut.contains(&from) != self.cut.contains(&to) || self.chance(self.cfg.drop))
+            && (self.cut.contains(&from) != self.cut.contains(&to)
+                || self.is_directed_cut(from, to)
+                || self.chance(drop_rate))
         {
             return;
         }
@@ -330,6 +357,7 @@ impl Sim {
             .filter(|&i| {
                 self.nodes[i].replica.is_some()
                     && !self.cut.contains(&i)
+                    && !self.has_directed_cut_with_members(i)
                     && self.during(&self.cfg.disk_stall, i).is_none()
                     && self.during(&self.cfg.disk_slow, i).is_none()
             })
