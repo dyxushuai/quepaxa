@@ -55,7 +55,7 @@ pub enum RouteTarget {
 
 /// Per-shard routing table from `wire_cluster_id` to [`GroupId`], plus tombstones.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub struct Router {
     wire_to_group: BTreeMap<[u8; 16], GroupId>,
     tombstone_clusters: BTreeSet<[u8; 16]>,

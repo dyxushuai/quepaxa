@@ -9,7 +9,7 @@ use crate::types::GroupId;
 
 /// Per-parent online split state machine (`FR-M11`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub enum SplitState {
     /// Split barrier command has been proposed in the parent log; waiting to commit/apply.
     Proposed {
@@ -31,7 +31,7 @@ pub enum SplitState {
 
 /// Three-phase per-source merge drain state machine (`FR-M12`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub enum MergeState {
     /// Phase 1: new proposals rejected (`GroupMerging`); draining prior in-flight proposals.
     DrainingProposals {
@@ -52,6 +52,48 @@ pub enum MergeState {
         /// Applied slot returned by `Action::ReadReady`.
         barrier_slot: Slot,
     },
+}
+
+/// Typed completion marker extracted from a parent group in [`SplitState::Ready`] via
+/// [`crate::MultiShard::take_split_marker`] for cross-shard child group creation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(quepaxa_model, derive(Hash))]
+#[must_use]
+pub struct SplitMarker {
+    parent: GroupId,
+    child: GroupId,
+    split_slot: Slot,
+    core_state: Option<Bytes>,
+}
+
+impl SplitMarker {
+    pub(crate) fn new(parent: GroupId, child: GroupId, split_slot: Slot, core_state: Option<Bytes>) -> Self {
+        Self { parent, child, split_slot, core_state }
+    }
+
+    /// Parent group from which this split marker was extracted.
+    #[must_use]
+    pub const fn parent(&self) -> GroupId {
+        self.parent
+    }
+
+    /// Child group authorized by this split marker.
+    #[must_use]
+    pub const fn child(&self) -> GroupId {
+        self.child
+    }
+
+    /// Parent log slot at which the split barrier applied.
+    #[must_use]
+    pub const fn split_slot(&self) -> Slot {
+        self.split_slot
+    }
+
+    /// Encoded parent `CoreState` at `split_slot` iff `emitted_index == split_slot + 1`.
+    #[must_use]
+    pub fn core_state(&self) -> Option<&Bytes> {
+        self.core_state.as_ref()
+    }
 }
 
 /// Computes a deterministic balanced `leader_order` for `group` over `members` (`FR-M10`).

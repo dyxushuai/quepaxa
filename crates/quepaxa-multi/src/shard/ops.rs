@@ -1,8 +1,9 @@
 //! Hot-path proposal, read barrier, message routing, persist ack, timer, and window operations.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use bytes::Bytes;
-use quepaxa::{Input, ProposalId, Timestamp, peek_header};
+use quepaxa::{Input, PersistId, ProposalId, Timestamp, peek_header};
 
 use super::{MultiAction, MultiShard};
 use crate::routing::RouteTarget;
@@ -171,7 +172,7 @@ impl MultiShard {
         groups.into_iter().map(|g| self.read_barrier(now, g)).collect()
     }
 
-    /// Routes an inbound Wire v4 message using zero-copy [`peek_header`] (`FR-M1`).
+    /// Routes an inbound Wire v5 message using zero-copy [`peek_header`] (`FR-M1`).
     ///
     /// # Errors
     ///
@@ -212,38 +213,68 @@ impl MultiShard {
     }
 
     /// Marks `batch_id` durable and fans out `Persisted` + gated `then` sends to each live group
-    /// (`FR-M4`), safely handling out-of-order acks and removed groups.
+    /// (`FR-M4`), enforcing strict per-group FIFO persist acks (Scheme A).
     ///
     /// # Errors
     ///
-    /// Returns [`MultiError::UnknownBatchId`] if `batch_id` is not in flight.
+    /// Returns [`MultiError::UnknownBatchId`] if `batch_id` is not in flight,
+    /// [`MultiError::OutOfOrderPersist`] if any live unfenced entry's `persist_id` does not match
+    /// that group's next expected `PersistId` (without consuming `batch_id`), or the first
+    /// [`MultiError::Replica`] returned while completing the batch (continuing remaining groups).
     pub fn handle_persisted(&mut self, now: Timestamp, batch_id: BatchPersistId) -> Result<(), MultiError> {
         self.now = self.now.max(now);
+        let Some(entries) = self.persist_table.peek(batch_id) else {
+            return Err(MultiError::UnknownBatchId(batch_id));
+        };
+        let mut expected_by_group: BTreeMap<GroupId, u64> = BTreeMap::new();
+        for entry in entries {
+            let Some(slot) = self.slots.get(&entry.group) else {
+                continue;
+            };
+            if slot.fenced {
+                continue;
+            }
+            let expected = expected_by_group.entry(entry.group).or_insert(slot.next_persist_id);
+            if entry.persist_id.0 != *expected {
+                return Err(MultiError::OutOfOrderPersist {
+                    group: entry.group,
+                    expected: PersistId(*expected),
+                    got: entry.persist_id,
+                });
+            }
+            *expected = expected.saturating_add(1);
+        }
+
         let Some(entries) = self.persist_table.complete(batch_id) else {
             return Err(MultiError::UnknownBatchId(batch_id));
         };
+        let mut first_err: Option<MultiError> = None;
         for entry in entries {
             let group = entry.group;
             let Some(slot) = self.slots.get_mut(&group) else {
                 // Group was removed since batch issuance: discard `then` sends cleanly.
                 continue;
             };
-            let priority = slot.priority;
             if slot.fenced {
                 continue;
             }
-            let stale_or_overlapping = slot.last_acked_persist.is_some_and(|acked| entry.persist_id <= acked);
-            if stale_or_overlapping {
-                self.outbound.extend(entry.then, priority);
-                continue;
-            }
-            slot.last_acked_persist = Some(entry.persist_id);
+            let priority = slot.priority;
+            slot.next_persist_id = slot.next_persist_id.saturating_add(1);
             slot.deferred_poll_at = None;
-            slot.replica.handle(now, Input::Persisted(entry.persist_id))?;
-            self.outbound.extend(entry.then, priority);
+            match slot.replica.handle(now, Input::Persisted(entry.persist_id)) {
+                Ok(()) => self.outbound.extend(entry.then, priority),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(MultiError::Replica(e));
+                    }
+                }
+            }
             self.drain_group_actions(group);
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Reports storage failure for `batch_id`, fencing every live group in that batch (`FR-M4`).
@@ -304,6 +335,7 @@ impl MultiShard {
         }
 
         let mut idle_observer_polls = 0usize;
+        let mut first_err: Option<MultiError> = None;
         for group in due_groups {
             let defer = self.slots.get(&group).is_some_and(|slot| {
                 !slot.fenced
@@ -328,11 +360,18 @@ impl MultiShard {
                     idle_observer_polls += 1;
                 }
                 slot.deferred_poll_at = None;
-                slot.replica.handle_timeout(now)?;
+                if let Err(e) = slot.replica.handle_timeout(now)
+                    && first_err.is_none()
+                {
+                    first_err = Some(MultiError::Replica(e));
+                }
             }
             self.drain_group_actions(group);
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Injects one node-level physical RTT measurement to `peer` across all live non-fenced groups

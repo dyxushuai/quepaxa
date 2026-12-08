@@ -24,8 +24,15 @@ key-range metadata in the consensus log engine.
 
    Followers that did not call `begin_split` call `complete_split` with `parent: None` (or
    `Some(parent)` when `parent` has `split == None`) when they apply the committed split entry in
-   [`MultiAction::Commit`](crate::MultiAction::Commit). Call
-   [`MultiShard::cancel_split`](crate::MultiShard::cancel_split) to clear local split state.
+   [`MultiAction::Commit`](crate::MultiAction::Commit). For cross-shard splits where `child` hashes
+   to a different shard, extract a typed [`SplitMarker`](crate::SplitMarker) on the parent shard
+   via [`MultiShard::take_split_marker`](crate::MultiShard::take_split_marker) and pass it to
+   [`MultiShard::complete_split_with_marker`](crate::MultiShard::complete_split_with_marker) on
+   the child shard instead of calling `cancel_split`.
+   [`MultiShard::cancel_split`](crate::MultiShard::cancel_split) only clears `None` or
+   [`SplitState::Ready`](crate::SplitState::Ready) and rejects in-flight
+   [`SplitState::Proposed`](crate::SplitState::Proposed) splits with
+   [`MultiError::InvalidLifecycleState`](crate::MultiError::InvalidLifecycleState).
 
 Call [`balanced_leader_order`](crate::balanced_leader_order) when building `child_spec.config` so
 initial preferred leaders rotate across nodes by `group.0 % members.len()`.
@@ -34,8 +41,10 @@ initial preferred leaders rotate across nodes by `group.0 % members.len()`.
 
 1. **Reject new proposals (`DrainingProposals`).** Call
    [`MultiShard::begin_merge_drain`](crate::MultiShard::begin_merge_drain) with distinct `source`
-   and `target` groups. `source` immediately rejects new proposals with
-   [`MultiError::GroupMerging`](crate::MultiError::GroupMerging).
+   and `target` groups (validating that `target` is not tombstoned and, when co-located on the
+   same shard, exists and is neither fenced nor merging). Because `quepaxa-multi` has no key
+   ranges, `begin_merge_drain` enforces a whole-group freeze barrier: `source` immediately rejects
+   all new proposals with [`MultiError::GroupMerging`](crate::MultiError::GroupMerging).
 2. **Wait for read barrier (`DrainingBarrier`).** Once pre-existing in-flight proposals settle,
    `MultiShard` submits a linearizable `read_barrier` on `source`. When it resolves, `source`
    enters [`MergeState::DrainReady`](crate::MergeState::DrainReady) and emits

@@ -8,25 +8,47 @@ use quepaxa::{NodeId, Slot};
 
 use crate::types::{GroupId, SnapshotPermitId};
 
+/// Default upper bound on queued snapshot waiters in [`SnapshotBudgetConfig`].
+pub const DEFAULT_MAX_SNAPSHOT_WAITERS: usize = 1024;
+
 /// Bounds on concurrent snapshot transfers across a shard or node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
+#[non_exhaustive]
 pub struct SnapshotBudgetConfig {
     /// Maximum concurrent active snapshot transfers.
     pub max_concurrent: usize,
     /// Maximum aggregate in-flight snapshot bytes across active transfers.
     pub max_inflight_bytes: u64,
+    /// Maximum number of queued waiter entries (`(group, peer)` deduplicated).
+    pub max_waiters: usize,
 }
 
 impl Default for SnapshotBudgetConfig {
     fn default() -> Self {
-        Self { max_concurrent: 4, max_inflight_bytes: 256 * 1024 * 1024 }
+        Self::new(4, 256 * 1024 * 1024)
+    }
+}
+
+impl SnapshotBudgetConfig {
+    /// Creates a [`SnapshotBudgetConfig`] with `max_concurrent`, `max_inflight_bytes`, and
+    /// `max_waiters = 1024`.
+    #[must_use]
+    pub const fn new(max_concurrent: usize, max_inflight_bytes: u64) -> Self {
+        Self { max_concurrent, max_inflight_bytes, max_waiters: DEFAULT_MAX_SNAPSHOT_WAITERS }
+    }
+
+    /// Overrides the maximum queued waiter limit (`max_waiters`).
+    #[must_use]
+    pub const fn with_max_waiters(mut self, max_waiters: usize) -> Self {
+        self.max_waiters = max_waiters;
+        self
     }
 }
 
 /// Request to acquire a [`SnapshotPermit`] for transferring a snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub struct SnapshotRequest {
     /// Group requesting or serving the snapshot.
     pub group: GroupId,
@@ -40,7 +62,7 @@ pub struct SnapshotRequest {
 
 /// Granted snapshot transfer permit; must be returned to [`SnapshotBudget::release`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub struct SnapshotPermit {
     /// Unique permit token.
     pub id: SnapshotPermitId,
@@ -56,7 +78,7 @@ pub struct SnapshotPermit {
 
 /// Pure `#![no_std]` fair FIFO concurrency and byte budget for neighbor snapshot transfers.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "model", derive(Hash))]
+#[cfg_attr(quepaxa_model, derive(Hash))]
 pub struct SnapshotBudget {
     cfg: SnapshotBudgetConfig,
     next_id: u64,
@@ -75,14 +97,28 @@ impl SnapshotBudget {
     /// Requests a snapshot permit.
     ///
     /// Grants immediately if no waiter is queued ahead and both `max_concurrent` and
-    /// `max_inflight_bytes` permit; otherwise queues the request in FIFO order and returns
-    /// `None`.
+    /// `max_inflight_bytes` permit; otherwise queues the request in FIFO order (deduplicating
+    /// queued entries by `(group, peer)` and honoring `max_waiters`) and returns `None`.
     pub fn request(&mut self, req: SnapshotRequest) -> Option<SnapshotPermit> {
         if self.waiters.is_empty() && self.can_admit(req.estimated_bytes) {
             return Some(self.grant(req));
         }
-        self.waiters.push_back(req);
+        self.enqueue_waiter(req);
         None
+    }
+
+    fn enqueue_waiter(&mut self, req: SnapshotRequest) {
+        if let Some(existing) = self.waiters.iter_mut().find(|w| w.group == req.group && w.peer == req.peer) {
+            if req.through > existing.through {
+                existing.through = req.through;
+                existing.estimated_bytes = req.estimated_bytes;
+            }
+            return;
+        }
+        if self.waiters.len() >= self.cfg.max_waiters {
+            return;
+        }
+        self.waiters.push_back(req);
     }
 
     /// Releases an active permit and returns all queued waiters that can now be admitted

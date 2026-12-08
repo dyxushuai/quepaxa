@@ -84,7 +84,13 @@ impl MultiShard {
                         self.push_staged(group, MultiAction::Dropped { group, id, reason });
                         self.on_group_dropped(group, id, reason);
                     }
-                    _ => {}
+                    _ => {
+                        self.metrics.unknown_replica_actions += 1;
+                        debug_assert!(
+                            false,
+                            "unhandled quepaxa::Action variant in MultiShard::drain_group_actions"
+                        );
+                    }
                 }
             }
             self.maybe_advance_merge_drain(group);
@@ -207,7 +213,7 @@ impl MultiShard {
     /// then unknown-group notifications, then round-robin per-group actions bounded by
     /// `max_ops_per_group_turn`.
     pub fn poll_actions(&mut self, out: &mut Vec<MultiAction>) {
-        if let Some(batch) = self.persist_table.take_batch() {
+        while let Some(batch) = self.persist_table.take_batch(self.cfg.max_persist_batch_bytes) {
             self.metrics.persist_batches += 1;
             self.metrics.persist_groups_coalesced += batch.groups.len() as u64;
             self.metrics.persist_records_coalesced += batch.total_records() as u64;
@@ -221,6 +227,9 @@ impl MultiShard {
         }
 
         while let Some(action) = self.unknown_actions.pop_front() {
+            out.push(action);
+        }
+        while let Some(action) = self.detached_actions.pop_front() {
             out.push(action);
         }
 

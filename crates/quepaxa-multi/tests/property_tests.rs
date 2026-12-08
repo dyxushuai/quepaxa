@@ -66,7 +66,7 @@ proptest! {
         max_inflight_bytes in any::<u64>(),
         bytes in any::<u64>(),
     ) {
-        let mut budget = SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent, max_inflight_bytes });
+        let mut budget = SnapshotBudget::new(SnapshotBudgetConfig::new(max_concurrent, max_inflight_bytes));
         let req = SnapshotRequest {
             group: GroupId(1),
             peer: NodeId(1),
@@ -101,7 +101,7 @@ proptest! {
         (b0, b1, b2) in (1u64..=50).prop_flat_map(|b0| (Just(b0), (101 - b0)..=100, 0u64..=(100 - b0))),
     ) {
         let mut budget =
-            SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 2, max_inflight_bytes: 100 });
+            SnapshotBudget::new(SnapshotBudgetConfig::new(2, 100));
 
         let p0 = budget
             .request(SnapshotRequest {
@@ -179,7 +179,7 @@ proptest! {
         let g_cancel = GroupId(1);
         let g_keep = GroupId(2);
         let mut budget =
-            SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 100 });
+            SnapshotBudget::new(SnapshotBudgetConfig::new(1, 100));
 
         let p0 = budget
             .request(SnapshotRequest {

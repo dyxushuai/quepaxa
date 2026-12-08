@@ -1,7 +1,7 @@
 # quepaxa-multi
 
 ## Overview
-Workspace crate (`#![no_std]`) providing the multi-group Sans-IO QuePaxa coordinator (`MultiShard`), zero-copy packet header routing, cross-group persist batching, priority-ordered outbound batching, snapshot concurrency and byte budgeting, active-only timer tracking, online split and merge orchestration, and guide documentation (`docs/`). Exposes an optional `model` feature (`quepaxa/model`) for deterministic state fingerprinting.
+Workspace crate (`#![no_std]`) providing the multi-group Sans-IO QuePaxa coordinator (`MultiShard`), zero-copy packet header routing, cross-group persist batching, priority-ordered outbound batching, snapshot concurrency and byte budgeting, active-only timer tracking, online split and merge orchestration, and guide documentation (`docs/`). Supports `--cfg quepaxa_model` for deterministic state fingerprinting.
 
 ## Subdirectories & Boundaries
 - `docs`: guide chapters ([`./docs/driving.md`](./docs/driving.md), [`./docs/snapshots.md`](./docs/snapshots.md), [`./docs/lifecycle.md`](./docs/lifecycle.md)) embedded by `src/guide.rs` with runnable doctests.

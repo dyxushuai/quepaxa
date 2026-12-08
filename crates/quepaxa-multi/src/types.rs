@@ -126,6 +126,15 @@ pub enum MultiError {
     ShardBusy,
     /// `handle_persisted` or `handle_storage_failed` named an unknown [`BatchPersistId`].
     UnknownBatchId(BatchPersistId),
+    /// `handle_persisted` received an out-of-order completion for `group` (Scheme A strict FIFO).
+    OutOfOrderPersist {
+        /// Group whose completion arrived out of order.
+        group: GroupId,
+        /// Next expected replica-local [`quepaxa::PersistId`].
+        expected: quepaxa::PersistId,
+        /// Actual [`quepaxa::PersistId`] carried by the completed batch entry.
+        got: quepaxa::PersistId,
+    },
     /// The shard is fenced (`fence_all`) and rejects new mutations.
     Fenced,
     /// A concurrent split or merge lifecycle operation is already active on this group.
@@ -156,6 +165,11 @@ impl fmt::Display for MultiError {
             Self::GroupBusy(id) => write!(f, "group {} outstanding limit reached", id.0),
             Self::ShardBusy => f.write_str("shard outstanding limit reached"),
             Self::UnknownBatchId(id) => write!(f, "unknown persist batch id {}", id.0),
+            Self::OutOfOrderPersist { group, expected, got } => write!(
+                f,
+                "out-of-order persist for group {}: expected {}, got {}",
+                group.0, expected.0, got.0
+            ),
             Self::Fenced => f.write_str("shard is fenced"),
             Self::LifecycleConflict(id) => write!(f, "group {} has an active lifecycle operation", id.0),
             Self::GroupMerging(id) => write!(f, "group {} is draining for merge", id.0),

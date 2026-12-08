@@ -60,7 +60,7 @@ fn routing_tombstones_and_unknown_messages() {
 
     // Unknown group packet emits UnknownGroupMessage.
     let unknown_spec = spec_for(ShardId(0), 4, gid.0 + 1, &[NodeId(0), NodeId(1), NodeId(2)], NodeId(1));
-    let mut r_unknown = Replica::new(unknown_spec.config, [], Timestamp(0)).unwrap();
+    let mut r_unknown = Replica::bootstrap(unknown_spec.config, Timestamp(0)).unwrap();
     let mut r_actions = Vec::new();
     r_unknown.poll_actions(&mut r_actions);
     let quepaxa::Action::Persist { id, .. } = r_actions.remove(0) else { panic!("expected Persist") };
@@ -86,7 +86,7 @@ fn routing_tombstones_and_unknown_messages() {
     let mut peer_cfg = spec.config;
     peer_cfg.id = NodeId(1);
     peer_cfg.leader_order = vec![NodeId(2), NodeId(0), NodeId(1)];
-    let mut r_peer = Replica::new(peer_cfg, [], Timestamp(0)).unwrap();
+    let mut r_peer = Replica::bootstrap(peer_cfg, Timestamp(0)).unwrap();
     let mut pa = Vec::new();
     r_peer.poll_actions(&mut pa);
     let quepaxa::Action::Persist { id, .. } = pa.remove(0) else { panic!("expected Persist") };
@@ -117,26 +117,31 @@ fn idle_quiescence_across_many_groups_and_out_of_order_persists() {
     assert!(shard.is_idle());
     assert_eq!(shard.next_deadline(), None);
 
-    // Out-of-order batch persist ack: ack higher PersistBatch before older one for same group.
+    // Strict per-group FIFO persist acks (Scheme A): out-of-order completion must fail with
+    // OutOfOrderPersist without consuming `b2` or releasing `b2`'s gated work.
     let g0 = GroupId(0);
     let _ = shard.propose(Timestamp(10), g0, Bytes::from_static(b"a")).unwrap();
     let mut a1 = Vec::new();
     shard.poll_actions(&mut a1);
     let b1 = match &a1[0] {
-        MultiAction::Persist(pb) => pb.id,
+        MultiAction::Persist(pb) => (pb.id, pb.groups[0].persist_id),
         other => panic!("expected Persist, got {other:?}"),
     };
     let _ = shard.propose(Timestamp(11), g0, Bytes::from_static(b"b")).unwrap();
     let mut a2 = Vec::new();
     shard.poll_actions(&mut a2);
     let b2 = match &a2[0] {
-        MultiAction::Persist(pb) => pb.id,
+        MultiAction::Persist(pb) => (pb.id, pb.groups[0].persist_id),
         other => panic!("expected Persist, got {other:?}"),
     };
-    shard.handle_persisted(Timestamp(12), b2).unwrap();
-    // Stale/earlier batch must not trigger Error::UnknownPersistId!
-    shard.handle_persisted(Timestamp(13), b1).unwrap();
-    let _ = drain_all_persists(&mut shard, Timestamp(14));
+    assert_eq!(
+        shard.handle_persisted(Timestamp(12), b2.0),
+        Err(MultiError::OutOfOrderPersist { group: g0, expected: b1.1, got: b2.1 })
+    );
+    // Completing b1 first then b2 in strict FIFO order succeeds and leaves the shard idle.
+    shard.handle_persisted(Timestamp(13), b1.0).unwrap();
+    shard.handle_persisted(Timestamp(14), b2.0).unwrap();
+    let _ = drain_all_persists(&mut shard, Timestamp(15));
     assert!(shard.is_idle());
 }
 
@@ -313,7 +318,7 @@ fn split_and_merge_lifecycle_and_snapshot_budget() {
     assert!(!shard.contains_group(child));
 
     // SnapshotBudget FIFO throttling.
-    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 1, max_inflight_bytes: 100 });
+    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig::new(1, 100));
     let p1 = budget
         .request(SnapshotRequest {
             group: GroupId(1),
@@ -387,7 +392,7 @@ fn observer_throttling_and_window_rebalance_and_leader_order() {
 
 #[test]
 fn snapshot_budget_oversized_request_when_idle_wakes_waiters() {
-    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 2, max_inflight_bytes: 100 });
+    let mut budget = SnapshotBudget::new(SnapshotBudgetConfig::new(2, 100));
     let t_cold = budget
         .request(SnapshotRequest {
             group: GroupId(0),
@@ -429,7 +434,7 @@ fn snapshot_budget_oversized_request_when_idle_wakes_waiters() {
     assert_eq!(budget.inflight_bytes(), 0);
 }
 
-#[cfg(feature = "model")]
+#[cfg(quepaxa_model)]
 #[test]
 fn model_fingerprint_is_deterministic_and_sensitive() {
     let make = || {

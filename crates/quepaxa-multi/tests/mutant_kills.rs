@@ -24,24 +24,24 @@ fn spec(id: u64, members: Vec<NodeId>, me: NodeId) -> GroupSpec {
 
 #[test]
 fn snapshot_budget_grants_monotonic_ids_and_cancels_only_target_group_waiters() {
-    let mut b = SnapshotBudget::new(SnapshotBudgetConfig { max_concurrent: 3, max_inflight_bytes: 300 });
-    let req = |g: u64, bytes: u64| SnapshotRequest {
+    let mut b = SnapshotBudget::new(SnapshotBudgetConfig::new(3, 300));
+    let req = |g: u64, peer: u32, bytes: u64| SnapshotRequest {
         group: GroupId(g),
-        peer: NodeId(1),
+        peer: NodeId(peer),
         through: Slot(5),
         estimated_bytes: bytes,
     };
 
     // 3 permits must get distinct sequential IDs 0, 1, 2 (kills next_id += 1 -> *=).
-    let p0 = b.request(req(1, 50)).expect("p0");
-    let p1 = b.request(req(2, 60)).expect("p1");
-    let p2 = b.request(req(3, 70)).expect("p2");
+    let p0 = b.request(req(1, 1, 50)).expect("p0");
+    let p1 = b.request(req(2, 1, 60)).expect("p1");
+    let p2 = b.request(req(3, 1, 70)).expect("p2");
     assert_eq!((p0.id, p1.id, p2.id), (SnapshotPermitId(0), SnapshotPermitId(1), SnapshotPermitId(2)));
     assert_eq!((b.active_count(), b.inflight_bytes()), (3, 180));
 
-    assert!(b.request(req(10, 40)).is_none());
-    assert!(b.request(req(20, 40)).is_none());
-    assert!(b.request(req(10, 40)).is_none());
+    assert!(b.request(req(10, 1, 40)).is_none());
+    assert!(b.request(req(20, 1, 40)).is_none());
+    assert!(b.request(req(10, 2, 40)).is_none());
     assert_eq!(b.queued_len(), 3);
 
     // Cancelling group 10 removes both its waiters while keeping group 20's waiter intact.
@@ -173,6 +173,7 @@ fn persist_batch_total_records_and_config_validation() {
     bad(|c| c.max_group_outstanding_bytes = 0);
     bad(|c| c.max_shard_outstanding_proposals = 0);
     bad(|c| c.max_shard_outstanding_bytes = 0);
+    bad(|c| c.max_persist_batch_bytes = 0);
     bad(|c| c.max_observer_polls_per_tick = 0);
     bad(|c| c.observer_poll_backoff_ns = 0);
 }
