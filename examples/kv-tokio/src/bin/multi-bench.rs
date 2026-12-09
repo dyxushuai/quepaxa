@@ -11,7 +11,7 @@ fn main() -> ExitCode {
         Some(ref bin) if bin.exists() => Command::new(bin).arg("redline").args(&args).status(),
         _ => {
             let mut cmd = Command::new("cargo");
-            cmd.args(["run", "--release", "-p", "kv-tokio"]);
+            cmd.args(["run", "--release", "-p", "kv-tokio", "--bin", "kv-tokio"]);
             if cfg!(target_os = "linux") {
                 cmd.args(["--features", "io-uring"]);
             }

@@ -12,9 +12,9 @@
 #     regions write five times as much for 10 s), speedup (heterogeneous with the quota
 #     lifted at 150 s: does the lead come back to the member that got faster), ladder (no WAN
 #     delay, every replica on its own CPU quota from LADDER_CPUS, the slowest leading first:
-#     paper Fig. 10); load (QuePaxa only, never by default: no fault, the leader in the
-#     best-placed region, one run per rate in LOAD_RATES: paper Fig. 6c-d); adversary (QuePaxa
-#     only, never by default: like load, with a changing minority delayed up to ADVERSARY_MAX_MS
+#     paper Fig. 10); load (no fault, the leader in the
+#     best-placed region, one run per rate in LOAD_RATES: paper Fig. 6c-d); adversary
+#     (like load, with a changing minority delayed up to ADVERSARY_MAX_MS
 #     every ADVERSARY_EPOCH_S seconds: paper Fig. 8); hedge-crash (QuePaxa only, never by
 #     default: best-placed leader crashed at HEDGE_FAULT_S across hedging delays in
 #     HEDGE_DELAYS: paper Fig. 9); and observer (QuePaxa only, never by default: 3 voting

@@ -159,7 +159,7 @@ Offset  Size      Field        Notes
 0       1         version      7
 1       1         flags        bit 0: FLAG_HAS_EXT (0x01)
                                bits 4..7: CRITICAL_MASK (0xF0; must be 0)
-2       16        cluster_id   Must match wire_cluster_id (except offline decode_for_recovery)
+2       16        cluster_id   Must match Config::cluster_id (raw 16-byte cluster id; except offline decode_for_recovery)
 18      8         next         u64 first slot not covered by the snapshot (through + 1)
 26      4         leaders_len  u32 count in 1..=1024 (must match configured members)
 30      4*n       leaders      [u32; leaders_len] configured Config::leader_order NodeIds (unique permutation)
@@ -229,7 +229,7 @@ Offset  Size  Field         Notes
 20      4     record_count  u32 number of Durable v4 frames in this group block
 ```
 
-Each group subheader is followed by `record_count` length-prefixed frames (`[len: u32][frame_bytes: len bytes]`) and `[0u8; padding_len]` rounding `40 + payload_len` up to the next 512-byte sector boundary.
+Each group subheader is followed by `record_count` length-prefixed frames (`[len: u32][frame_bytes: len bytes]`). After all `group_count` group blocks, the batch ends with a 4-byte non-zero trailer `b"LAWQ"` and `[0u8; padding_len]` rounding `40 + payload_len + 4` up to the next 512-byte sector boundary.
 
 ### Recovery, torn-tail, and `tombstones.bin` (`QTMB` v1) rules
 
@@ -251,7 +251,7 @@ Offset      Size      Field       Notes
 8+meta_len  var       snapshot    [through: u64][core_len: u32][core: CoreState v7][revision: u64][count: u32][entries...][crc32: u32]
 ```
 
-If `b"QMSN"` is absent, `decode_group_snapshot` falls back to decoding a bare `Snapshot` with `GroupMeta::default()`.
+If `b"QMSN"` is absent, `decode_group_snapshot` falls back to decoding a bare `Snapshot` with `GroupMeta::default()`. Pre-compaction split seeds (`seed_kv.bin`) use `through = 0` and `core_len = 0` (non-empty `core` payloads are rejected), storing custom group `members` exclusively in the `QRNG` v2 `GroupMeta` header.
 
 ### `QRNG` v2 `GroupMeta` layout
 
@@ -260,7 +260,7 @@ Offset  Size        Field             Notes
 0       4           magic             b"QRNG" (0x51, 0x52, 0x4E, 0x47)
 4       2           version           2 (RANGE_VERSION)
 6       1           has_end           0 = unbounded upper end (None), non-zero = bounded end key
-7       1           reserved          0
+7       1           flags             bit 0 = META_FLAG_FROZEN, bit 1 = META_FLAG_MEMBERS (other bits rejected)
 8       4           start_len         u32 byte length of range.start
 12      start_len   start             [u8; start_len] inclusive range lower bound
 ...     4           end_len           u32 byte length of range.end (0 when has_end == 0)
@@ -269,5 +269,8 @@ Offset  Size        Field             Notes
 ...     16*s        completed_splits  [(child_group_id: u64, split_slot: u64); split_count]
 ...     4           absorb_count      u32 count of absorbed_sources entries
 ...     16*a        absorbed_sources  [(source_group_id: u64, absorb_slot: u64); absorb_count]
+...     8           frozen_for_merge  u64 merge target GroupId (present iff flags & 0x01 != 0)
+...     4           member_count      u32 count of custom members (present iff flags & 0x02 != 0)
+...     4*m         members           [u32 NodeId; member_count] (present iff flags & 0x02 != 0)
 len-4   4           crc32c            u32 Castagnoli CRC-32C over [0..len - 4]
 ```

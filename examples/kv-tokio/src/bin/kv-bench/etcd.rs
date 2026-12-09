@@ -57,7 +57,8 @@ impl Load {
 
 /// Runs the load; returns every request's sample and the run's end (microseconds from start),
 /// after which outstanding requests count as unanswered.
-pub async fn run(load: &Load) -> (Vec<Sample>, u64) {
+pub async fn run(load: &Load) -> Result<(Vec<Sample>, u64), String> {
+    let run_dur = Duration::try_from_secs_f64(load.secs).map_err(|_| String::from("--secs out of range"))?;
     // Lazy channels reconnect by themselves when a target dies and comes back.
     let clients: Vec<KvClient<Channel>> = (0..load.conns)
         .map(|c| {
@@ -75,21 +76,26 @@ pub async fn run(load: &Load) -> (Vec<Sample>, u64) {
     let error_counts: Arc<Mutex<BTreeMap<String, u64>>> = Arc::new(Mutex::new(BTreeMap::new()));
     // Time zero is `start_at` even when the clients were ready late: arrivals then due are
     // sent at once and their delay counts.
+    let now = Instant::now();
     let start = match load.start_at {
         Some(at) => match at.duration_since(SystemTime::now()) {
-            Ok(ahead) => Instant::now() + ahead,
-            Err(late) => Instant::now() - late.duration(),
+            Ok(ahead) => now.checked_add(ahead).ok_or("--start-at is too far in the future")?,
+            Err(late) => now.checked_sub(late.duration()).ok_or("--start-at precedes system uptime")?,
         },
-        None => Instant::now(),
+        None => now,
     };
     tokio::time::sleep_until(start.into()).await;
-    let until = start + Duration::from_secs_f64(load.secs);
+    let until = start.checked_add(run_dur).ok_or("--start-at + --secs overflows Instant")?;
     let mut rng = SplitMix(load.seed);
     let mut handles = Vec::new();
     let mut at = 0.0;
     while let Some(due) = load.next_arrival(&mut rng, at) {
+        if due >= load.secs {
+            break;
+        }
         at = due;
-        let next = start + Duration::from_secs_f64(due);
+        let Ok(offset) = Duration::try_from_secs_f64(due) else { break };
+        let Some(next) = start.checked_add(offset) else { break };
         if next >= until {
             break;
         }
@@ -151,7 +157,7 @@ pub async fn run(load: &Load) -> (Vec<Sample>, u64) {
         let summary: Vec<String> = sorted.into_iter().map(|(k, v)| format!("{v}x [{k}]")).collect();
         eprintln!("kv-bench etcd errors: {}", summary.join(", "));
     }
-    (samples, end_us)
+    Ok((samples, end_us))
 }
 
 #[cfg(test)]

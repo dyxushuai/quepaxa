@@ -12,7 +12,7 @@ use crate::types::pb::etcdserverpb::{
     CompactionRequest, CompactionResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest, PutResponse,
     RangeRequest, RangeResponse, ResponseHeader, TxnRequest, TxnResponse,
 };
-use crate::types::{KvRequest, KvResponseKind};
+use crate::types::{KvRequest, KvResponseKind, NodeId};
 
 pub struct EtcdKvService {
     ctx: NodeContext,
@@ -41,6 +41,9 @@ impl Kv for EtcdKvService {
         if req.key.is_empty() {
             return Err(Status::invalid_argument("key is not provided"));
         }
+        if req.lease != 0 || req.ignore_value || req.ignore_lease {
+            return Err(Status::unimplemented("leases and ignore flags are not supported"));
+        }
         if req.prev_kv {
             let resp =
                 self.ctx.execute_kv(KvRequest::Put { key: req.key, value: req.value, prev_kv: true }).await?;
@@ -54,7 +57,7 @@ impl Kv for EtcdKvService {
         }
         let mut target = self.ctx.current_leader();
         // Follow at most one clean ForwardToLeader redirect (never retry a lost proposal).
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let Some(leader_id) = target else {
                 return Err(Status::unavailable("no leader"));
             };
@@ -74,7 +77,8 @@ impl Kv for EtcdKvService {
                     Err(PutOutcome::Failed(s)) => return Err(s),
                 }
             } else {
-                let resp = self.ctx.forward_put(leader_id, req.key.clone(), req.value.clone()).await?;
+                let resp =
+                    self.ctx.forward_put(leader_id, req.key.clone(), req.value.clone(), attempt > 0).await?;
                 if resp.redirected && resp.leader_id != leader_id {
                     target = Some(resp.leader_id);
                     continue;
@@ -138,7 +142,7 @@ impl Kv for EtcdKvService {
         }
         let mut target = self.ctx.current_leader();
         let mut result = None;
-        for _ in 0..2 {
+        for attempt in 0..2 {
             let Some(leader_id) = target else {
                 return Err(Status::unavailable("no leader"));
             };
@@ -156,7 +160,7 @@ impl Kv for EtcdKvService {
                     Err(PutOutcome::Failed(s)) => return Err(s),
                 }
             } else {
-                let resp = self.ctx.forward_range(leader_id, req.key.clone()).await?;
+                let resp = self.ctx.forward_range(leader_id, req.key.clone(), attempt > 0).await?;
                 if resp.redirected && resp.leader_id != leader_id {
                     target = Some(resp.leader_id);
                     continue;
@@ -215,18 +219,41 @@ impl Kv for EtcdKvService {
     }
 }
 
+/// Resolves once watched leadership moves away from `expected` (allowing stale initial
+/// watcher state after following an explicit redirect until a newer leader or loss arrives).
+pub(super) async fn wait_leader_lost(
+    rx: &mut tokio::sync::watch::Receiver<Option<NodeId>>,
+    expected: NodeId,
+    allow_stale: bool,
+) {
+    let initial = *rx.borrow_and_update();
+    let mut seen_expected = initial == Some(expected);
+    if !seen_expected && !allow_stale {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        let cur = *rx.borrow_and_update();
+        if cur == Some(expected) {
+            seen_expected = true;
+        } else if seen_expected || (cur.is_some() && cur != initial) {
+            return;
+        }
+    }
+    std::future::pending::<()>().await
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use tokio::sync::watch;
 
-    use super::super::wait_leader_lost;
+    use super::wait_leader_lost;
 
     #[tokio::test]
     async fn wait_leader_lost_returns_immediately_when_already_changed() {
         let (_tx, mut rx) = watch::channel(None);
-        tokio::time::timeout(Duration::from_millis(50), wait_leader_lost(&mut rx, 1))
+        tokio::time::timeout(Duration::from_millis(50), wait_leader_lost(&mut rx, 1, false))
             .await
             .expect("must not block when current_leader is already != expected");
     }
@@ -235,7 +262,7 @@ mod tests {
     async fn wait_leader_lost_wakes_on_leader_transition() {
         let (tx, mut rx) = watch::channel(Some(1));
         let waiter = tokio::spawn(async move {
-            wait_leader_lost(&mut rx, 1).await;
+            wait_leader_lost(&mut rx, 1, false).await;
         });
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished(), "must wait while leader still matches");
@@ -243,6 +270,27 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), waiter)
             .await
             .expect("must wake on leader change")
+            .expect("waiter task ok");
+    }
+
+    #[tokio::test]
+    async fn wait_leader_lost_allows_stale_initial_watcher_on_redirect() {
+        let (tx, mut rx) = watch::channel(Some(1));
+        let waiter = tokio::spawn(async move {
+            wait_leader_lost(&mut rx, 2, true).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "redirect forward must not abort on stale initial leader");
+        let _ = tx.send(None);
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "redirect forward tolerates brief None before new leader");
+        let _ = tx.send(Some(2));
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "stays live once redirected leader becomes observed");
+        let _ = tx.send(Some(3));
+        tokio::time::timeout(Duration::from_millis(100), waiter)
+            .await
+            .expect("must abort when observed redirected leader is lost")
             .expect("waiter task ok");
     }
 }

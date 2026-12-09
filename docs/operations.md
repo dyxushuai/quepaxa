@@ -11,7 +11,7 @@ This runbook connects single-group cluster operations, multi-group shard coordin
 - **Exclusive shard ownership:** `shard_for` hashes `cluster_id[0..8]` (`GroupId` little-endian), keeping every group pinned to one single-owner `MultiShard` worker thread even as `Config::wire_cluster_id()` mixes sorted `members`, `max_batch_bytes`, and custom `leader_order` into `cluster_id[8..16]`.
 - **Inbound isolation and QoS:** `ShardRouter::dispatch` uses non-blocking `try_send` per shard, and `PeerLink` separates `Control`, `Consensus`, `Bulk`, and `Snapshot` traffic with reserved high-priority queues (`HI_QUEUE`, `HI_DATA_QUEUE`) for `GroupPriority::High` groups.
 - **Snapshot throttling:** `SnapshotBudget` bounds concurrent transfers and inflight bytes (`max_waiters` deduplicated by `(group, peer)`), and `kv-tokio` streams multi-group snapshots in `4 MiB` `GroupSnapshotChunk` frames decoupled from `MAX_FRAME` (`64 MiB`).
-- **Online split and merge:** `kv-tokio` replicates `Request::Split` and `Request::Absorb` through the consensus log; merge drains wait for a `read_barrier` and durable `Absorb` apply before retiring and tombstoning the source group.
+- **Online split and merge:** `kv-tokio` replicates `Request::Split`, `Request::MergeFreeze`, and `Request::Absorb` through the consensus log; merge drains wait for a `read_barrier` and durable `Absorb` apply before retiring and tombstoning the source group.
 
 ## Production runtime checklist (`examples/kv-tokio`)
 

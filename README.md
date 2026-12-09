@@ -53,6 +53,8 @@ A single-member cluster commits on its own. With more members, messages go to pe
 their replies come back through `Replica::handle`; the loop is the same.
 
 ```rust
+use std::collections::VecDeque;
+
 use bytes::Bytes;
 use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 
@@ -62,31 +64,33 @@ fn main() -> Result<(), quepaxa::Error> {
     // Bootstrap a brand-new cluster from empty durable storage (use Replica::new on restarts).
     let mut replica = Replica::bootstrap(cfg, Timestamp(0))?;
     let mut disk = Vec::new();
-    let mut actions = Vec::new();
+    let mut queue = VecDeque::new();
+    let mut buf = Vec::new();
 
-    replica.poll_actions(&mut actions); // after every call, before the next one
+    replica.poll_actions(&mut buf);
+    queue.extend(buf.drain(..));
     replica.propose(Timestamp(0), Bytes::from_static(b"set x 1"))?;
-    replica.poll_actions(&mut actions);
+    replica.poll_actions(&mut buf);
+    queue.extend(buf.drain(..));
 
     let mut committed = Vec::new();
-    while !actions.is_empty() {
-        for action in std::mem::take(&mut actions) {
-            match action {
-                // Make the records durable (append + fsync), then send `then`, then report.
-                Action::Persist { id, records, then, .. } => {
-                    disk.extend(records.into_iter().map(Frame::into_bytes));
-                    assert!(then.is_empty()); // no peers here
-                    replica.handle(Timestamp(0), Input::Persisted(id))?;
-                }
-                Action::Send(_out) => { /* deliver out.frame to out.to */ }
-                Action::Commit { entries, .. } => {
-                    // Apply to your state machine, in slot order.
-                    committed.extend(entries.into_iter().map(|e| e.payload));
-                }
-                _ => {}
+    while let Some(action) = queue.pop_front() {
+        match action {
+            // Make the records durable (append + fsync), then send `then`, then report.
+            Action::Persist { id, records, then, .. } => {
+                disk.extend(records.into_iter().map(Frame::into_bytes));
+                assert!(then.is_empty()); // no peers here
+                replica.handle(Timestamp(0), Input::Persisted(id))?;
+                replica.poll_actions(&mut buf);
+                queue.extend(buf.drain(..));
             }
+            Action::Send(_out) => { /* deliver out.frame to out.to */ }
+            Action::Commit { entries, .. } => {
+                // Apply to your state machine, in slot order.
+                committed.extend(entries.into_iter().map(|e| e.payload));
+            }
+            _ => {}
         }
-        replica.poll_actions(&mut actions);
     }
     assert_eq!(committed, [Bytes::from_static(b"set x 1")]);
     Ok(())
