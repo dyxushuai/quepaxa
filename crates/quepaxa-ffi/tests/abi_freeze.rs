@@ -56,7 +56,7 @@ fn rust_abi_1_2_layout_and_constants_are_frozen() {
     assert_eq!(QPX_CONFIG_BOOTSTRAP, 16);
 
     assert_eq!(size_of::<qpx_packet_header>(), 40);
-    assert_eq!(align_of::<qpx_packet_header>(), 8);
+    assert_eq!(align_of::<qpx_packet_header>(), align_of::<u64>());
     assert_eq!(offset_of!(qpx_packet_header, cluster_id), 0);
     assert_eq!(offset_of!(qpx_packet_header, commit_index), 16);
     assert_eq!(offset_of!(qpx_packet_header, from), 24);
@@ -69,7 +69,7 @@ fn rust_abi_1_2_layout_and_constants_are_frozen() {
     assert_eq!(offset_of!(qpx_packet_header, reserved), 38);
 
     assert_eq!(size_of::<qpx_member_view>(), 32);
-    assert_eq!(align_of::<qpx_member_view>(), 8);
+    assert_eq!(align_of::<qpx_member_view>(), align_of::<u64>());
     assert_eq!(offset_of!(qpx_member_view, id), 0);
     assert_eq!(offset_of!(qpx_member_view, has_round_trip), 4);
     assert_eq!(offset_of!(qpx_member_view, has_committed), 5);

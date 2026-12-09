@@ -160,11 +160,12 @@ pub unsafe extern "C" fn qpx_replica_new(
         } else {
             let raw: &[qpx_bytes] = if n_records == 0 {
                 &[]
-            } else if !valid_const(records) || n_records > max_slice_len::<qpx_bytes>() {
+            } else if !valid_const(records) || n_records > max_slice_len::<Bytes>() {
                 return invalid();
             } else {
-                // SAFETY: checked non-null, aligned, and within `isize::MAX` bytes; caller
-                // guarantees `n_records` valid `qpx_bytes` elements.
+                // SAFETY: checked non-null, aligned, and within `isize::MAX` bytes for both
+                // `qpx_bytes` and `Vec<Bytes>` allocation; caller guarantees `n_records` valid
+                // `qpx_bytes` elements.
                 unsafe { slice::from_raw_parts(records, n_records) }
             };
             let mut durable = Vec::with_capacity(raw.len());

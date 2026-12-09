@@ -35,7 +35,7 @@ pub(crate) fn status_str(status: i32) -> *const std::ffi::c_char {
         QPX_ERR_INVALID_ARGUMENT => b"invalid argument\0",
         QPX_ERR_INVALID_CONFIG => b"invalid config\0",
         QPX_ERR_CORRUPT_RECORD => b"corrupt durable record\0",
-        QPX_ERR_BUSY => b"too many outstanding proposals\0",
+        QPX_ERR_BUSY => b"busy: too many outstanding proposals or concurrent handle call\0",
         QPX_ERR_PAYLOAD_TOO_LARGE => b"payload too large\0",
         QPX_ERR_FENCED => b"replica fenced after a storage failure\0",
         QPX_ERR_NOT_DRAINED => b"actions not drained\0",

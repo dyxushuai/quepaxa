@@ -33,6 +33,17 @@ static void check(int32_t rc, const char *what) {
   }
 }
 
+static void expect_rc(int32_t rc, int32_t expected, const char *what) {
+  if (rc != expected) {
+    char detail[256];
+    size_t len;
+    if (qpx_last_error(detail, sizeof detail, &len) != QPX_OK) detail[0] = '\0';
+    fprintf(stderr, "%s returned %s, expected %s (%s)\n",
+            what, qpx_status_str(rc), qpx_status_str(expected), detail);
+    exit(1);
+  }
+}
+
 static void enqueue(uint32_t to, qpx_bytes head, qpx_bytes tail) {
   assert(net_len < CAP);
   if (tail.len > 0) saw_tail = 1;
@@ -44,7 +55,7 @@ static void enqueue(uint32_t to, qpx_bytes head, qpx_bytes tail) {
   if (tail.len > 0) memcpy(net[net_len].data + head.len, tail.ptr, tail.len);
   net[net_len].len = total;
   qpx_packet_header hdr;
-  assert(qpx_peek_header(net[net_len].data, total, &hdr) == QPX_OK);
+  expect_rc(qpx_peek_header(net[net_len].data, total, &hdr), QPX_OK, "qpx_peek_header");
   assert(hdr.version == 5);
   assert(memcmp(hdr.cluster_id, expected_wire_id, 16) == 0);
   assert(hdr.msg_count >= 1);
@@ -103,8 +114,10 @@ static void drain(qpx_replica **r, int i, uint64_t now_ns) {
 
 int main(void) {
   assert(QPX_ABI_VERSION_MAJOR == 1 && QPX_ABI_VERSION_MINOR == 2);
-  assert(qpx_abi_version() == 0x00010002u);
-  assert(qpx_abi_version() == ((QPX_ABI_VERSION_MAJOR << 16) | QPX_ABI_VERSION_MINOR));
+  uint32_t abi = qpx_abi_version();
+  assert(abi == 0x00010002u);
+  assert(abi == ((QPX_ABI_VERSION_MAJOR << 16) | QPX_ABI_VERSION_MINOR));
+  (void)abi;
   uint32_t members[N] = {0, 1, 2};
   qpx_replica *r[N];
   for (int i = 0; i < N; i++) {
@@ -131,7 +144,7 @@ int main(void) {
   }
   qpx_packet_header bad_hdr;
   const uint8_t bogus[4] = {'B', 'A', 'D', 0};
-  assert(qpx_peek_header(bogus, sizeof bogus, &bad_hdr) == QPX_EMPTY);
+  expect_rc(qpx_peek_header(bogus, sizeof bogus, &bad_hdr), QPX_EMPTY, "qpx_peek_header bogus");
 
   uint64_t now_ns = 0;
   uint64_t id;
@@ -180,7 +193,10 @@ int main(void) {
       drain(r, (int)m.to, now_ns);
     }
   }
-  assert(saw_tail == 1);
+  if (!saw_tail) {
+    fprintf(stderr, "expected at least one multi-segment tail frame\n");
+    return 1;
+  }
   for (int i = 0; i < N; i++) {
     if (!saw_payload[i] || !saw_large[i] || committed[i] == 0) {
       fprintf(stderr, "replica %d did not commit (committed=%llu)\n", i, (unsigned long long)committed[i]);
@@ -205,7 +221,7 @@ int main(void) {
     check(qpx_is_idle(r[i], &idle), "qpx_is_idle settled");
     assert(idle == 1);
     uint64_t dl = 0;
-    assert(qpx_next_deadline(r[i], &dl) == QPX_EMPTY);
+    expect_rc(qpx_next_deadline(r[i], &dl), QPX_EMPTY, "qpx_next_deadline settled");
   }
 
   /* Snapshot capture and installation across the C boundary. */
@@ -217,12 +233,13 @@ int main(void) {
   assert(snap_emitted == snap_ci);
 
   size_t cs_len = 0;
-  assert(qpx_core_state(r[0], NULL, 0, &cs_len) == QPX_BUFFER_TOO_SMALL);
+  expect_rc(qpx_core_state(r[0], NULL, 0, &cs_len), QPX_BUFFER_TOO_SMALL, "qpx_core_state size");
   assert(cs_len > 0);
   uint8_t *cs = malloc(cs_len);
   assert(cs != NULL);
   check(qpx_core_state(r[0], cs, cs_len, &cs_len), "qpx_core_state");
-  assert(qpx_install_snapshot(r[0], now_ns, snap_emitted - 1, cs, cs_len) == QPX_IGNORED);
+  expect_rc(qpx_install_snapshot(r[0], now_ns, snap_emitted - 1, cs, cs_len),
+            QPX_IGNORED, "qpx_install_snapshot stale r[0]");
 
   uint8_t snap_seed[32];
   for (int k = 0; k < 32; k++) snap_seed[k] = (uint8_t)(200 + k);
@@ -239,13 +256,15 @@ int main(void) {
   uint64_t fresh_ci = 99;
   check(qpx_commit_index(r_snap, &fresh_ci), "qpx_commit_index fresh");
   assert(fresh_ci == 0);
-  assert(qpx_install_snapshot(r_snap, now_ns, snap_emitted - 1, cs, cs_len) == QPX_OK);
+  expect_rc(qpx_install_snapshot(r_snap, now_ns, snap_emitted - 1, cs, cs_len),
+            QPX_OK, "qpx_install_snapshot adopt");
   drain(&r_snap, 0, now_ns);
 
   uint64_t installed_ci = 0;
   check(qpx_commit_index(r_snap, &installed_ci), "qpx_commit_index installed");
   assert(installed_ci == snap_emitted);
-  assert(qpx_install_snapshot(r_snap, now_ns, snap_emitted - 1, cs, cs_len) == QPX_IGNORED);
+  expect_rc(qpx_install_snapshot(r_snap, now_ns, snap_emitted - 1, cs, cs_len),
+            QPX_IGNORED, "qpx_install_snapshot stale r_snap");
 
   for (size_t k = 0; k < net_len; k++) free(net[k].data);
   net_len = 0;
