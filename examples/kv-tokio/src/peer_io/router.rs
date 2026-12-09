@@ -24,7 +24,7 @@ impl ShardRouter {
     }
 
     /// Total inbound frames dropped via non-blocking `try_send` when a target shard queue was full.
-    #[allow(dead_code, reason = "verified by inbound isolation regression tests")]
+    #[cfg(all(test, not(feature = "shuttle")))]
     #[must_use]
     pub fn dropped_inbound(&self) -> u64 {
         self.dropped_inbound.load(Ordering::Relaxed)

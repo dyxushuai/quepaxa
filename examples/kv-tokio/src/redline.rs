@@ -1,4 +1,4 @@
-//! Quantitative Phase 4 multi-group redline benchmark suite (`idle-groups`, `wal-scaling`,
+//! Quantitative multi-group redline benchmark suite (`idle-groups`, `wal-scaling`,
 //! `snapshot-isolation`), invoked via `multi-bench` or `kv-tokio redline`.
 
 use std::fs;
@@ -138,16 +138,6 @@ fn make_cfg(id: u32, count: u32) -> Config {
     cfg
 }
 
-async fn start_tcp_cluster(
-    nodes: u32,
-    shards: usize,
-    groups: u64,
-    io_uring: bool,
-    root: &Path,
-) -> (Vec<Arc<MultiNodeHandle>>, Vec<Arc<Peers>>) {
-    start_tcp_cluster_with(nodes, shards, groups, io_uring, root, None, None).await
-}
-
 async fn start_tcp_cluster_with(
     nodes: u32,
     shards: usize,
@@ -193,7 +183,8 @@ async fn run_idle_groups(args: &RedlineArgs) -> Result<(), String> {
     let shards = args.shards[0];
     let dir = temp_work_dir(args.data.as_deref(), "idle");
     let t_start = Instant::now();
-    let (handles, _peers) = start_tcp_cluster(3, shards, args.groups, args.io_uring, &dir).await;
+    let (handles, _peers) =
+        start_tcp_cluster_with(3, shards, args.groups, args.io_uring, &dir, None, None).await;
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -335,31 +326,38 @@ async fn run_wal_scaling(args: &RedlineArgs) -> Result<(), String> {
 }
 
 async fn drive_foreground(handle: &Arc<MultiNodeHandle>, group: GroupId, secs: u64, rate: u64) -> Vec<u64> {
-    let mut lats = Vec::with_capacity((secs * rate) as usize);
     let interval = Duration::from_secs_f64(1.0 / rate as f64);
     let end = Instant::now() + Duration::from_secs(secs);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Instant, tokio::sync::oneshot::Receiver<Reply>)>(4096);
+    let collector = tokio::spawn(async move {
+        let mut lats = Vec::with_capacity((secs * rate) as usize);
+        while let Some((due, reply_rx)) = rx.recv().await {
+            if matches!(reply_rx.await, Ok(Reply::Done(Applied { response: Response::Put { .. }, .. }))) {
+                lats.push(due.elapsed().as_micros() as u64);
+            }
+        }
+        lats
+    });
     let mut next = Instant::now();
     let mut seq = 0u64;
-    while Instant::now() < end {
+    while next < end {
         let now = Instant::now();
         if now < next {
             tokio::time::sleep(next - now).await;
         }
-        let sent_at = Instant::now();
         let cmd = Cmd::Write(Request::Put {
             key: format!("fg-{}", seq % 128).into_bytes(),
             value: b"fg-value".to_vec(),
             prev_kv: false,
         });
         seq += 1;
-        if matches!(
-            handle.submit_client(group, cmd).await,
-            Ok(Reply::Done(Applied { response: Response::Put { .. }, .. }))
-        ) {
-            lats.push(sent_at.elapsed().as_micros() as u64);
+        if tx.send((next, handle.submit_client(group, cmd))).await.is_err() {
+            break;
         }
         next += interval;
     }
+    drop(tx);
+    let mut lats = collector.await.unwrap_or_default();
     lats.sort_unstable();
     lats
 }

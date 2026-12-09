@@ -162,7 +162,7 @@ pub struct ShardInbox {
 
 impl ShardInbox {
     /// Wraps `rx` with a default [`CtrlMailbox`].
-    #[allow(dead_code, reason = "used by shuttle multi-group tests")]
+    #[cfg(all(test, feature = "shuttle"))]
     #[must_use]
     pub fn new(rx: tmpsc::Receiver<ShardEv>) -> Self {
         Self::with_ctrl(rx, CtrlMailbox::default())

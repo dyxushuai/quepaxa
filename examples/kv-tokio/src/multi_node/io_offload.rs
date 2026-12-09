@@ -64,6 +64,7 @@ pub(super) enum IoJob {
 #[derive(Default)]
 struct QueueState {
     jobs: VecDeque<IoJob>,
+    seeded_through: BTreeMap<GroupId, u64>,
     closed: bool,
 }
 
@@ -102,6 +103,11 @@ impl IoOffloader {
             shared: Arc::new(Shared { state: Mutex::new(QueueState::default()), has_work: Condvar::new() }),
             handle: Mutex::new(None),
         }
+    }
+
+    pub(super) fn seed_snapshot(&self, group: GroupId, through: u64) {
+        let mut st = self.shared.state.lock().expect("io offload lock poisoned");
+        st.seeded_through.entry(group).and_modify(|p| *p = (*p).max(through)).or_insert(through);
     }
 
     pub(super) fn submit(&self, job: IoJob) {
@@ -166,9 +172,15 @@ fn run_worker(
     txs: Arc<Vec<tmpsc::Sender<ShardEv>>>,
     shared: Arc<Shared>,
 ) {
+    let mut writers: BTreeMap<GroupId, SnapshotWriter> = BTreeMap::new();
     loop {
         let job = {
             let mut st = shared.state.lock().expect("io offload lock poisoned");
+            for (g, t) in std::mem::take(&mut st.seeded_through) {
+                writers
+                    .entry(g)
+                    .or_insert_with(|| SnapshotWriter::with_restored(&group_dir(&data_dir, g), t));
+            }
             while st.jobs.is_empty() {
                 st = shared.has_work.wait(st).expect("io offload lock poisoned");
             }
@@ -180,8 +192,8 @@ fn run_worker(
             IoJob::SaveCompactSnapshot { shard_id, group, through, core, kv, meta } => {
                 let bytes = Bytes::from(encode_group_snapshot_from_kv(through.0, &core, &kv, &meta));
                 drop(kv);
-                let saved =
-                    save_snapshot_file(&data_dir, group, through.0, &bytes).map_err(|e| e.to_string());
+                let saved = save_snapshot_file(&mut writers, &data_dir, group, through.0, &bytes)
+                    .map_err(|e| e.to_string());
                 if matches!(saved, Ok(true)) {
                     remove_fresh_seed(&data_dir, group);
                 }
@@ -193,8 +205,8 @@ fn run_worker(
                 );
             }
             IoJob::SavePeerSnapshot { shard_id, group, through, core, kv, meta, bytes } => {
-                let saved =
-                    save_snapshot_file(&data_dir, group, through.0, &bytes).map_err(|e| e.to_string());
+                let saved = save_snapshot_file(&mut writers, &data_dir, group, through.0, &bytes)
+                    .map_err(|e| e.to_string());
                 if matches!(saved, Ok(true)) {
                     remove_fresh_seed(&data_dir, group);
                 }
@@ -220,6 +232,7 @@ fn run_worker(
                 );
             }
             IoJob::RemoveGroupFiles { group } => {
+                writers.remove(&group);
                 remove_fresh_seed(&data_dir, group);
                 let _ = fs::remove_file(group_dir(&data_dir, group).join("range.bin"));
                 let _ = fs::remove_file(group_dir(&data_dir, group).join("snapshot.bin"));
@@ -228,10 +241,16 @@ fn run_worker(
     }
 }
 
-fn save_snapshot_file(data_dir: &Path, group: GroupId, through: u64, data: &[u8]) -> io::Result<bool> {
+fn save_snapshot_file(
+    writers: &mut BTreeMap<GroupId, SnapshotWriter>,
+    data_dir: &Path,
+    group: GroupId,
+    through: u64,
+    data: &[u8],
+) -> io::Result<bool> {
     let dir = group_dir(data_dir, group);
     fs::create_dir_all(&dir)?;
-    SnapshotWriter::new(&dir).save(through, data)
+    writers.entry(group).or_insert_with(|| SnapshotWriter::new(&dir)).save(through, data)
 }
 
 /// Encodes `GroupMeta` into a CRC32C-checksummed byte vector for atomic storage inside `QMSN`.

@@ -399,8 +399,11 @@ pub(super) async fn outbound_bulk_tracked<S, C>(
                     backoff.reset();
                 }
             }
-        } else {
+        } else if first.guard.is_none() {
             pending = Some(first);
+        } else {
+            // Release snapshot budget permit immediately instead of starving healthy peers on retry.
+            drop(first);
         }
         if rx.is_closed() {
             return;

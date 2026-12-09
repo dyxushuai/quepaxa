@@ -48,7 +48,7 @@ impl AutoWalBackend {
     }
 
     /// Returns `true` if the active backend is `io_uring`.
-    #[allow(dead_code, reason = "used by M3.3 io_uring tests")]
+    #[cfg(all(test, not(feature = "shuttle")))]
     #[must_use]
     pub fn is_io_uring(&self) -> bool {
         #[cfg(all(target_os = "linux", feature = "io-uring"))]
@@ -171,18 +171,7 @@ mod linux_uring {
     }
 
     impl IoUringBackend {
-        /// Probes kernel `io_uring` support and registers the fixed buffer pool.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`io::Error`] (typically `EPERM`, `ENOSYS`, or `EOPNOTSUPP`) if `io_uring` or
-        /// `WriteFixed`/`Fsync` opcodes are blocked or unsupported.
-        #[allow(dead_code, reason = "used by M3.3 io_uring tests")]
-        pub fn new() -> io::Result<Self> {
-            Self::new_with_probe_error(None)
-        }
-
-        /// Like [`Self::new`], injecting `injected_errno` when `Some` to test fallback handling.
+        /// Like [`IoUringBackend::new_with_probe_error`], injecting `injected_errno` when `Some` to test fallback handling.
         ///
         /// # Errors
         ///

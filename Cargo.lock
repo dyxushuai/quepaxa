@@ -914,7 +914,6 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
- "rustls-pki-types",
  "shuttle",
  "tokio",
  "tokio-rustls",

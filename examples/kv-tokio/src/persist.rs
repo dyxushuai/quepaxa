@@ -92,6 +92,7 @@ pub struct Persister {
     written: Arc<Written>,
     pending: Vec<PendingPersist>,
     pending_bytes: u64,
+    writer_handle: Option<thread::JoinHandle<()>>,
 }
 
 impl Default for Persister {
@@ -102,19 +103,34 @@ impl Default for Persister {
 
 impl Persister {
     pub fn new() -> Self {
-        Self { phase: WriterPhase::Manual, written: Arc::default(), pending: Vec::new(), pending_bytes: 0 }
+        Self {
+            phase: WriterPhase::Manual,
+            written: Arc::default(),
+            pending: Vec::new(),
+            pending_bytes: 0,
+            writer_handle: None,
+        }
     }
 
     /// Spawns the background writer thread on `log`, enforcing `max_unwritten` backpressure.
     pub fn start(&mut self, log: impl Log + Send + 'static, events: Sender<Ev>, max_unwritten: u64) {
         let (jobs, queue) = mpsc::channel();
         let written = self.written.clone();
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             write_persists(log, &queue, &events, &written);
             // Nothing more will be written: the event loop must not wait for it.
             written.advance(u64::MAX, None);
         });
         self.phase = WriterPhase::Running { jobs, handed: 0, max_unwritten };
+        self.writer_handle = Some(handle);
+    }
+
+    /// Closes the writer queue and joins the background writer thread.
+    pub fn shutdown(&mut self) {
+        self.clear_and_fence();
+        if let Some(handle) = self.writer_handle.take() {
+            let _ = handle.join();
+        }
     }
 
     /// Buffers a persist action until `flush()`; ignored once fenced.

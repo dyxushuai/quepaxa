@@ -93,3 +93,47 @@ fn k4_and_k14_retire_local_group_orders_removal_clears_reads_and_fences_on_wal_e
     assert!(matches!(res, Err(MultiError::Fenced)));
     std::thread::sleep(Duration::from_millis(5));
 }
+
+#[test]
+fn io_offloader_snapshot_writer_is_monotonic_across_queued_jobs() {
+    let dir = TempDir::new("io-offload-mono");
+    let (tx, mut rx) = tmpsc::channel(8);
+    let offload =
+        super::io_offload::IoOffloader::new(dir.0.clone(), Arc::new(Vec::new()), Arc::new(vec![tx]));
+    let core = bytes::Bytes::from_static(b"core");
+    let meta = crate::multi_apply::GroupMeta::default();
+    let gid = GroupId(9);
+
+    offload.submit(super::io_offload::IoJob::SavePeerSnapshot {
+        shard_id: 0,
+        group: gid,
+        through: quepaxa::Slot(100),
+        core: core.clone(),
+        kv: crate::kv::Kv::default(),
+        meta: meta.clone(),
+        bytes: bytes::Bytes::from_static(b"snap-100"),
+    });
+    offload.submit(super::io_offload::IoJob::SaveCompactSnapshot {
+        shard_id: 0,
+        group: gid,
+        through: quepaxa::Slot(50),
+        core,
+        kv: crate::kv::Kv::default(),
+        meta,
+    });
+    offload.shutdown();
+
+    let ev1 = rx.try_recv().expect("peer snapshot event");
+    let ev2 = rx.try_recv().expect("compact snapshot event");
+    assert!(matches!(
+        ev1,
+        super::ShardEv::PeerSnapshotSaved { through: quepaxa::Slot(100), saved: Ok(true), .. }
+    ));
+    assert!(matches!(
+        ev2,
+        super::ShardEv::SnapshotSaved { through: quepaxa::Slot(50), saved: Ok(false), .. }
+    ));
+    let on_disk = std::fs::read(super::lifecycle::group_dir(&dir.0, gid).join("snapshot.bin"))
+        .expect("snapshot on disk");
+    assert_eq!(on_disk, b"snap-100");
+}

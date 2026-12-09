@@ -184,6 +184,14 @@ impl ShardWorker {
                 )));
             }
             Cmd::Reconfigure(members, leaders) => {
+                let me = self.base_cfg.id;
+                if let Some(m) =
+                    members.iter().chain(&leaders).find(|m| **m != me && !self.peers.contains(m.0))
+                {
+                    let _ =
+                        reply.send(Reply::Text(format!("ERR unknown replica {} (add it to --peers)", m.0)));
+                    return;
+                }
                 match self.shard.propose_reconfiguration(now, group, members, leaders) {
                     Ok(id) => self.applier.on_proposed(group, id, Vec::new(), reply),
                     Err(e) => drop(reply.send(map_multi_err(e))),

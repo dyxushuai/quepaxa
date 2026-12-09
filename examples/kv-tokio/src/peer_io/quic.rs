@@ -281,7 +281,11 @@ async fn snapshot_stream_sender(me: u32, peer: Arc<PeerConn>, mut rx: Receiver<B
             },
         };
         let Ok((gen_id, conn)) = peer.get_or_connect().await else {
-            pending = Some(first);
+            if first.guard.is_none() {
+                pending = Some(first);
+            } else {
+                drop(first);
+            }
             if rx.is_closed() {
                 return;
             }
@@ -290,13 +294,21 @@ async fn snapshot_stream_sender(me: u32, peer: Arc<PeerConn>, mut rx: Receiver<B
         };
         let Some(unprefaced) = QuicRoleWriter::open(&conn, StreamRole::QuicSnapshot).await else {
             peer.invalidate(gen_id).await;
-            pending = Some(first);
+            if first.guard.is_none() {
+                pending = Some(first);
+            } else {
+                drop(first);
+            }
             backoff.sleep_and_step().await;
             continue;
         };
         let Some(mut writer) = unprefaced.send_preface(me).await else {
             peer.invalidate(gen_id).await;
-            pending = Some(first);
+            if first.guard.is_none() {
+                pending = Some(first);
+            } else {
+                drop(first);
+            }
             backoff.sleep_and_step().await;
             continue;
         };

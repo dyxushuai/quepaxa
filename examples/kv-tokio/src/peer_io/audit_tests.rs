@@ -334,3 +334,33 @@ async fn k15_inbound_peer_connection_cap_enforces_limit() {
     assert!(matches!(n, Ok(0) | Err(_)), "expected 257th peer connection to be dropped, got {n:?}");
     drop(conns);
 }
+
+#[tokio::test]
+async fn bulk_permit_guard_releases_immediately_on_connect_error() {
+    let (tx, rx) = tmpsc::channel(2);
+    let released = Arc::new(AtomicBool::new(false));
+    struct FlagGuard(Arc<AtomicBool>);
+    impl Drop for FlagGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    tokio::spawn(outbound_bulk_tracked::<tokio::io::DuplexStream, _>(
+        0,
+        || async { Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "offline")) },
+        rx,
+    ));
+
+    tx.send(BulkItem::single(PeerFrame::SnapshotRequest, Some(Arc::new(FlagGuard(released.clone())))))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !released.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("snapshot permit guard must drop promptly on connect failure");
+}

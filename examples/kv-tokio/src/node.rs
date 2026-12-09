@@ -83,8 +83,9 @@ pub struct Node {
     persist: Persister,
     /// Jobs for the apply thread, handed over together at the end of a turn (`hand_off`).
     to_apply: Vec<Job>,
-    applies: SyncSender<Vec<Job>>,
+    applies: Option<SyncSender<Vec<Job>>>,
     applier: ApplyState,
+    apply_thread: Option<thread::JoinHandle<()>>,
     /// Next slot to hand to the apply thread.
     applied: u64,
     /// For background work to report back to the event loop.
@@ -133,8 +134,9 @@ impl Node {
             snapshots: Snapshots::new(snapshots, every),
             persist: Persister::new(),
             to_apply: Vec::new(),
-            applies,
+            applies: Some(applies),
             applier: ApplyState::Manual(applier, jobs),
+            apply_thread: None,
             applied: 0,
             events,
             peers,
@@ -208,11 +210,13 @@ impl Node {
             let wait = self.replica.next_deadline().map_or(Duration::from_secs(1), |Timestamp(t)| {
                 Duration::from_nanos(t.saturating_sub(self.now().0))
             });
+            let mut stopping = false;
             match inbox.recv(Some(Instant::now() + wait), &mut batch) {
                 Received::Events => {
                     for ev in batch.drain(..) {
                         if matches!(ev, Ev::Shutdown) {
-                            return;
+                            stopping = true;
+                            break;
                         }
                         self.on_event(ev);
                         if self.persist.should_flush_early() {
@@ -221,26 +225,33 @@ impl Node {
                     }
                 }
                 Received::Timeout => {}
-                Received::Closed => return,
+                Received::Closed => stopping = true,
             }
             self.on_written();
             self.persist.flush();
             self.maybe_snapshot();
             self.hand_off();
+            if stopping {
+                self.applies.take();
+                let _ = self.apply_thread.take().map(thread::JoinHandle::join);
+                self.persist.shutdown();
+                return;
+            }
         }
     }
 
     fn start_applier(&mut self) {
         if let ApplyState::Manual(applier, jobs) = std::mem::replace(&mut self.applier, ApplyState::Running) {
-            thread::spawn(move || applier.run(&jobs));
+            self.apply_thread = Some(thread::spawn(move || applier.run(&jobs)));
         }
     }
 
     /// Hands this turn's jobs to the apply thread, waiting only while its queue is full.
     fn hand_off(&mut self) {
-        if !self.to_apply.is_empty() {
-            let jobs = std::mem::take(&mut self.to_apply);
-            self.applies.send(jobs).expect("the apply thread stopped");
+        if !self.to_apply.is_empty()
+            && let Some(tx) = &self.applies
+        {
+            tx.send(std::mem::take(&mut self.to_apply)).expect("the apply thread stopped");
         }
     }
 

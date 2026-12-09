@@ -141,12 +141,6 @@ impl MultiApplier {
         );
     }
 
-    /// Registers a `SplitInit::Fresh` child group seeded with `seed_kv` starting at `Slot(0)`.
-    #[allow(dead_code, reason = "used directly in unit tests")]
-    pub fn register_fresh_group(&mut self, group: GroupId, me: NodeId, seed_kv: Kv) {
-        self.register_fresh_group_with_meta(group, me, seed_kv, GroupMeta::default());
-    }
-
     /// Registers a `SplitInit::Fresh` child group with `seed_kv` and `meta` starting at `Slot(0)`.
     pub fn register_fresh_group_with_meta(
         &mut self,
@@ -353,14 +347,14 @@ impl MultiApplier {
     }
 
     /// Encodes a durable snapshot payload (`QMSN` + `GroupMeta` + `Snapshot`) for `group`.
-    #[allow(dead_code, reason = "used by direct unit tests and snapshot helpers")]
+    #[cfg(all(test, not(feature = "shuttle")))]
     #[must_use]
     pub fn encode_group_snapshot(&self, group: GroupId, through: u64, core: &[u8]) -> Option<Bytes> {
         let g = self.groups.get(&group)?;
         Some(Bytes::from(encode_group_snapshot_from_kv(through, core, &g.kv, &g.meta)))
     }
 
-    /// Exports all key-value pairs from `source` in deterministic key order for replicated `Absorb`.
+    /// Exports all key-value pairs from `source` in deterministic FNV-1a shard order for replicated `Absorb`.
     #[must_use]
     pub fn export_kv_pairs(&self, source: GroupId) -> Vec<(Vec<u8>, Vec<u8>)> {
         let Some(g) = self.groups.get(&source) else {

@@ -121,7 +121,10 @@ fn range_req(r: &RangeRequest) -> Result<RangeReq, Status> {
 
 fn put_req(r: &PutRequest) -> Result<Request, Status> {
     non_empty(&r.key)?;
-    if r.lease != 0 || r.ignore_value || r.ignore_lease {
+    if r.ignore_value {
+        return Err(Status::unimplemented("ignore_value is not supported"));
+    }
+    if r.lease != 0 || r.ignore_lease {
         return Err(Status::unimplemented("leases are not supported"));
     }
     Ok(Request::Put { key: r.key.clone(), value: r.value.clone(), prev_kv: r.prev_kv })

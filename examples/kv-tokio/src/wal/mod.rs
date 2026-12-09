@@ -130,6 +130,7 @@ impl WalEngine {
     /// # Errors
     ///
     /// Returns [`io::Error`] on directory/recovery failure.
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub fn open<F>(cfg: WalConfig, on_complete: F) -> io::Result<(Self, WalRecovery)>
     where
         F: FnMut(ShardId, BatchPersistId, bool) + Send + 'static,
@@ -138,11 +139,26 @@ impl WalEngine {
         Self::open_with_backend(cfg, backend, on_complete)
     }
 
+    pub(crate) fn open_recovered<F>(
+        cfg: WalConfig,
+        recovery: WalRecovery,
+        on_complete: F,
+    ) -> io::Result<(Self, WalRecovery)>
+    where
+        F: FnMut(ShardId, BatchPersistId, bool) + Send + 'static,
+    {
+        let backend = AutoWalBackend::open(cfg.prefer_io_uring);
+        let max_unwritten = cfg.max_unwritten_bytes;
+        let writer = WalWriter::open_with_backend_and_recovery(cfg, backend, &recovery)?;
+        Ok((Self::spawn_writer(writer, max_unwritten, on_complete), recovery))
+    }
+
     /// Like [`Self::open`], accepting an explicit [`WalBackend`] (e.g. for fallback testing).
     ///
     /// # Errors
     ///
     /// Returns [`io::Error`] on directory/recovery failure.
+    #[cfg(test)]
     pub fn open_with_backend<B, F>(
         cfg: WalConfig,
         backend: B,
@@ -154,6 +170,14 @@ impl WalEngine {
     {
         let max_unwritten = cfg.max_unwritten_bytes;
         let (writer, recovery) = WalWriter::open_with_backend(cfg, backend)?;
+        Ok((Self::spawn_writer(writer, max_unwritten, on_complete), recovery))
+    }
+
+    fn spawn_writer<B, F>(writer: WalWriter<B>, max_unwritten: u64, on_complete: F) -> Self
+    where
+        B: WalBackend + Send + 'static,
+        F: FnMut(ShardId, BatchPersistId, bool) + Send + 'static,
+    {
         let init_metrics = writer.metrics();
         let shared = Arc::new(SharedQueue {
             state: Mutex::new(QueueState {
@@ -169,12 +193,11 @@ impl WalEngine {
         });
         let s2 = shared.clone();
         let handle = thread::spawn(move || writer_loop(writer, &s2, on_complete));
-        let engine = Self {
+        Self {
             shared: shared.clone(),
             max_unwritten,
             worker: Arc::new(WorkerGuard { shared, handle: Mutex::new(Some(handle)) }),
-        };
-        Ok((engine, recovery))
+        }
     }
 
     /// Enqueues `batch` from `shard_id` for group-committed WAL durability, blocking only if

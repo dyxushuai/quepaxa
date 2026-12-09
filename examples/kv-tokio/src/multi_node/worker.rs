@@ -144,7 +144,7 @@ impl ShardWorker {
     }
 
     /// Runs the exclusive shard loop until shutdown or channel close.
-    #[allow(dead_code, reason = "used by multi-group test harnesses")]
+    #[cfg(test)]
     pub fn run(self, rx: tmpsc::Receiver<ShardEv>) {
         self.run_with_ctrl(rx, CtrlMailbox::default());
     }
@@ -161,15 +161,27 @@ impl ShardWorker {
             batch.clear();
             match inbox.recv(deadline, &mut batch) {
                 RecvStatus::Events => {
-                    let drained = std::mem::take(&mut batch);
-                    let mut iter = drained.into_iter();
-                    while let Some(ev) = iter.next() {
-                        if matches!(ev, ShardEv::Shutdown) {
-                            for rem in iter {
-                                if let ShardEv::SnapshotPermitReady { permit } = rem {
+                    #[cfg(not(test))]
+                    for ev in std::mem::take(&mut batch) {
+                        self.on_event(ev);
+                    }
+                    #[cfg(test)]
+                    {
+                        let mut stopping = false;
+                        for ev in std::mem::take(&mut batch) {
+                            if !stopping && matches!(ev, ShardEv::Shutdown) {
+                                stopping = true;
+                                continue;
+                            }
+                            if stopping {
+                                if let ShardEv::SnapshotPermitReady { permit } = ev {
                                     self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
                                 }
+                                continue;
                             }
+                            self.on_event(ev);
+                        }
+                        if stopping {
                             inbox.drain_remaining(&mut batch);
                             for rem in batch.drain(..) {
                                 if let ShardEv::SnapshotPermitReady { permit } = rem {
@@ -178,7 +190,6 @@ impl ShardWorker {
                             }
                             return;
                         }
-                        self.on_event(ev);
                     }
                     self.drain_wal_and_actions();
                     ctrl.set_idle(self.shard.is_idle());
@@ -202,7 +213,7 @@ impl ShardWorker {
     }
 
     /// Processes a single event synchronously (also useful for deterministic step testing).
-    #[allow(dead_code, reason = "exercised by M3.3 shuttle/step tests")]
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub fn step(&mut self, ev: ShardEv) {
         self.on_event(ev);
         self.drain_wal_and_actions();
@@ -256,7 +267,9 @@ impl ShardWorker {
             }
             ShardEv::CompleteMergeRemove { source } => self.complete_merge_remove(now, source),
             ShardEv::AbortMerge { source, err } => self.abort_merge(source, err),
-            ShardEv::WalReady | ShardEv::Shutdown => {}
+            ShardEv::WalReady => {}
+            #[cfg(test)]
+            ShardEv::Shutdown => {}
             ShardEv::PeerRtt { peer, rtt_ns } => self.shard.note_peer_rtt(now, peer, rtt_ns),
             ShardEv::RebalanceWindows { total_budget } => self.shard.rebalance_in_flight_slots(total_budget),
             ShardEv::SnapshotPermitReady { permit } => self.serve_snapshot_with_permit(permit),
@@ -264,7 +277,9 @@ impl ShardWorker {
                 self.compact_in_flight.remove(&group);
                 match saved {
                     Ok(true) if self.shard.compact_group(now, group, through, core).is_ok() => {
-                        self.own_snapshots.insert(group, (through.0, bytes));
+                        if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
+                            self.own_snapshots.insert(group, (through.0, bytes));
+                        }
                     }
                     Ok(_) => {}
                     Err(_) => drop(self.shard.fence_group(now, group)),
@@ -276,7 +291,9 @@ impl ShardWorker {
                         self.applier.install_snapshot(group, through.0, kv, meta.clone());
                         self.update_group_range(group, Some(meta.range));
                         self.snap_fetches.remove(&group);
-                        self.own_snapshots.insert(group, (through.0, bytes));
+                        if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
+                            self.own_snapshots.insert(group, (through.0, bytes));
+                        }
                         if let Some(ctrl) = self.ctrl_mailboxes.get(self.shard_id.0 as usize) {
                             ctrl.note_snapshot_installed();
                         }

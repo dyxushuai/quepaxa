@@ -12,9 +12,7 @@ use super::format::{
     BatchGroupRef, EncodedBatch, FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, GROUP_SUBHEADER_LEN,
     SECTOR_SIZE, WalRecovery, segment_file_name,
 };
-use super::recovery::{
-    create_dir_durably, create_preallocated_segment, recover_dir, scan_segment_for_groups, sync_dir,
-};
+use super::recovery::{create_dir_durably, create_preallocated_segment, scan_segment_for_groups, sync_dir};
 use super::tombstones::save_tombstones;
 use super::vectored::{self, WalBackend};
 
@@ -105,14 +103,23 @@ impl<B: WalBackend> WalWriter<B> {
     /// # Errors
     ///
     /// Returns [`io::Error`] on directory/file errors or non-tail WAL checksum corruption.
-    pub fn open_with_backend(mut cfg: WalConfig, mut backend: B) -> io::Result<(Self, WalRecovery)> {
+    #[cfg(test)]
+    pub fn open_with_backend(cfg: WalConfig, backend: B) -> io::Result<(Self, WalRecovery)> {
+        let rec = super::recovery::recover_dir(&cfg.dir)?;
+        let writer = Self::open_with_backend_and_recovery(cfg, backend, &rec)?;
+        Ok((writer, rec))
+    }
+
+    pub(crate) fn open_with_backend_and_recovery(
+        mut cfg: WalConfig,
+        mut backend: B,
+        rec: &WalRecovery,
+    ) -> io::Result<Self> {
         if cfg.segment_size < 4096 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "segment_size must be >= 4096"));
         }
         cfg.gc_segment_threshold = cfg.gc_segment_threshold.max(1);
         create_dir_durably(&cfg.dir)?;
-
-        let rec = recover_dir(&cfg.dir)?;
         let mut seg_pin_counts: BTreeMap<u64, usize> = BTreeMap::new();
         for &seq in rec.group_pins.values() {
             *seg_pin_counts.entry(seq).or_insert(0) += 1;
@@ -142,28 +149,25 @@ impl<B: WalBackend> WalWriter<B> {
         };
 
         backend.register_segment(&head_file)?;
-        Ok((
-            Self {
-                cfg,
-                backend,
-                head_seq,
-                head_file,
-                head_offset,
-                segments,
-                group_pins: rec.group_pins.clone(),
-                group_max_seg: rec.group_max_seg.clone(),
-                seg_pin_counts,
-                tombstones: rec.tombstones.clone(),
-                next_internal_batch: 1,
-                batches_submitted: 0,
-                segments_created,
-                segments_deleted: 0,
-                gc_relocated_groups: 0,
-                gc_relocated_batches: 0,
-                gc_failures: 0,
-            },
-            rec,
-        ))
+        Ok(Self {
+            cfg,
+            backend,
+            head_seq,
+            head_file,
+            head_offset,
+            segments,
+            group_pins: rec.group_pins.clone(),
+            group_max_seg: rec.group_max_seg.clone(),
+            seg_pin_counts,
+            tombstones: rec.tombstones.clone(),
+            next_internal_batch: 1,
+            batches_submitted: 0,
+            segments_created,
+            segments_deleted: 0,
+            gc_relocated_groups: 0,
+            gc_relocated_batches: 0,
+            gc_failures: 0,
+        })
     }
 
     /// Returns whether `batch` contains any non-removed write for a tombstoned group (K16).
@@ -245,7 +249,7 @@ impl<B: WalBackend> WalWriter<B> {
     /// # Errors
     ///
     /// Returns [`io::Error`] if a group is tombstoned or writing/syncing the batch fails.
-    #[allow(dead_code, reason = "used by WAL unit and regression tests")]
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub fn write_coalesced(&mut self, batches: &[(ShardId, PersistBatch)]) -> io::Result<()> {
         self.write_coalesced_no_gc(batches)?;
         if self.maybe_gc().is_err() {

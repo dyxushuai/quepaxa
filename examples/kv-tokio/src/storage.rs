@@ -50,6 +50,11 @@ impl SnapshotWriter {
         Self { dir: dir.to_path_buf(), newest: Arc::default() }
     }
 
+    /// Creates a [`SnapshotWriter`] seeded with a previously restored snapshot slot.
+    pub fn with_restored(dir: &Path, through: u64) -> Self {
+        Self { dir: dir.to_path_buf(), newest: Arc::new(Mutex::new(Some(through))) }
+    }
+
     /// Durably replaces `snapshot.bin` with `bytes` (a snapshot through `through`); returns
     /// `false` without writing if a snapshot at least as new was already saved.
     pub fn save(&self, through: u64, bytes: &[u8]) -> io::Result<bool> {

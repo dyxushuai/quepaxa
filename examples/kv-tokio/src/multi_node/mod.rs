@@ -49,7 +49,6 @@ pub enum ShardEv {
     /// Client write, read, stats, or membership command targeting `group`.
     Client { group: GroupId, cmd: Cmd, reply: oneshot::Sender<Reply> },
     /// Dynamically creates `spec` on its owning shard.
-    #[allow(dead_code, reason = "exercised by M3.3 multi-group tests")]
     CreateGroup {
         spec: GroupSpec,
         initial_kv: Option<(u64, Kv)>,
@@ -70,7 +69,6 @@ pub enum ShardEv {
     /// Clears `(parent, child)` from `parent`'s shard `in_flight_child_splits` after cross-shard split completion.
     ChildSplitSeedSaved { parent: GroupId, child: GroupId },
     /// Initiates a replicated split on `parent`.
-    #[allow(dead_code, reason = "exercised by M3.3 multi-group tests")]
     SplitGroup {
         parent: GroupId,
         child: GroupId,
@@ -79,7 +77,6 @@ pub enum ShardEv {
         reply: oneshot::Sender<Result<(), MultiError>>,
     },
     /// Initiates a three-phase merge drain from `source` into `target`.
-    #[allow(dead_code, reason = "exercised by M3.3 multi-group tests")]
     MergeGroup { source: GroupId, target: GroupId, reply: oneshot::Sender<Result<(), MultiError>> },
     /// Proposes replicated `Request::Absorb` onto `target`'s log during merge.
     ProposeAbsorb { target: GroupId, source: GroupId, entries: Vec<(Vec<u8>, Vec<u8>)>, ack_shard: ShardId },
@@ -108,7 +105,7 @@ pub enum ShardEv {
         saved: Result<bool, String>,
     },
     /// Graceful worker shutdown signal.
-    #[allow(dead_code, reason = "used by multi-group test harnesses")]
+    #[cfg(test)]
     Shutdown,
 }
 
@@ -154,15 +151,16 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
     let cb_ctrls = ctrl_mailboxes.clone();
     let cb_mailboxes = wal_mailboxes.clone();
 
-    let (wal, recovery) = WalEngine::open(cfg.wal.clone(), move |shard_id, batch_id, ok| {
-        let idx = shard_id.0 as usize;
-        if let Some(mb) = cb_mailboxes.get(idx) {
-            mb.push(batch_id, ok);
-        }
-        if let Some(ctrl) = cb_ctrls.get(idx) {
-            ctrl.push(ShardEv::WalReady);
-        }
-    })?;
+    let (wal, recovery) =
+        WalEngine::open_recovered(cfg.wal.clone(), pre_rec, move |shard_id, batch_id, ok| {
+            let idx = shard_id.0 as usize;
+            if let Some(mb) = cb_mailboxes.get(idx) {
+                mb.push(batch_id, ok);
+            }
+            if let Some(ctrl) = cb_ctrls.get(idx) {
+                ctrl.push(ShardEv::WalReady);
+            }
+        })?;
 
     let mut shards: Vec<MultiShard> = (0..num_shards)
         .map(|i| {
@@ -259,6 +257,11 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
     let group_ranges = Arc::new(Mutex::new(initial_ranges));
     let io_offload =
         Arc::new(IoOffloader::new(cfg.data_dir.clone(), ctrl_mailboxes.clone(), shard_txs.clone()));
+    for snaps in &own_snaps {
+        for (&gid, &(through, _)) in snaps {
+            io_offload.seed_snapshot(gid, through);
+        }
+    }
     let snap_coord = Arc::new(SnapshotCoordinator::new(cfg.snapshot_budget));
     let mut handles = Vec::with_capacity(num_shards);
     for (idx, (((shard, applier), snaps), rx)) in
@@ -290,7 +293,6 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
         shard_txs,
         ctrl_mailboxes,
         wal,
-        snap_coord,
         io_offload,
         group_ranges,
         workers: Mutex::new(handles),
