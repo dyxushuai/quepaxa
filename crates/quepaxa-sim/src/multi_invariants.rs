@@ -181,10 +181,10 @@ impl MultiGroupOracle {
     /// Computes the deterministic KV state of `group` by replaying `agreed_log` up to `through`.
     #[must_use]
     pub fn deterministic_state_through(&self, group: GroupId, through: Slot) -> State {
-        let mut state = BTreeMap::new();
         let Some(g) = self.groups.get(&group) else {
-            return state;
+            return BTreeMap::new();
         };
+        let mut state = g.baseline_state.clone().unwrap_or_default();
         for (&slot, payloads) in g.agreed_log.range(..=through.0) {
             let _ = slot;
             for p in payloads {
@@ -209,6 +209,15 @@ impl MultiGroupOracle {
         split_slot: Slot,
     ) -> Result<(), String> {
         let expected = self.deterministic_state_through(parent, split_slot);
+        let actual = self.node_state(parent, node).ok_or_else(|| {
+            format!("parent group {} missing when seeding split child {} for node {node}", parent.0, child.0)
+        })?;
+        if actual != expected {
+            return Err(format!(
+                "parent group {} node {node} state diverges from agreed state at slot {}",
+                parent.0, split_slot.0
+            ));
+        }
         let c = self.group_mut(child);
         c.baseline_state.get_or_insert_with(|| expected.clone());
         c.kv.seed_baseline(node, expected);

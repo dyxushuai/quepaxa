@@ -360,12 +360,13 @@ impl MultiSim {
                     }
                 }
                 if self.nodes[node].shards[shard].contains_group(group) {
-                    let snap = GroupSnap { through, core: core.clone(), state: state.clone() };
-                    self.nodes[node].snapshots.insert(group, snap);
                     let adopted = self.nodes[node].shards[shard]
-                        .install_snapshot(Timestamp(self.now), group, through, core)
+                        .install_snapshot(Timestamp(self.now), group, through, core.clone())
                         .map_err(|e| format!("install_snapshot: {e}"))?;
                     if adopted {
+                        self.nodes[node]
+                            .snapshots
+                            .insert(group, GroupSnap { through, core, state: state.clone() });
                         self.snapshots_installed += 1;
                         self.oracle.snapshot_installed(group, node, through, state);
                     }

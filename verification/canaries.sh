@@ -15,6 +15,21 @@ ran=0
 # Canaries run against a snapshot of the working tree (new files included, ignored files
 # not), so local edits are checked too.
 index=$(mktemp)
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [[ -d "${work:-}" ]]; then
+    for tree in "$work"/*; do
+      [[ -e "$tree" ]] || continue
+      git -C "$root" worktree remove --force "$tree" >/dev/null 2>&1 || true
+    done
+    rm -rf "$work"
+  fi
+  git -C "$root" worktree prune >/dev/null 2>&1 || true
+  [[ -n "${index:-}" ]] && rm -f "$index"
+  exit "$rc"
+}
+trap cleanup EXIT INT TERM
 cp "$(git -C "$root" rev-parse --path-format=absolute --git-path index)" "$index"
 GIT_INDEX_FILE=$index git -C "$root" add -A
 rev=$(GIT_AUTHOR_NAME=canaries GIT_AUTHOR_EMAIL=canaries@localhost GIT_COMMITTER_NAME=canaries \
@@ -34,7 +49,11 @@ while IFS=$'\t' read -r name env cmd expect; do
   [[ -n "$filter" && "$name" != *"$filter"* ]] && continue
   ran=$((ran + 1))
   tree="$work/$name"
-  git -C "$root" worktree add -q --detach "$tree" "$rev"
+  if ! git -C "$root" worktree add -q --detach "$tree" "$rev"; then
+    echo "WORKTREE $name: git worktree add failed"
+    failed=1
+    continue
+  fi
   if ! git -C "$tree" apply "$root/verification/canaries/$name.patch"; then
     echo "STALE   $name: patch no longer applies; refresh it"
     failed=1

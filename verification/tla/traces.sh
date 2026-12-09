@@ -158,6 +158,17 @@ run_family() {
     esac
   done
 
+  if [[ $total -eq 0 || $accepted -eq 0 ]]; then
+    echo "FAIL    trace validation ($label): matched $accepted valid traces (total $total) for $glob_pat"
+    fam_failed=1
+    failed=1
+  fi
+  if [[ -n $canary_pat && $rejected -eq 0 ]]; then
+    echo "FAIL    trace validation ($label): rejected $rejected canaries for $canary_pat"
+    fam_failed=1
+    failed=1
+  fi
+
   if [[ $fam_failed -eq 0 ]]; then
     if [[ -n $canary_pat ]]; then
       echo "OK      trace validation: $accepted traces matched $spec.tla, $rejected planted deviations rejected ($label)"

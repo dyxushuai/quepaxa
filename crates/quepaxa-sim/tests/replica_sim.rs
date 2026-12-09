@@ -338,7 +338,7 @@ fn no_slow_machine_leaves_the_schedule_unchanged() {
     // The default configuration must not draw from the random stream or reorder events
     // differently because slow machines exist. A change to how replicas behave changes these
     // hashes too: re-record them then, from a run without slow machines.
-    for (n, seed, hash) in [(3, 7, 0x870c_2e54_5e52_00e1_u64), (5, 3, 0x0d8d_4219_7c09_a1ff_u64)] {
+    for (n, seed, hash) in [(3, 7, 0xc1a2_cf73_b701_918d_u64), (5, 3, 0xa361_7286_8b17_be82_u64)] {
         let r = Sim::new(SimConfig::hostile(n, seed)).run().unwrap();
         let empty_slow =
             Sim::new(SimConfig { slow_cpu: Some((Vec::new(), 100)), ..SimConfig::hostile(n, seed) })

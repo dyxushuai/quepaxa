@@ -1,12 +1,12 @@
 //! Ad-hoc debugging run:
-//! `RUSTFLAGS="--cfg=quepaxa_model" cargo run -p quepaxa-sim --example debug -- <preset> <nodes> <seed>`.
+//! `RUSTFLAGS="--cfg=quepaxa_model" cargo run --profile sim -p quepaxa-sim --example debug -- <preset> <nodes> <seed>`.
 //! Presets: 0 calm, 1 hostile, 2 durability stress, 3 hostile with membership changes,
 //! 4 calm with the last replica absent until heal (300 ms to catch up).
 use std::process::ExitCode;
 
 fn usage() {
     eprintln!(
-        "usage: RUSTFLAGS=\"--cfg=quepaxa_model\" cargo run -p quepaxa-sim --example debug -- <preset> <nodes> <seed>"
+        "usage: RUSTFLAGS=\"--cfg=quepaxa_model\" cargo run --profile sim -p quepaxa-sim --example debug -- <preset> <nodes> <seed>"
     );
 }
 
