@@ -1,0 +1,12 @@
+target
+.git
+.context
+crates
+docs
+scripts
+verification
+examples/kv-tokio/src
+examples/kv-tokio/tests
+examples/kv-tokio/bench/etcd
+examples/kv-tokio/bench/openraft/target
+**/node_modules

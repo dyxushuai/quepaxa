@@ -39,11 +39,19 @@ else
 fi
 rate=${RATE:-5000}
 n=${NODES:-3}
-case $n in
-  3) default_cpus="0-2 3-5 6-8" default_gen=9-12 ;;
-  5) default_cpus="0-1 2-3 4-5 6-7 8-9" default_gen=10-13 ;;
-  *) echo "NODES must be 3 or 5" >&2; exit 2 ;;
-esac
+cpus_available=$(nproc)
+default_cpus=""
+default_gen=""
+if [ "$n" = 3 ] && [ "$cpus_available" -ge 13 ]; then
+  default_cpus="0-2 3-5 6-8"
+  default_gen=9-12
+elif [ "$n" = 5 ] && [ "$cpus_available" -ge 14 ]; then
+  default_cpus="0-1 2-3 4-5 6-7 8-9"
+  default_gen=10-13
+elif [ "$n" != 3 ] && [ "$n" != 5 ]; then
+  echo "NODES must be 3 or 5" >&2
+  exit 2
+fi
 read -r -a node_cpus <<< "${NODE_CPUS:-$default_cpus}"
 gen_cpus=${GEN_CPUS:-$default_gen}
 probe_cpus=${PROBE_CPUS:-$gen_cpus}
@@ -98,7 +106,7 @@ docker network inspect "$net" >/dev/null 2>&1 || docker network create --subnet 
   echo "nodes: $n, rate: $rate/s, size: ${size}B, conns: $conns, run ${secs}s, fault at ${fault}s, heal at ${heal}s, repeats $repeats, interleave=$interleave, smoke=$smoke"
   echo "load rates: ${load_rates[*]} for ${load_secs}s each; snapshot_every: ${snapshot_every:-default}"
   echo "quepaxa flags: ${quepaxa_flags[*]:-none}; openraft flags: ${openraft_flags[*]:-none}"
-  echo "cpus: nodes ${node_cpus[*]}, generator $gen_cpus, disk probe $probe_cpus"
+  echo "cpus: nodes ${node_cpus[*]:-unpinned}, generator ${gen_cpus:-unpinned}, disk probe ${probe_cpus:-unpinned}"
   if [ "$data_tmpfs" = 1 ]; then echo "data: tmpfs"; else echo "data: host disk"; fi
   echo "timers: etcd 100/1000ms; etcd-tuned 10/100ms; openraft ${openraft_hb}/${openraft_emin}-${openraft_emax}ms; openraft-tuned ${openraft_tuned_hb}/${openraft_tuned_emin}-${openraft_tuned_emax}ms"
 } > "$results/env.txt"
@@ -123,17 +131,19 @@ endpoint_list() {
 
 # start_quepaxa [extra_flags...]: `n` kv-tokio replicas; replica 0 leads (smallest id).
 start_quepaxa() {
-  local members i mount extra=("$@") snap=()
+  local members i mount extra=("$@") snap=() cpu_arg=()
   [ -n "$snapshot_every" ] && snap=(--snapshot-every "$snapshot_every")
   members=$(member_list "" "" 7000)
   nodes=()
   for i in $ids; do nodes+=("qpx-n$i"); done
   for i in $ids; do
+    cpu_arg=()
+    [ -n "${node_cpus[$i]:-}" ] && cpu_arg=(--cpuset-cpus "${node_cpus[$i]}")
     read -r -a mount <<< "$(data_mount "$i")"
-    docker run -d --name "qpx-n$i" --network "$net" --ip "$prefix.1$i" --cpuset-cpus "${node_cpus[$i]}" \
+    docker run -d --name "qpx-n$i" --network "$net" --ip "$prefix.1$i" "${cpu_arg[@]}" \
       "${mount[@]}" "$image" \
       kv-tokio --id "$i" --members "$members" --client 0.0.0.0:7100 --etcd 0.0.0.0:2379 --data /data \
-      "${snap[@]}" "${extra[@]}" "${quepaxa_flags[@]}" >/dev/null
+      --bootstrap "${snap[@]}" "${extra[@]}" "${quepaxa_flags[@]}" >/dev/null
   done
   leader=qpx-n0
   followers=()
@@ -143,13 +153,15 @@ start_quepaxa() {
 
 # start_etcd <heartbeat ms> <election ms>; the leader is whoever etcd elects.
 start_etcd() {
-  local cluster i mount
+  local cluster i mount cpu_arg=()
   cluster=$(member_list n http:// 2380)
   nodes=()
   for i in $ids; do nodes+=("qpx-n$i"); done
   for i in $ids; do
+    cpu_arg=()
+    [ -n "${node_cpus[$i]:-}" ] && cpu_arg=(--cpuset-cpus "${node_cpus[$i]}")
     read -r -a mount <<< "$(data_mount "$i")"
-    docker run -d --name "qpx-n$i" --network "$net" --ip "$prefix.1$i" --cpuset-cpus "${node_cpus[$i]}" \
+    docker run -d --name "qpx-n$i" --network "$net" --ip "$prefix.1$i" "${cpu_arg[@]}" \
       "${mount[@]}" "$etcd_image" \
       etcd --name "n$i" --data-dir /data \
       --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls "http://$prefix.1$i:2380" \
@@ -162,14 +174,16 @@ start_etcd() {
 
 # start_openraft <heartbeat ms> <election min ms> <election max ms>
 start_openraft() {
-  local members i mount snap=()
+  local members i mount snap=() cpu_arg=()
   [ -n "$snapshot_every" ] && snap=(--snapshot-every "$snapshot_every")
   members=$(member_list "" "" 7000)
   nodes=()
   for i in $ids; do nodes+=("qpx-n$i"); done
   for i in $ids; do
+    cpu_arg=()
+    [ -n "${node_cpus[$i]:-}" ] && cpu_arg=(--cpuset-cpus "${node_cpus[$i]}")
     read -r -a mount <<< "$(data_mount "$i")"
-    docker run -d --name "qpx-n$i" --network "$net" --ip "$prefix.1$i" --cpuset-cpus "${node_cpus[$i]}" \
+    docker run -d --name "qpx-n$i" --network "$net" --ip "$prefix.1$i" "${cpu_arg[@]}" \
       "${mount[@]}" "$openraft_image" \
       openraft-kv --id "$i" --members "$members" --peer 0.0.0.0:7000 --etcd 0.0.0.0:2379 --data /data \
       --heartbeat-ms "$1" --election-min-ms "$2" --election-max-ms "$3" \
@@ -253,7 +267,8 @@ heal() {
 # The fault scenarios: open-loop load on the followers (on every member when the leader's
 # disk is stuck: its own clients are what that costs), fault, heal, recovery.
 faulted() {
-  local name=$1 scenario=$2 run=$3 targets prober=""
+  local name=$1 scenario=$2 run=$3 targets prober="" cpu_arg=()
+  [ -n "$gen_cpus" ] && cpu_arg=(--cpuset-cpus "$gen_cpus")
   local out="$results/$name"
   targets=$(printf '%s:2379,' "${followers[@]}" | sed 's/,$//')
   [ "$scenario" = stuck-disk ] && targets=$endpoints
@@ -262,7 +277,7 @@ faulted() {
     probe_disk "$t0" "$secs" "$name-disk.txt" "$probe_cpus" &
     prober=$!
   fi
-  docker run --rm --name qpx-gen --network "$net" --cpuset-cpus "$gen_cpus" -v "$results:/out" "$image" \
+  docker run --rm --name qpx-gen --network "$net" "${cpu_arg[@]}" -v "$results:/out" "$image" \
     kv-bench --protocol etcd --targets "$targets" --rate "$rate" --size "$size" \
     --gets 0 --secs "$secs" --conns "$conns" --start-at "$t0" --fault-at "$fault" --timeline 250 \
     --seed $((run * 17 + 1)) --samples "/out/$name.csv" > "$out.txt" &
@@ -278,14 +293,15 @@ faulted() {
 
 # Open-loop 100% PUTs across all members at one offered rate (latency-vs-throughput curve).
 run_load() {
-  local name=$1 offered=$2 run=$3 prober=""
+  local name=$1 offered=$2 run=$3 prober="" cpu_arg=()
+  [ -n "$gen_cpus" ] && cpu_arg=(--cpuset-cpus "$gen_cpus")
   local out="$results/$name"
   local t0=$(($(date +%s%3N) + 5000))
   if [ "$data_tmpfs" != 1 ]; then
     probe_disk "$t0" "$load_secs" "$name-disk.txt" "$probe_cpus" &
     prober=$!
   fi
-  docker run --rm --name qpx-gen --network "$net" --cpuset-cpus "$gen_cpus" -v "$results:/out" "$image" \
+  docker run --rm --name qpx-gen --network "$net" "${cpu_arg[@]}" -v "$results:/out" "$image" \
     kv-bench --protocol etcd --targets "$endpoints" --rate "$offered" --size "$size" \
     --gets 0 --secs "$load_secs" --conns "$conns" --start-at "$t0" \
     --seed $((run * 17 + 1)) --samples "/out/$name.csv" > "$out.txt"
@@ -295,13 +311,14 @@ run_load() {
 
 # A read-heavy open-loop load (90% linearizable ranges, 10% puts) on all members.
 mixed() {
-  local name=$1 run=$2 prober=""
+  local name=$1 run=$2 prober="" cpu_arg=()
+  [ -n "$gen_cpus" ] && cpu_arg=(--cpuset-cpus "$gen_cpus")
   local t0=$(($(date +%s%3N) + 5000))
   if [ "$data_tmpfs" != 1 ]; then
     probe_disk "$t0" "$secs" "$name-disk.txt" "$probe_cpus" &
     prober=$!
   fi
-  docker run --rm --name qpx-gen --network "$net" --cpuset-cpus "$gen_cpus" "$image" \
+  docker run --rm --name qpx-gen --network "$net" "${cpu_arg[@]}" "$image" \
     kv-bench --protocol etcd --targets "${endpoints}" --rate "$mixed_rate" --size "$size" --gets 0.9 \
     --secs "$secs" --conns "$conns" --start-at "$t0" --seed $((run * 17 + 1)) > "$results/$name.txt"
   [ -z "$prober" ] || wait "$prober"
@@ -310,8 +327,9 @@ mixed() {
 
 # Steady state with etcd's benchmark tool, against all members.
 steady() {
-  local name=$1
-  local out="$results/$name.txt" bench=(docker run --rm --network "$net" --cpuset-cpus "$gen_cpus" "$image"
+  local name=$1 cpu_arg=()
+  [ -n "$gen_cpus" ] && cpu_arg=(--cpuset-cpus "$gen_cpus")
+  local out="$results/$name.txt" bench=(docker run --rm --network "$net" "${cpu_arg[@]}" "$image"
     benchmark --endpoints="$endpoints" --conns "$conns" --clients 256)
   {
     echo "## put, unlimited"; "${bench[@]}" put --total "$total" --key-space-size 100000

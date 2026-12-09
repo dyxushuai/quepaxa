@@ -74,13 +74,21 @@ fail() {
 }
 ports=()
 for i in $ids; do ports+=($((port + i)) $((port + 100 + i))); done
-bound() { for p in "${ports[@]}"; do ss -Hltn "sport = :$p" | grep -q . && return 0; done; return 1; }
+bound() {
+  for p in "${ports[@]}"; do
+    local out
+    out=$(ss -Hltn "sport = :$p")
+    [ -n "$out" ] && return 0
+  done
+  return 1
+}
 for _ in $(seq 300); do bound || break; sleep 0.1; done
 if bound; then echo "FAILED: ports ${ports[*]} still bound after 30 s:" >&2; ss -Hltnp >&2; exit 1; fi
 # Whether the replica serving clients on port $1 answers STATS within a second.
 answers() {
-  timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1 && echo STATS >&3 && head -1 <&3" 2>/dev/null |
-    grep -q '^STATS'
+  local line
+  line=$(timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/$1 && echo STATS >&3 && head -1 <&3" 2>/dev/null) || return 1
+  grep -q '^STATS' <<< "$line"
 }
 for i in $ids; do
   launch=()
@@ -88,7 +96,7 @@ for i in $ids; do
   if [ -n "${cpus[$i]:-}" ]; then launch+=(taskset -c "${cpus[$i]}"); fi
   # Both exec the command, so the pid is the replica's.
   "${launch[@]}" "$bin/kv-tokio" --id "$i" --members "$members" --client "127.0.0.1:$((port + 100 + i))" \
-    --data "$data/n$i" "${flags[@]}" 2>"$data/n$i.log" &
+    --data "$data/n$i" --bootstrap "${flags[@]}" 2>"$data/n$i.log" &
   pids+=($!)
 done
 if [ -n "$egress" ] || [ "$delay" != 0 ]; then

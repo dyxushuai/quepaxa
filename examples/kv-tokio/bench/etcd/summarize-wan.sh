@@ -12,7 +12,7 @@ dir=$1
 # with commit p50 about 5.7 and 18 ms; 6 ms lies between them with room on both sides.
 slow_ms=${DISK_SLOW_MS:-6}
 tmpfs=0
-grep -qx 'data: tmpfs' "$dir/env.txt" && tmpfs=1
+[ -f "$dir/env.txt" ] && grep -qx 'data: tmpfs' "$dir/env.txt" && tmpfs=1
 
 # One run's disk probe over the same window as its latency: fsync p50 and max in ms, or
 # "- -" for a run without probe samples.
@@ -32,6 +32,14 @@ regime() {
   awk -v slow="$slow_ms" '
     $(NF - 1) != "-" { if ($(NF - 1) + 0 >= slow) s = 1; else f = 1 }
     END { print s && f ? "mixed" : s ? "slow" : f ? "fast" : "-" }'
+}
+
+sort_vu() {
+  if sort -V </dev/null >/dev/null 2>&1; then
+    LC_ALL=C sort -Vu
+  else
+    LC_ALL=C sort -u
+  fi
 }
 
 # Prints one run's values over the regions given (their generators' files): p50 p99 max
@@ -111,7 +119,7 @@ combine() {
 }
 
 # Cases in natural version order: <system>-<case>, with the run number and region stripped.
-cases=$(find "$dir" -name '*-r0.txt' -printf '%f\n' | sed 's/-[0-9]*-r0\.txt$//' | sort -Vu)
+cases=$(find "$dir" -name '*-r0.txt' | sed -e 's|.*/||' -e 's/-[0-9]*-r0\.txt$//' | sort_vu)
 systems="quepaxa quepaxa-auto etcd etcd-tuned openraft openraft-tuned"
 regions=$(sed -n 's/^regions: \([^;]*\);.*/\1/p' "$dir/env.txt")
 far=$(sed -n 's/^regions: .*far: \([^,]*\),.*/\1/p' "$dir/env.txt")

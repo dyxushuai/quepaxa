@@ -84,10 +84,8 @@ elif [ "$n" = 5 ] && [ "$cpus_available" -ge 14 ]; then
   gen_cpus="10-13"
   use_cpuset=1
 fi
-probe_cpus=${PROBE_CPUS:-$gen_cpus}
-
 net=qpx-cmp
-prefix=172.31.251
+prefix=172.31.252
 results=${RESULTS_DIR:-$root/target/bench-compare/$(date +%Y%m%d-%H%M%S)}
 data=$root/target/bench-compare/data
 mkdir -p "$results" "$data"
@@ -119,13 +117,6 @@ docker network inspect "$net" >/dev/null 2>&1 || docker network create --subnet 
   echo "size: ${size}B, conns: $conns, data_tmpfs: $data_tmpfs, smoke: $smoke"
 } > "$results/env.txt"
 cat "$results/env.txt"
-
-cpuset_args() {
-  local spec=${1:-}
-  if [ "$use_cpuset" = 1 ] && [ -n "$spec" ]; then
-    printf '%s\n' "--cpuset-cpus" "$spec"
-  fi
-}
 
 data_mount() {
   if [ "$data_tmpfs" = 1 ]; then
@@ -159,7 +150,7 @@ start_quepaxa() {
     docker run -d --name "qpx-cmp-n$i" --network "$net" --ip "$prefix.1$i" "${cpu_arg[@]}" \
       "${mount[@]}" "$image" \
       kv-tokio --id "$i" --members "$members" --client 0.0.0.0:7100 --etcd 0.0.0.0:2379 --data /data \
-      "${extra[@]}" >/dev/null
+      --bootstrap "${extra[@]}" >/dev/null
   done
   endpoints=$(endpoint_list)
 }
@@ -204,7 +195,7 @@ start_etcd() {
 start_system() {
   case $1 in
     quepaxa)        start_quepaxa ;;
-    quepaxa-auto)   start_quepaxa --auto-batch ;;
+    quepaxa-auto)   start_quepaxa --tune-in-flight-slots on --max-in-flight-slots 16 ;;
     openraft)       start_openraft "$openraft_hb" "$openraft_emin" "$openraft_emax" ;;
     openraft-tuned) start_openraft "$openraft_tuned_hb" "$openraft_tuned_emin" "$openraft_tuned_emax" ;;
     etcd)           start_etcd 100 1000 ;;
