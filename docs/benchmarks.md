@@ -480,7 +480,7 @@ including the client connections (so every client request also pays a 100 ms rou
 The median matches the path: client round trip (100 ms) + forward to the leader (50 ms) +
 leader fast path (100 ms) + decision broadcast to the client's replica (50 ms), plus fsync.
 
-## Simulated WAN placement (`cargo run --release -p quepaxa-sim --example wan_leaders`)
+## Simulated WAN placement (`RUSTFLAGS="--cfg=quepaxa_model" cargo run --release -p quepaxa-sim --example wan_leaders --`)
 
 Five replicas in five regions (rough public-cloud round trips: us-east, us-west, eu-west,
 ap-northeast, sa-east), fault-free, 20 s of about 100 writes/s spread over all replicas,
@@ -507,7 +507,7 @@ p99 reached 6-17 s. The library defaults (50 ms retransmit, 1 s hedge cap) are t
 LAN: on a WAN set `retransmit_interval` above the round trip to the farthest member of a
 majority, and `hedge_max` above the slowest client commit path.
 
-## Order change in time (`cargo test --release -p quepaxa-sim --test order_change -- --ignored --nocapture`)
+## Order change in time (`RUSTFLAGS="--cfg=quepaxa_model" cargo test --release -p quepaxa-sim --test order_change -- --ignored --nocapture`)
 
 A membership or leader-order change decided in slot `s` governs slots from `s + 64` on
 (`LAG`). How long that takes in time (#150): the leader (replica 0) proposes the same members

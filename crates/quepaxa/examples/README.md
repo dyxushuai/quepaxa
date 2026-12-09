@@ -1,5 +1,11 @@
 # examples
 
+```sh
+cargo run -p quepaxa --example cluster
+cargo run -p quepaxa --example restart
+cargo run -p quepaxa --example membership
+```
+
 ## Overview
 Runnable multi-node example programs demonstrating normal cluster writes and reads, dynamic membership reconfiguration and retirement, and crash recovery with snapshots over the shared `common` in-memory driver.
 

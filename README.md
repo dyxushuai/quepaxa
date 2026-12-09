@@ -247,7 +247,7 @@ flowchart LR
 ## System Verification
 
 ```sh
-cargo test
+cargo test --workspace --exclude quepaxa-sim
 ./scripts/check.sh
 ```
 
