@@ -1,6 +1,8 @@
 /* Drives a 3-replica in-process cluster through the C ABI until every replica commits
  * a proposal. Storage and network are in-memory queues; every persist completes at once.
- * Build: cc -I include examples/smoke.c target/release/libquepaxa_ffi.a -lpthread -ldl -lm */
+ * Build from repo root:
+ *   cargo build --release -p quepaxa-ffi && cc -std=c11 -I crates/quepaxa-ffi/include \
+ *     crates/quepaxa-ffi/examples/smoke.c target/release/libquepaxa_ffi.a -lpthread -ldl -lm -o smoke */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +39,7 @@ static void enqueue(uint32_t to, qpx_bytes head, qpx_bytes tail) {
   size_t total = head.len + tail.len;
   net[net_len].to = to;
   net[net_len].data = total > 0 ? malloc(total) : NULL;
+  assert(total == 0 || net[net_len].data != NULL);
   if (head.len > 0) memcpy(net[net_len].data, head.ptr, head.len);
   if (tail.len > 0) memcpy(net[net_len].data + head.len, tail.ptr, tail.len);
   net[net_len].len = total;
@@ -51,7 +54,7 @@ static void enqueue(uint32_t to, qpx_bytes head, qpx_bytes tail) {
 
 /* Executes every pending action of replica i. Persists are "durable" immediately, but
  * qpx_persisted is a mutating call, so it waits until the actions are fully drained. */
-static void drain(qpx_replica **r, int i) {
+static void drain(qpx_replica **r, int i, uint64_t now_ns) {
   uint64_t persisted[64];
   size_t n_persisted = 0;
   for (;;) {
@@ -93,8 +96,8 @@ static void drain(qpx_replica **r, int i) {
   }
   if (n_persisted > 0) {
     /* Acknowledging the highest id covers every earlier persist. */
-    check(qpx_persisted(r[i], 0, persisted[n_persisted - 1]), "qpx_persisted");
-    drain(r, i);
+    check(qpx_persisted(r[i], now_ns, persisted[n_persisted - 1]), "qpx_persisted");
+    drain(r, i, now_ns);
   }
 }
 
@@ -124,27 +127,29 @@ int main(void) {
     uint64_t inc = 0;
     check(qpx_incarnation(r[i], &inc), "qpx_incarnation");
     assert(inc == 1);
-    drain(r, i);
+    drain(r, i, 0);
   }
   qpx_packet_header bad_hdr;
   const uint8_t bogus[4] = {'B', 'A', 'D', 0};
   assert(qpx_peek_header(bogus, sizeof bogus, &bad_hdr) == QPX_EMPTY);
 
+  uint64_t now_ns = 0;
   uint64_t id;
-  check(qpx_propose(r[1], 0, (const uint8_t *)"hello", 5, &id), "qpx_propose");
-  check(qpx_note_peer_rtt(r[1], 1000, 0, 5000000), "qpx_note_peer_rtt undrained");
-  drain(r, 1);
+  check(qpx_propose(r[1], now_ns, (const uint8_t *)"hello", 5, &id), "qpx_propose");
+  now_ns = 1000;
+  check(qpx_note_peer_rtt(r[1], now_ns, 0, 5000000), "qpx_note_peer_rtt undrained");
+  drain(r, 1, now_ns);
   uint8_t large[2048];
   memset(large, 0x5A, sizeof large);
-  check(qpx_propose(r[1], 0, large, sizeof large, &id), "qpx_propose large");
-  drain(r, 1);
+  check(qpx_propose(r[1], now_ns, large, sizeof large, &id), "qpx_propose large");
+  drain(r, 1, now_ns);
   for (int round = 0; round < 10000 && net_len > 0; round++) {
     msg m = net[0];
     memmove(net, net + 1, (net_len - 1) * sizeof(msg));
     net_len--;
-    check(qpx_handle_message(r[m.to], 0, m.data, m.len), "qpx_handle_message");
+    check(qpx_handle_message(r[m.to], now_ns, m.data, m.len), "qpx_handle_message");
     free(m.data);
-    drain(r, (int)m.to);
+    drain(r, (int)m.to, now_ns);
   }
   for (int step = 0; step < 64; step++) {
     uint64_t min_dl = 0;
@@ -160,18 +165,19 @@ int main(void) {
     }
     if (!has_dl && net_len == 0) break;
     if (has_dl) {
+      if (min_dl > now_ns) now_ns = min_dl;
       for (int i = 0; i < N; i++) {
-        check(qpx_handle_timeout(r[i], min_dl), "qpx_handle_timeout");
-        drain(r, i);
+        check(qpx_handle_timeout(r[i], now_ns), "qpx_handle_timeout");
+        drain(r, i, now_ns);
       }
     }
     for (int round = 0; round < 10000 && net_len > 0; round++) {
       msg m = net[0];
       memmove(net, net + 1, (net_len - 1) * sizeof(msg));
       net_len--;
-      check(qpx_handle_message(r[m.to], min_dl, m.data, m.len), "qpx_handle_message");
+      check(qpx_handle_message(r[m.to], now_ns, m.data, m.len), "qpx_handle_message");
       free(m.data);
-      drain(r, (int)m.to);
+      drain(r, (int)m.to, now_ns);
     }
   }
   assert(saw_tail == 1);
@@ -216,7 +222,7 @@ int main(void) {
   uint8_t *cs = malloc(cs_len);
   assert(cs != NULL);
   check(qpx_core_state(r[0], cs, cs_len, &cs_len), "qpx_core_state");
-  assert(qpx_install_snapshot(r[0], 0, snap_emitted - 1, cs, cs_len) == QPX_IGNORED);
+  assert(qpx_install_snapshot(r[0], now_ns, snap_emitted - 1, cs, cs_len) == QPX_IGNORED);
 
   uint8_t snap_seed[32];
   for (int k = 0; k < 32; k++) snap_seed[k] = (uint8_t)(200 + k);
@@ -226,20 +232,20 @@ int main(void) {
   check(qpx_config_set(snap_cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 16), "qpx_config_set snap");
   check(qpx_config_set(snap_cfg, QPX_CONFIG_BOOTSTRAP, 1), "qpx_config_set snap bootstrap");
   qpx_replica *r_snap = NULL;
-  check(qpx_replica_new(snap_cfg, NULL, 0, 0, &r_snap), "qpx_replica_new snap");
+  check(qpx_replica_new(snap_cfg, NULL, 0, now_ns, &r_snap), "qpx_replica_new snap");
   qpx_config_free(snap_cfg);
-  drain(&r_snap, 0);
+  drain(&r_snap, 0, now_ns);
 
   uint64_t fresh_ci = 99;
   check(qpx_commit_index(r_snap, &fresh_ci), "qpx_commit_index fresh");
   assert(fresh_ci == 0);
-  assert(qpx_install_snapshot(r_snap, 0, snap_emitted - 1, cs, cs_len) == QPX_OK);
-  drain(&r_snap, 0);
+  assert(qpx_install_snapshot(r_snap, now_ns, snap_emitted - 1, cs, cs_len) == QPX_OK);
+  drain(&r_snap, 0, now_ns);
 
   uint64_t installed_ci = 0;
   check(qpx_commit_index(r_snap, &installed_ci), "qpx_commit_index installed");
   assert(installed_ci == snap_emitted);
-  assert(qpx_install_snapshot(r_snap, 0, snap_emitted - 1, cs, cs_len) == QPX_IGNORED);
+  assert(qpx_install_snapshot(r_snap, now_ns, snap_emitted - 1, cs, cs_len) == QPX_IGNORED);
 
   for (size_t k = 0; k < net_len; k++) free(net[k].data);
   net_len = 0;

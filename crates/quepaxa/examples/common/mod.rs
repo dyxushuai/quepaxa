@@ -54,7 +54,8 @@ pub struct Cluster {
 }
 
 /// The configuration every example uses: same cluster id and members everywhere, and a
-/// seed that differs per replica *and per start* (here: derived from the start count).
+/// deterministic demo seed that differs per replica *and per start*. Production hosts must
+/// generate each replica's seed from an OS CSPRNG.
 pub fn config(id: u32, members: &[u32], start: u8) -> Config {
     let members = members.iter().copied().map(NodeId).collect();
     let mut seed = [0u8; 32];
@@ -176,8 +177,8 @@ impl Cluster {
         self.drain(i);
     }
 
-    /// Delivers messages and completes writes until nothing is left; then, if `timers`,
-    /// advances the clock to the earliest deadline and repeats, up to `limit` nanoseconds.
+    /// Delivers messages and completes writes until nothing is left, then advances the clock
+    /// to the earliest timer deadline and repeats, up to `limit` nanoseconds.
     pub fn run_for(&mut self, limit: u64) {
         let end = self.now + limit;
         loop {
@@ -258,7 +259,7 @@ impl Cluster {
                 }
                 Action::Retired { epoch } => self.nodes[i].retired = Some(epoch),
                 Action::SnapshotNeeded { peer, through } => self.install_from(i, peer.0 as usize, through),
-                Action::Dropped { .. } => {} // only after a storage failure
+                Action::Dropped { .. } => {} // storage failure, superseded reconfiguration, or unresolved state
                 _ => {}                      // `Action` is non-exhaustive
             }
         }
