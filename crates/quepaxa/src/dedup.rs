@@ -57,17 +57,20 @@ impl Dedup {
                 for _ in 0..r.u32()? {
                     let id = r.u64()?;
                     // Ids stop below u64::MAX (batch::decode), so `below` never overflows.
-                    if id <= below || id == u64::MAX {
+                    if id <= below || id == u64::MAX || !above.insert(id) {
                         return Err(DecodeError::BadTag);
                     }
-                    above.insert(id);
                 }
-                incs.insert(inc, Window { below, above });
+                if incs.insert(inc, Window { below, above }).is_some() {
+                    return Err(DecodeError::BadTag);
+                }
             }
             if incs.len() > INCARNATIONS_KEPT {
                 return Err(DecodeError::BadTag);
             }
-            origins.insert(origin, incs);
+            if origins.insert(origin, incs).is_some() {
+                return Err(DecodeError::BadTag);
+            }
         }
         Ok(Self { origins })
     }
@@ -204,5 +207,44 @@ mod tests {
         assert_eq!(d.next_incarnation(NodeId(1)), Some(1));
         d.first_time(NodeId(2), u64::MAX, ProposalId(0));
         assert_eq!(d.next_incarnation(NodeId(2)), None);
+    }
+
+    #[test]
+    fn decode_rejects_duplicate_origin_incarnation_and_above_id() {
+        let mut dup_above = Vec::new();
+        dup_above.put_u32_le(1);
+        dup_above.put_u32_le(0);
+        dup_above.put_u32_le(1);
+        dup_above.put_u64_le(1);
+        dup_above.put_u64_le(0);
+        dup_above.put_u32_le(2);
+        dup_above.put_u64_le(5);
+        dup_above.put_u64_le(5);
+        assert_eq!(Dedup::decode(&mut Reader::new(&bytes::Bytes::from(dup_above))), Err(DecodeError::BadTag));
+
+        let mut dup_inc = Vec::new();
+        dup_inc.put_u32_le(1);
+        dup_inc.put_u32_le(0);
+        dup_inc.put_u32_le(2);
+        for _ in 0..2 {
+            dup_inc.put_u64_le(1);
+            dup_inc.put_u64_le(0);
+            dup_inc.put_u32_le(0);
+        }
+        assert_eq!(Dedup::decode(&mut Reader::new(&bytes::Bytes::from(dup_inc))), Err(DecodeError::BadTag));
+
+        let mut dup_origin = Vec::new();
+        dup_origin.put_u32_le(2);
+        for _ in 0..2 {
+            dup_origin.put_u32_le(0);
+            dup_origin.put_u32_le(1);
+            dup_origin.put_u64_le(1);
+            dup_origin.put_u64_le(0);
+            dup_origin.put_u32_le(0);
+        }
+        assert_eq!(
+            Dedup::decode(&mut Reader::new(&bytes::Bytes::from(dup_origin))),
+            Err(DecodeError::BadTag)
+        );
     }
 }

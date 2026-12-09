@@ -356,7 +356,8 @@ impl Schedule {
                     && self.epoch_from <= reach
             }
             None => {
-                self.history.len() == 1
+                bounded
+                    && self.history.len() == 1
                     && self.history[0].0 == 0
                     && self.quiet_until == 0
                     && self.epoch_from == 0
@@ -395,3 +396,16 @@ impl Schedule {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fits_zero_tests {
+    use super::*;
+
+    #[test]
+    fn fits_zero_rejects_nonzero_generation() {
+        let fresh = Schedule::new(&[NodeId(0), NodeId(1), NodeId(2)]);
+        assert!(fresh.fits(0));
+        let forged = Schedule { generation: 1, ..fresh };
+        assert!(!forged.fits(0));
+    }
+}

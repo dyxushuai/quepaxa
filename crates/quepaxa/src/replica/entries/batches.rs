@@ -210,12 +210,12 @@ impl Entries {
         let key = ValueKey { origin: self.me, incarnation: self.incarnation, seq };
         let mut ids = Vec::new();
         let mut refs = Vec::new();
-        let mut changes = 0;
+        let mut changes = 0u32;
         for p in pieces {
             match p {
                 Piece::Entry(i) => {
                     ids.push(i.key());
-                    changes += usize::from(is_change(i));
+                    changes += u32::from(is_change(i));
                 }
                 Piece::Ref(r) => refs.push(*r),
             }

@@ -379,8 +379,8 @@ struct OpenGroup {
 }
 
 /// Returns `true` if `items` contains at least two eligible frames in a contiguous run for
-/// the same `(to, class, sender, incarnation)` that may coalesce without crossing another
-/// outbound class to the same peer. Zero heap allocations.
+/// the same `(to, class, sender, commit_index, incarnation)` that may coalesce without crossing
+/// another outbound class to the same peer. Zero heap allocations.
 #[inline]
 pub(crate) fn has_coalesce_pair(items: &[Outbound]) -> bool {
     for i in 0..items.len().saturating_sub(1) {
@@ -390,19 +390,19 @@ pub(crate) fn has_coalesce_pair(items: &[Outbound]) -> bool {
             if item_j.to != to {
                 continue;
             }
-            let (c, sender, inc) = match info {
+            let (c, sender, commit_inc) = match info {
                 Some(v) => v,
                 None if !is_coalesce_eligible(&items[i].frame) => break,
                 None => *info.insert((
                     items[i].class().encode_wire_bits(),
                     &items[i].frame.head()[8..28],
-                    &items[i].frame.head()[40..48],
+                    &items[i].frame.head()[32..48],
                 )),
             };
             if item_j.class().encode_wire_bits() != c || !is_coalesce_eligible(&item_j.frame) {
                 break;
             }
-            if &item_j.frame.head()[8..28] == sender && &item_j.frame.head()[40..48] == inc {
+            if &item_j.frame.head()[8..28] == sender && &item_j.frame.head()[32..48] == commit_inc {
                 return true;
             }
         }
@@ -431,10 +431,10 @@ pub(crate) fn coalesce_outbound(items: Vec<Outbound>, max_packet_bytes: usize) -
         if is_coalesce_eligible(&item.frame) {
             if let Some(pos) = open_pos {
                 let g = &mut groups[pos];
-                let same_sender_inc = g.items[0].frame.head()[8..28] == item.frame.head()[8..28]
-                    && g.items[0].frame.head()[40..48] == item.frame.head()[40..48];
+                let same_sender_commit_inc = g.items[0].frame.head()[8..28] == item.frame.head()[8..28]
+                    && g.items[0].frame.head()[32..48] == item.frame.head()[32..48];
                 let sub_len = item.frame.len() - HEADER_LEN;
-                if same_sender_inc
+                if same_sender_commit_inc
                     && g.items.len() < MAX_BATCH_MESSAGES
                     && g.total_bytes + sub_len <= max_bytes
                 {

@@ -103,6 +103,12 @@ impl Replica {
             .collect()
     }
 
+    /// Returns whether this replica has been permanently fenced after a storage or corruption failure.
+    #[must_use]
+    pub fn is_fenced(&self) -> bool {
+        self.phase.fenced()
+    }
+
     /// Whether this replica has no pending work, undrained actions, in-flight durability writes,
     /// active timers, or unemitted commits, and can sleep until the next external call.
     ///
@@ -332,7 +338,7 @@ impl Replica {
             return Err(Error::PayloadTooLarge);
         }
         let weight = batch::piece_weight(&crate::batch::Piece::Entry(item.clone()));
-        if self.entries.own_bytes() + weight > self.cfg.outstanding_bytes_cap() {
+        if self.entries.own_bytes().saturating_add(weight) > self.cfg.outstanding_bytes_cap() {
             return Err(Error::Busy);
         }
         self.next_proposal += 1;

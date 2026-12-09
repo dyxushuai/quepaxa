@@ -1,6 +1,6 @@
 //! Thin [`Replica`] glue delegating batch custody and fetch scheduling to [`Custody`].
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 use bytes::Bytes;
 
@@ -171,14 +171,18 @@ impl Replica {
         }
     }
 
-    pub(in crate::replica) fn on_data(&mut self, _from: NodeId, id: DataId, bytes: Bytes) {
+    pub(in crate::replica) fn on_data(&mut self, from: NodeId, id: DataId, bytes: Bytes) {
+        let _ = self.deliver_data(from, id, bytes);
+    }
+
+    fn deliver_data(&mut self, _from: NodeId, id: DataId, bytes: Bytes) -> bool {
         if !self.is_known_sender(id.origin) {
             self.metrics.messages_rejected += 1;
-            return;
+            return false;
         }
         let Ok(wakeups) = self.custody.on_data(id, bytes, self.log_state.dedup()) else {
             self.metrics.messages_rejected += 1;
-            return;
+            return false;
         };
         self.metrics.messages_rejected += wakeups.rejected;
         for rf in wakeups.ready_forwards {
@@ -213,6 +217,7 @@ impl Replica {
         }
         let (custody, entries) = (&mut self.custody, &self.entries);
         custody.reconcile_refs(wakeups.release_candidates, |rid| entries.contains_ref(rid));
+        true
     }
 
     pub(in crate::replica) fn on_fetch(&mut self, from: NodeId, slot: Slot, ids: Vec<DataId>) {
@@ -239,6 +244,7 @@ impl Replica {
     ) {
         let empty = proposals.is_empty();
         let map: BTreeMap<DataId, Bytes> = content.into_iter().collect();
+        let mut staged = BTreeSet::new();
         for (i, p) in proposals.into_iter().enumerate() {
             let Some(slot) = first.0.checked_add(i as u64) else { break };
             if self.log_state.can_learn(Slot(slot)) {
@@ -249,13 +255,21 @@ impl Replica {
                         && crc32c(bytes) == r.crc
                     {
                         self.custody.stage_entry_batch(r.id, bytes.clone(), r.crc);
+                        staged.insert(r.id);
                     }
                 }
             }
             self.learn(Slot(slot), p, false, Some(from), false);
         }
+        let mut rejected = Vec::new();
         for (id, bytes) in map {
-            self.on_data(from, id, bytes);
+            if !self.deliver_data(from, id, bytes) && staged.contains(&id) {
+                rejected.push(id);
+            }
+        }
+        if !rejected.is_empty() {
+            let (custody, entries) = (&mut self.custody, &self.entries);
+            custody.reconcile_refs(rejected, |rid| entries.contains_ref(rid));
         }
         self.check_probe_answers();
         let outside = self.outside();

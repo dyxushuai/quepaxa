@@ -351,10 +351,15 @@ fn outbound_class_and_coalesce_outbound_preserve_order_and_limits() {
         mk(2, 7, Body::CatchUp { from: Slot(2) }),
     ]));
 
+    assert!(!has_coalesce_pair(&[
+        mk(2, 5, Body::CatchUp { from: Slot(1) }),
+        mk(2, 9, Body::CatchUp { from: Slot(2) }),
+    ]));
+
     let items = alloc::vec![
         mk(2, 5, Body::CatchUp { from: Slot(1) }),
         bcast(3, &Body::Compacted { through: Slot(2) }),
-        mk(2, 9, Body::CatchUp { from: Slot(2) }),
+        mk(2, 5, Body::CatchUp { from: Slot(2) }),
         mk(2, 6, ack.clone()),
         raw.clone(),
         mk(2, 10, Body::CatchUp { from: Slot(3) }),
@@ -365,7 +370,7 @@ fn outbound_class_and_coalesce_outbound_preserve_order_and_limits() {
     assert_eq!(out.len(), 6);
     assert!(matches!(decode_fast(&out[0].frame.to_bytes(), &CTX), Ok(DecodedPacket::Many(_))));
     let p0 = Packet::decode(&out[0].frame.to_bytes(), &CTX).unwrap();
-    assert_eq!(p0.env.commit_index, 9);
+    assert_eq!(p0.env.commit_index, 5);
     assert_eq!(p0.bodies.len(), 2);
     assert!(peek_header(out[1].frame.head()).unwrap().is_broadcast());
     assert_eq!(out[2].class(), OutboundClass::Control);

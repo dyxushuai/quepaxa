@@ -61,6 +61,31 @@ impl Replica {
         Ok(())
     }
 
+    /// Checks whether a snapshot covering slots up to `through` with `core_state` is valid
+    /// and newer than what this replica has already emitted, without mutating `self` or
+    /// requiring [`Replica::poll_actions`] to have drained.
+    ///
+    /// Returns `Ok(false)` when this replica already emitted every slot the snapshot covers,
+    /// and `Ok(true)` when [`Replica::install_snapshot`] would adopt it.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidCoreState`] if `core_state` is malformed, does not cover exactly
+    ///   the slots through `through`, or was built under another leader order.
+    /// - [`Error::Fenced`] after a storage failure.
+    pub fn can_install_snapshot(&self, through: Slot, core_state: &[u8]) -> Result<bool, Error> {
+        if self.phase.fenced() {
+            return Err(Error::Fenced);
+        }
+        self.log_state.can_install_snapshot(
+            through,
+            core_state,
+            &self.cfg.members,
+            &self.cfg.leaders(),
+            self.cfg.cluster_id,
+        )
+    }
+
     /// Adopts a snapshot covering slots up to `through`: a peer's, after
     /// [`Action::SnapshotNeeded`], or the application's own after a restart (its snapshot
     /// may be newer than the replica's last durable compaction).
@@ -137,6 +162,7 @@ impl Replica {
         self.proposers = self.proposers.split_off(&Slot(installed.next));
         #[cfg(quepaxa_model)]
         self.probe_released();
+        self.retain_watch_peers();
         // The snapshot may carry this replica past its last led slot (`advance_committed`).
         if direct && !self.proposes_directly() {
             self.hand_on_unstarted();
