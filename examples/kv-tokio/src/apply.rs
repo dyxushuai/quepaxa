@@ -67,11 +67,20 @@ pub struct Applier {
     incarnation: u64,
     snapshots: SnapshotWriter,
     events: Sender<Ev>,
+    snapshot_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Applier {
     pub fn new(me: NodeId, incarnation: u64, snapshots: SnapshotWriter, events: Sender<Ev>) -> Self {
-        Self { kv: Kv::default(), pending: Pending::default(), me, incarnation, snapshots, events }
+        Self {
+            kv: Kv::default(),
+            pending: Pending::default(),
+            me,
+            incarnation,
+            snapshots,
+            events,
+            snapshot_thread: None,
+        }
     }
 
     /// Runs until the event loop drops its end of the queue.
@@ -81,6 +90,7 @@ impl Applier {
                 self.handle(job);
             }
         }
+        let _ = self.snapshot_thread.take().map(thread::JoinHandle::join);
     }
 
     pub fn handle(&mut self, job: Job) {
@@ -110,15 +120,16 @@ impl Applier {
     /// Takes a snapshot (only the shard pointers are copied here) and encodes and writes it
     /// on its own thread, so neither apply nor consensus waits for the fsync.
     fn snapshot(&mut self, through: u64, core: Bytes) {
+        let _ = self.snapshot_thread.take().map(thread::JoinHandle::join);
         let kv = self.kv.snapshot();
         let (writer, events) = (self.snapshots.clone(), self.events.clone());
-        thread::spawn(move || {
+        self.snapshot_thread = Some(thread::spawn(move || {
             let bytes = Bytes::from(encode_snapshot(through, &core, &kv));
             // Unshare the shards now: until then writes to them wait in overlays.
             drop(kv);
             let saved = writer.save(through, &bytes).map_err(|e| e.to_string());
             let _ = events.blocking_send(Ev::SnapshotSaved { through, core, bytes, saved });
-        });
+        }));
     }
 
     #[cfg(all(test, not(feature = "shuttle")))]

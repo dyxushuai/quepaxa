@@ -129,8 +129,8 @@ impl Cluster {
 
     pub fn kill(&mut self, i: usize) {
         if let Some(mut c) = self.nodes[i].take() {
-            c.kill().unwrap(); // SIGKILL
-            c.wait().unwrap();
+            let _ = c.kill(); // SIGKILL
+            let _ = c.wait();
         }
     }
 

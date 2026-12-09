@@ -120,7 +120,19 @@ fn requests_round_trip_with_any_bytes_and_reject_nested_transactions() {
             failure: vec![get("q")],
         },
         Request::Split { key: b"m".to_vec(), child: 10, members: vec![0, 1, 2] },
-        Request::Absorb { source: 10, entries: vec![(b"m".to_vec(), b"1".to_vec())] },
+        Request::MergeFreeze { target: 1 },
+        Request::Absorb {
+            source: 10,
+            source_start: b"m".to_vec(),
+            source_end: None,
+            entries: vec![(b"m".to_vec(), b"1".to_vec())],
+        },
+        Request::Absorb {
+            source: 11,
+            source_start: b"m".to_vec(),
+            source_end: Some(b"z".to_vec()),
+            entries: vec![(b"n".to_vec(), b"2".to_vec())],
+        },
     ];
     for r in reqs {
         assert_eq!(Request::decode(&r.encode()), Some(r.clone()));
@@ -136,6 +148,12 @@ fn requests_round_trip_with_any_bytes_and_reject_nested_transactions() {
         failure: Vec::new(),
     };
     assert_eq!(Request::decode(&nested_split.encode()), None);
+    let nested_freeze = Request::Txn {
+        compares: Vec::new(),
+        success: vec![Request::MergeFreeze { target: 1 }],
+        failure: Vec::new(),
+    };
+    assert_eq!(Request::decode(&nested_freeze.encode()), None);
     assert_eq!(Request::decode(&[9]), None);
 }
 
@@ -151,4 +169,17 @@ fn replicas_applying_the_same_requests_agree() {
     let rx: Vec<_> = reqs.iter().map(|r| apply(&mut x, r)).collect();
     let ry: Vec<_> = reqs.iter().map(|r| apply(&mut y, &Request::decode(&r.encode()).unwrap())).collect();
     assert_eq!((rx, &x), (ry, &y));
+}
+
+#[test]
+fn count_only_ignores_limit_for_more_flag() {
+    let mut kv = Kv::default();
+    let _ = apply(&mut kv, &put("k1", "1"));
+    let _ = apply(&mut kv, &put("k2", "2"));
+    let _ = apply(&mut kv, &put("k3", "3"));
+    let res = read(
+        &kv,
+        &RangeReq { key: b"k".to_vec(), end: b"l".to_vec(), limit: 1, count_only: true, keys_only: false },
+    );
+    assert_eq!(res.response, Response::Range { kvs: Vec::new(), more: false, count: 3 });
 }

@@ -208,7 +208,7 @@ impl MultiNodeHandle {
         self.wal.shutdown();
     }
 
-    /// Routes `key` across active groups by split range or deterministic hash (K13).
+    /// Routes `key` across active groups by split range or deterministic HRW (Rendezvous) hash (K13).
     #[must_use]
     pub fn route_key(&self, key: &[u8]) -> GroupId {
         let ranges = self.group_ranges.lock().expect("group ranges lock poisoned");
@@ -222,13 +222,16 @@ impl MultiNodeHandle {
         {
             return gid;
         }
-        let ids: Vec<GroupId> = ranges.keys().copied().collect();
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &b in key {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
+        ranges.keys().copied().max_by_key(|&gid| (hrw_hash(gid, key), gid)).unwrap_or(GroupId(1))
+    }
+
+    pub(super) fn group_contains_range(&self, group: GroupId, key: &[u8], end: &[u8]) -> bool {
+        let ranges = self.group_ranges.lock().expect("group ranges lock poisoned");
+        let has_split_bounds = ranges.values().any(|r| !r.start.is_empty() || r.end.is_some());
+        if !has_split_bounds {
+            return true;
         }
-        ids[(h as usize) % ids.len()]
+        ranges.get(&group).is_some_and(|r| r.contains_delete_range(key, end))
     }
 
     /// Returns all currently active group ids on this node.
@@ -236,6 +239,15 @@ impl MultiNodeHandle {
     pub fn active_groups(&self) -> Vec<GroupId> {
         self.group_ranges.lock().expect("group ranges lock poisoned").keys().copied().collect()
     }
+}
+
+fn hrw_hash(gid: GroupId, key: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for b in gid.0.to_le_bytes().iter().chain(key) {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 /// Derives per-group replica [`Config`] with distinct seed and balanced `leader_order`.

@@ -364,3 +364,74 @@ async fn bulk_permit_guard_releases_immediately_on_connect_error() {
     .await
     .expect("snapshot permit guard must drop promptly on connect failure");
 }
+
+#[tokio::test]
+async fn c1_inbound_router_drops_spoofed_packet_header_from_on_single_and_multi() {
+    let wire_packet = |cluster_id: [u8; 16], hdr_from: u32, split_tail: bool| {
+        let mut buf = vec![0u8; 50];
+        buf[0..2].copy_from_slice(b"QP");
+        buf[2] = 5;
+        buf[8..24].copy_from_slice(&cluster_id);
+        buf[24..28].copy_from_slice(&hdr_from.to_le_bytes());
+        buf[48..50].copy_from_slice(&1u16.to_le_bytes());
+        if split_tail {
+            let head = Bytes::copy_from_slice(&buf[..24]);
+            let tail = Bytes::copy_from_slice(&buf[24..]);
+            Frame::from_parts(head, tail)
+        } else {
+            Frame::from_bytes(Bytes::from(buf))
+        }
+    };
+
+    let cid = GroupId(17).to_cluster_id();
+
+    // 1. InboundRouter::Single drops mismatched sender (both contiguous and 2-segment frames).
+    let (single_tx, mut single_rx) = tmpsc::channel(8);
+    let single = InboundRouter::Single(single_tx);
+    assert!(single.dispatch(1, PeerFrame::Msg(wire_packet(cid, 2, false))).await);
+    assert!(single.dispatch(1, PeerFrame::Msg(wire_packet(cid, 3, true))).await);
+    assert!(single_rx.try_recv().is_err(), "Single router must drop spoofed PacketHeader.from");
+    assert!(single.dispatch(1, PeerFrame::Msg(wire_packet(cid, 1, false))).await);
+    assert!(matches!(single_rx.try_recv(), Ok(crate::node::Ev::Peer { from: 1, frame: PeerFrame::Msg(_) })));
+
+    // 2. InboundRouter::Multi drops mismatched sender and forwards matching sender.
+    let (shard_tx, mut shard_rx) = tmpsc::channel(8);
+    let shard_router = ShardRouter::new(vec![shard_tx]);
+    let multi = InboundRouter::Multi(shard_router.clone());
+    assert!(multi.dispatch(1, PeerFrame::Msg(wire_packet(cid, 2, false))).await);
+    assert!(multi.dispatch(1, PeerFrame::Msg(wire_packet(cid, 3, true))).await);
+    assert!(shard_rx.try_recv().is_err(), "Multi router must drop spoofed PacketHeader.from");
+    assert_eq!(shard_router.dropped_inbound(), 2);
+    assert!(multi.dispatch(1, PeerFrame::Msg(wire_packet(cid, 1, false))).await);
+    assert!(matches!(
+        shard_rx.try_recv(),
+        Ok(crate::multi_node::ShardEv::Peer { from: 1, frame: PeerFrame::Msg(_) })
+    ));
+}
+
+#[tokio::test]
+async fn tcp_hello_rejects_oversized_length_immediately_without_allocating() {
+    for bad_len in [u32::MAX, super::MAX_FRAME as u32] {
+        let (client, mut server) = tokio::io::duplex(256);
+        let (tx, mut rx) = tmpsc::channel(4);
+        let task = tokio::spawn(inbound_routed_checked(
+            client,
+            InboundRouter::Single(tx),
+            None,
+            Duration::from_secs(30),
+        ));
+        let mut buf = Vec::with_capacity(16);
+        buf.extend_from_slice(&encode_preface(StreamRole::TcpPeer));
+        buf.extend_from_slice(&bad_len.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        server.write_all(&buf).await.unwrap();
+        // Keep `server` open to verify handshake rejects immediately on the 8-byte hello header
+        // without waiting for `bad_len` payload bytes or timing out.
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .expect("oversized hello length must reject immediately")
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        drop(server);
+    }
+}

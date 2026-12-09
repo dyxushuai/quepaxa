@@ -109,7 +109,7 @@ fn a_snapshot_is_taken_at_the_slot_the_event_loop_names() {
     let mut n = node("snapshot-cut");
     let (events, mut saved) = tmpsc::channel(4);
     let ApplyState::Manual(applier, _) = &mut n.applier else { panic!("manual applier") };
-    *applier = Applier::new(n.replica.id(), n.replica.incarnation(), n.snapshots.writer().clone(), events);
+    **applier = Applier::new(n.replica.id(), n.replica.incarnation(), n.snapshots.writer().clone(), events);
     n.snapshots.set_every(1);
     let put = |v: &[u8]| Cmd::Write(Request::Put { key: b"k".to_vec(), value: v.to_vec(), prev_kv: false });
     let _first = ask(&mut n, put(b"1"));

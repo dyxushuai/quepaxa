@@ -11,10 +11,37 @@ fn sigterm_shuts_down_single_and_multi_group_nodes_promptly() {
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
-    fn wait_ready(client_port: u16) {
+    struct Guard {
+        child: Option<Child>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wait_ready(guard: &mut Guard, client_port: u16) {
         let dl = Instant::now() + Duration::from_secs(10);
         while Instant::now() < dl {
-            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", client_port)) {
+            if let Some(child) = guard.child.as_mut()
+                && let Some(status) = child.try_wait().unwrap()
+            {
+                panic!("node on client port {client_port} exited early with {status}");
+            }
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", client_port))
+                && s.local_addr().ok() != s.peer_addr().ok()
+            {
+                let mut s = s;
                 let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
                 if s.write_all(b"STATS\n").is_ok() {
                     let mut line = String::new();
@@ -28,7 +55,8 @@ fn sigterm_shuts_down_single_and_multi_group_nodes_promptly() {
         panic!("node on client port {client_port} did not become ready");
     }
 
-    fn send_sigterm_and_wait(mut child: Child, label: &str) {
+    fn send_sigterm_and_wait(mut guard: Guard, label: &str) {
+        let mut child = guard.child.take().expect("child present");
         let pid = child.id() as libc::pid_t;
         // SAFETY: `pid` is a live child process spawned by this test.
         let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
@@ -48,48 +76,55 @@ fn sigterm_shuts_down_single_and_multi_group_nodes_promptly() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("kv-tokio-sigterm-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = TempDir(std::env::temp_dir().join(format!("kv-tokio-sigterm-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
     let (ports, _locks) = common::reserve_ports(4);
 
     // 1. Single-group mode (`--shards 1 --bootstrap`).
-    let single = Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
-        .args([
-            "--id",
-            "0",
-            "--members",
-            &format!("0=127.0.0.1:{}", ports[0]),
-            "--client",
-            &format!("127.0.0.1:{}", ports[1]),
-            "--data",
-            dir.join("single").to_str().unwrap(),
-            "--bootstrap",
-        ])
-        .spawn()
-        .unwrap();
-    wait_ready(ports[1]);
+    let mut single = Guard {
+        child: Some(
+            Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
+                .args([
+                    "--id",
+                    "0",
+                    "--members",
+                    &format!("0=127.0.0.1:{}", ports[0]),
+                    "--client",
+                    &format!("127.0.0.1:{}", ports[1]),
+                    "--data",
+                    dir.0.join("single").to_str().unwrap(),
+                    "--bootstrap",
+                ])
+                .spawn()
+                .unwrap(),
+        ),
+    };
+    wait_ready(&mut single, ports[1]);
     send_sigterm_and_wait(single, "single-group kv-tokio");
 
     // 2. Multi-group mode (`--shards 2 --groups 2 --bootstrap`).
-    let multi = Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
-        .args([
-            "--id",
-            "0",
-            "--members",
-            &format!("0=127.0.0.1:{}", ports[2]),
-            "--client",
-            &format!("127.0.0.1:{}", ports[3]),
-            "--data",
-            dir.join("multi").to_str().unwrap(),
-            "--shards",
-            "2",
-            "--groups",
-            "2",
-            "--bootstrap",
-        ])
-        .spawn()
-        .unwrap();
-    wait_ready(ports[3]);
+    let mut multi = Guard {
+        child: Some(
+            Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
+                .args([
+                    "--id",
+                    "0",
+                    "--members",
+                    &format!("0=127.0.0.1:{}", ports[2]),
+                    "--client",
+                    &format!("127.0.0.1:{}", ports[3]),
+                    "--data",
+                    dir.0.join("multi").to_str().unwrap(),
+                    "--shards",
+                    "2",
+                    "--groups",
+                    "2",
+                    "--bootstrap",
+                ])
+                .spawn()
+                .unwrap(),
+        ),
+    };
+    wait_ready(&mut multi, ports[3]);
     send_sigterm_and_wait(multi, "multi-group kv-tokio");
-    let _ = std::fs::remove_dir_all(&dir);
 }

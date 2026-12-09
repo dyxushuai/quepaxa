@@ -10,9 +10,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc as tmpsc;
 
 use super::{MultiNodeConfig, MultiNodeHandle, start_multi_node};
-use crate::cli_args::serve_line_listeners;
+use crate::cli_args::{ShutdownToken, serve_line_listeners};
 use crate::client::{Cmd, Reply};
-use crate::ops::Request;
+use crate::ops::{Compare, Request};
 use crate::peer_io;
 use crate::peer_io::router::InboundRouter;
 use crate::sync::Arc;
@@ -66,17 +66,64 @@ pub fn spawn_rtt_and_window_task(
     })
 }
 
-fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> GroupId {
-    match cmd {
+fn route_txn(
+    handle: &MultiNodeHandle,
+    compares: &[Compare],
+    success: &[Request],
+    failure: &[Request],
+) -> Result<GroupId, &'static str> {
+    let mut target: Option<GroupId> = None;
+    let mut check_key = |key: &[u8]| -> Result<GroupId, &'static str> {
+        let gid = handle.route_key(key);
+        if let Some(prev) = target
+            && prev != gid
+        {
+            return Err("ERR cross-group txn not supported");
+        }
+        target = Some(gid);
+        Ok(gid)
+    };
+    for c in compares {
+        check_key(&c.key)?;
+    }
+    for req in success.iter().chain(failure) {
+        match req {
+            Request::Put { key, .. } => {
+                check_key(key)?;
+            }
+            Request::Delete { key, end, .. } => {
+                let gid = check_key(key)?;
+                if !end.is_empty() && !handle.group_contains_range(gid, key, end) {
+                    return Err("ERR cross-group txn not supported");
+                }
+            }
+            Request::Range(r) => {
+                let gid = check_key(&r.key)?;
+                if !r.end.is_empty() && !handle.group_contains_range(gid, &r.key, &r.end) {
+                    return Err("ERR cross-group txn not supported");
+                }
+            }
+            Request::Txn { .. }
+            | Request::Split { .. }
+            | Request::MergeFreeze { .. }
+            | Request::Absorb { .. } => {
+                return Err("ERR cross-group txn not supported");
+            }
+        }
+    }
+    Ok(target.unwrap_or_else(|| handle.active_groups().into_iter().next().unwrap_or(GroupId(1))))
+}
+
+pub(super) fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> Result<GroupId, &'static str> {
+    Ok(match cmd {
         Cmd::Scoped { group, .. } => GroupId(*group),
         Cmd::Write(req) => match req {
             Request::Put { key, .. } | Request::Delete { key, .. } => handle.route_key(key),
-            Request::Txn { compares, .. } => {
-                let k = compares.first().map_or(&[][..], |c| c.key.as_slice());
-                handle.route_key(k)
+            Request::Txn { compares, success, failure } => {
+                return route_txn(handle, compares, success, failure);
             }
             Request::Range(r) => handle.route_key(&r.key),
-            Request::Split { .. } | Request::Absorb { .. } => {
+            Request::Split { .. } | Request::MergeFreeze { .. } | Request::Absorb { .. } => {
                 handle.active_groups().into_iter().next().unwrap_or(GroupId(1))
             }
         },
@@ -86,7 +133,7 @@ fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> GroupId {
         }
         Cmd::Split { parent, .. } => GroupId(*parent),
         Cmd::Merge { source, .. } => GroupId(*source),
-    }
+    })
 }
 
 /// Runs the `kv-tokio` CLI in multi-shard / multi-group mode (`--shards` / `--groups`).
@@ -209,15 +256,22 @@ pub async fn run_cli(cli: MultiCliArgs) {
                             let _ = reply.send(Reply::Text(msg));
                         });
                     }
-                    other => {
-                        let gid = scoped_group.unwrap_or_else(|| route_client_cmd(&h2, &other));
-                        h2.dispatch_client(gid, other, reply);
-                    }
+                    other => match scoped_group.map_or_else(|| route_client_cmd(&h2, &other), Ok) {
+                        Ok(gid) => h2.dispatch_client(gid, other, reply),
+                        Err(msg) => drop(reply.send(Reply::Text(msg.to_owned()))),
+                    },
                 }
             }
         }
     });
-    serve_line_listeners(client_listener, admin_listener, compat_tx, cli.admin_token).await;
+    serve_line_listeners(
+        client_listener,
+        admin_listener,
+        compat_tx,
+        cli.admin_token,
+        ShutdownToken::os_only(),
+    )
+    .await;
     rtt_task.abort();
     handle.shutdown();
 }

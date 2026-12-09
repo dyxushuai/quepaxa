@@ -11,7 +11,7 @@ Multi-core sharded runtime driving multiple consensus groups (`quepaxa_multi::Mu
 - `peer_handlers`: `ShardWorker::on_peer`, `ShardWorker::serve_snapshot_with_permit`, and `ShardWorker::on_client` (handling chunked snapshot reassembly up to `MAX_SNAPSHOT_REASSEMBLY_BYTES = 512 MiB` and unknown-peer `RECONFIGURE` checks) `[peer_handlers.rs:ShardWorker::on_peer]`, `[peer_handlers.rs:ShardWorker::on_client]`.
 - `io_offload`: `IoOffloader` (`new`, `seed_snapshot`, `shutdown`), `encode_group_meta`, and `decode_group_meta` (`QRNG` v2) moving blocking disk snapshot and split-seed writes off shard threads `[io_offload.rs:IoOffloader]`, `[io_offload.rs:encode_group_meta]`.
 - `inbox`: `SHARD_BATCH_CAP` (512), `RecvStatus`, `WalMailbox` (`push`, `drain_into`), `CtrlMailbox` (`push`, `trigger_shutdown`, `is_shutdown`, `drain_into`, `set_idle`, `is_idle`, `wakeup_counts`, `note_snapshot_installed`, `snapshots_installed`), and `ShardInbox` (`new`, `with_ctrl`, `recv`, `drain_remaining`) `[inbox.rs:ShardInbox]`, `[inbox.rs:CtrlMailbox]`.
-- `lifecycle`: `RestoredGroupState` (`Snapshot`, `FreshSeed`), `has_any_group_state`, `load_group_state`, `load_orphan_split_seeds`, and replicated `Request::Split` / `Request::Absorb` lifecycle handlers `[lifecycle.rs:load_group_state]`, `[lifecycle.rs:has_any_group_state]`.
+- `lifecycle`: `RestoredGroupState` (`Snapshot`, `FreshSeed`), `has_any_group_state`, `load_group_state`, `load_orphan_split_seeds`, and replicated `Request::Split` / `Request::MergeFreeze` / `Request::Absorb` lifecycle handlers `[lifecycle.rs:load_group_state]`, `[lifecycle.rs:has_any_group_state]`.
 - `cli`: `MultiCliArgs`, `spawn_rtt_and_window_task`, `route_client_cmd`, and `run_cli` for multi-shard/multi-group `kv-tokio` CLI execution `[cli.rs:run_cli]`.
 
 ## Invariants
@@ -25,7 +25,7 @@ Multi-core sharded runtime driving multiple consensus groups (`quepaxa_multi::Mu
 
 ## Side Effects
 - Threads & Tasks: Spawns `num_shards` OS worker threads `[mod.rs:start_multi_node]`, background `IoOffloader` disk thread `[io_offload.rs:IoOffloader]`, RTT/window rebalance Tokio task `[cli.rs:spawn_rtt_and_window_task]`, and line-protocol client tasks `[cli.rs:run_cli]`.
-- Disk I/O: Opens `<data_dir>/wal` via `WalEngine` and reads/writes/removes `<data_dir>/groups/g-<gid>/{snapshot.bin,seed_kv.bin,range.bin}` `[mod.rs:start_multi_node]`, `[lifecycle.rs:load_group_state]`, `[io_offload.rs:IoOffloader]`.
+- Disk I/O: Opens `<data_dir>/wal` via `WalEngine` and reads/writes/removes `<data_dir>/groups/g-<gid>/{snapshot.bin,seed_kv.bin}` (`QMSN` + `QRNG` v2 metadata) `[mod.rs:start_multi_node]`, `[lifecycle.rs:load_group_state]`, `[io_offload.rs:IoOffloader]`.
 - Network I/O: Binds peer TCP/QUIC and client/admin TCP listeners (`cli::run_cli`), probes peers via TCP connect under plaintext TCP, and sends peer frames and chunked snapshots through `Peers` `[cli.rs:run_cli]`, `[peer_handlers.rs:ShardWorker::serve_snapshot_with_permit]`.
 
 ## Verification

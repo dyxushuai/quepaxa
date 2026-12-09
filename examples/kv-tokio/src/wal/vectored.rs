@@ -158,10 +158,12 @@ fn pwritev_all(file: &File, offset: u64, slices: &[IoSlice<'_>]) -> io::Result<u
     let total: usize = slices.iter().map(|s| s.len()).sum();
     let mut f = file;
     f.seek(SeekFrom::Start(offset))?;
-    let mut cur = slices;
+    let mut owned = slices.to_vec();
+    let mut cur = owned.as_mut_slice();
     while !cur.is_empty() {
         while cur.first().is_some_and(|s| s.is_empty()) {
-            cur = &cur[1..];
+            let (_, tail) = std::mem::take(&mut cur).split_first_mut().expect("non-empty");
+            cur = tail;
         }
         if cur.is_empty() {
             break;

@@ -162,12 +162,16 @@ impl<R: AsyncRead + Unpin> InboundStream<R, Unprefaced> {
         if decode_preface(&preface).ok() != Some(StreamRole::TcpPeer) {
             return None;
         }
-        let Ok(Ok(hello)) =
-            tokio::time::timeout(Duration::from_secs(5), self.slab.read_frame(&mut self.reader)).await
+        let mut hello = [0u8; 8];
+        let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_secs(5), self.reader.read_exact(&mut hello)).await
         else {
             return None;
         };
-        let from = <[u8; 4]>::try_from(&hello[..]).map(u32::from_le_bytes).ok()?;
+        if u32::from_le_bytes(hello[0..4].try_into().ok()?) != 4 {
+            return None;
+        }
+        let from = u32::from_le_bytes(hello[4..8].try_into().ok()?);
         Some((from, InboundStream { reader: self.reader, slab: self.slab, _state: PhantomData }))
     }
 }

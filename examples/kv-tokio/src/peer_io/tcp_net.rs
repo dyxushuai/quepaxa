@@ -3,6 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -73,7 +74,15 @@ pub fn spawn_tcp_inbound_routed(listener: TcpListener, router: InboundRouter, tl
     let acceptor = tls.map(|t| TlsAcceptor::from(t.server.clone()));
     let conn_cap = Arc::new(Semaphore::new(MAX_INBOUND_PEER_CONNS));
     tokio::spawn(async move {
-        while let Ok((s, _)) = listener.accept().await {
+        loop {
+            let s = match listener.accept().await {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    eprintln!("peer tcp accept error: {e}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
+            };
             let Ok(permit) = conn_cap.clone().try_acquire_owned() else {
                 drop(s);
                 continue;
@@ -84,8 +93,11 @@ pub fn spawn_tcp_inbound_routed(listener: TcpListener, router: InboundRouter, tl
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Ok(Ok(tls_stream)) = tokio::time::timeout(STALL, acc.accept(s)).await {
-                        let certs = tls_stream.get_ref().1.peer_certificates().map(|c| c.to_vec());
-                        inbound_routed_checked(tls_stream, router, certs.as_deref(), PEER_IDLE_READ_TIMEOUT)
+                        let Some(certs) = tls_stream.get_ref().1.peer_certificates().map(|c| c.to_vec())
+                        else {
+                            return;
+                        };
+                        inbound_routed_checked(tls_stream, router, Some(&certs), PEER_IDLE_READ_TIMEOUT)
                             .await;
                     }
                 });
@@ -109,8 +121,13 @@ pub fn spawn_turmoil_inbound(listener: turmoil::net::TcpListener, events: Sender
 #[cfg(all(test, not(feature = "shuttle")))]
 pub fn spawn_turmoil_inbound_routed(listener: turmoil::net::TcpListener, router: InboundRouter) {
     tokio::spawn(async move {
-        while let Ok((s, _)) = listener.accept().await {
-            tokio::spawn(inbound_routed(s, router.clone()));
+        loop {
+            match listener.accept().await {
+                Ok((s, _)) => {
+                    tokio::spawn(inbound_routed(s, router.clone()));
+                }
+                Err(_) => tokio::task::yield_now().await,
+            }
         }
     });
 }

@@ -75,7 +75,7 @@ impl SnapshotWriter {
 
 /// Creates `dir` with any missing parents and makes the entries of `dir` and its ancestors
 /// durable. Done on every open, for the same reason as the log's own sync.
-fn create_dir_durably(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_dir_durably(dir: &Path) -> io::Result<()> {
     let dir = std::path::absolute(dir)?;
     let created: Vec<PathBuf> = dir.ancestors().take_while(|d| !d.exists()).map(Path::to_path_buf).collect();
     fs::create_dir_all(&dir)?;
@@ -93,14 +93,14 @@ fn create_dir_durably(dir: &Path) -> io::Result<()> {
 
 /// Makes directory entries (created or renamed files) durable.
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
 /// Windows cannot open a directory as a file to flush it; NTFS journals the rename and
 /// `MoveFileEx` semantics keep the old or the new file, so file-level syncs suffice there.
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
@@ -128,13 +128,12 @@ fn has_zero_sector_overlapping(bytes: &[u8], start: usize, end: usize) -> bool {
 fn has_valid_frame_after(bytes: &[u8], after: usize) -> bool {
     for j in after..bytes.len().saturating_sub(HEADER) {
         let rest = &bytes[j..];
-        if crc32fast::hash(&rest[..4]) == u32_at(rest, 4) {
-            let end = HEADER + u32_at(rest, 0) as usize;
-            if let Some(rec) = rest.get(HEADER..end)
-                && crc32fast::hash(rec) == u32_at(rest, 8)
-            {
-                return true;
-            }
+        if crc32fast::hash(&rest[..4]) == u32_at(rest, 4)
+            && let Some(end) = HEADER.checked_add(u32_at(rest, 0) as usize)
+            && let Some(rec) = rest.get(HEADER..end)
+            && crc32fast::hash(rec) == u32_at(rest, 8)
+        {
+            return true;
         }
     }
     false
@@ -168,7 +167,9 @@ fn read_frames(bytes: &[u8]) -> io::Result<(Vec<Bytes>, usize)> {
             }
             return Err(corrupt());
         }
-        let end = HEADER + u32_at(rest, 0) as usize;
+        let Some(end) = HEADER.checked_add(u32_at(rest, 0) as usize) else {
+            return Err(corrupt());
+        };
         let Some(record) = rest.get(HEADER..end) else { break };
         if crc32fast::hash(record) != u32_at(rest, 8) {
             if zeros < pos + end

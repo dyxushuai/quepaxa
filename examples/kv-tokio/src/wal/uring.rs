@@ -167,6 +167,9 @@ mod linux_uring {
                 let _ = self.ring.submitter().unregister_files();
             }
             let _ = self.ring.submitter().unregister_buffers();
+            if self.poisoned {
+                std::mem::forget(std::mem::take(&mut self.buffers));
+            }
         }
     }
 

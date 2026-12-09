@@ -136,7 +136,9 @@ impl MgCluster {
     fn admin_retry(&self, i: usize, line: &str) -> String {
         let dl = Instant::now() + Duration::from_secs(20);
         loop {
-            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", self.admins[i])) {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", self.admins[i]))
+                && s.local_addr().ok() != s.peer_addr().ok()
+            {
                 s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 if s.write_all(format!("AUTH {TOKEN}\n{line}\n").as_bytes()).is_ok() {
                     let mut r = BufReader::new(&s);
@@ -171,21 +173,37 @@ fn bootstrap_anti_amnesia_enforced() {
     let client = format!("127.0.0.1:{}", ports[1]);
     let data = dir.0.to_str().unwrap();
 
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
     // 1. Empty directory without --bootstrap must fail with exit code 2.
-    let status = Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
+    let out = Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
         .args(["--id", "0", "--members", &members, "--client", &client, "--data", data])
-        .status()
+        .output()
         .unwrap();
-    assert_eq!(status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--bootstrap"), "expected --bootstrap diagnostic, got: {stderr}");
 
     // 2. Fresh genesis with --bootstrap starts cleanly and accepts writes.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
-        .args(["--id", "0", "--members", &members, "--client", &client, "--data", data, "--bootstrap"])
-        .spawn()
-        .unwrap();
+    let child = ChildGuard(Some(
+        Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
+            .args(["--id", "0", "--members", &members, "--client", &client, "--data", data, "--bootstrap"])
+            .spawn()
+            .unwrap(),
+    ));
     let dl = Instant::now() + Duration::from_secs(10);
     loop {
-        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", ports[1])) {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", ports[1]))
+            && s.local_addr().ok() != s.peer_addr().ok()
+        {
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
             if s.write_all(b"PUT boot ok\n").is_ok() {
                 let mut reply = String::new();
@@ -197,15 +215,16 @@ fn bootstrap_anti_amnesia_enforced() {
         assert!(Instant::now() < dl, "bootstrap node failed to answer");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
 
     // 3. Re-running with --bootstrap on a non-empty directory must fail with exit code 2.
     let again = Command::new(env!("CARGO_BIN_EXE_kv-tokio"))
         .args(["--id", "0", "--members", &members, "--client", &client, "--data", data, "--bootstrap"])
-        .status()
+        .output()
         .unwrap();
-    assert_eq!(again.code(), Some(2));
+    assert_eq!(again.status.code(), Some(2));
+    let again_err = String::from_utf8_lossy(&again.stderr);
+    assert!(again_err.contains("refusing --bootstrap"), "unexpected stderr: {again_err}");
 }
 
 #[test]
@@ -266,4 +285,51 @@ fn multi_group_admin_isolation_split_merge_and_restart() {
     assert_eq!(c.client_retry(0, "@1 GET k1"), "VALUE v1");
     assert_eq!(c.client_retry(1, "@2 GET k2"), "VALUE v2");
     assert_eq!(c.client_retry(2, "@1 GET z2"), "VALUE vz2");
+}
+
+#[test]
+fn multi_group_multisplit_range_guards_and_follower_merge_retirement() {
+    let mut c = MgCluster::start(3, 2, 1);
+
+    assert_eq!(c.client_retry(0, "@1 PUT a va"), "OK");
+    assert_eq!(c.admin_retry(0, "SPLIT 1 3 m 0,1,2"), "OK");
+    assert_eq!(c.client_retry(1, "@3 PUT n vn"), "OK");
+    assert_eq!(c.admin_retry(0, "SPLIT 3 4 z 0,1,2"), "OK");
+    assert_eq!(c.client_retry(2, "@4 PUT z vz"), "OK");
+
+    // Opus H2: out-of-range read returns ERR instead of NONE.
+    let bad_read = c.client_once(0, "@1 GET z");
+    assert!(bad_read.starts_with("ERR "), "expected ERR for out-of-range read, got: {bad_read}");
+
+    // Merge 3 (["m", "z")) back into 1 (["", "m")) -> 1 owns ["", "z"), 4 keeps ["z", None).
+    assert_eq!(c.admin_retry(0, "MERGE 3 1"), "OK");
+    assert_eq!(c.client_retry(0, "@1 GET n"), "VALUE vn");
+    assert_eq!(c.client_retry(1, "@1 PUT n2 vn2"), "OK");
+    assert_eq!(c.client_retry(2, "@4 GET z"), "VALUE vz");
+
+    // H6: group 1 must still reject writes >= "z" (surviving sibling group 4 owns ["z", None)).
+    let bad_write = c.client_once(0, "@1 PUT zz bad");
+    assert!(bad_write.starts_with("ERR "), "expected ERR for >= z write on group 1, got: {bad_write}");
+
+    // C4: follower nodes (1 and 2) must also have retired & tombstoned merged source group 3.
+    let dl = Instant::now() + Duration::from_secs(10);
+    for node in 0..3 {
+        loop {
+            let resp = c.client_once(node, "@3 GET n");
+            if resp.starts_with("ERR ") {
+                break;
+            }
+            assert!(Instant::now() < dl, "node {node} still serves retired group 3: {resp}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    c.kill_all();
+    for i in 0..3 {
+        c.spawn_node(i, 2, 1, false);
+    }
+    assert_eq!(c.client_retry(0, "@1 GET n2"), "VALUE vn2");
+    assert_eq!(c.client_retry(1, "@4 GET z"), "VALUE vz");
+    let after_restart = c.client_once(2, "@3 GET n");
+    assert!(after_restart.starts_with("ERR "), "retired group 3 resurrected: {after_restart}");
 }

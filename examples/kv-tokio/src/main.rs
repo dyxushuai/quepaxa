@@ -50,7 +50,7 @@ use tokio::sync::mpsc as tmpsc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use cli_args::{ParseOutcome, USAGE, config, parse_args, serve_line_listeners, tls_mode};
+use cli_args::{ParseOutcome, USAGE, config, parse_args, serve_line_listeners, shutdown_channel, tls_mode};
 use node::Node;
 use storage::Disk;
 
@@ -150,7 +150,11 @@ async fn main() {
     if let Err(e) = node.restore() {
         exit_err(1, e);
     }
-    let node_thread = sync::thread::spawn(move || node.run(rx));
+    let (shutdown_tx, shutdown_rx) = shutdown_channel();
+    let node_thread = sync::thread::spawn(move || {
+        node.run(rx);
+        shutdown_tx.trigger();
+    });
 
     let client_listener = TcpListener::bind(args.client)
         .await
@@ -165,14 +169,16 @@ async fn main() {
     let shutdown_events = events.clone();
     if let Some(addr) = args.etcd {
         let service = grpc::KvServer::new(grpc::EtcdKv::new(events.clone(), cluster_id, args.id));
+        let mut grpc_shutdown = shutdown_rx.clone();
         eprintln!("kv-tokio {}: etcd v3 KV API on {addr}", args.id);
         tokio::spawn(async move {
             if let Err(e) = tonic::transport::Server::builder()
                 .tcp_nodelay(true)
                 .initial_connection_window_size(Some(64 * 1024 * 1024))
                 .initial_stream_window_size(Some(8 * 1024 * 1024))
+                .concurrency_limit_per_connection(256)
                 .add_service(service)
-                .serve_with_shutdown(addr, cli_args::shutdown_signal())
+                .serve_with_shutdown(addr, async move { grpc_shutdown.wait().await })
                 .await
             {
                 eprintln!("kv-tokio: etcd API on {addr}: {e}");
@@ -180,7 +186,7 @@ async fn main() {
             }
         });
     }
-    serve_line_listeners(client_listener, admin_listener, events, args.admin_token).await;
+    serve_line_listeners(client_listener, admin_listener, events, args.admin_token, shutdown_rx).await;
     let _ = shutdown_events.send(node::Ev::Shutdown).await;
     let _ = node_thread.join();
 }

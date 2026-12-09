@@ -71,7 +71,7 @@ enum DiskState {
 
 enum ApplyState {
     /// Applier has not been spawned yet; tests can step it synchronously via `apply_now()`.
-    Manual(Applier, Receiver<Vec<Job>>),
+    Manual(Box<Applier>, Receiver<Vec<Job>>),
     /// Applier is running on its dedicated thread.
     Running,
 }
@@ -99,6 +99,7 @@ pub struct Node {
     /// Their total size, and the most `admit` lets in before writes are refused with `Busy`.
     admitted_bytes: u64,
     admit: u64,
+    retired: bool,
 }
 
 impl Node {
@@ -135,7 +136,7 @@ impl Node {
             persist: Persister::new(),
             to_apply: Vec::new(),
             applies: Some(applies),
-            applier: ApplyState::Manual(applier, jobs),
+            applier: ApplyState::Manual(Box::new(applier), jobs),
             apply_thread: None,
             applied: 0,
             events,
@@ -145,6 +146,7 @@ impl Node {
             admitted: HashMap::new(),
             admitted_bytes: 0,
             admit: u64::MAX,
+            retired: false,
         }
     }
 
@@ -174,7 +176,7 @@ impl Node {
         let Some(bytes) = bytes else { return Ok(()) };
         let snap = decode_snapshot(&bytes).ok_or("snapshot.bin is corrupt")?;
         self.to_apply.push(Job::Install(snap.kv));
-        self.applied = snap.through + 1;
+        self.applied = snap.through.checked_add(1).ok_or("snapshot through overflow")?;
         self.drain();
         let now = self.now();
         // The application snapshot may be newer than the replica's last durable checkpoint.
@@ -200,38 +202,44 @@ impl Node {
         loop {
             // Due timers first: a steady stream of events must not starve retransmission,
             // hedging or catch-up.
-            if self.replica.next_deadline().is_some_and(|t| t <= self.now()) {
+            if !self.retired && self.replica.next_deadline().is_some_and(|t| t <= self.now()) {
                 let now = self.now();
                 let _ = self.replica.handle_timeout(now);
                 self.drain();
                 self.persist.flush();
                 self.hand_off();
             }
-            let wait = self.replica.next_deadline().map_or(Duration::from_secs(1), |Timestamp(t)| {
-                Duration::from_nanos(t.saturating_sub(self.now().0))
-            });
-            let mut stopping = false;
-            match inbox.recv(Some(Instant::now() + wait), &mut batch) {
-                Received::Events => {
-                    for ev in batch.drain(..) {
-                        if matches!(ev, Ev::Shutdown) {
-                            stopping = true;
-                            break;
-                        }
-                        self.on_event(ev);
-                        if self.persist.should_flush_early() {
-                            self.persist.flush();
+            let mut stopping = self.retired;
+            if !stopping {
+                let wait = self.replica.next_deadline().map_or(Duration::from_secs(1), |Timestamp(t)| {
+                    Duration::from_nanos(t.saturating_sub(self.now().0))
+                });
+                match inbox.recv(Some(Instant::now() + wait), &mut batch) {
+                    Received::Events => {
+                        for ev in batch.drain(..) {
+                            if matches!(ev, Ev::Shutdown) {
+                                stopping = true;
+                                break;
+                            }
+                            self.on_event(ev);
+                            if self.persist.should_flush_early() {
+                                self.persist.flush();
+                            }
+                            if self.retired {
+                                break;
+                            }
                         }
                     }
+                    Received::Timeout => {}
+                    Received::Closed => stopping = true,
                 }
-                Received::Timeout => {}
-                Received::Closed => stopping = true,
             }
             self.on_written();
             self.persist.flush();
             self.maybe_snapshot();
             self.hand_off();
-            if stopping {
+            if stopping || self.retired {
+                drop(inbox);
                 self.applies.take();
                 let _ = self.apply_thread.take().map(thread::JoinHandle::join);
                 self.persist.shutdown();
@@ -348,18 +356,12 @@ impl Node {
                         self.admitted_bytes += size;
                         self.to_apply.push(Job::Proposed { id, payload, reply })
                     }
-                    Err(e) => {
-                        let _ = reply.send(refused(e));
-                    }
+                    Err(e) => drop(reply.send(refused(e))),
                 }
             }
             Cmd::Read { range, linearizable: true } => match self.replica.read_barrier(now) {
-                Ok(id) => {
-                    self.reads.insert(id, (range, reply));
-                }
-                Err(e) => {
-                    let _ = reply.send(refused(e));
-                }
+                Ok(id) => drop(self.reads.insert(id, (range, reply))),
+                Err(e) => drop(reply.send(refused(e))),
             },
             Cmd::Read { range, linearizable: false } => self.to_apply.push(Job::Read { range, reply }),
             Cmd::Stats => {
@@ -383,16 +385,12 @@ impl Node {
                 }
                 match self.replica.propose_reconfiguration(now, members, leaders) {
                     Ok(id) => self.to_apply.push(Job::Proposed { id, payload: Vec::new(), reply }),
-                    Err(e) => {
-                        let _ = reply.send(refused(e));
-                    }
+                    Err(e) => drop(reply.send(refused(e))),
                 }
             }
             Cmd::LeaderOrder(order) => match self.replica.propose_leader_order(now, order) {
                 Ok(id) => self.to_apply.push(Job::Proposed { id, payload: Vec::new(), reply }),
-                Err(e) => {
-                    let _ = reply.send(refused(e));
-                }
+                Err(e) => drop(reply.send(refused(e))),
             },
             Cmd::Split { .. } | Cmd::Merge { .. } => {
                 let _ = reply.send(Reply::Text("ERR split/merge requires multi-group mode".to_owned()));
@@ -465,7 +463,7 @@ impl Node {
                 // change decided before the replica's own read barrier added it back.
                 Action::Retired { epoch } => {
                     eprintln!("kv-tokio: not a member of epoch {epoch} and no longer needed; exiting");
-                    std::process::exit(0);
+                    self.retired = true;
                 }
                 Action::Dropped { id, reason } => {
                     self.settled(id);

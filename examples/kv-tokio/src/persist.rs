@@ -165,6 +165,10 @@ impl Persister {
     /// Collects completed persist outcomes in order; on failure, fences immediately and drops
     /// any gated outbound messages or later reports.
     pub fn drain_outcomes(&mut self) -> Vec<PersistOutcome> {
+        if matches!(self.phase, WriterPhase::Fenced) {
+            let _ = self.written.reports();
+            return Vec::new();
+        }
         let mut out = Vec::new();
         for Report { id, then, ok } in self.written.reports() {
             if !ok {
@@ -330,6 +334,10 @@ mod tests {
         assert!(matches!(outcomes[0], PersistOutcome::Failed { id: PersistId(1) }));
         assert!(p.is_fenced());
         assert!(p.last_pending_id().is_none(), "pending persists were cleared on fence");
+
+        // Late in-flight `ok: true` reports after fencing must never emit PersistOutcome::Durable.
+        p.push_test_report(PersistId(2), true);
+        assert!(p.drain_outcomes().is_empty());
     }
 }
 

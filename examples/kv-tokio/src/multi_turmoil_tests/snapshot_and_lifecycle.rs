@@ -11,8 +11,8 @@ use tokio::sync::{mpsc as tmpsc, oneshot};
 use turmoil::net::TcpListener;
 
 use super::{
-    NodeSlots, PORT, TempDir, await_lifecycle, await_reply, base_cfg, get_eq, host_start_node, put_ok, sim,
-    turmoil_peers,
+    NodeSlots, PORT, TempDir, await_lifecycle, await_reply, base_cfg, get_eq, get_out_of_range,
+    host_start_node, put_ok, sim, turmoil_peers,
 };
 use crate::client::{Cmd, Reply};
 use crate::multi_apply::MultiApplier;
@@ -214,7 +214,12 @@ fn snapshot_budget_throttling_and_lagging_recovery_over_turmoil() -> turmoil::Re
         coord0.release_and_notify(held.id, &txs0);
         turmoil::repair("n2", "n1");
         tokio::time::sleep(Duration::from_millis(40)).await;
-        std::thread::sleep(Duration::from_millis(10));
+        for _ in 0..50 {
+            if coord0.stats() == (0, 0, 0) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(coord0.stats(), (0, 0, 0));
 
         let txs2 = n2_c.lock().unwrap().as_ref().unwrap().1.clone();
@@ -279,7 +284,7 @@ fn split_and_three_phase_merge_over_turmoil_preserves_kv_state() -> turmoil::Res
         tokio::time::sleep(Duration::from_millis(30)).await;
 
         get_eq(&c_slots, 1, parent, b"a-1", Some(b"va")).await;
-        get_eq(&c_slots, 1, parent, b"m-1", None).await;
+        get_out_of_range(&c_slots, 1, parent, b"m-1").await;
         get_eq(&c_slots, 1, child, b"m-1", Some(b"vm")).await;
         get_eq(&c_slots, 2, child, b"z-1", Some(b"vz")).await;
         put_ok(&c_slots, 1, child, b"y-2", b"vy").await;

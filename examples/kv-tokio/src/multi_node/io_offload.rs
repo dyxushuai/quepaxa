@@ -4,25 +4,26 @@
 //! latency-sensitive consensus shard threads onto a dedicated background disk worker thread.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use quepaxa::{Slot, Timestamp};
+use quepaxa::{NodeId, Slot, Timestamp};
 use quepaxa_multi::{GroupId, GroupSpec, MultiError, SplitMarker};
 use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use super::ShardEv;
 use super::inbox::CtrlMailbox;
-use super::lifecycle::{group_dir, remove_fresh_seed, save_fresh_seed};
 use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, encode_group_snapshot_from_kv};
-use crate::storage::SnapshotWriter;
+use crate::storage::{SnapshotWriter, create_dir_durably, sync_dir};
 use crate::sync::{Arc, Condvar, Mutex, thread};
 
 const RANGE_MAGIC: [u8; 4] = *b"QRNG";
 const RANGE_VERSION: u16 = 2;
+const META_FLAG_FROZEN: u8 = 1 << 0;
+const META_FLAG_MEMBERS: u8 = 1 << 1;
 
 pub(super) struct SplitSeedJob {
     pub(super) target_shard: usize,
@@ -220,7 +221,7 @@ fn run_worker(
             IoJob::SaveSplitSeed(job) => {
                 let SplitSeedJob { target_shard, now, spec, kv, meta, marker, parent, parent_group, reply } =
                     *job;
-                let ok = save_fresh_seed(&data_dir, spec.id, &kv, &meta, &spec.config.members).is_ok();
+                let ok = save_fresh_seed(&data_dir, spec.id, &kv, &meta).is_ok();
                 if !ok {
                     remove_fresh_seed(&data_dir, spec.id);
                 }
@@ -228,7 +229,17 @@ fn run_worker(
                     &ctrls,
                     &txs,
                     target_shard,
-                    ShardEv::SplitSeedSaved { now, spec, kv, meta, marker, parent, parent_group, ok, reply },
+                    ShardEv::SplitSeedSaved {
+                        now,
+                        spec: Box::new(spec),
+                        kv,
+                        meta,
+                        marker,
+                        parent,
+                        parent_group,
+                        ok,
+                        reply,
+                    },
                 );
             }
             IoJob::RemoveGroupFiles { group } => {
@@ -241,6 +252,30 @@ fn run_worker(
     }
 }
 
+pub(super) fn group_dir(data_dir: &Path, gid: GroupId) -> PathBuf {
+    data_dir.join("groups").join(format!("g-{:016x}", gid.0))
+}
+
+pub(super) fn seed_kv_path(data_dir: &Path, gid: GroupId) -> PathBuf {
+    group_dir(data_dir, gid).join("seed_kv.bin")
+}
+
+pub(super) fn save_fresh_seed(data_dir: &Path, gid: GroupId, kv: &Kv, meta: &GroupMeta) -> io::Result<()> {
+    let dir = group_dir(data_dir, gid);
+    create_dir_durably(&dir)?;
+    let tmp = dir.join("seed_kv.tmp");
+    let bytes = encode_group_snapshot_from_kv(0, &[], kv, meta);
+    let mut f = File::create(&tmp)?;
+    f.write_all(&bytes)?;
+    f.sync_all()?;
+    fs::rename(&tmp, seed_kv_path(data_dir, gid))?;
+    sync_dir(&dir)
+}
+
+pub(super) fn remove_fresh_seed(data_dir: &Path, gid: GroupId) {
+    let _ = fs::remove_file(seed_kv_path(data_dir, gid));
+}
+
 fn save_snapshot_file(
     writers: &mut BTreeMap<GroupId, SnapshotWriter>,
     data_dir: &Path,
@@ -249,7 +284,7 @@ fn save_snapshot_file(
     data: &[u8],
 ) -> io::Result<bool> {
     let dir = group_dir(data_dir, group);
-    fs::create_dir_all(&dir)?;
+    crate::wal::recovery::create_dir_durably(&dir)?;
     writers.entry(group).or_insert_with(|| SnapshotWriter::new(&dir)).save(through, data)
 }
 
@@ -260,8 +295,10 @@ pub fn encode_group_meta(meta: &GroupMeta) -> Vec<u8> {
     buf.extend_from_slice(&RANGE_MAGIC);
     buf.extend_from_slice(&RANGE_VERSION.to_le_bytes());
     let has_end = u8::from(meta.range.end.is_some());
+    let flags = (u8::from(meta.frozen_for_merge.is_some()) * META_FLAG_FROZEN)
+        | (u8::from(!meta.members.is_empty()) * META_FLAG_MEMBERS);
     buf.push(has_end);
-    buf.push(0);
+    buf.push(flags);
     buf.extend_from_slice(&(meta.range.start.len() as u32).to_le_bytes());
     buf.extend_from_slice(&meta.range.start);
     if let Some(end) = &meta.range.end {
@@ -279,6 +316,15 @@ pub fn encode_group_meta(meta: &GroupMeta) -> Vec<u8> {
     for (&id, &slot) in &meta.absorbed_sources {
         buf.extend_from_slice(&id.to_le_bytes());
         buf.extend_from_slice(&slot.to_le_bytes());
+    }
+    if let Some(target) = meta.frozen_for_merge {
+        buf.extend_from_slice(&target.to_le_bytes());
+    }
+    if !meta.members.is_empty() {
+        buf.extend_from_slice(&(meta.members.len() as u32).to_le_bytes());
+        for m in &meta.members {
+            buf.extend_from_slice(&m.0.to_le_bytes());
+        }
     }
     let crc = crc32c::crc32c(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
@@ -301,6 +347,10 @@ pub fn decode_group_meta(bytes: &[u8]) -> Option<GroupMeta> {
         return None;
     }
     let has_end = *body.get(6)? != 0;
+    let flags = *body.get(7)?;
+    if (flags & !(META_FLAG_FROZEN | META_FLAG_MEMBERS)) != 0 {
+        return None;
+    }
     let mut pos = 8usize;
     let take_u32 = |pos: &mut usize| -> Option<u32> {
         let s = body.get(*pos..pos.checked_add(4)?)?;
@@ -340,8 +390,28 @@ pub fn decode_group_meta(bytes: &[u8]) -> Option<GroupMeta> {
         let slot = take_u64(&mut pos)?;
         absorbed_sources.insert(id, slot);
     }
+    let frozen_for_merge = if (flags & META_FLAG_FROZEN) != 0 { Some(take_u64(&mut pos)?) } else { None };
+    let members = if (flags & META_FLAG_MEMBERS) != 0 {
+        let count = take_u32(&mut pos)? as usize;
+        if count > body.len().saturating_sub(pos) / 4 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(NodeId(take_u32(&mut pos)?));
+        }
+        out
+    } else {
+        Vec::new()
+    };
     if pos != body.len() {
         return None;
     }
-    Some(GroupMeta { range: crate::multi_apply::KeyRange { start, end }, completed_splits, absorbed_sources })
+    Some(GroupMeta {
+        range: crate::multi_apply::KeyRange { start, end },
+        completed_splits,
+        absorbed_sources,
+        frozen_for_merge,
+        members,
+    })
 }

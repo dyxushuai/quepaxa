@@ -85,10 +85,17 @@ impl ShardWorker {
         if !self.snap_fetches.get(&group).is_some_and(|&(peer, _)| peer == from) {
             return;
         }
+        if self.snap_save_in_flight.contains(&group) {
+            return;
+        }
         let Some((snap, meta)) = decode_group_snapshot(&data) else { return };
         if self.own_snapshots.get(&group).is_some_and(|&(t, _)| t >= snap.through) {
             return;
         }
+        if !matches!(self.shard.can_install_snapshot(group, Slot(snap.through), &snap.core), Ok(true)) {
+            return;
+        }
+        self.snap_save_in_flight.insert(group);
         self.io_offload.submit(IoJob::SavePeerSnapshot {
             shard_id: self.shard_id.0 as usize,
             group,
@@ -166,10 +173,18 @@ impl ShardWorker {
                 )));
                 let _ = reply.send(resp);
             }
-            Cmd::Read { range, linearizable: true } => match self.shard.read_barrier(now, group) {
-                Ok(id) => drop(self.pending_reads.insert((group, id), (range, reply))),
-                Err(e) => drop(reply.send(map_multi_err(e))),
-            },
+            Cmd::Read { range, linearizable: true } => {
+                if self.applier.validate_read_range(group, &range) == Some(false) {
+                    let _ = reply.send(Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig(
+                        "key outside group range",
+                    ))));
+                    return;
+                }
+                match self.shard.read_barrier(now, group) {
+                    Ok(id) => drop(self.pending_reads.insert((group, id), (range, reply))),
+                    Err(e) => drop(reply.send(map_multi_err(e))),
+                }
+            }
             Cmd::Stats => {
                 let m = self.shard.metrics();
                 let (groups, keys) = self.applier.counts();
