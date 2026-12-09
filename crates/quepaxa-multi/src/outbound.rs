@@ -92,6 +92,10 @@ impl OutboundQueue {
         map.into_values()
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.batches.clear();
+    }
+
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.batches.is_empty()

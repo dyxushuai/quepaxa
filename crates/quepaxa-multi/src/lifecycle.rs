@@ -98,7 +98,7 @@ impl SplitMarker {
 
 /// Computes a deterministic balanced `leader_order` for `group` over `members` (`FR-M10`).
 ///
-/// Sorts `members` by [`NodeId`] and rotates left by `(group.0 as usize) % members.len()`
+/// Sorts `members` by [`NodeId`] and rotates left by `(group.0 % (members.len() as u64)) as usize`
 /// so initial preferred leaders spread evenly across nodes.
 #[must_use]
 pub fn balanced_leader_order(group: GroupId, members: &[NodeId]) -> Vec<NodeId> {
@@ -107,7 +107,7 @@ pub fn balanced_leader_order(group: GroupId, members: &[NodeId]) -> Vec<NodeId> 
     }
     let mut order = members.to_vec();
     order.sort_unstable();
-    let shift = (group.0 as usize) % order.len();
+    let shift = (group.0 % (order.len() as u64)) as usize;
     order.rotate_left(shift);
     order
 }

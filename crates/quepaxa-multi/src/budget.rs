@@ -130,9 +130,11 @@ impl SnapshotBudget {
         self.drain_waiters()
     }
 
-    /// Cancels any queued (not yet active) waiter requests for `group`.
-    pub fn cancel_group_waiters(&mut self, group: GroupId) {
+    /// Cancels any queued (not yet active) waiter requests for `group` and returns any
+    /// remaining queued waiters that can now be admitted in FIFO order.
+    pub fn cancel_group_waiters(&mut self, group: GroupId) -> Vec<SnapshotPermit> {
         self.waiters.retain(|w| w.group != group);
+        self.drain_waiters()
     }
 
     /// Number of currently active snapshot permits.
@@ -156,7 +158,7 @@ impl SnapshotBudget {
     fn can_admit(&self, bytes: u64) -> bool {
         self.active.len() < self.cfg.max_concurrent
             && (self.active.is_empty()
-                || self.inflight_bytes.saturating_add(bytes) <= self.cfg.max_inflight_bytes)
+                || self.inflight_bytes.checked_add(bytes).is_some_and(|s| s <= self.cfg.max_inflight_bytes))
     }
 
     fn grant(&mut self, req: SnapshotRequest) -> SnapshotPermit {

@@ -30,7 +30,7 @@ pub fn shard_for(cluster_id: [u8; 16], num_shards: usize) -> usize {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^= z >> 31;
-    (z as usize) % num_shards
+    (z % (num_shards as u64)) as usize
 }
 
 /// Deterministic shard index for `group` across `num_shards`.

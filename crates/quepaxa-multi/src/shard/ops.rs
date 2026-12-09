@@ -203,9 +203,12 @@ impl MultiShard {
                 if slot.fenced {
                     return Ok(());
                 }
-                slot.max_peer_commit = slot.max_peer_commit.max(header.commit_index);
-                slot.deferred_poll_at = None;
+                let rejected_before = slot.replica.metrics().messages_rejected;
                 slot.replica.handle(now, Input::Message(bytes))?;
+                if slot.replica.metrics().messages_rejected == rejected_before {
+                    slot.max_peer_commit = slot.max_peer_commit.max(header.commit_index);
+                    slot.deferred_poll_at = None;
+                }
                 self.drain_group_actions(group);
                 Ok(())
             }
@@ -292,18 +295,7 @@ impl MultiShard {
             return Err(MultiError::UnknownBatchId(batch_id));
         };
         for entry in entries {
-            let group = entry.group;
-            let Some(slot) = self.slots.get_mut(&group) else {
-                continue;
-            };
-            if slot.fenced {
-                continue;
-            }
-            slot.fenced = true;
-            slot.deferred_poll_at = None;
-            let _ = slot.replica.handle(now, Input::StorageFailed(entry.persist_id));
-            self.drain_group_actions(group);
-            self.abort_lifecycle_on_fence(group);
+            self.fence_slot(entry.group, Some((now, entry.persist_id)));
         }
         Ok(())
     }

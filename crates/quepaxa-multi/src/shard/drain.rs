@@ -1,7 +1,7 @@
 //! Action draining, staging buffers, dirty-queue round-robin flushing, and straggler detection.
 
 use alloc::vec::Vec;
-use quepaxa::{Action, DropReason, Slot};
+use quepaxa::{Action, Slot};
 
 use super::{GroupSlot, MultiAction, MultiShard};
 use crate::types::{CompactReason, GroupId};
@@ -76,11 +76,6 @@ impl MultiShard {
                         if let Some(s) = self.slots.get_mut(&group) {
                             s.pending_reads.remove(&id);
                         }
-                        if reason == DropReason::Fenced
-                            && let Some(s) = self.slots.get_mut(&group)
-                        {
-                            s.fenced = true;
-                        }
                         self.push_staged(group, MultiAction::Dropped { group, id, reason });
                         self.on_group_dropped(group, id, reason);
                     }
@@ -94,6 +89,9 @@ impl MultiShard {
                 }
             }
             self.maybe_advance_merge_drain(group);
+        }
+        if self.slots.get(&group).is_some_and(|s| !s.fenced && s.replica.is_fenced()) {
+            self.fence_slot(group, None);
         }
         self.check_straggler(group);
         self.sync_group_accounting(group);
