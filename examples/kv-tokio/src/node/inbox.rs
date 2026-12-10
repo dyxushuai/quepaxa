@@ -1,12 +1,44 @@
 //! Wakeable bounded event inbox for the replica event loop thread.
 
-use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 
-use tokio::sync::mpsc as tmpsc;
+use bytes::Bytes;
+use tokio::sync::{mpsc as tmpsc, oneshot};
 
-use super::Ev;
-use crate::sync::{Condvar, Mutex};
+use crate::bell::Bell;
+use crate::client::{Cmd, Reply};
+use crate::peer_io::PeerFrame;
+use crate::peer_io::router::{InboundSink, peer_frame_matches_sender};
+
+#[derive(Debug)]
+pub enum Ev {
+    Peer {
+        from: u32,
+        frame: PeerFrame,
+    },
+    Client {
+        cmd: Cmd,
+        reply: oneshot::Sender<Reply>,
+    },
+    /// A background snapshot write finished: `Ok(false)` if a newer snapshot won.
+    SnapshotSaved {
+        through: u64,
+        core: Bytes,
+        bytes: Bytes,
+        saved: Result<bool, String>,
+    },
+    /// The writer thread has reports in `Written`.
+    Written,
+    /// Graceful loop shutdown signal (K12).
+    Shutdown,
+}
+
+impl From<(Cmd, oneshot::Sender<Reply>)> for Ev {
+    fn from((cmd, reply): (Cmd, oneshot::Sender<Reply>)) -> Self {
+        Self::Client { cmd, reply }
+    }
+}
 
 /// How many queued events are handled before their persists are flushed together.
 pub const GROUP: usize = 512;
@@ -19,6 +51,19 @@ pub enum Received {
     Closed,
 }
 
+/// [`InboundSink`] forwarding authenticated single-group peer frames to [`Ev::Peer`].
+#[derive(Clone)]
+pub(crate) struct PeerSink(pub(crate) tmpsc::Sender<Ev>);
+
+impl InboundSink for PeerSink {
+    async fn deliver(&self, from: u32, frame: PeerFrame) -> bool {
+        if !peer_frame_matches_sender(from, &frame) {
+            return true;
+        }
+        self.0.send(Ev::Peer { from, frame }).await.is_ok()
+    }
+}
+
 /// The event loop's end of the bounded event queue. IO tasks await room in it (`send`), so
 /// a busy loop holds them back without polling; the loop sleeps while the queue is empty,
 /// and the queue's waker rings the bell to wake it.
@@ -26,56 +71,6 @@ pub struct Inbox {
     rx: tmpsc::Receiver<Ev>,
     bell: std::sync::Arc<Bell>,
     waker: Waker,
-}
-
-/// A wake-up that outlives the moment it is rung: one rung between the loop's poll and its
-/// wait ends that wait at once. A lock and a condition variable rather than thread parking,
-/// whose spurious wake-ups shuttle would explore as an endless poll loop.
-#[derive(Default)]
-struct Bell {
-    state: Mutex<BellState>,
-    rung: Condvar,
-}
-
-#[derive(Default)]
-struct BellState {
-    rung: bool,
-    /// The loop waits: only then does a ring notify (a system call).
-    waiting: bool,
-}
-
-impl Wake for Bell {
-    fn wake(self: std::sync::Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
-        let waiting = {
-            let mut state = self.state.lock().expect("bell lock poisoned");
-            state.rung = true;
-            state.waiting
-        };
-        // After unlocking: the woken loop would otherwise block on the lock at once.
-        if waiting {
-            self.rung.notify_one();
-        }
-    }
-}
-
-impl Bell {
-    /// Waits until rung or `until` (for ever if `None`), and unrings.
-    fn wait(&self, until: Option<Instant>) {
-        let mut state = self.state.lock().expect("bell lock poisoned");
-        state.waiting = true;
-        while !state.rung {
-            state = match until.map(|t| t.saturating_duration_since(Instant::now())) {
-                None => self.rung.wait(state).expect("bell lock poisoned"),
-                Some(Duration::ZERO) => break,
-                Some(wait) => self.rung.wait_timeout(state, wait).expect("bell lock poisoned").0,
-            };
-        }
-        *state = BellState::default();
-    }
 }
 
 impl Inbox {

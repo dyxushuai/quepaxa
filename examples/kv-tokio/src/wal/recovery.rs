@@ -13,7 +13,7 @@ use super::format::{
     FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, GROUP_SUBHEADER_LEN, WalRecovery, parse_segment_seq,
     scan_segment_bytes_with_tail, segment_file_name,
 };
-pub(crate) use super::fsutil::{create_dir_durably, sync_dir};
+pub(crate) use super::fsutil::sync_dir;
 use super::tombstones::load_tombstones;
 
 /// Scans all `wal-<seq:016>.seg` files in `dir` in ascending sequence order.

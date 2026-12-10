@@ -64,8 +64,8 @@ fn p0_2_replicated_split_single_node_and_restart() -> turmoil::Result {
             );
 
             // K13: route_key routes across active split ranges.
-            assert_eq!(c_slots.route_key(0, b"b-route"), parent);
-            assert_eq!(c_slots.route_key(0, b"n-route"), child);
+            assert_eq!(c_slots.route_key(0, b"b-route"), Ok(parent));
+            assert_eq!(c_slots.route_key(0, b"n-route"), Ok(child));
             Ok(())
         });
         s.run()?;
@@ -113,32 +113,34 @@ fn p0_2_replicated_split_single_node_and_restart() -> turmoil::Result {
 fn p0_3_replicated_merge_absorbs_before_removal_and_survives_restart() -> turmoil::Result {
     let dir = TempDir::new("p03-merge");
     let (target, source) = (GroupId(1), GroupId(2));
+    let members = vec![NodeId(0), NodeId(1), NodeId(2)];
 
     {
         let slots = NodeSlots::new(3);
         let mut s = sim(1, 5);
         for id in 0..3u32 {
-            host_start_node(&mut s, id, 3, 2, 2, dir.path().join(format!("n{id}")), slots.clone());
+            host_start_node(&mut s, id, 3, 2, 1, dir.path().join(format!("n{id}")), slots.clone());
         }
         let c_slots = slots.clone();
         s.client("phase1", async move {
             tokio::time::sleep(Duration::from_millis(35)).await;
-            put_ok(&c_slots, 0, target, b"k1", b"v1").await;
-            put_ok(&c_slots, 0, source, b"k2", b"v2").await;
-            put_ok(&c_slots, 1, source, b"k3", b"v3").await;
+            put_ok(&c_slots, 0, target, b"a1", b"v1").await;
+            put_ok(&c_slots, 0, target, b"m2", b"v2").await;
+            put_ok(&c_slots, 0, target, b"m3", b"v3").await;
+            assert!(await_lifecycle(c_slots.split_one(0, target, source, b"m", &members)).await.is_ok());
 
-            // Initiate Merge ONLY on node 0; Request::Absorb replicates onto target across followers.
+            // Initiate Merge ONLY on node 0; Request::AbsorbChunk replicates onto target across followers.
             assert!(await_lifecycle(c_slots.merge_one(0, source, target)).await.is_ok());
 
-            get_eq(&c_slots, 2, target, b"k1", Some(b"v1")).await;
-            get_eq(&c_slots, 2, target, b"k2", Some(b"v2")).await;
-            get_eq(&c_slots, 2, target, b"k3", Some(b"v3")).await;
+            get_eq(&c_slots, 2, target, b"a1", Some(b"v1")).await;
+            get_eq(&c_slots, 2, target, b"m2", Some(b"v2")).await;
+            get_eq(&c_slots, 2, target, b"m3", Some(b"v3")).await;
 
             // K4/K14: reads against retired source group do not hang.
             let retired_read = await_reply(c_slots.submit(
                 0,
                 source,
-                Cmd::Read { range: RangeReq::key(b"k2"), linearizable: true },
+                Cmd::Read { range: RangeReq::key(b"m2"), linearizable: true },
             ))
             .await;
             assert!(!matches!(retired_read, Reply::Done(Applied { response: Response::Range { .. }, .. })));
@@ -157,7 +159,7 @@ fn p0_3_replicated_merge_absorbs_before_removal_and_survives_restart() -> turmoi
             id,
             3,
             2,
-            2,
+            1,
             dir.path().join(format!("n{id}")),
             slots.clone(),
             false,
@@ -166,9 +168,9 @@ fn p0_3_replicated_merge_absorbs_before_removal_and_survives_restart() -> turmoi
     let c_slots = slots.clone();
     s.client("phase2", async move {
         tokio::time::sleep(Duration::from_millis(35)).await;
-        get_eq(&c_slots, 1, target, b"k1", Some(b"v1")).await;
-        get_eq(&c_slots, 1, target, b"k2", Some(b"v2")).await;
-        get_eq(&c_slots, 1, target, b"k3", Some(b"v3")).await;
+        get_eq(&c_slots, 1, target, b"a1", Some(b"v1")).await;
+        get_eq(&c_slots, 1, target, b"m2", Some(b"v2")).await;
+        get_eq(&c_slots, 1, target, b"m3", Some(b"v3")).await;
         Ok(())
     });
     let res = s.run();
@@ -308,10 +310,7 @@ fn k6_compaction_and_subsequent_put_commits_promptly_and_streams_large_snapshot(
                 mcfg.straggler_durable_bytes = Some(256 * 1024);
                 mcfg.straggler_cooldown_ns = Some(0);
                 let handle = start_multi_node(mcfg, peers)?;
-                crate::peer_io::tcp::spawn_turmoil_inbound_routed(
-                    listener,
-                    crate::peer_io::router::InboundRouter::Multi(handle.router()),
-                );
+                crate::peer_io::tcp::spawn_turmoil_inbound_sink(listener, handle.router());
                 sl.set(id as usize, handle);
                 std::future::pending::<turmoil::Result>().await
             }
@@ -375,10 +374,7 @@ fn p0_2_cross_shard_split_clears_parent_in_flight_and_allows_parent_compaction()
                 mcfg.straggler_durable_bytes = Some(16 * 1024);
                 mcfg.straggler_cooldown_ns = Some(0);
                 let handle = start_multi_node(mcfg, peers)?;
-                crate::peer_io::tcp::spawn_turmoil_inbound_routed(
-                    listener,
-                    crate::peer_io::router::InboundRouter::Multi(handle.router()),
-                );
+                crate::peer_io::tcp::spawn_turmoil_inbound_sink(listener, handle.router());
                 sl.set(id as usize, handle);
                 std::future::pending::<turmoil::Result>().await
             }

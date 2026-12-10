@@ -94,10 +94,10 @@ impl MultiNodeHandle {
         self.shard_txs.len()
     }
 
-    /// Builds a [`ShardRouter`](crate::peer_io::router::ShardRouter) targeting this pool's inbound shard channels.
+    /// Builds a [`ShardRouter`](super::ShardRouter) targeting this pool's inbound shard channels.
     #[must_use]
-    pub fn router(&self) -> crate::peer_io::router::ShardRouter {
-        crate::peer_io::router::ShardRouter::new(self.shard_txs.as_ref().clone())
+    pub fn router(&self) -> super::ShardRouter {
+        super::ShardRouter::new(self.shard_txs.as_ref().clone())
     }
 
     /// Returns the shared [`WalEngine`].
@@ -209,20 +209,28 @@ impl MultiNodeHandle {
     }
 
     /// Routes `key` across active groups by split range or deterministic HRW (Rendezvous) hash (K13).
-    #[must_use]
-    pub fn route_key(&self, key: &[u8]) -> GroupId {
+    pub fn route_key(&self, key: &[u8]) -> Result<GroupId, &'static str> {
         let ranges = self.group_ranges.lock().expect("group ranges lock poisoned");
         if ranges.is_empty() {
-            return GroupId(1);
+            return Err("no active groups");
+        }
+        if ranges.len() == 1 {
+            return Ok(*ranges.keys().next().expect("non-empty"));
         }
         let has_split_bounds = ranges.values().any(|r| !r.start.is_empty() || r.end.is_some());
-        if has_split_bounds
-            && let Some((&gid, _)) =
-                ranges.iter().find(|(_, r)| (!r.start.is_empty() || r.end.is_some()) && r.contains(key))
-        {
-            return gid;
+        if !has_split_bounds {
+            return ranges
+                .keys()
+                .copied()
+                .max_by_key(|&gid| (hrw_hash(gid, key), gid))
+                .ok_or("no active groups");
         }
-        ranges.keys().copied().max_by_key(|&gid| (hrw_hash(gid, key), gid)).unwrap_or(GroupId(1))
+        let mut matched = ranges.iter().filter_map(|(&gid, r)| r.contains(key).then_some(gid));
+        match (matched.next(), matched.next()) {
+            (Some(gid), None) => Ok(gid),
+            (None, _) => Err("no group covers key"),
+            (Some(_), Some(_)) => Err("ambiguous key route across overlapping groups; use @<gid>"),
+        }
     }
 
     pub(super) fn group_contains_range(&self, group: GroupId, key: &[u8], end: &[u8]) -> bool {

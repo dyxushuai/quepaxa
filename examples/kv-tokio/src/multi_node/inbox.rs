@@ -3,13 +3,14 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use quepaxa_multi::BatchPersistId;
 use tokio::sync::mpsc as tmpsc;
 
 use super::ShardEv;
-use crate::sync::{Arc, Condvar, Mutex};
+use crate::bell::Bell;
+use crate::sync::{Arc, Mutex};
 
 /// Maximum queued events processed per shard loop turn before draining WAL/timers.
 pub const SHARD_BATCH_CAP: usize = 512;
@@ -21,50 +22,6 @@ pub enum RecvStatus {
     Timeout,
     Shutdown,
     Closed,
-}
-
-#[derive(Default, Debug)]
-struct BellState {
-    rung: bool,
-    waiting: bool,
-}
-
-#[derive(Default, Debug)]
-struct Bell {
-    state: Mutex<BellState>,
-    rung: Condvar,
-}
-
-impl Wake for Bell {
-    fn wake(self: std::sync::Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
-        let waiting = {
-            let mut state = self.state.lock().expect("shard bell lock poisoned");
-            state.rung = true;
-            state.waiting
-        };
-        if waiting {
-            self.rung.notify_one();
-        }
-    }
-}
-
-impl Bell {
-    fn wait(&self, until: Option<Instant>) {
-        let mut state = self.state.lock().expect("shard bell lock poisoned");
-        state.waiting = true;
-        while !state.rung {
-            state = match until.map(|t| t.saturating_duration_since(Instant::now())) {
-                None => self.rung.wait(state).expect("shard bell lock poisoned"),
-                Some(Duration::ZERO) => break,
-                Some(wait) => self.rung.wait_timeout(state, wait).expect("shard bell lock poisoned").0,
-            };
-        }
-        *state = BellState::default();
-    }
 }
 
 /// Lossless completion queue between `WalEngine` and a shard worker.
@@ -188,24 +145,17 @@ impl ShardInbox {
                 return RecvStatus::Timeout;
             }
             self.ctrl.drain_into(out);
-            let mut count = 0usize;
-            while count < SHARD_BATCH_CAP {
-                match self.rx.poll_recv(&mut cx) {
-                    Poll::Ready(Some(ev)) => {
-                        out.push(ev);
-                        count += 1;
-                    }
-                    Poll::Ready(None) => {
-                        return if out.is_empty() { RecvStatus::Closed } else { RecvStatus::Events };
-                    }
-                    Poll::Pending => break,
+            match self.rx.poll_recv_many(&mut cx, out, SHARD_BATCH_CAP) {
+                Poll::Ready(0) => {
+                    return if out.is_empty() { RecvStatus::Closed } else { RecvStatus::Events };
+                }
+                Poll::Ready(_) => return RecvStatus::Events,
+                Poll::Pending if !out.is_empty() => return RecvStatus::Events,
+                Poll::Pending => {
+                    self.ctrl.bell.wait(deadline);
+                    self.ctrl.wakeups.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            if !out.is_empty() {
-                return RecvStatus::Events;
-            }
-            self.ctrl.bell.wait(deadline);
-            self.ctrl.wakeups.fetch_add(1, Ordering::Relaxed);
         }
     }
 

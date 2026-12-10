@@ -9,11 +9,12 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc as tmpsc, oneshot};
 
-use crate::node::Ev;
 use crate::ops::{Applied, RangeReq, Request, Response};
 
 /// Default idle timeout before closing an inactive client line connection (K15).
 pub const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_CONSECUTIVE_AUTH_FAILURES: u8 = 5;
+const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub enum Cmd {
@@ -236,21 +237,25 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// Pipelined client connection: requests go to the node as they arrive, replies are
 /// written in request order.
 #[cfg(all(test, not(feature = "shuttle")))]
-pub async fn serve_line(
+pub async fn serve_line<E>(
     r: impl AsyncRead + Unpin,
     w: impl AsyncWrite + Unpin + Send + 'static,
-    events: tmpsc::Sender<Ev>,
-) {
+    events: tmpsc::Sender<E>,
+) where
+    E: From<(Cmd, oneshot::Sender<Reply>)> + Send + 'static,
+{
     serve_line_with_policy(r, w, events, AuthPolicy::public_client(None)).await;
 }
 
 /// Pipelined client/admin connection enforcing [`AuthPolicy`] and idle read timeout (K7, K15).
-pub async fn serve_line_with_policy(
+pub async fn serve_line_with_policy<E>(
     r: impl AsyncRead + Unpin,
     w: impl AsyncWrite + Unpin + Send + 'static,
-    events: tmpsc::Sender<Ev>,
+    events: tmpsc::Sender<E>,
     policy: AuthPolicy,
-) {
+) where
+    E: From<(Cmd, oneshot::Sender<Reply>)> + Send + 'static,
+{
     let (tx, mut replies) = tmpsc::channel::<oneshot::Receiver<Reply>>(MAX_PIPELINE);
     let writer = tokio::spawn(async move {
         // Replies already available are written together; the buffer is flushed before
@@ -276,6 +281,7 @@ pub async fn serve_line_with_policy(
     let mut r = BufReader::new(r);
     let mut buf = Vec::new();
     let mut authed = policy.admin_token.is_none();
+    let mut failed_auths: u8 = 0;
     loop {
         buf.clear();
         let read_res = tokio::time::timeout(
@@ -301,17 +307,24 @@ pub async fn serve_line_with_policy(
         }
         let text = buf.strip_suffix(b"\n").map_or(&buf[..], |l| l.strip_suffix(b"\r").unwrap_or(l));
         let line_str = std::str::from_utf8(text).ok();
+        let mut close_after_reply = false;
         if let Some(s) = line_str
             && let Some(tok) = s.trim().strip_prefix("AUTH ")
         {
             match &policy.admin_token {
                 Some(expected) if constant_time_eq(tok.trim().as_bytes(), expected.as_bytes()) => {
                     authed = true;
+                    failed_auths = 0;
                     let _ = reply.send(Reply::Text("OK".to_owned()));
                 }
                 Some(_) => {
                     authed = false;
+                    failed_auths = failed_auths.saturating_add(1);
+                    tokio::time::sleep(AUTH_FAILURE_DELAY).await;
                     let _ = reply.send(Reply::Text("ERR unauthorized".to_owned()));
+                    if failed_auths >= MAX_CONSECUTIVE_AUTH_FAILURES {
+                        close_after_reply = true;
+                    }
                 }
                 None => {
                     let _ = reply.send(Reply::Text("ERR AUTH not configured".to_owned()));
@@ -328,7 +341,7 @@ pub async fn serve_line_with_policy(
                     let _ = reply.send(Reply::Text(msg.to_owned()));
                 }
                 Some(cmd) => {
-                    if events.send(Ev::Client { cmd, reply }).await.is_err() {
+                    if events.send(E::from((cmd, reply))).await.is_err() {
                         break;
                     }
                 }
@@ -340,7 +353,7 @@ pub async fn serve_line_with_policy(
                 }
             }
         }
-        if tx.send(rx).await.is_err() {
+        if tx.send(rx).await.is_err() || close_after_reply {
             break;
         }
     }
@@ -349,147 +362,4 @@ pub async fn serve_line_with_policy(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ops::Response;
-
-    fn put_result(revision: u64) -> Applied {
-        Applied { revision, response: Response::Put { prev: None } }
-    }
-
-    fn waiting(p: &mut Pending, id: u64, payload: &[u8]) -> oneshot::Receiver<Reply> {
-        let (tx, rx) = oneshot::channel();
-        p.write(ProposalId(id), payload.to_vec(), tx);
-        rx
-    }
-
-    #[test]
-    fn a_committed_request_gets_the_result_of_its_own_slot() {
-        let mut p = Pending::default();
-        let mut rx = waiting(&mut p, 1, b"req");
-        p.applied(7, ProposalId(1), b"req", put_result(3));
-        p.committed(ProposalId(1), 7, 3);
-        assert_eq!(rx.try_recv(), Ok(Reply::Done(put_result(3))));
-    }
-
-    #[test]
-    fn a_late_entry_of_an_earlier_incarnation_does_not_answer_a_new_proposal() {
-        let mut p = Pending::default();
-        let mut rx = waiting(&mut p, 1, b"new");
-        // The old incarnation's id 1 carried another request.
-        p.applied(5, ProposalId(1), b"old", put_result(2));
-        p.applied(6, ProposalId(1), b"new", put_result(3));
-        p.committed(ProposalId(1), 6, 3);
-        assert_eq!(rx.try_recv(), Ok(Reply::Done(put_result(3))));
-    }
-
-    #[test]
-    fn a_proposal_resolved_by_a_snapshot_has_an_unknown_result() {
-        let mut p = Pending::default();
-        let mut rx = waiting(&mut p, 4, b"txn");
-        p.committed(ProposalId(4), 90, 12);
-        assert_eq!(rx.try_recv(), Ok(Reply::Unknown { revision: 12 }));
-        let mut reconf = waiting(&mut p, 5, b"");
-        p.committed(ProposalId(5), 91, 12);
-        assert_eq!(reconf.try_recv(), Ok(Reply::Text("OK".to_owned())));
-    }
-
-    #[test]
-    fn a_dropped_proposal_reports_an_unknown_outcome_and_leaves_nothing_behind() {
-        let mut p = Pending::default();
-        let mut rx = waiting(&mut p, 2, b"req");
-        p.applied(3, ProposalId(2), b"req", put_result(1));
-        p.dropped(ProposalId(2), DropReason::Fenced);
-        assert_eq!(rx.try_recv(), Ok(Reply::Failed(Failure::OutcomeUnknown)));
-        assert!(p.writes.is_empty() && p.results.is_empty());
-    }
-
-    #[test]
-    fn an_ignored_change_reports_why() {
-        let mut p = Pending::default();
-        let mut superseded = waiting(&mut p, 2, b"");
-        let mut unresolved = waiting(&mut p, 3, b"");
-        p.dropped(ProposalId(2), DropReason::Superseded);
-        p.dropped(ProposalId(3), DropReason::Unresolved);
-        assert_eq!(superseded.try_recv(), Ok(Reply::Failed(Failure::Superseded)));
-        assert_eq!(unresolved.try_recv(), Ok(Reply::Failed(Failure::Unresolved)));
-    }
-
-    #[test]
-    fn lines_keep_the_old_protocol() {
-        use crate::kv::Entry;
-        let value = Entry { value: b"v".as_slice().into(), create: 1, modified: 1, version: 1 };
-        let range = |kvs| {
-            Reply::Done(Applied { revision: 1, response: Response::Range { kvs, more: false, count: 0 } })
-        };
-        assert_eq!(line(range(vec![(b"k".as_slice().into(), value)])), "VALUE v");
-        assert_eq!(line(range(Vec::new())), "NONE");
-        let two_lines = Entry { value: b"a\nOK".as_slice().into(), create: 1, modified: 1, version: 1 };
-        assert!(line(range(vec![(b"k".as_slice().into(), two_lines)])).starts_with("ERR "));
-        assert_eq!(line(Reply::Done(put_result(1))), "OK");
-        assert_eq!(line(Reply::Unknown { revision: 1 }), "OK");
-        assert_eq!(
-            line(Reply::Failed(Failure::Refused(quepaxa::Error::Busy))),
-            format!("ERR {}", quepaxa::Error::Busy)
-        );
-    }
-
-    #[test]
-    fn leader_orders_parse_alone_and_with_members() {
-        let order = [NodeId(2), NodeId(0), NodeId(1)];
-        assert!(matches!(parse_cmd("LEADERS 2,0,1"), Some(Cmd::LeaderOrder(o)) if o == order));
-        assert!(matches!(
-            parse_cmd("RECONFIGURE 0,1,2 LEADERS 2,0,1"),
-            Some(Cmd::Reconfigure(m, o)) if m == [NodeId(0), NodeId(1), NodeId(2)] && o == order
-        ));
-        assert!(parse_cmd("LEADERS 2,x").is_none());
-    }
-}
-
-#[cfg(all(test, not(feature = "shuttle")))]
-mod line_tests {
-    use tokio::net::{TcpListener, TcpStream};
-
-    use super::*;
-
-    /// A client connection served by `serve_line`, with the node side of its events.
-    async fn connect() -> (TcpStream, tmpsc::Receiver<Ev>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (events, rx) = tmpsc::channel(4 * MAX_PIPELINE);
-        tokio::spawn(async move {
-            let (r, w) = listener.accept().await.unwrap().0.into_split();
-            serve_line(r, w, events).await
-        });
-        (TcpStream::connect(addr).await.unwrap(), rx)
-    }
-
-    #[tokio::test]
-    async fn an_overlong_line_is_refused() {
-        let (s, _events) = connect().await;
-        let (r, mut w) = s.into_split();
-        // More than the server reads before giving up: it must not reset the connection.
-        tokio::spawn(async move { w.write_all(&vec![b'x'; 2 * MAX_LINE]).await });
-        let mut reply = String::new();
-        BufReader::new(r).read_to_string(&mut reply).await.unwrap();
-        assert_eq!(reply, format!("ERR line longer than {MAX_LINE} bytes\n"), "then the connection closes");
-    }
-
-    #[tokio::test]
-    async fn a_client_that_never_reads_cannot_queue_unbounded_requests() {
-        let (s, mut events) = connect().await;
-        let (_r, mut w) = s.into_split();
-        // The node never answers: every request stays outstanding.
-        tokio::spawn(async move {
-            for _ in 0..3 * MAX_PIPELINE {
-                if w.write_all(b"GET k\n").await.is_err() {
-                    return;
-                }
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let held: Vec<Ev> = std::iter::from_fn(|| events.try_recv().ok()).collect();
-        assert!(held.len() <= MAX_PIPELINE + 2, "{} requests taken in", held.len());
-        assert!(held.len() >= MAX_PIPELINE, "{} requests taken in", held.len());
-    }
-}
+mod tests;

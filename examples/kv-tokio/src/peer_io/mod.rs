@@ -20,8 +20,8 @@ pub(crate) use link::{BulkItem, BulkPayload, PriorityRx};
 pub use link::{PeerLink, Peers};
 
 #[cfg(all(test, not(feature = "shuttle")))]
-pub use tcp::{dial_tcp, outbound, outbound_with, peer_link, read_frame, spawn_turmoil_inbound};
-pub use tcp::{spawn_tcp_inbound, tcp_peers};
+pub use tcp::{dial_tcp, outbound, outbound_with, peer_link, read_frame, spawn_turmoil_inbound_sink};
+pub use tcp::{spawn_tcp_inbound_sink, tcp_peers};
 
 /// Largest frame on a peer link; snapshots larger than this are chunked via `GroupSnapshotChunk`.
 pub const MAX_FRAME: usize = 64 << 20;

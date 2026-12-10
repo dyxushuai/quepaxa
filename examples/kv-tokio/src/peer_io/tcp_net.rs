@@ -8,11 +8,10 @@ use std::time::Duration;
 
 use tokio::io::AsyncRead;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::Sender;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use super::router::{InboundRouter, InboundSink};
+use super::router::InboundSink;
 #[cfg(all(test, not(feature = "shuttle")))]
 use super::tcp::inbound_sink;
 use super::tcp::{InboundStream, peer_link};
@@ -21,7 +20,6 @@ use super::{
     MAX_INBOUND_PEER_CONNS, MAX_PRE_AUTH_PEER_CONNS, MAX_PRE_AUTH_PER_IP, PEER_IDLE_READ_TIMEOUT,
     PEER_PRE_AUTH_TIMEOUT, Peers, Prefaced, RESERVED_SLOTS_PER_PEER,
 };
-use crate::node::Ev;
 
 /// Admission limits for inbound TCP peer listeners (M4, K15).
 #[derive(Debug, Clone, Copy)]
@@ -181,31 +179,6 @@ pub fn tcp_peers(
     (peers, listen)
 }
 
-/// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `events`.
-pub fn spawn_tcp_inbound(listener: TcpListener, events: Sender<Ev>, tls: Option<&TlsConfig>) {
-    spawn_tcp_inbound_routed(listener, InboundRouter::Single(events), tls);
-}
-
-/// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `router` (K7, K15).
-pub fn spawn_tcp_inbound_routed(listener: TcpListener, router: InboundRouter, tls: Option<&TlsConfig>) {
-    spawn_tcp_inbound_sink(listener, router, tls, []);
-}
-
-/// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `router` with dedicated
-/// slot reservation for `configured_peers` (M4, K7, K15).
-#[cfg_attr(
-    any(not(test), feature = "shuttle"),
-    expect(dead_code, reason = "wired by Wave 3 callers outside Wave 1C scope")
-)]
-pub fn spawn_tcp_inbound_with_peers(
-    listener: TcpListener,
-    router: InboundRouter,
-    tls: Option<&TlsConfig>,
-    configured_peers: impl IntoIterator<Item = u32>,
-) {
-    spawn_tcp_inbound_sink(listener, router, tls, configured_peers);
-}
-
 /// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `sink` with pre-auth
 /// admission control and dedicated slot reservation for `configured_peers` (M4, K7, K15).
 pub fn spawn_tcp_inbound_sink<S: InboundSink>(
@@ -320,18 +293,6 @@ async fn promote_and_read<R: AsyncRead + Unpin, S: InboundSink>(
     drop(ip_permit);
     let _auth_permit = auth_permit;
     stream.read_frames_into(from, sink, idle_timeout).await;
-}
-
-/// Accepts incoming `turmoil` peer connections and feeds decoded frames into `events`.
-#[cfg(all(test, not(feature = "shuttle")))]
-pub fn spawn_turmoil_inbound(listener: turmoil::net::TcpListener, events: Sender<Ev>) {
-    spawn_turmoil_inbound_sink(listener, InboundRouter::Single(events));
-}
-
-/// Accepts incoming `turmoil` peer connections and feeds decoded frames into `router`.
-#[cfg(all(test, not(feature = "shuttle")))]
-pub fn spawn_turmoil_inbound_routed(listener: turmoil::net::TcpListener, router: InboundRouter) {
-    spawn_turmoil_inbound_sink(listener, router);
 }
 
 /// Accepts incoming `turmoil` peer connections and feeds decoded frames into `sink`.

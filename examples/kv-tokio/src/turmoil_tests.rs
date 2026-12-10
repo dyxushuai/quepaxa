@@ -19,9 +19,10 @@ use tokio::time::{Instant, Sleep};
 use turmoil::net::{TcpListener, TcpStream};
 
 use crate::client::{self, Cmd, MAX_PIPELINE, Reply};
-use crate::node::Ev;
+use crate::node::{Ev, PeerSink};
 use crate::peer_io::{
-    CHUNK, FramePacing, MAX_BACKOFF, PeerFrame, PeerLink, STALL, outbound, peer_link, spawn_turmoil_inbound,
+    CHUNK, FramePacing, MAX_BACKOFF, PeerFrame, PeerLink, STALL, outbound, peer_link,
+    spawn_turmoil_inbound_sink,
 };
 
 const PORT: u16 = 7100;
@@ -133,7 +134,7 @@ fn frames_flow_again_soon_after_a_partition_heals() -> turmoil::Result {
         async move {
             let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
             let (events, mut rx) = tmpsc::channel(65_536);
-            spawn_turmoil_inbound(listener, events);
+            spawn_turmoil_inbound_sink(listener, PeerSink(events));
             loop {
                 while let Ok(ev) = rx.try_recv() {
                     if let Ev::Peer { frame: PeerFrame::Msg(m), .. } = ev
@@ -310,7 +311,7 @@ fn replica_host(sim: &mut turmoil::Sim<'_>, id: u32, seen: Arc<Mutex<Seen>>) {
         async move {
             let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
             let (events, mut rx) = tmpsc::channel(65_536);
-            spawn_turmoil_inbound(listener, events);
+            spawn_turmoil_inbound_sink(listener, PeerSink(events));
             let peers: HashMap<u32, PeerLink> = (0..3)
                 .filter(|p| *p != id)
                 .map(|p| {
@@ -448,7 +449,7 @@ fn two_segment_frames_and_bad_qxtp_preface_on_turmoil() -> turmoil::Result {
         async move {
             let listener = TcpListener::bind(("0.0.0.0", PORT)).await?;
             let (events, mut rx) = tmpsc::channel(64);
-            spawn_turmoil_inbound(listener, events);
+            spawn_turmoil_inbound_sink(listener, PeerSink(events));
             while let Some(Ev::Peer { from, frame }) = rx.recv().await {
                 assert_eq!(from, 7);
                 got.borrow_mut().push(frame);

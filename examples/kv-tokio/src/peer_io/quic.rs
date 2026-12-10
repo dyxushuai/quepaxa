@@ -12,18 +12,17 @@ use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
 use rustls::pki_types::CertificateDer;
-use tokio::sync::mpsc::{self as tmpsc, Sender};
+use tokio::sync::mpsc as tmpsc;
 use tokio::sync::{Mutex, Semaphore};
 
 use super::lane::{Lane, LaneStream, run_bulk_lane, run_frame_lane, within_stall};
-use super::router::{InboundRouter, InboundSink};
+use super::router::InboundSink;
 use super::tls::{TlsConfig, peer_certs_match_node_id, tls_server_name};
 use super::{
     BULK_QUEUE, DATA_QUEUE, DialMode, FramePacing, FrameSlab, HI_DATA_QUEUE, HI_QUEUE,
     MAX_INBOUND_PEER_CONNS, MSG_QUEUE, PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT, PeerFrame, PeerLink,
     Peers, Prefaced, PriorityRx, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_preface,
 };
-use crate::node::Ev;
 
 fn transport_config(is_client: bool) -> TransportConfig {
     let mut cfg = TransportConfig::default();
@@ -343,16 +342,6 @@ async fn handle_uni_stream<S: InboundSink>(conn: Connection, mut recv: RecvStrea
             return;
         }
     }
-}
-
-/// Accepts incoming QUIC peer connections and unidirectional streams into `events`.
-pub fn spawn_quic_inbound(endpoint: Endpoint, events: Sender<Ev>) {
-    spawn_quic_inbound_routed(endpoint, InboundRouter::Single(events));
-}
-
-/// Accepts incoming QUIC peer connections and unidirectional streams into `router` (K7, K15).
-pub fn spawn_quic_inbound_routed(endpoint: Endpoint, router: InboundRouter) {
-    spawn_quic_inbound_sink(endpoint, router);
 }
 
 /// Accepts incoming QUIC peer connections and unidirectional streams into `sink` (K7, K15).

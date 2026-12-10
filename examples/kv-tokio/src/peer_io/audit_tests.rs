@@ -12,16 +12,26 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc as tmpsc;
 use tokio_rustls::TlsConnector;
 
-use super::router::{InboundRouter, InboundSink, ShardRouter, send_outbound_batch};
-use super::tcp::{inbound_routed_checked, outbound_bulk_tracked, peer_link};
-use super::tcp_net::{
-    InboundPolicy, spawn_tcp_inbound_routed, spawn_tcp_inbound_with_peers, spawn_tcp_inbound_with_policy,
-};
+use super::router::{InboundSink, peer_frame_matches_sender, send_outbound_batch};
+use super::tcp::{inbound_sink_checked, outbound_bulk_tracked, peer_link};
+use super::tcp_net::{InboundPolicy, spawn_tcp_inbound_sink, spawn_tcp_inbound_with_policy};
 use super::tests::build_test_mtls;
 use super::{
     BulkItem, PeerFrame, Peers, PriorityRx, QXTP_LEN, StreamRole, dial_tcp, encode_preface, quic, read_frame,
     tls,
 };
+
+#[derive(Clone)]
+struct TestSink(tmpsc::Sender<(u32, PeerFrame)>);
+
+impl InboundSink for TestSink {
+    async fn deliver(&self, from: u32, frame: PeerFrame) -> bool {
+        if !peer_frame_matches_sender(from, &frame) {
+            return true;
+        }
+        self.0.send((from, frame)).await.is_ok()
+    }
+}
 
 #[tokio::test]
 async fn k6_group_snapshot_chunk_wire_round_trip() {
@@ -63,7 +73,7 @@ async fn k7_mtls_san_uri_rejects_mismatched_node_id_and_quic_requires_mtls() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, mut rx) = tmpsc::channel(8);
-    spawn_tcp_inbound_routed(listener, InboundRouter::Single(tx), Some(tls1));
+    spawn_tcp_inbound_sink(listener, TestSink(tx), Some(tls1), [0]);
 
     // Spoofed connection presenting Node 0's cert while sending hello NodeId(1) must be dropped.
     let raw = TcpStream::connect(addr).await.unwrap();
@@ -86,7 +96,7 @@ async fn k7_mtls_san_uri_rejects_mismatched_node_id_and_quic_requires_mtls() {
     let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls1).unwrap();
     let qaddr = ep1.local_addr().unwrap();
     let (qtx, mut qrx) = tmpsc::channel(8);
-    quic::spawn_quic_inbound(ep1, qtx);
+    quic::spawn_quic_inbound_sink(ep1, TestSink(qtx));
     let conn = ep0.connect_with(client0, qaddr, "localhost").unwrap().await.unwrap();
     let mut uni = conn.open_uni().await.unwrap();
     let mut qhello = Vec::new();
@@ -102,11 +112,7 @@ async fn k7_mtls_san_uri_rejects_mismatched_node_id_and_quic_requires_mtls() {
 }
 
 #[tokio::test]
-async fn k8_shard_router_try_send_drops_full_shard_without_blocking_sibling() {
-    let (tx0, mut rx0) = tmpsc::channel(1);
-    let (tx1, mut rx1) = tmpsc::channel(4);
-    let router = ShardRouter::new(vec![tx0, tx1]);
-
+async fn k8_target_shard_for_frame_routes_without_decoding_body() {
     let mut cid_shard0 = None;
     let mut cid_shard1 = None;
     for c in 1..256u64 {
@@ -117,20 +123,11 @@ async fn k8_shard_router_try_send_drops_full_shard_without_blocking_sibling() {
             _ => {}
         }
     }
-    let c0 = cid_shard0.unwrap();
-    let c1 = cid_shard1.unwrap();
-
-    // Saturate shard 0 and keep dispatching to shard 0; dispatch returns immediately and drops.
-    let f0 = PeerFrame::GroupSnapshotRequest { cluster_id: c0, slot: 1 };
-    assert!(router.dispatch(0, f0.clone()).await);
-    assert!(router.dispatch(0, f0.clone()).await);
-    assert_eq!(router.dropped_inbound(), 1);
-
-    // Sibling shard 1 must still receive immediately without head-of-line blocking.
-    let f1 = PeerFrame::GroupSnapshotRequest { cluster_id: c1, slot: 2 };
-    assert!(router.dispatch(0, f1).await);
-    assert!(rx1.try_recv().is_ok());
-    assert!(rx0.try_recv().is_ok());
+    let f0 = PeerFrame::GroupSnapshotRequest { cluster_id: cid_shard0.unwrap(), slot: 1 };
+    let f1 = PeerFrame::GroupSnapshotRequest { cluster_id: cid_shard1.unwrap(), slot: 2 };
+    assert_eq!(super::router::target_shard_for_frame(&f0, 2), Some(0));
+    assert_eq!(super::router::target_shard_for_frame(&f1, 2), Some(1));
+    assert_eq!(super::router::target_shard_for_frame(&PeerFrame::SnapshotRequest, 2), None);
 }
 
 #[tokio::test]
@@ -231,12 +228,7 @@ async fn k11_bulk_permit_guard_drops_only_after_socket_flush() {
 async fn k15_inbound_idle_read_timeout_closes_silent_stream() {
     let (client, mut server) = tokio::io::duplex(256);
     let (tx, _rx) = tmpsc::channel(4);
-    let task = tokio::spawn(inbound_routed_checked(
-        client,
-        InboundRouter::Single(tx),
-        None,
-        Duration::from_millis(80),
-    ));
+    let task = tokio::spawn(inbound_sink_checked(client, TestSink(tx), None, Duration::from_millis(80)));
     // Send valid preface + hello then stay completely silent.
     let mut buf = Vec::new();
     buf.extend_from_slice(&encode_preface(StreamRole::TcpPeer));
@@ -314,7 +306,7 @@ async fn k15_inbound_peer_connection_cap_enforces_limit() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, _rx) = tmpsc::channel(8);
-    spawn_tcp_inbound_routed(listener, InboundRouter::Single(tx), None);
+    spawn_tcp_inbound_sink(listener, TestSink(tx), None, []);
 
     let mut conns = Vec::with_capacity(super::MAX_INBOUND_PEER_CONNS);
     for _ in 0..super::MAX_INBOUND_PEER_CONNS {
@@ -368,7 +360,7 @@ async fn bulk_permit_guard_releases_immediately_on_connect_error() {
 }
 
 #[tokio::test]
-async fn c1_inbound_router_drops_spoofed_packet_header_from_on_single_and_multi() {
+async fn c1_peer_frame_matches_sender_drops_spoofed_packet_header_from() {
     let wire_packet = |cluster_id: [u8; 16], hdr_from: u32, split_tail: bool| {
         let mut buf = vec![0u8; 50];
         buf[0..2].copy_from_slice(b"QP");
@@ -386,29 +378,13 @@ async fn c1_inbound_router_drops_spoofed_packet_header_from_on_single_and_multi(
     };
 
     let cid = GroupId(17).to_cluster_id();
-
-    // 1. InboundRouter::Single drops mismatched sender (both contiguous and 2-segment frames).
-    let (single_tx, mut single_rx) = tmpsc::channel(8);
-    let single = InboundRouter::Single(single_tx);
-    assert!(single.dispatch(1, PeerFrame::Msg(wire_packet(cid, 2, false))).await);
-    assert!(single.dispatch(1, PeerFrame::Msg(wire_packet(cid, 3, true))).await);
-    assert!(single_rx.try_recv().is_err(), "Single router must drop spoofed PacketHeader.from");
-    assert!(single.dispatch(1, PeerFrame::Msg(wire_packet(cid, 1, false))).await);
-    assert!(matches!(single_rx.try_recv(), Ok(crate::node::Ev::Peer { from: 1, frame: PeerFrame::Msg(_) })));
-
-    // 2. InboundRouter::Multi drops mismatched sender and forwards matching sender.
-    let (shard_tx, mut shard_rx) = tmpsc::channel(8);
-    let shard_router = ShardRouter::new(vec![shard_tx]);
-    let multi = InboundRouter::Multi(shard_router.clone());
-    assert!(multi.dispatch(1, PeerFrame::Msg(wire_packet(cid, 2, false))).await);
-    assert!(multi.dispatch(1, PeerFrame::Msg(wire_packet(cid, 3, true))).await);
-    assert!(shard_rx.try_recv().is_err(), "Multi router must drop spoofed PacketHeader.from");
-    assert_eq!(shard_router.dropped_inbound(), 2);
-    assert!(multi.dispatch(1, PeerFrame::Msg(wire_packet(cid, 1, false))).await);
-    assert!(matches!(
-        shard_rx.try_recv(),
-        Ok(crate::multi_node::ShardEv::Peer { from: 1, frame: PeerFrame::Msg(_) })
-    ));
+    let (tx, mut rx) = tmpsc::channel(8);
+    let sink = TestSink(tx);
+    assert!(sink.deliver(1, PeerFrame::Msg(wire_packet(cid, 2, false))).await);
+    assert!(sink.deliver(1, PeerFrame::Msg(wire_packet(cid, 3, true))).await);
+    assert!(rx.try_recv().is_err(), "sink must drop spoofed PacketHeader.from");
+    assert!(sink.deliver(1, PeerFrame::Msg(wire_packet(cid, 1, false))).await);
+    assert!(matches!(rx.try_recv(), Ok((1, PeerFrame::Msg(_)))));
 }
 
 #[tokio::test]
@@ -416,12 +392,7 @@ async fn tcp_hello_rejects_oversized_length_immediately_without_allocating() {
     for bad_len in [u32::MAX, super::MAX_FRAME as u32] {
         let (client, mut server) = tokio::io::duplex(256);
         let (tx, mut rx) = tmpsc::channel(4);
-        let task = tokio::spawn(inbound_routed_checked(
-            client,
-            InboundRouter::Single(tx),
-            None,
-            Duration::from_secs(30),
-        ));
+        let task = tokio::spawn(inbound_sink_checked(client, TestSink(tx), None, Duration::from_secs(30)));
         let mut buf = Vec::with_capacity(16);
         buf.extend_from_slice(&encode_preface(StreamRole::TcpPeer));
         buf.extend_from_slice(&bad_len.to_le_bytes());
@@ -493,7 +464,7 @@ async fn m4_pre_auth_flood_per_ip_cap_and_reserved_peer_slots() {
         reserved_per_peer: 2,
         idle_timeout: Duration::from_secs(10),
     };
-    spawn_tcp_inbound_with_policy(listener, InboundRouter::Single(tx), None, [1], policy);
+    spawn_tcp_inbound_with_policy(listener, TestSink(tx), None, [1], policy);
 
     // 1. Per-source-IP pre-auth cap (2): 3rd silent pre-auth connection from 127.0.0.1 is dropped.
     let s1 = TcpStream::connect(addr).await.unwrap();
@@ -541,23 +512,16 @@ async fn m4_pre_auth_flood_per_ip_cap_and_reserved_peer_slots() {
     let hdr = PeerFrame::SnapshotRequest.wire_header();
     peer1.write_all(&hdr).await.unwrap();
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
-    assert!(matches!(ev, crate::node::Ev::Peer { from: 1, frame: PeerFrame::SnapshotRequest }));
+    assert!(matches!(ev, (1, PeerFrame::SnapshotRequest)));
     drop((unknown_conns, extra_unknown, peer1));
 }
 
 #[tokio::test]
-async fn m4_spawn_tcp_inbound_with_peers_and_inbound_sink_work() {
-    struct TestSink(tmpsc::Sender<(u32, PeerFrame)>);
-    impl InboundSink for TestSink {
-        async fn deliver(&self, from: u32, frame: PeerFrame) -> bool {
-            self.0.send((from, frame)).await.is_ok()
-        }
-    }
-
+async fn m4_spawn_tcp_inbound_sink_with_peers_works() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, mut rx) = tmpsc::channel(4);
-    spawn_tcp_inbound_with_peers(listener, InboundRouter::Single(tx), None, [7]);
+    spawn_tcp_inbound_sink(listener, TestSink(tx), None, [7]);
 
     let mut s = TcpStream::connect(addr).await.unwrap();
     let mut buf = Vec::new();
@@ -567,7 +531,7 @@ async fn m4_spawn_tcp_inbound_with_peers_and_inbound_sink_work() {
     buf.extend_from_slice(&PeerFrame::SnapshotRequest.wire_header());
     s.write_all(&buf).await.unwrap();
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
-    assert!(matches!(ev, crate::node::Ev::Peer { from: 7, frame: PeerFrame::SnapshotRequest }));
+    assert!(matches!(ev, (7, PeerFrame::SnapshotRequest)));
 
     let (client, server) = tokio::io::duplex(256);
     let (stx, mut srx) = tmpsc::channel(4);

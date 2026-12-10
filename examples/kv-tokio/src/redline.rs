@@ -14,7 +14,6 @@ use tokio::net::TcpListener;
 use crate::client::{Cmd, Reply};
 use crate::multi_node::{MultiNodeConfig, MultiNodeHandle, group_config_for, start_multi_node};
 use crate::ops::{Applied, Request, Response};
-use crate::peer_io::router::InboundRouter;
 use crate::peer_io::{self, Peers};
 use crate::sync::Arc;
 
@@ -180,7 +179,7 @@ async fn start_tcp_cluster_with(
             ncfg.snapshot_budget = sb;
         }
         let handle = Arc::new(start_multi_node(ncfg, peers.clone()).expect("start multi node"));
-        peer_io::tcp::spawn_tcp_inbound_routed(listener, InboundRouter::Multi(handle.router()), None);
+        peer_io::tcp::spawn_tcp_inbound_sink(listener, handle.router(), None, []);
         handles.push(handle);
         all_peers.push(peers);
     }

@@ -100,4 +100,17 @@ fn wan_timers_reach_the_replica_config() {
     assert!(args(&format!("{base} --groups 2 --etcd 127.0.0.1:2379")).is_err());
     let repeated = args(&format!("{base},1=127.0.0.1:3 --leader-order 0,1 --leader-order 1,0")).unwrap();
     assert_eq!(repeated.leader_order, vec![NodeId(1), NodeId(0)]);
+
+    // M3: non-loopback --admin-listen without --admin-token requires --allow-unauthenticated-admin.
+    assert!(args(&format!("{base} --admin-listen 127.0.0.1:9000")).is_ok());
+    assert!(args(&format!("{base} --admin-listen 0.0.0.0:9000")).is_err());
+    assert!(args(&format!("{base} --admin-listen 0.0.0.0:9000 --admin-token tok")).is_ok());
+    assert!(
+        args(&format!("{base} --admin-listen 0.0.0.0:9000 --allow-unauthenticated-admin"))
+            .unwrap()
+            .allow_unauthenticated_admin
+    );
+    let help = usage();
+    assert!(help.contains("--io-uring on|off"));
+    assert!(help.contains("io-uring") || help.contains("vectored-sync"));
 }

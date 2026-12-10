@@ -8,16 +8,15 @@ use std::time::Duration;
 use bytes::Bytes;
 #[cfg(all(test, not(feature = "shuttle")))]
 use rustls::pki_types::CertificateDer;
+#[cfg(all(test, not(feature = "shuttle")))]
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+#[cfg(not(all(test, not(feature = "shuttle"))))]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc as tmpsc;
-#[cfg(all(test, not(feature = "shuttle")))]
-use tokio::sync::mpsc::Sender;
 
 #[cfg(all(test, not(feature = "shuttle")))]
 use super::MAX_FRAME;
 use super::lane::{Lane, LaneStream, run_bulk_lane, run_frame_lane, within_stall, within_stall_val};
-#[cfg(all(test, not(feature = "shuttle")))]
-use super::router::InboundRouter;
 use super::router::InboundSink;
 use super::{
     BULK_QUEUE, BulkItem, DATA_QUEUE, DialMode, FramePacing, FrameSlab, HI_DATA_QUEUE, HI_QUEUE, MSG_QUEUE,
@@ -26,12 +25,10 @@ use super::{
 };
 #[cfg(all(test, not(feature = "shuttle")))]
 use super::{PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT, tls::peer_certs_match_node_id};
-#[cfg(all(test, not(feature = "shuttle")))]
-use crate::node::Ev;
 
 #[cfg(all(test, not(feature = "shuttle")))]
-pub use super::tcp_net::{dial_tcp, spawn_turmoil_inbound, spawn_turmoil_inbound_routed};
-pub use super::tcp_net::{spawn_tcp_inbound, spawn_tcp_inbound_routed, tcp_peers};
+pub use super::tcp_net::{dial_tcp, spawn_turmoil_inbound_sink};
+pub use super::tcp_net::{spawn_tcp_inbound_sink, tcp_peers};
 
 struct TcpLane<F> {
     me: u32,
@@ -309,26 +306,10 @@ where
     PeerLink::new_prioritized(hi_ctrl, ctrl, hi_msgs, msgs, hi_data, data, bulk)
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
-pub async fn inbound(s: impl AsyncRead + Unpin, events: Sender<Ev>) {
-    inbound_sink(s, InboundRouter::Single(events)).await;
-}
-
 /// Reads inbound frames from `s` and delivers them into `sink`.
 #[cfg(all(test, not(feature = "shuttle")))]
 pub async fn inbound_sink(s: impl AsyncRead + Unpin, sink: impl InboundSink) {
     inbound_sink_checked(s, sink, None, PEER_IDLE_READ_TIMEOUT).await;
-}
-
-/// Reads inbound frames with explicit peer cert SAN URI check and idle timeout (K7, K15).
-#[cfg(all(test, not(feature = "shuttle")))]
-pub(crate) async fn inbound_routed_checked(
-    s: impl AsyncRead + Unpin,
-    router: InboundRouter,
-    peer_certs: Option<&[CertificateDer<'_>]>,
-    idle_timeout: Duration,
-) {
-    inbound_sink_checked(s, router, peer_certs, idle_timeout).await;
 }
 
 /// Reads inbound frames into `sink` with explicit peer cert SAN URI check and idle timeout.

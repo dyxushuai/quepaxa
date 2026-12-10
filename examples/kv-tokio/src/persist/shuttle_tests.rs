@@ -56,7 +56,11 @@ fn handoff(persists: u64, max_unwritten: u64, log: MemLog) -> (Vec<(u64, bool)>,
     let mut inbox = Inbox::new(rx);
     let state = log.state.clone();
     let mut persister = Persister::new();
-    persister.start(log, events, max_unwritten);
+    persister.start(
+        log,
+        move || !matches!(events.try_send(Ev::Written), Err(tmpsc::error::TrySendError::Closed(_))),
+        max_unwritten,
+    );
     for id in 0..persists {
         persister.queue(
             PersistId(id),

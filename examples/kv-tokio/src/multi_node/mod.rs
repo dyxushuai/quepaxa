@@ -8,7 +8,10 @@ pub mod handle;
 pub mod inbox;
 pub mod io_offload;
 pub mod lifecycle;
+mod merge;
 mod peer_handlers;
+mod recovery;
+pub mod router;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 pub mod snapshot_coord;
@@ -35,7 +38,8 @@ pub use cli::run_cli;
 pub use handle::{MultiNodeConfig, MultiNodeHandle, group_config_for};
 use inbox::{CtrlMailbox, WalMailbox};
 use io_offload::IoOffloader;
-use lifecycle::{RestoredGroupState, has_any_group_state, load_group_state, load_orphan_split_seeds};
+use recovery::{RestoredGroupState, has_any_group_state, load_group_state, load_orphan_split_seeds};
+pub use router::ShardRouter;
 pub use snapshot_coord::SnapshotCoordinator;
 use worker::ShardWorker;
 
@@ -91,8 +95,10 @@ pub enum ShardEv {
     RetireAbsorbedSource { source: GroupId },
     /// Completes source group removal after `Request::Absorb` commits on `target`.
     CompleteMergeRemove { source: GroupId },
-    /// Aborts merge on `source` if `Request::Absorb` failed/dropped on `target`.
+    /// Aborts merge on `source` if `Request::AbsorbChunk` failed/dropped on `target`.
     AbortMerge { source: GroupId, err: MultiError },
+    /// Fences `group` on its owning shard (e.g. after cross-shard split seed save failure).
+    FenceGroup { group: GroupId },
     /// Wakes the shard to drain its lossless [`WalMailbox`].
     WalReady,
     /// Shared node-level physical RTT measurement injected into all live replicas on this shard.
@@ -270,12 +276,17 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
     }
 
     let mut initial_ranges = BTreeMap::new();
+    let mut initial_frozen = BTreeSet::new();
     for a in &appliers {
         for (gid, range) in a.group_ranges() {
             initial_ranges.insert(gid, range);
         }
+        for gid in a.frozen_groups() {
+            initial_frozen.insert(gid);
+        }
     }
     let group_ranges = Arc::new(Mutex::new(initial_ranges));
+    let frozen_groups = Arc::new(Mutex::new(initial_frozen));
     let io_offload =
         Arc::new(IoOffloader::new(cfg.data_dir.clone(), ctrl_mailboxes.clone(), shard_txs.clone()));
     for snaps in &own_snaps {
@@ -305,6 +316,7 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
         worker.set_ctrl_mailboxes(ctrl_mailboxes.clone());
         worker.set_io_offload(io_offload.clone());
         worker.set_group_ranges(group_ranges.clone());
+        worker.set_frozen_groups(frozen_groups.clone());
         worker.seed_own_snapshots(snaps);
         worker.seed_known_groups(known_groups.clone());
         handles.push(thread::spawn(move || worker.run_with_ctrl(rx, ctrl)));

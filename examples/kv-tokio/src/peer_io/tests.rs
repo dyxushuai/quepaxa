@@ -1,8 +1,18 @@
 use super::*;
-use crate::node::Ev;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc as tmpsc;
+
+use super::router::InboundSink;
+
+#[derive(Clone)]
+struct TestSink(tmpsc::Sender<(u32, PeerFrame)>);
+
+impl InboundSink for TestSink {
+    async fn deliver(&self, from: u32, frame: PeerFrame) -> bool {
+        self.0.send((from, frame)).await.is_ok()
+    }
+}
 
 #[tokio::test]
 async fn a_peer_connection_that_stops_draining_is_redialed() {
@@ -170,7 +180,7 @@ async fn frame_slab_never_reserves_from_untrusted_length_and_shrinks_after_overs
 async fn qxtp_preface_mismatch_closes_tcp_connection() {
     let (events, mut rx) = tmpsc::channel(8);
     let (mut client, server) = tokio::io::duplex(256);
-    let task = tokio::spawn(tcp::inbound(server, events));
+    let task = tokio::spawn(tcp::inbound_sink(server, TestSink(events)));
     client.write_all(b"BAD!1234").await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     assert!(rx.try_recv().is_err());
@@ -178,14 +188,14 @@ async fn qxtp_preface_mismatch_closes_tcp_connection() {
     // Wrong role (QUIC role on TCP) and bad proto_ver also close immediately.
     let (events, mut rx) = tmpsc::channel(8);
     let (mut client, server) = tokio::io::duplex(256);
-    let task = tokio::spawn(tcp::inbound(server, events));
+    let task = tokio::spawn(tcp::inbound_sink(server, TestSink(events)));
     client.write_all(&encode_preface(StreamRole::QuicControl)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
     assert!(rx.try_recv().is_err());
 
     let (events, mut rx) = tmpsc::channel(8);
     let (mut client, server) = tokio::io::duplex(256);
-    let task = tokio::spawn(tcp::inbound(server, events));
+    let task = tokio::spawn(tcp::inbound_sink(server, TestSink(events)));
     let mut bad_ver = encode_preface(StreamRole::TcpPeer);
     bad_ver[4] = QXTP_VERSION + 1;
     client.write_all(&bad_ver).await.unwrap();
@@ -258,7 +268,7 @@ async fn alpn_mismatch_rejected_on_tcp_mtls_and_quic() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(8);
-    spawn_tcp_inbound(listener, events, Some(&tls));
+    spawn_tcp_inbound_sink(listener, TestSink(events), Some(&tls), []);
 
     let raw = TcpStream::connect(addr).await.unwrap();
     let connector = TlsConnector::from(wrong_alpn_client.clone());
@@ -272,7 +282,7 @@ async fn alpn_mismatch_rejected_on_tcp_mtls_and_quic() {
     let (ep_server, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
     let addr1 = ep_server.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(8);
-    quic::spawn_quic_inbound(ep_server, events);
+    quic::spawn_quic_inbound_sink(ep_server, TestSink(events));
 
     let bad_qclient =
         quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(wrong_alpn_client).unwrap()));
@@ -290,7 +300,7 @@ async fn qxtp_preface_mismatch_closes_quic_connection() {
     let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls1).unwrap();
     let addr1 = ep1.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(8);
-    quic::spawn_quic_inbound(ep1, events);
+    quic::spawn_quic_inbound_sink(ep1, TestSink(events));
 
     let cases: [[u8; QXTP_LEN]; 3] = [
         *b"BAD!1234",
@@ -325,12 +335,12 @@ async fn tcp_mtls_custom_pem_and_quic_four_streams_with_slab_shrink() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(16);
-    spawn_tcp_inbound(listener, events, Some(tls2));
+    spawn_tcp_inbound_sink(listener, TestSink(events), Some(tls2), [1]);
     let (peers, _) = tcp_peers(1, [(1, "127.0.0.1:0".parse().unwrap()), (2, addr)], Some(tls1));
     let two_seg = Frame::from_parts(Bytes::from_static(b"QP\x05\x00"), Bytes::from(vec![0x3Cu8; 3072]));
     peers.send(2, PeerFrame::Msg(two_seg.clone()));
     let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
-    assert!(matches!(ev, Ev::Peer { from: 1, frame: PeerFrame::Msg(f) } if f == two_seg));
+    assert!(matches!(ev, (1, PeerFrame::Msg(f)) if f == two_seg));
 
     // 2. QUIC all 4 streams (`Control`, `Consensus`, `Bulk`, `Snapshot`) + 2-segment `write_chunks`
     //    + oversized `> 256 KiB` snapshot delivery (`FrameSlab` shrink on receiver).
@@ -338,7 +348,7 @@ async fn tcp_mtls_custom_pem_and_quic_four_streams_with_slab_shrink() {
     let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls1).unwrap();
     let addr1 = ep1.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(32);
-    quic::spawn_quic_inbound(ep1, events);
+    quic::spawn_quic_inbound_sink(ep1, TestSink(events));
     let qpeers = quic::quic_peers(0, &ep0, &client0, tls0, [(1, addr1)]);
 
     let wire_with_class = |class_code: u8, fill: u8, tail_len: usize| {
@@ -361,20 +371,10 @@ async fn tcp_mtls_custom_pem_and_quic_four_streams_with_slab_shrink() {
         let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
         got.push(ev);
     }
-    assert!(
-        got.iter().any(|e| matches!(e, Ev::Peer { from: 0, frame: PeerFrame::Msg(f) } if *f == ctrl_frame))
-    );
-    assert!(
-        got.iter()
-            .any(|e| matches!(e, Ev::Peer { from: 0, frame: PeerFrame::Msg(f) } if *f == consensus_frame))
-    );
-    assert!(
-        got.iter().any(|e| matches!(e, Ev::Peer { from: 0, frame: PeerFrame::Msg(f) } if *f == bulk_frame))
-    );
-    assert!(
-        got.iter()
-            .any(|e| matches!(e, Ev::Peer { from: 0, frame: PeerFrame::Snapshot(s) } if *s == big_snap))
-    );
+    assert!(got.iter().any(|e| matches!(e, (0, PeerFrame::Msg(f)) if *f == ctrl_frame)));
+    assert!(got.iter().any(|e| matches!(e, (0, PeerFrame::Msg(f)) if *f == consensus_frame)));
+    assert!(got.iter().any(|e| matches!(e, (0, PeerFrame::Msg(f)) if *f == bulk_frame)));
+    assert!(got.iter().any(|e| matches!(e, (0, PeerFrame::Snapshot(s)) if *s == big_snap)));
 
     // Direct FrameSlab check over quinn::RecvStream confirming capacity shrinks <= SHRINK_THRESHOLD.
     let (ep_a, client_a) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls0).unwrap();
@@ -407,21 +407,21 @@ async fn tcp_mtls_and_quic_four_streams_round_trip_two_segment_frames() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(16);
-    spawn_tcp_inbound(listener, events, Some(tls1));
+    spawn_tcp_inbound_sink(listener, TestSink(events), Some(tls1), [0]);
     let (peers, _) = tcp_peers(0, [(0, "127.0.0.1:0".parse().unwrap()), (1, addr)], Some(tls0));
     let two_seg = Frame::from_parts(Bytes::from_static(b"QP\x05\x00"), Bytes::from(vec![5u8; 4096]));
     peers.send(1, PeerFrame::Msg(two_seg.clone()));
     let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
-    assert!(matches!(ev, Ev::Peer { from: 0, frame: PeerFrame::Msg(f) } if f == two_seg));
+    assert!(matches!(ev, (0, PeerFrame::Msg(f)) if f == two_seg));
 
     // 2. QUIC 4 streams (`Control`, `Consensus`, `Bulk`, `Snapshot`) with mTLS SAN URI binding.
     let (ep0, client0) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls0).unwrap();
     let (ep1, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls1).unwrap();
     let addr1 = ep1.local_addr().unwrap();
     let (events, mut rx) = tmpsc::channel(16);
-    quic::spawn_quic_inbound(ep1, events);
+    quic::spawn_quic_inbound_sink(ep1, TestSink(events));
     let qpeers = quic::quic_peers(0, &ep0, &client0, tls0, [(1, addr1)]);
     qpeers.send(1, PeerFrame::Msg(two_seg.clone()));
     let ev = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
-    assert!(matches!(ev, Ev::Peer { from: 0, frame: PeerFrame::Msg(f) } if f == two_seg));
+    assert!(matches!(ev, (0, PeerFrame::Msg(f)) if f == two_seg));
 }

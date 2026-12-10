@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use quepaxa::{NodeId, Slot, Timestamp};
+use quepaxa::{Slot, Timestamp};
 use quepaxa_multi::{GroupId, GroupSpec, MultiError, SplitMarker};
 use tokio::sync::{mpsc as tmpsc, oneshot};
 
@@ -17,13 +17,9 @@ use super::ShardEv;
 use super::inbox::CtrlMailbox;
 use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, encode_group_snapshot_from_kv};
-use crate::storage::{SnapshotWriter, create_dir_durably, sync_dir};
+use crate::storage::SnapshotWriter;
 use crate::sync::{Arc, Condvar, Mutex, thread};
-
-const RANGE_MAGIC: [u8; 4] = *b"QRNG";
-const RANGE_VERSION: u16 = 2;
-const META_FLAG_FROZEN: u8 = 1 << 0;
-const META_FLAG_MEMBERS: u8 = 1 << 1;
+use crate::wal::fsutil::{create_dir_durably, sync_dir};
 
 pub(super) struct SplitSeedJob {
     pub(super) target_shard: usize,
@@ -284,134 +280,6 @@ fn save_snapshot_file(
     data: &[u8],
 ) -> io::Result<bool> {
     let dir = group_dir(data_dir, group);
-    crate::wal::recovery::create_dir_durably(&dir)?;
+    create_dir_durably(&dir)?;
     writers.entry(group).or_insert_with(|| SnapshotWriter::new(&dir)).save(through, data)
-}
-
-/// Encodes `GroupMeta` into a CRC32C-checksummed byte vector for atomic storage inside `QMSN`.
-#[must_use]
-pub fn encode_group_meta(meta: &GroupMeta) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&RANGE_MAGIC);
-    buf.extend_from_slice(&RANGE_VERSION.to_le_bytes());
-    let has_end = u8::from(meta.range.end.is_some());
-    let flags = (u8::from(meta.frozen_for_merge.is_some()) * META_FLAG_FROZEN)
-        | (u8::from(!meta.members.is_empty()) * META_FLAG_MEMBERS);
-    buf.push(has_end);
-    buf.push(flags);
-    buf.extend_from_slice(&(meta.range.start.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&meta.range.start);
-    if let Some(end) = &meta.range.end {
-        buf.extend_from_slice(&(end.len() as u32).to_le_bytes());
-        buf.extend_from_slice(end);
-    } else {
-        buf.extend_from_slice(&0u32.to_le_bytes());
-    }
-    buf.extend_from_slice(&(meta.completed_splits.len() as u32).to_le_bytes());
-    for (&id, &slot) in &meta.completed_splits {
-        buf.extend_from_slice(&id.to_le_bytes());
-        buf.extend_from_slice(&slot.to_le_bytes());
-    }
-    buf.extend_from_slice(&(meta.absorbed_sources.len() as u32).to_le_bytes());
-    for (&id, &slot) in &meta.absorbed_sources {
-        buf.extend_from_slice(&id.to_le_bytes());
-        buf.extend_from_slice(&slot.to_le_bytes());
-    }
-    if let Some(target) = meta.frozen_for_merge {
-        buf.extend_from_slice(&target.to_le_bytes());
-    }
-    if !meta.members.is_empty() {
-        buf.extend_from_slice(&(meta.members.len() as u32).to_le_bytes());
-        for m in &meta.members {
-            buf.extend_from_slice(&m.0.to_le_bytes());
-        }
-    }
-    let crc = crc32c::crc32c(&buf);
-    buf.extend_from_slice(&crc.to_le_bytes());
-    buf
-}
-
-/// Decodes a CRC32C-checksummed `GroupMeta` payload produced by [`encode_group_meta`].
-#[must_use]
-pub fn decode_group_meta(bytes: &[u8]) -> Option<GroupMeta> {
-    if bytes.len() < 16 {
-        return None;
-    }
-    let (body, crc_bytes) = bytes.split_at(bytes.len() - 4);
-    let expected_crc = u32::from_le_bytes(crc_bytes.try_into().ok()?);
-    if crc32c::crc32c(body) != expected_crc {
-        return None;
-    }
-    if body.get(0..4)? != RANGE_MAGIC || u16::from_le_bytes(body.get(4..6)?.try_into().ok()?) != RANGE_VERSION
-    {
-        return None;
-    }
-    let has_end = *body.get(6)? != 0;
-    let flags = *body.get(7)?;
-    if (flags & !(META_FLAG_FROZEN | META_FLAG_MEMBERS)) != 0 {
-        return None;
-    }
-    let mut pos = 8usize;
-    let take_u32 = |pos: &mut usize| -> Option<u32> {
-        let s = body.get(*pos..pos.checked_add(4)?)?;
-        *pos += 4;
-        Some(u32::from_le_bytes(s.try_into().ok()?))
-    };
-    let take_u64 = |pos: &mut usize| -> Option<u64> {
-        let s = body.get(*pos..pos.checked_add(8)?)?;
-        *pos += 8;
-        Some(u64::from_le_bytes(s.try_into().ok()?))
-    };
-    let start_len = take_u32(&mut pos)? as usize;
-    let start = body.get(pos..pos.checked_add(start_len)?)?.to_vec();
-    pos += start_len;
-    let end_len = take_u32(&mut pos)? as usize;
-    let end_bytes = body.get(pos..pos.checked_add(end_len)?)?.to_vec();
-    pos += end_len;
-    let end = has_end.then_some(end_bytes);
-
-    let split_count = take_u32(&mut pos)? as usize;
-    if split_count > body.len().saturating_sub(pos) / 16 {
-        return None;
-    }
-    let mut completed_splits = BTreeMap::new();
-    for _ in 0..split_count {
-        let id = take_u64(&mut pos)?;
-        let slot = take_u64(&mut pos)?;
-        completed_splits.insert(id, slot);
-    }
-    let absorb_count = take_u32(&mut pos)? as usize;
-    if absorb_count > body.len().saturating_sub(pos) / 16 {
-        return None;
-    }
-    let mut absorbed_sources = BTreeMap::new();
-    for _ in 0..absorb_count {
-        let id = take_u64(&mut pos)?;
-        let slot = take_u64(&mut pos)?;
-        absorbed_sources.insert(id, slot);
-    }
-    let frozen_for_merge = if (flags & META_FLAG_FROZEN) != 0 { Some(take_u64(&mut pos)?) } else { None };
-    let members = if (flags & META_FLAG_MEMBERS) != 0 {
-        let count = take_u32(&mut pos)? as usize;
-        if count > body.len().saturating_sub(pos) / 4 {
-            return None;
-        }
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(NodeId(take_u32(&mut pos)?));
-        }
-        out
-    } else {
-        Vec::new()
-    };
-    if pos != body.len() {
-        return None;
-    }
-    Some(GroupMeta {
-        range: crate::multi_apply::KeyRange { start, end },
-        completed_splits,
-        absorbed_sources,
-        frozen_for_merge,
-        members,
-    })
 }

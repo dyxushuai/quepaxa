@@ -20,8 +20,7 @@ use turmoil::net::{TcpListener, TcpStream};
 use crate::client::{Cmd, Failure, Reply};
 use crate::multi_node::{MultiNodeConfig, MultiNodeHandle, start_multi_node};
 use crate::ops::{Applied, RangeReq, Request, Response};
-use crate::peer_io::router::InboundRouter;
-use crate::peer_io::tcp::spawn_turmoil_inbound_routed;
+use crate::peer_io::tcp::spawn_turmoil_inbound_sink;
 use crate::peer_io::{Peers, peer_link};
 use crate::wal::format::segment_file_name;
 
@@ -118,7 +117,7 @@ impl NodeSlots {
         guard[node].as_ref().expect("node offline").merge_group(source, target)
     }
 
-    fn route_key(&self, node: usize, key: &[u8]) -> GroupId {
+    fn route_key(&self, node: usize, key: &[u8]) -> Result<GroupId, &'static str> {
         let guard = self.0.lock().unwrap();
         guard[node].as_ref().expect("node offline").route_key(key)
     }
@@ -286,7 +285,7 @@ fn host_start_node_with_bootstrap(
             mcfg.wal.segment_size = 64 * 1024;
             mcfg.wal.prefer_io_uring = false;
             let handle = start_multi_node(mcfg, peers)?;
-            spawn_turmoil_inbound_routed(listener, InboundRouter::Multi(handle.router()));
+            spawn_turmoil_inbound_sink(listener, handle.router());
             slots.set(id as usize, handle);
             std::future::pending::<turmoil::Result>().await
         }
