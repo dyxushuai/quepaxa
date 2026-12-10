@@ -1,10 +1,10 @@
 diff --git a/crates/quepaxa/src/replica/api.rs b/crates/quepaxa/src/replica/api.rs
 --- a/crates/quepaxa/src/replica/api.rs
 +++ b/crates/quepaxa/src/replica/api.rs
-@@ -297,7 +297,8 @@
-     pub fn propose_leader_order(&mut self, now: Timestamp, order: Vec<NodeId>) -> Result<ProposalId, Error> {
+@@ -278,8 +278,9 @@
+             LeaderOrder::by_id(&members)?
+         };
          self.check_no_change_pending()?;
-         let validated = LeaderOrder::try_new(self.log_state.committed_members(), order)?;
 -        let change =
 -            crate::schedule::encode_change(self.log_state.schedule().generation(), validated.as_slice());
 +        let mut order = validated.as_slice().to_vec();
@@ -12,3 +12,4 @@ diff --git a/crates/quepaxa/src/replica/api.rs b/crates/quepaxa/src/replica/api.
 +        let change = crate::schedule::encode_change(self.log_state.schedule().generation(), &order);
          self.enqueue(now, change, Kind::Reconfigure)
      }
+ 

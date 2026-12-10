@@ -64,4 +64,4 @@ retire-on-committed	-	cargo nextest run --no-fail-fast -p quepaxa content_tests	
 multi-router-tombstone-bypass	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test mutant_kills shard_for_distributes	assertion failed: r\.is_tombstoned
 multi-window-over-budget	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test mutant_kills window_coordinator_and_rtt_cache	left: \(GroupId\(1\), [0-9]+\)|assertion `left == right` failed
 multi-snapshot-budget-fifo-bypass	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test multi_shard snapshot_budget_oversized	budget\.request\(small_tail\)\.is_none\(\)
-multi-shard-idle-deadline-leak	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test multi_group same_seed_multi_sim	violates `is_idle\(\) ==> next_deadline\(\)\.is_none\(\)`
+multi-shard-idle-deadline-leak	-	cargo nextest run --no-fail-fast -p quepaxa-multi --test multi_shard idle_quiescence_across_many_groups_and_out_of_order_persists	assertion failed: shard\.is_idle\(\)
