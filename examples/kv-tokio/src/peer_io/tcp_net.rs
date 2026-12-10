@@ -193,7 +193,10 @@ pub fn spawn_tcp_inbound_routed(listener: TcpListener, router: InboundRouter, tl
 
 /// Accepts incoming Tokio TCP (or mTLS-over-TCP) peer connections into `router` with dedicated
 /// slot reservation for `configured_peers` (M4, K7, K15).
-#[cfg_attr(not(test), expect(dead_code, reason = "wired by Wave 3 callers outside Wave 1C scope"))]
+#[cfg_attr(
+    any(not(test), feature = "shuttle"),
+    expect(dead_code, reason = "wired by Wave 3 callers outside Wave 1C scope")
+)]
 pub fn spawn_tcp_inbound_with_peers(
     listener: TcpListener,
     router: InboundRouter,
