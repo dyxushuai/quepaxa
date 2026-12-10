@@ -134,7 +134,7 @@ impl MultiState {
         let batch_id = pb.id;
         let generation = self.nodes[node_idx].generation;
         for gp in &pb.groups {
-            if gp.replace
+            if gp.mode.is_replace()
                 && let Some(snap) = self.nodes[node_idx].snapshots.get(&gp.group).cloned()
             {
                 self.nodes[node_idx].pending_replace_snaps.insert((gp.group, gp.persist_id), snap);
@@ -220,14 +220,14 @@ impl MultiState {
                 self.nodes[node].pending_replace_snaps.remove(&(gp.group, gp.persist_id));
                 continue;
             }
-            if gp.replace
+            if gp.mode.is_replace()
                 && let Some(snap) = self.nodes[node].pending_replace_snaps.remove(&(gp.group, gp.persist_id))
             {
                 self.nodes[node].wal_snap.insert(gp.group, snap);
             }
             let has_records = !gp.records.is_empty();
             let wal = self.nodes[node].wal.entry(gp.group).or_default();
-            if gp.replace {
+            if gp.mode.is_replace() {
                 wal.clear();
             }
             wal.extend(gp.records.into_iter().map(Frame::into_bytes));

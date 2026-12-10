@@ -511,11 +511,13 @@ fn split_group_validates_known_child_and_members_before_begin_split() {
     ));
     assert!(matches!(
         send_split(GroupId(2), Vec::new()),
-        Err(MultiError::InvalidConfig("split members must not be empty"))
+        Err(MultiError::Replica(quepaxa::Error::InvalidMembership(quepaxa::MembershipError::EmptyMembers)))
     ));
     assert!(matches!(
         send_split(GroupId(2), vec![NodeId(0), NodeId(1), NodeId(0)]),
-        Err(MultiError::InvalidConfig("duplicate split member"))
+        Err(MultiError::Replica(quepaxa::Error::InvalidMembership(
+            quepaxa::MembershipError::DuplicateMember
+        )))
     ));
     assert!(worker.pending_splits.is_empty());
     assert_eq!(worker.applier.group_range(GroupId(1)), Some(KeyRange::default()));

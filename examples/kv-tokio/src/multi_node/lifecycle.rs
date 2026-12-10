@@ -183,17 +183,14 @@ impl ShardWorker {
         }
         let child_spec = self.build_child_spec(ps.child, &seed.meta.members);
         let child_shard = shard_for_group(ps.child, self.num_shards);
-        let (marker, parent_opt) = if child_shard == self.shard_id.0 as usize {
-            (None, Some(parent))
-        } else {
-            match self.shard.take_split_marker(parent, ps.child) {
-                Ok(m) => (Some(m), None),
-                Err(e) => {
-                    let _ = ps.reply.send(Err(e));
-                    return;
-                }
+        let marker = match self.shard.take_split_marker(parent, ps.child) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                let _ = ps.reply.send(Err(e));
+                return;
             }
         };
+        let parent_opt = None;
         self.known_groups.insert(ps.child);
         self.in_flight_child_splits.insert((parent, ps.child));
         self.io_offload.submit(IoJob::SaveSplitSeed(Box::new(SplitSeedJob {
@@ -276,7 +273,7 @@ impl ShardWorker {
         }
         let res = match marker {
             Some(ref m) => self.shard.complete_split_with_marker(now, m, spec, SplitInit::Fresh),
-            None => self.shard.complete_split(now, parent, spec, SplitInit::Fresh),
+            None => self.shard.complete_split_follower(now, spec, SplitInit::Fresh),
         };
         let mut parent_keep_known = true;
         if res.is_ok() {
@@ -310,7 +307,7 @@ impl ShardWorker {
         reply: oneshot::Sender<Result<(), MultiError>>,
     ) {
         if source == target {
-            let _ = reply.send(Err(MultiError::InvalidConfig("merge source and target must differ")));
+            let _ = reply.send(Err(MultiError::SelfMerge));
             return;
         }
         if self.pending_merge_freezes.contains_key(&source) || self.pending_merges.contains_key(&source) {

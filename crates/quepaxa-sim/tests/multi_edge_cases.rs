@@ -5,9 +5,7 @@ use std::collections::VecDeque;
 
 use bytes::Bytes;
 use quepaxa::{Config, DropReason, Frame, NodeId, Slot, Timestamp};
-use quepaxa_multi::{
-    GroupId, GroupSpec, MultiAction, MultiError, MultiShard, MultiShardConfig, ShardId, SplitInit,
-};
+use quepaxa_multi::{GroupId, GroupSpec, MultiAction, MultiError, MultiShard, MultiShardConfig, ShardId};
 use quepaxa_sim::multi::{MultiSim, MultiSimConfig};
 
 const MS: u64 = 1_000_000;
@@ -30,7 +28,7 @@ fn drain_to_wal(shard: &mut MultiShard, wal: &mut Vec<Bytes>, now: Timestamp) ->
         for a in out.drain(..) {
             if let MultiAction::Persist(ref pb) = a {
                 for gp in &pb.groups {
-                    if gp.replace {
+                    if gp.mode.is_replace() {
                         wal.clear();
                     }
                     wal.extend(gp.records.iter().cloned().map(Frame::into_bytes));
@@ -78,7 +76,9 @@ fn compact_group_resets_durable_bytes_cooldown_and_replays_replace_wal() {
     let checkpoint_bytes: u64 = compact_actions
         .iter()
         .find_map(|a| match a {
-            MultiAction::Persist(pb) if pb.groups.iter().all(|g| g.replace) => Some(pb.total_bytes()),
+            MultiAction::Persist(pb) if pb.groups.iter().all(|g| g.mode.is_replace()) => {
+                Some(pb.total_bytes())
+            }
             _ => None,
         })
         .expect("compact_group must emit replace:true PersistBatch");
@@ -121,15 +121,7 @@ fn split_and_merge_aborts_conflicts_invalid_states_and_fence_group() {
         shard.begin_merge_drain(Timestamp(10), g_split, target),
         Err(MultiError::LifecycleConflict(g_split))
     );
-    assert_eq!(
-        shard.complete_split(
-            Timestamp(10),
-            Some(g_split),
-            GroupSpec::new(child, Config::new(child.to_cluster_id(), NodeId(0), vec![NodeId(0)], [9; 32])),
-            SplitInit::Fresh
-        ),
-        Err(MultiError::InvalidLifecycleState(g_split))
-    );
+    assert_eq!(shard.take_split_marker(g_split, child), Err(MultiError::InvalidLifecycleState(g_split)));
 
     // fence_group on g_split aborts split with SplitAborted(Fenced) without fencing g_healthy.
     shard.fence_group(Timestamp(11), g_split).unwrap();

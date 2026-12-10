@@ -48,7 +48,7 @@ fn gp(group: u64, persist_id: u64, replace: bool, payloads: &[&[u8]]) -> GroupPe
     GroupPersist {
         group: GroupId(group),
         persist_id: PersistId(persist_id),
-        replace,
+        mode: if replace { quepaxa::PersistMode::Replace } else { quepaxa::PersistMode::Append },
         records: payloads.iter().map(|p| frame(p)).collect(),
     }
 }

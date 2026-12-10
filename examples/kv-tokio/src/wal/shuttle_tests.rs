@@ -90,7 +90,7 @@ fn batch(shard: u32, bid: u64, group: u64, size: usize) -> PersistBatch {
         groups: vec![GroupPersist {
             group: GroupId(group),
             persist_id: PersistId(bid),
-            replace: false,
+            mode: quepaxa::PersistMode::Append,
             records: vec![Frame::from_bytes(Bytes::from(vec![shard as u8 + 1; size]))],
         }],
     }

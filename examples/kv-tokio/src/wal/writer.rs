@@ -230,7 +230,7 @@ impl<B: WalBackend> WalWriter<B> {
                 .map(|g| BatchGroupRef {
                     group: g.group,
                     persist_id: g.persist_id,
-                    replace: g.replace,
+                    replace: g.mode.is_replace(),
                     removed: false,
                     records: &g.records,
                 })
@@ -257,7 +257,7 @@ impl<B: WalBackend> WalWriter<B> {
         let seg = self.head_seq;
         for (_, batch) in batches {
             for g in &batch.groups {
-                self.note_group_written(g.group, g.replace, seg);
+                self.note_group_written(g.group, g.mode.is_replace(), seg);
             }
         }
         Ok(())

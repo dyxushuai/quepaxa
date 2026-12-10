@@ -66,19 +66,30 @@ impl MultiState {
             .expect("split child baseline must match agreed parent state");
         let c_shard = shard_for_group(child, self.cfg.shards_per_node);
 
+        let p_shard = shard_for_group(parent, self.cfg.shards_per_node);
         for nidx in 0..self.nodes.len() {
             let spec = self.build_group_spec(child, nidx, &members, &order, GroupPriority::Normal);
             self.nodes[nidx].live_specs.insert(child, spec.clone());
             self.nodes[nidx].wal.entry(child).or_default();
 
             if !self.nodes[nidx].crashed {
-                let p_opt = (shard_for_group(parent, self.cfg.shards_per_node) == c_shard
-                    && self.nodes[nidx].shards[c_shard].contains_group(parent))
-                .then_some(parent);
-                if self.nodes[nidx].shards[c_shard]
-                    .complete_split(Timestamp(clock.now), p_opt, spec, SplitInit::Fresh)
-                    .is_ok()
-                {
+                let res = if nidx == node_idx {
+                    self.nodes[nidx].shards[p_shard].take_split_marker(parent, child).and_then(|marker| {
+                        self.nodes[nidx].shards[c_shard].complete_split_with_marker(
+                            Timestamp(clock.now),
+                            &marker,
+                            spec,
+                            SplitInit::Fresh,
+                        )
+                    })
+                } else {
+                    self.nodes[nidx].shards[c_shard].complete_split_follower(
+                        Timestamp(clock.now),
+                        spec,
+                        SplitInit::Fresh,
+                    )
+                };
+                if res.is_ok() {
                     self.report.splits_completed += 1;
                     self.drain_shard(clock, nidx, c_shard)?;
                 }
@@ -206,7 +217,7 @@ impl MultiState {
                 if self.nodes[node_idx].tombstoned.contains(&gp.group) {
                     continue;
                 }
-                if gp.replace {
+                if gp.mode.is_replace() {
                     let snap = self.nodes[node_idx].pending_replace_snaps.remove(&(gp.group, gp.persist_id));
                     if self.rng.below(2) == 0 {
                         halted_groups.remove(&gp.group);

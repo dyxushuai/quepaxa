@@ -255,15 +255,21 @@ impl ShardWorker {
                     return;
                 }
                 if members.is_empty() {
-                    let _ = reply.send(Err(MultiError::InvalidConfig("split members must not be empty")));
+                    let _ = reply.send(Err(MultiError::Replica(quepaxa::Error::InvalidMembership(
+                        quepaxa::MembershipError::EmptyMembers,
+                    ))));
                     return;
                 }
                 if members.iter().enumerate().any(|(i, m)| members[i + 1..].contains(m)) {
-                    let _ = reply.send(Err(MultiError::InvalidConfig("duplicate split member")));
+                    let _ = reply.send(Err(MultiError::Replica(quepaxa::Error::InvalidMembership(
+                        quepaxa::MembershipError::DuplicateMember,
+                    ))));
                     return;
                 }
                 if self.applier.can_split(parent, &split_key) == Some(false) {
-                    let _ = reply.send(Err(MultiError::InvalidConfig("split key outside parent range")));
+                    let _ = reply.send(Err(MultiError::Replica(quepaxa::Error::OutOfRange(
+                        "split key outside parent range",
+                    ))));
                     return;
                 }
                 let raw_members: Vec<u32> = members.iter().map(|m| m.0).collect();

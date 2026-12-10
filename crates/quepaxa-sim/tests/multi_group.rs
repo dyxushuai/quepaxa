@@ -301,9 +301,15 @@ fn apply_site_split_and_three_phase_merge_preserve_kv_state() {
     // Both coordinator (node 0, SplitState::Ready) and followers (nodes 1,2, apply-site) complete split.
     let mut kv_child =
         BTreeMap::from([(b'0', Bytes::from_static(b"k0:a")), (b'1', Bytes::from_static(b"k1:b"))]);
+    let marker = nodes[0].take_split_marker(parent, child).unwrap();
     for (i, s) in nodes.iter_mut().enumerate() {
         let c = Config::new(child.to_cluster_id(), NodeId(i as u32), members.clone(), [i as u8 + 31; 32]);
-        s.complete_split(Timestamp(20), Some(parent), GroupSpec::new(child, c), SplitInit::Fresh).unwrap();
+        let spec = GroupSpec::new(child, c);
+        if i == 0 {
+            s.complete_split_with_marker(Timestamp(20), &marker, spec, SplitInit::Fresh).unwrap();
+        } else {
+            s.complete_split_follower(Timestamp(20), spec, SplitInit::Fresh).unwrap();
+        }
     }
     step_cluster(&mut nodes, Timestamp(20));
     let _ = nodes[2].propose(Timestamp(21), child, Bytes::from_static(b"k2:c")).unwrap();

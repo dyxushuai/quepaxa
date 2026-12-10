@@ -71,7 +71,7 @@ fn seed_one_batch(dir: &Path) -> (PathBuf, usize) {
                 groups: vec![GroupPersist {
                     group: GroupId(1),
                     persist_id: PersistId(1),
-                    replace: false,
+                    mode: quepaxa::PersistMode::Append,
                     records: vec![Frame::from_bytes(Bytes::from_static(b"committed"))],
                 }],
             },
