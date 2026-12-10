@@ -143,9 +143,8 @@ pub(super) struct Entries {
     /// Own entries that entered and left, for E2 (`checks.rs`).
     #[cfg(any(test, quepaxa_model))]
     flow: (u64, u64),
-    /// Suspected entry combinations seen, for verification only (`checks.rs`).
-    #[cfg(quepaxa_model)]
-    pub(super) probes: checks::Probes,
+    /// Suspected entry combinations seen, for verification only (`probe.rs`).
+    pub(super) probes: crate::probe::EntryProbes,
 }
 
 /// The counters follow from the rest, or from history (`prune_due`), and the probes only
@@ -195,8 +194,7 @@ impl Entries {
             prune_due: false,
             #[cfg(any(test, quepaxa_model))]
             flow: (0, 0),
-            #[cfg(quepaxa_model)]
-            probes: checks::Probes::default(),
+            probes: Default::default(),
         }
     }
 
@@ -399,11 +397,15 @@ impl Entries {
         bytes_cap: usize,
         now: Timestamp,
     ) -> bool {
-        #[cfg(quepaxa_model)]
-        {
-            let own = pieces.iter().filter(|p| matches!(p, Piece::Entry(i) if self.mine(i)));
-            self.probes.d3 += own.count() as u64;
-        }
+        let (me, inc) = (self.me, self.incarnation);
+        self.probes.record_d3(|| {
+            pieces
+                .iter()
+                .filter(
+                    |p| matches!(p, Piece::Entry(i) if i.entry.origin == me && i.entry.incarnation == inc),
+                )
+                .count() as u64
+        });
         let queued = if to_pending { self.pending.len() } else { self.relayed.len() };
         let incoming_bytes: usize = pieces.iter().map(batch::piece_weight).sum();
         let queued_bytes = usize::try_from(if to_pending { self.pending_bytes } else { self.relayed_bytes })
@@ -473,10 +475,7 @@ impl Entries {
             let earlier = self.forwarded.insert(id, (i.clone(), now));
             if let Some((_, old_at)) = earlier {
                 self.forwarded_by_time.remove(&(old_at, id));
-                #[cfg(quepaxa_model)]
-                if old_at < now {
-                    self.probes.d2_restarts += 1;
-                }
+                self.probes.record_d2_restart(|| old_at < now);
             }
             self.forwarded_by_time.insert((now, id));
             true

@@ -7,6 +7,7 @@ use bytes::Bytes;
 use super::Replica;
 use crate::api::{Action, Error, Input, MemberView, Metrics};
 use crate::batch::{self, Entry, Item, Kind};
+use crate::schedule::LeaderOrder;
 use crate::types::{NodeId, ProposalId, READ_ID_BASE, Slot, Timestamp};
 
 impl Replica {
@@ -49,7 +50,7 @@ impl Replica {
     /// Number of slots this replica currently drives concurrently (`1..=cfg.max_in_flight_slots`).
     #[must_use]
     pub fn in_flight_slots(&self) -> u32 {
-        self.in_flight_slots
+        self.window.active()
     }
 
     /// Sets how many slots this replica drives concurrently, within `1..=cfg.max_in_flight_slots`.
@@ -61,19 +62,16 @@ impl Replica {
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidConfig`] if `slots` is `0` or exceeds `Config::max_in_flight_slots`.
+    /// - [`Error::OutOfRange`] if `slots` is `0` or exceeds `Config::max_in_flight_slots`.
     pub fn set_in_flight_slots(&mut self, slots: u32) -> Result<(), Error> {
         if slots == 0 {
-            return Err(Error::InvalidConfig("in_flight_slots must be positive"));
+            return Err(Error::OutOfRange("in_flight_slots must be positive"));
         }
-        if slots > self.cfg.max_in_flight_slots {
-            return Err(Error::InvalidConfig("in_flight_slots must not exceed max_in_flight_slots"));
+        if slots > self.cfg.as_config().max_in_flight_slots {
+            return Err(Error::OutOfRange("in_flight_slots must not exceed max_in_flight_slots"));
         }
-        self.in_flight_slots = slots;
+        self.window.set_active(slots, self.now);
         self.metrics.in_flight_slots = u64::from(slots);
-        if let Some(t) = &mut self.tuner {
-            t.reset(slots, self.now);
-        }
         Ok(())
     }
 
@@ -109,6 +107,20 @@ impl Replica {
         self.phase.fenced()
     }
 
+    /// Permanently fences the replica, dropping all pending proposals and reads, stopping
+    /// background timers, and discarding queued writes and sends.
+    ///
+    /// Leaves the replica in the same fenced state as [`Input::StorageFailed`]. Subsequent
+    /// proposals and state-mutating calls fail with [`Error::Fenced`], and any
+    /// [`Action::Dropped`] actions are queued for [`Replica::poll_actions`].
+    pub fn fence(&mut self) {
+        if self.phase.fenced() {
+            return;
+        }
+        self.fence_inner();
+        self.flush();
+    }
+
     /// Whether this replica has no pending work, undrained actions, in-flight durability writes,
     /// active timers, or unemitted commits, and can sleep until the next external call.
     ///
@@ -137,10 +149,11 @@ impl Replica {
     /// `peer` observed at `now`.
     ///
     /// Used by multi-group hosts that probe each physical peer once per node rather than per
-    /// group (typically with [`Config::probe_peer_rtt`](crate::Config::probe_peer_rtt) set to
-    /// `false`). Updates local `self -> peer` placement RTT (when `placement` is enabled) and
-    /// seeds cold `request_rtt` before the first slot completes, without mutating consensus
-    /// safety state or queuing [`Action`]s.
+    /// group (typically with [`PlacementConfig::rtt_source`](crate::PlacementConfig::rtt_source)
+    /// set to [`RttSource::Injected`](crate::RttSource::Injected)). Updates local
+    /// `self -> peer` placement RTT (when `placement` is enabled) and seeds cold
+    /// `request_rtt` before the first slot completes, without mutating consensus safety
+    /// state or queuing [`Action`]s.
     pub fn note_peer_rtt(&mut self, now: Timestamp, peer: NodeId, rtt_ns: u64) {
         if self.phase.fenced() || peer == self.me {
             return;
@@ -149,17 +162,14 @@ impl Replica {
         if let Some(p) = &mut self.placement {
             p.note_rtt(now, peer, rtt_ns);
         }
-        if (self.request_rtt.is_none() || self.request_rtt_seeded)
-            && self.log_state.committed_members().contains(&peer)
-        {
+        if self.pacing.can_seed_rtt() && self.log_state.committed_members().contains(&peer) {
             let members = self.log_state.committed_members();
             let seeded = match &self.placement {
                 Some(p) => p.quorum_rtt_estimate(self.now, self.me, members),
-                None => Some(self.request_rtt.map_or(rtt_ns, |prev| prev.max(rtt_ns))),
+                None => Some(self.pacing.request_rtt().map_or(rtt_ns, |prev| prev.max(rtt_ns))),
             };
             if let Some(rtt) = seeded {
-                self.request_rtt = Some(rtt.min(self.cfg.hedge_max));
-                self.request_rtt_seeded = true;
+                self.pacing.seed(rtt.min(self.cfg.hedge_max_ns()));
             }
         }
     }
@@ -243,7 +253,7 @@ impl Replica {
     ///
     /// - [`Error::ReconfigurationPending`] while a change (decided, or proposed here) has
     ///   not taken effect.
-    /// - [`Error::InvalidConfig`] if `members` is empty, has duplicates or more than 1024
+    /// - [`Error::InvalidMembership`] if `members` is empty, has duplicates or more than 1024
     ///   ids, or `leader_order` is not a permutation of `members`.
     /// - As [`Replica::propose`] otherwise.
     pub fn propose_reconfiguration(
@@ -252,33 +262,24 @@ impl Replica {
         members: Vec<NodeId>,
         leader_order: Vec<NodeId>,
     ) -> Result<ProposalId, Error> {
-        let mut by_id = members.clone();
-        by_id.sort_unstable();
-        by_id.dedup();
-        if members.is_empty() || by_id.len() != members.len() || members.len() > crate::schedule::MAX_MEMBERS
-        {
-            return Err(Error::InvalidConfig("members must be non-empty and unique"));
-        }
-        let order = if !leader_order.is_empty() {
-            leader_order
+        let validated = if !leader_order.is_empty() {
+            LeaderOrder::try_new(&members, leader_order)?
         } else if let Some(p) = &self.placement {
             // Placement owns the order: members that stay are ranked by cost (as last
             // scheduled for ties and for those without one, a rotation not yet in force
             // included), so the change itself puts the best-placed member first; new ones,
             // never measured, go last.
+            let by_id = LeaderOrder::validate_members(&members)?;
             let committed = Slot(self.log_state.committed());
             let in_force = self.log_state.schedule().member_sets_from(committed).last().unwrap_or_default();
-            p.placed_order(self.now, self.me, in_force, &by_id)
+            let order = p.placed_order(self.now, self.me, in_force, &by_id);
+            LeaderOrder::try_new_with_sorted(&by_id, order)?
         } else {
-            by_id.clone()
+            LeaderOrder::by_id(&members)?
         };
-        let mut sorted = order.clone();
-        sorted.sort_unstable();
-        if sorted != by_id {
-            return Err(Error::InvalidConfig("leader_order must list every member exactly once"));
-        }
         self.check_no_change_pending()?;
-        let change = crate::schedule::encode_change(self.log_state.schedule().generation(), &order);
+        let change =
+            crate::schedule::encode_change(self.log_state.schedule().generation(), validated.as_slice());
         self.enqueue(now, change, Kind::Reconfigure)
     }
 
@@ -291,18 +292,14 @@ impl Replica {
     ///
     /// - [`Error::ReconfigurationPending`] while a change (decided, or proposed here) has
     ///   not taken effect.
-    /// - [`Error::InvalidConfig`] if `order` is not a permutation of the members in force.
+    /// - [`Error::InvalidMembership`] if `order` is not a permutation of the members in force.
     /// - As [`Replica::propose`] otherwise.
     pub fn propose_leader_order(&mut self, now: Timestamp, order: Vec<NodeId>) -> Result<ProposalId, Error> {
         self.check_no_change_pending()?;
-        let mut in_force = self.log_state.committed_members().to_vec();
-        in_force.sort_unstable();
-        let mut given = order.clone();
-        given.sort_unstable();
-        if given != in_force {
-            return Err(Error::InvalidConfig("order must list every member in force exactly once"));
-        }
-        self.propose_reconfiguration(now, order.clone(), order)
+        let validated = LeaderOrder::try_new(self.log_state.committed_members(), order)?;
+        let change =
+            crate::schedule::encode_change(self.log_state.schedule().generation(), validated.as_slice());
+        self.enqueue(now, change, Kind::Reconfigure)
     }
 
     fn check_no_change_pending(&self) -> Result<(), Error> {
@@ -325,7 +322,8 @@ impl Replica {
         if self.phase.fenced() {
             return Err(Error::Fenced);
         }
-        if self.entries.own_len() + self.reads.len() >= self.cfg.max_outstanding_proposals as usize {
+        let cfg = self.cfg.as_config();
+        if self.entries.own_len() + self.reads.len() >= cfg.max_outstanding_proposals as usize {
             return Err(Error::Busy);
         }
         if self.next_proposal >= READ_ID_BASE {
@@ -334,11 +332,11 @@ impl Replica {
         let id = ProposalId(self.next_proposal);
         let item =
             Item { entry: Entry { origin: self.me, incarnation: self.incarnation, id, payload }, kind };
-        if !batch::fits_alone(&item, self.cfg.max_batch_bytes as usize) {
+        if !batch::fits_alone(&item, cfg.max_batch_bytes as usize) {
             return Err(Error::PayloadTooLarge);
         }
         let weight = batch::piece_weight(&crate::batch::Piece::Entry(item.clone()));
-        if self.entries.own_bytes().saturating_add(weight) > self.cfg.outstanding_bytes_cap() {
+        if self.entries.own_bytes().saturating_add(weight) > cfg.outstanding_bytes_cap() {
             return Err(Error::Busy);
         }
         self.next_proposal += 1;
@@ -370,7 +368,7 @@ impl Replica {
         match input {
             Input::Message(bytes) => self.on_message(&bytes),
             Input::Persisted(id) => self.on_persisted(id)?,
-            Input::StorageFailed(_) => self.fence(),
+            Input::StorageFailed => self.fence_inner(),
         }
         self.pump();
         self.flush();

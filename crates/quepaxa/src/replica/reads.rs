@@ -114,7 +114,9 @@ impl Replica {
         if self.phase.fenced() {
             return Err(Error::Fenced);
         }
-        if self.entries.own_len() + self.reads.len() >= self.cfg.max_outstanding_proposals as usize {
+        if self.entries.own_len() + self.reads.len()
+            >= self.cfg.as_config().max_outstanding_proposals as usize
+        {
             return Err(Error::Busy);
         }
         if self.reads.next_id >= READ_ID_BASE {
@@ -193,7 +195,7 @@ impl Replica {
         let members = self.log_state.schedule().read_members_union(Slot(self.log_state.committed())).to_vec();
         let asked: BTreeSet<NodeId> = members.iter().copied().collect();
         let reads = mem::take(&mut self.reads.queued);
-        let resend_at = self.now.after(self.cfg.retransmit_interval);
+        let resend_at = self.now.after(self.cfg.retransmit_interval_ns());
         self.reads.round =
             Some(Round { number, reads, asked, answers: BTreeMap::new(), started_at: self.now, resend_at });
         self.ask(number, members);
@@ -222,7 +224,7 @@ impl Replica {
     /// Asks again the members that have not answered the round in flight.
     pub(super) fn resend_reads(&mut self) {
         let Some(round) = self.reads.round.as_mut().filter(|r| r.resend_at <= self.now) else { return };
-        round.resend_at = self.now.after(self.cfg.retransmit_interval);
+        round.resend_at = self.now.after(self.cfg.retransmit_interval_ns());
         let number = round.number;
         let silent: Vec<NodeId> =
             round.asked.iter().copied().filter(|m| !round.answers.contains_key(m)).collect();

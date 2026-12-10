@@ -10,7 +10,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::mem;
 
-use crate::api::{Action, Error, Outbound};
+use crate::api::{Action, Error, Outbound, PersistMode};
 use crate::codec::coalesce_outbound;
 use crate::frame::Frame;
 use crate::types::PersistId;
@@ -53,11 +53,11 @@ impl PendingWrites {
         }
     }
 
-    fn take_with_replace(&mut self) -> (Vec<Frame>, bool) {
+    fn take_with_mode(&mut self) -> (Vec<Frame>, PersistMode) {
         match mem::take(self) {
-            Self::Empty => (Vec::new(), false),
-            Self::Append(w) => (w, false),
-            Self::Replace(w) => (w, true),
+            Self::Empty => (Vec::new(), PersistMode::Append),
+            Self::Append(w) => (w, PersistMode::Append),
+            Self::Replace(w) => (w, PersistMode::Replace),
         }
     }
 }
@@ -158,8 +158,8 @@ impl<E> Gate<E> {
         self.next_persist += 1;
         let gated = mem::take(&mut self.gated);
         let then = if gated.len() > 1 { coalesce_outbound(gated, self.max_packet_bytes) } else { gated };
-        let (records, replace) = self.writes.take_with_replace();
-        actions.push(Action::Persist { id: PersistId(id), records, then, replace });
+        let (records, mode) = self.writes.take_with_mode();
+        actions.push(Action::Persist { id: PersistId(id), records, then, mode });
         self.in_flight.push_back(InFlight { id, effects: mem::take(&mut self.effects), parked: Vec::new() });
     }
 
@@ -326,7 +326,7 @@ mod tests {
         g.flush(&mut a);
         let replace: Vec<_> = a
             .iter()
-            .filter_map(|a| if let Action::Persist { replace, .. } = a { Some(*replace) } else { None })
+            .filter_map(|a| if let Action::Persist { mode, .. } = a { Some(mode.is_replace()) } else { None })
             .collect();
         assert_eq!(replace, [true, false]);
         assert_eq!(persists(&a).iter().map(|p| p.1).collect::<Vec<_>>(), [2, 1]);

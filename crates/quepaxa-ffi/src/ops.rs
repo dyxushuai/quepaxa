@@ -223,8 +223,8 @@ pub unsafe extern "C" fn qpx_persisted(h: *mut qpx_replica, now_ns: u64, id: u64
 /// # Safety
 /// `h` must be a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn qpx_storage_failed(h: *mut qpx_replica, now_ns: u64, id: u64) -> i32 {
-    mutate(h, |r| r.handle(Timestamp(now_ns), quepaxa::Input::StorageFailed(PersistId(id))))
+pub unsafe extern "C" fn qpx_storage_failed(h: *mut qpx_replica, now_ns: u64, _id: u64) -> i32 {
+    mutate(h, |r| r.handle(Timestamp(now_ns), quepaxa::Input::StorageFailed))
 }
 
 /// Fires timers due at `now_ns`.

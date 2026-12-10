@@ -3,6 +3,7 @@
 use bytes::Bytes;
 
 use super::*;
+use crate::api::{Config, Input, Outbound};
 use crate::codec::{Body, Envelope, FLAG_BROADCAST, Message, Packet, WIRE_VERSION};
 use crate::core_state::CoreState;
 use crate::durable::Record;

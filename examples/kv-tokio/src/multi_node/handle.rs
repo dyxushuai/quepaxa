@@ -273,10 +273,10 @@ pub fn group_config_for(base: &Config, group: GroupId) -> Config {
     cfg.max_batch_bytes = base.max_batch_bytes;
     cfg.max_outstanding_proposals = base.max_outstanding_proposals;
     cfg.content_cache_bytes = base.content_cache_bytes;
-    cfg.placement = base.placement;
-    cfg.placement_sustain = base.placement_sustain;
-    cfg.placement_hold = base.placement_hold;
+    cfg.placement = base.placement.map(|mut p| {
+        p.rtt_source = quepaxa::RttSource::Injected;
+        p
+    });
     cfg.follow_interval = base.follow_interval;
-    cfg.probe_peer_rtt = false;
     cfg
 }

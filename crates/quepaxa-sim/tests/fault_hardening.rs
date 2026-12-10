@@ -163,9 +163,9 @@ fn drive_single_node_log() -> (Config, Vec<Bytes>, Bytes, Slot) {
                 break;
             }
             for a in actions.drain(..) {
-                if let Action::Persist { id, records, replace, .. } = a {
+                if let Action::Persist { id, records, mode, .. } = a {
                     let bytes: Vec<Bytes> = records.into_iter().map(Frame::into_bytes).collect();
-                    if replace {
+                    if mode.is_replace() {
                         *disk_log = bytes;
                     } else {
                         disk_log.extend(bytes);
@@ -268,7 +268,7 @@ fn byte_level_torn_tail_recovers_prefix_and_mid_file_or_core_state_corruption_re
     let compacted_records: Vec<Bytes> = acts
         .into_iter()
         .find_map(|a| match a {
-            Action::Persist { records, replace: true, .. } => {
+            Action::Persist { records, mode, .. } if mode.is_replace() => {
                 Some(records.into_iter().map(Frame::into_bytes).collect())
             }
             _ => None,

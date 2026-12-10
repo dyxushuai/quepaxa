@@ -1,12 +1,14 @@
 use super::*;
-use crate::api::{Config, Input};
+use crate::api::{Action, Config, Input};
 use crate::batch::{self, Entry, Item, Kind};
 use crate::core_state::CoreState;
 use crate::dedup::Dedup;
 use crate::durable::Record;
 use crate::proposal::{Proposal, ValueKey};
 use crate::schedule::Schedule;
+use crate::types::{NodeId, ProposalId, Slot, Timestamp};
 use alloc::vec;
+use alloc::vec::Vec;
 use bytes::Bytes;
 
 const NOW: Timestamp = Timestamp(0);
@@ -26,9 +28,9 @@ fn settle(r: &mut Replica, disk: &mut Vec<Bytes>) -> Vec<Action> {
         let mut last = None;
         for a in actions {
             match a {
-                Action::Persist { id, records, replace, then } => {
+                Action::Persist { id, records, mode, then } => {
                     assert!(then.is_empty(), "single-member cluster");
-                    if replace {
+                    if mode.is_replace() {
                         disk.clear();
                     }
                     disk.extend(records.into_iter().map(crate::frame::Frame::into_bytes));

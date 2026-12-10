@@ -142,8 +142,7 @@ fn make_cfg(id: u32, count: u32) -> Config {
     let members = (0..count).map(NodeId).collect();
     let mut cfg = Config::new([1; 16], NodeId(id), members, [id as u8 + 3; 32]);
     cfg.max_outstanding_proposals = 1 << 14;
-    cfg.follow_interval = 0;
-    cfg.probe_peer_rtt = false;
+    cfg.follow_interval = None;
     cfg
 }
 

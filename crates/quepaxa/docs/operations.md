@@ -53,16 +53,15 @@ automatically moves to the replica with the lowest weighted commit latency, and 
   multi-group hosts can park idle replicas with zero timer wakeups until the next request or
   [`Input`](crate::Input) arrives.
 - **Shared peer RTT ([`Replica::note_peer_rtt`](crate::Replica::note_peer_rtt) and
-  [`Config::probe_peer_rtt`](crate::Config::probe_peer_rtt)):** Multi-group hosts that probe
-  each physical peer once per node rather than per group can set `probe_peer_rtt = false` to
+  [`RttSource::Injected`](crate::RttSource::Injected)):** Multi-group hosts that probe
+  each physical peer once per node rather than per group can set `rtt_source = RttSource::Injected` on [`PlacementConfig`](crate::PlacementConfig) to
   suppress per-group `RttProbe` messages while injecting measured samples via
   `note_peer_rtt`, keeping local `self -> peer` RTTs in [`Replica::members`](crate::Replica::members)
   and cold `request_rtt` seeding active without touching consensus safety paths.
 
 ```rust
+use core::time::Duration;
 use quepaxa::{Config, NodeId, Replica, Timestamp};
-
-const MILLI: u64 = 1_000_000;
 
 let members = vec![NodeId(0), NodeId(1), NodeId(2)];
 let mut cfg = Config::new(*b"prod-wan-0000001", NodeId(0), members.clone(), [11; 32]);
@@ -70,9 +69,9 @@ let mut cfg = Config::new(*b"prod-wan-0000001", NodeId(0), members.clone(), [11;
 cfg.leader_order = vec![NodeId(1), NodeId(0), NodeId(2)];
 // ~150 ms cross-region links: set retransmit_interval above majority RTT,
 // and hedge_max above the slowest healthy commit path through the leader.
-cfg.retransmit_interval = 400 * MILLI;
-cfg.hedge_min = 30 * MILLI;
-cfg.hedge_max = 3_000 * MILLI;
+cfg.retransmit_interval = Duration::from_millis(400);
+cfg.hedge_min = Duration::from_millis(30);
+cfg.hedge_max = Duration::from_secs(3);
 cfg.max_in_flight_slots = 32;
 cfg.tune_in_flight_slots = true;
 
@@ -86,9 +85,9 @@ assert_eq!(replica.in_flight_slots(), 8);
 // Non-voting regional observer: same initial `members`, own id outside it, polling enabled.
 let mut observer_cfg = Config::new(*b"prod-wan-0000001", NodeId(10), members, [12; 32]);
 observer_cfg.leader_order = vec![NodeId(1), NodeId(0), NodeId(2)];
-observer_cfg.retransmit_interval = 400 * MILLI;
-observer_cfg.hedge_max = 3_000 * MILLI;
-observer_cfg.follow_interval = observer_cfg.retransmit_interval;
+observer_cfg.retransmit_interval = Duration::from_millis(400);
+observer_cfg.hedge_max = Duration::from_secs(3);
+observer_cfg.follow_interval = Some(observer_cfg.retransmit_interval);
 
 let observer = Replica::bootstrap(observer_cfg, Timestamp(0))?;
 assert!(!observer.is_member());
@@ -100,7 +99,7 @@ assert!(!observer.is_member());
 ### Adding, replacing, and retiring members
 
 1. **Pre-warm the joining replica.** Start it with the cluster's initial `Config` (its own
-   `NodeId` outside `members`) and `follow_interval > 0` so it catches up before voting.
+   `NodeId` outside `members`) and `follow_interval: Some(...)` so it catches up before voting.
 2. **Propose the change.** Call
    [`Replica::propose_reconfiguration`](crate::Replica::propose_reconfiguration) with the full
    new `members` list and `leader_order`. If decided in slot `s`, it takes effect at `s + 64`,
@@ -140,7 +139,7 @@ Keep `retained_slots` bounded by taking periodic snapshots off the core thread:
 2. Persist both durably, then call
    [`Replica::compact`](crate::Replica::compact) with `Slot(through)` and `core_state`.
    The replica drops covered slots and emits a checkpoint
-   [`Action::Persist`](crate::Action::Persist) with `replace: true`.
+   [`Action::Persist`](crate::Action::Persist) with `mode: PersistMode::Replace`.
 3. When a lagging or newly joined replica emits
    [`Action::SnapshotNeeded`](crate::Action::SnapshotNeeded), fetch the snapshot and
    `core_state` from `peer` and call
@@ -167,8 +166,8 @@ use std::collections::BTreeMap;
 #         progressed = true;
 #         for action in std::mem::take(&mut actions) {
 #             match action {
-#                 Action::Persist { id, records, then, replace } => {
-#                     if replace {
+#                 Action::Persist { id, records, then, mode } => {
+#                     if mode.is_replace() {
 #                         disk.clear();
 #                     }
 #                     disk.extend(records.into_iter().map(Frame::into_bytes));
@@ -215,8 +214,8 @@ let cfg0 = Config::new(*b"ops-cluster-0001", NodeId(0), members.clone(), [1; 32]
 let cfg1 = Config::new(*b"ops-cluster-0001", NodeId(1), members.clone(), [2; 32]);
 let cfg2 = Config::new(*b"ops-cluster-0001", NodeId(2), members.clone(), [3; 32]);
 let mut obs_cfg = Config::new(*b"ops-cluster-0001", NodeId(3), members, [4; 32]);
-obs_cfg.follow_interval = obs_cfg.retransmit_interval;
-let follow_interval = obs_cfg.follow_interval;
+obs_cfg.follow_interval = Some(obs_cfg.retransmit_interval);
+let follow_interval = obs_cfg.follow_interval.unwrap().as_nanos() as u64;
 
 let mut replicas = vec![
     Replica::bootstrap(cfg0, Timestamp(0))?,
@@ -298,8 +297,8 @@ use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 #     r.poll_actions(&mut actions);
 #     while !actions.is_empty() {
 #         for action in std::mem::take(&mut actions) {
-#             if let Action::Persist { id, records, replace, .. } = action {
-#                 if replace { disk.clear(); }
+#             if let Action::Persist { id, records, mode, .. } = action {
+#                 if mode.is_replace() { disk.clear(); }
 #                 disk.extend(records.into_iter().map(Frame::into_bytes));
 #                 r.handle(Timestamp(10), Input::Persisted(id))?;
 #             }

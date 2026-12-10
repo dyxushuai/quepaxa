@@ -128,7 +128,7 @@ fn only_the_leader_in_force_evaluates() {
     let decided = Body::decided(Slot(9), tests::proposal(1, 1, 0));
     r.handle(Timestamp(t - 5 * MS), tests::from_peer(1, 0, decided)).unwrap();
     r.poll_actions(&mut out);
-    let step_aside_at = t + r.cfg.hedge_max;
+    let step_aside_at = t + r.cfg.hedge_max_ns();
     round(&mut r, step_aside_at, &rows(&three(50)), &writes);
     assert!(r.stepped_aside());
     assert_eq!((moved(&r), r.placement.as_ref().unwrap().target()), (None, None));

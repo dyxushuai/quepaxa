@@ -47,7 +47,7 @@ impl Replica {
         }
         let may_hold_pending = self.proposes_directly()
             || (self.forward_flush_at().is_some()
-                && !self.entries.pending_urgent(self.cfg.max_batch_bytes as usize));
+                && !self.entries.pending_urgent(self.cfg.as_config().max_batch_bytes as usize));
         self.entries
             .check(may_hold_pending, self.log_state.dedup())
             .map_err(|e| format!("n{}: {e}", self.me.0))?;
@@ -70,71 +70,17 @@ impl Replica {
     /// and Q2 (pipeline tuner window bounds).
     #[doc(hidden)]
     pub fn check_fetch_and_tuner(&self) -> Result<(), String> {
-        if let Some(t) = &self.tuner {
+        if let Some(t) = self.window.tuner() {
             t.check_invariants().map_err(|e| format!("n{}: {e}", self.me.0))?;
         }
         self.check_fetch_slots().map_err(|e| format!("n{}: {e}", self.me.0))
-    }
-
-    /// Own entries of this incarnation both waiting to be handed on (or handed on) and in a
-    /// local batch that is in a slot.
-    #[cfg(quepaxa_model)]
-    fn queued_and_slotted(&self) -> BTreeSet<ProposalId> {
-        let (me, inc) = (self.me, self.incarnation);
-        let e = &self.entries;
-        let slotted: BTreeSet<ProposalId> = e
-            .batches
-            .values()
-            .filter(|b| b.slot.is_some())
-            .flat_map(|b| b.entries.iter().filter(|&&(o, n, _)| o == me && n == inc).map(|&(_, _, id)| id))
-            .collect();
-        let pending = e.pending.iter().filter_map(|p| match p {
-            Piece::Entry(i) if i.entry.origin == me && i.entry.incarnation == inc => Some(i.entry.id),
-            _ => None,
-        });
-        pending.chain(e.forwarded.keys().copied()).filter(|id| slotted.contains(id)).collect()
-    }
-
-    /// D1: counts own entries that newly sit both with the target (or on their way to it) and
-    /// in a slotted batch; at the end of every `pump`.
-    #[cfg(quepaxa_model)]
-    pub(in crate::replica) fn probe_entries(&mut self) {
-        let now = self.queued_and_slotted();
-        let p = &mut self.entries.probes;
-        p.d1 += now.difference(&p.d1_seen).count() as u64;
-        p.d1_seen = now;
-    }
-
-    /// D4: entries of batches a snapshot released from their slot that another local batch
-    /// still proposes in a slot.
-    #[cfg(quepaxa_model)]
-    pub(in crate::replica) fn probe_released(&mut self) {
-        let e = &self.entries;
-        let slotted: BTreeSet<_> =
-            e.batches.values().filter(|b| b.slot.is_some()).flat_map(|b| b.entries.iter().copied()).collect();
-        let both = e
-            .batches
-            .values()
-            .filter(|b| b.slot.is_none())
-            .flat_map(|b| b.entries.iter())
-            .filter(|e| slotted.contains(e))
-            .count();
-        self.entries.probes.d4 += both as u64;
     }
 
     /// The suspected combinations counted so far (also in `inspect`, which costs more).
     #[cfg(quepaxa_model)]
     #[doc(hidden)]
     pub fn entry_probes(&self) -> crate::inspect::EntryProbes {
-        let p = &self.entries.probes;
-        crate::inspect::EntryProbes {
-            d1: p.d1,
-            d2_own: p.d2_own,
-            d2_foreign: p.d2_foreign,
-            d2_restarts: p.d2_restarts,
-            d3: p.d3,
-            d4: p.d4,
-        }
+        self.entries.probes.view()
     }
 }
 
@@ -274,21 +220,6 @@ impl Entries {
         }
         Ok(())
     }
-}
-
-/// Counts of the suspected combinations (`--cfg quepaxa_model`); never part of the replica's
-/// fingerprint (`Entries` hashes without them), so exploring and storm detection see the
-/// same states as without them.
-#[cfg(quepaxa_model)]
-#[derive(Clone, Default)]
-pub(in crate::replica) struct Probes {
-    pub(in crate::replica) d1: u64,
-    d1_seen: BTreeSet<ProposalId>,
-    pub(in crate::replica) d2_own: u64,
-    pub(in crate::replica) d2_foreign: u64,
-    pub(in crate::replica) d2_restarts: u64,
-    pub(in crate::replica) d3: u64,
-    d4: u64,
 }
 
 /// What tests poke at in place of the fields.

@@ -340,13 +340,13 @@ proptest! {
         r.poll_actions(&mut out);
         drain_persists(&mut r, &mut out, Timestamp(0));
         r.log_state.seed_committed_for_test(10);
-        if let Some(tn) = r.tuner.as_mut() {
+        if let Some(tn) = r.window.tuner_mut() {
             for s in 0..10u64 {
                 tn.note_decided(Slot(s), Timestamp((s + 1) * 20_000_000));
             }
             let _ = tn.on_peer_commit(NodeId(1), 10, 10, Timestamp(200_000_000), 500_000_000);
         }
-        let lag0 = r.tuner.as_mut().unwrap().max_peer_lag_ns();
+        let lag0 = r.window.tuner_mut().unwrap().max_peer_lag_ns();
         let stale_data = Message {
             env: Envelope {
                 cluster_id: r.wire_cluster_id(),
@@ -360,7 +360,7 @@ proptest! {
         }
         .encode();
         r.handle(Timestamp(250_000_000), Input::Message(stale_data)).unwrap();
-        prop_assert_eq!(r.tuner.as_mut().unwrap().max_peer_lag_ns(), lag0);
+        prop_assert_eq!(r.window.tuner_mut().unwrap().max_peer_lag_ns(), lag0);
     }
 
     /// Q7: `Follow` never postpones `deadline` when `on_heard` sees a non-advancing
@@ -439,7 +439,7 @@ proptest! {
         prop_assert_eq!(r.custody.needed_data_slots().get(&id_pf).copied(), Some(Slot(MAX_SLOT)));
         prop_assert_eq!(r.custody.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));
         out.clear();
-        r.now = Timestamp(r.cfg.retransmit_interval * 2);
+        r.now = Timestamp(r.cfg.retransmit_interval_ns() * 2);
         r.retry_fetches();
         r.poll_actions(&mut out);
         prop_assert_eq!(r.custody.fetch_slot(id_pf), Some(Slot(MAX_SLOT)));

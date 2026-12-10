@@ -1,8 +1,9 @@
 diff --git a/crates/quepaxa/src/replica/log_state/replay.rs b/crates/quepaxa/src/replica/log_state/replay.rs
 --- a/crates/quepaxa/src/replica/log_state/replay.rs
 +++ b/crates/quepaxa/src/replica/log_state/replay.rs
-@@ -110,7 +110,7 @@ impl LogState {
-             ));
+@@ -107,7 +107,7 @@ impl LogState {
+         if snapshot.as_ref().is_some_and(|(s, _)| s.leaders != cfg.leaders()) {
+             return Err(Error::InvalidConfig(ConfigError::LeaderOrderMismatch));
          }
  
 -        let reservation = Reservation::recovered(reservation.map(|(t, _)| t))

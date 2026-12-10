@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quepaxa::{Config, NodeId};
+use quepaxa::{Config, NodeId, PlacementConfig};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, mpsc as tmpsc};
 
@@ -173,8 +173,6 @@ pub(crate) async fn serve_line_listeners(
         h.abort();
     }
 }
-
-pub(crate) const MILLI: u64 = 1_000_000;
 
 pub(crate) struct Args {
     pub id: u32,
@@ -437,18 +435,21 @@ pub(crate) fn config(args: &Args) -> Config {
     // instead of queueing them.
     cfg.max_outstanding_proposals = 1 << 16;
     if let Some(ms) = args.retransmit_ms {
-        cfg.retransmit_interval = ms.saturating_mul(MILLI);
+        cfg.retransmit_interval = Duration::from_millis(ms);
     }
     if let Some(ms) = args.hedge_min_ms {
-        cfg.hedge_min = ms.saturating_mul(MILLI);
+        cfg.hedge_min = Duration::from_millis(ms);
     }
     if let Some(ms) = args.hedge_max_ms {
-        cfg.hedge_max = ms.saturating_mul(MILLI);
+        cfg.hedge_max = Duration::from_millis(ms);
     }
-    cfg.placement = args.placement;
-    if let Some((sustain, hold)) = args.placement_periods {
-        cfg.placement_sustain = sustain.saturating_mul(MILLI);
-        cfg.placement_hold = hold.saturating_mul(MILLI);
+    if args.placement {
+        let mut placement = PlacementConfig::default();
+        if let Some((sustain, hold)) = args.placement_periods {
+            placement.sustain = Duration::from_millis(sustain);
+            placement.hold = Duration::from_millis(hold);
+        }
+        cfg.placement = Some(placement);
     }
     if let Some(slots) = args.max_in_flight_slots {
         cfg.max_in_flight_slots = slots;
@@ -458,9 +459,10 @@ pub(crate) fn config(args: &Args) -> Config {
         cfg.inline_batch_bytes = bytes;
     }
     cfg.follow_interval = match args.follow_ms {
-        Some(ms) => ms.saturating_mul(MILLI),
-        None if !cfg.members.contains(&cfg.id) => cfg.retransmit_interval,
-        None => 0,
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None if !cfg.members.contains(&cfg.id) => Some(cfg.retransmit_interval),
+        None => None,
     };
     cfg
 }

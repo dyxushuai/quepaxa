@@ -83,8 +83,8 @@ fn run_cluster(rs: &mut [Replica], disks: &mut [Vec<Bytes>]) {
     for (i, r) in rs.iter_mut().enumerate() {
         for a in drain(r) {
             match a {
-                Action::Persist { id, records, then, replace } => {
-                    if replace {
+                Action::Persist { id, records, then, mode } => {
+                    if mode.is_replace() {
                         disks[i].clear();
                     }
                     disks[i].extend(records.into_iter().map(|f| f.into_bytes()));
@@ -102,8 +102,8 @@ fn run_cluster(rs: &mut [Replica], disks: &mut [Vec<Bytes>]) {
         rs[idx].handle(T0, inp).unwrap();
         for a in drain(&mut rs[idx]) {
             match a {
-                Action::Persist { id, records, then, replace } => {
-                    if replace {
+                Action::Persist { id, records, then, mode } => {
+                    if mode.is_replace() {
                         disks[idx].clear();
                     }
                     disks[idx].extend(records.into_iter().map(|f| f.into_bytes()));

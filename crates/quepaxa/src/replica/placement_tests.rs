@@ -1,9 +1,16 @@
 //! Leader placement measurement: round-trip probes, write counts, and commit-tail sampling.
 
+use alloc::vec::Vec;
+use bytes::Bytes;
+
 use super::placement::{ACTIVE_FOR, PROBE_INTERVAL, Periods, Placement, RttProbeInput, TickInput};
 use super::tests::{announce, from_peer, r_wire, replica_as};
 use super::*;
-use crate::proposal::ValueKey;
+use crate::api::{Action, Config, Input, PlacementConfig, RttSource};
+use crate::batch::{self, Entry, Item, Kind};
+use crate::codec::Body;
+use crate::proposal::{Proposal, ValueKey};
+use crate::types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
 
 const MS: u64 = 1_000_000;
 const PERIODS: Periods = Periods { sustain: 180 * PROBE_INTERVAL, hold: 600 * PROBE_INTERVAL };
@@ -11,7 +18,7 @@ const MEMBERS: [NodeId; 3] = [NodeId(0), NodeId(1), NodeId(2)];
 
 fn placed(me: u32) -> Replica {
     let mut cfg = Config::new([3; 16], NodeId(me), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    cfg.placement = true;
+    cfg.placement = Some(PlacementConfig::default());
     let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
@@ -304,7 +311,7 @@ fn writes_are_counted_by_origin_and_reads_are_not() {
 #[test]
 fn a_restarted_replica_measures_afresh() {
     let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    cfg.placement = true;
+    cfg.placement = Some(PlacementConfig::default());
     let r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     assert!(!r.placement.as_ref().unwrap().has_state());
     assert_eq!(r.placement.as_ref().unwrap().next_probe_at(), None);
@@ -443,7 +450,7 @@ fn only_own_application_entries_feed_the_tail() {
 #[test]
 fn a_tenure_starts_when_the_replica_starts_not_at_the_clocks_epoch() {
     let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    cfg.placement = true;
+    cfg.placement = Some(PlacementConfig::default());
     let start = Timestamp(1_000 * PROBE_INTERVAL);
     let r = Replica::bootstrap(cfg, start).unwrap();
     assert_eq!(r.placement.as_ref().unwrap().tenure().since(), start);
@@ -453,8 +460,7 @@ fn a_tenure_starts_when_the_replica_starts_not_at_the_clocks_epoch() {
 fn note_peer_rtt_seeds_quorum_rtt_and_probe_peer_rtt_false_skips_probes() {
     let members = alloc::vec![NodeId(0), NodeId(1), NodeId(2), NodeId(3), NodeId(4)];
     let mut cfg = Config::new([3; 16], NodeId(0), members, [9; 32]);
-    cfg.placement = true;
-    cfg.probe_peer_rtt = false;
+    cfg.placement = Some(PlacementConfig { rtt_source: RttSource::Injected, ..PlacementConfig::default() });
     let mut r = Replica::bootstrap(cfg, Timestamp(10 * MS)).unwrap();
     assert!(!r.is_idle(), "pending initial Persist");
     let mut out = Vec::new();
@@ -470,12 +476,12 @@ fn note_peer_rtt_seeds_quorum_rtt_and_probe_peer_rtt_false_skips_probes() {
     r.note_peer_rtt(Timestamp(20 * MS), NodeId(3), 100 * MS);
     r.note_peer_rtt(Timestamp(20 * MS), NodeId(4), 120 * MS);
     r.note_peer_rtt(Timestamp(15 * MS), NodeId(2), 2 * MS); // stale timestamp ignored
-    assert_eq!(r.request_rtt, Some(80 * MS));
-    assert!(r.request_rtt_seeded);
+    assert_eq!(r.pacing.request_rtt(), Some(80 * MS));
+    assert!(r.pacing.is_rtt_seeded());
     assert_eq!(r.members()[2].round_trip, Some(80 * MS));
 
     r.note_request_rtt(20 * MS, false);
-    assert!(!r.request_rtt_seeded);
+    assert!(!r.pacing.is_rtt_seeded());
 
     apply_writes(&mut r, Timestamp(30 * MS), &[1]);
     assert!(!r.is_idle(), "pending Persist from decided slot");

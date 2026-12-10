@@ -1,12 +1,13 @@
 //! Golden binary compatibility tests for QuePaxa 1.0 formats:
-//! Wire v4, Durable v4 (header CRC-32C + 2-segment Frame), and CoreState v6.
+//! Wire v5, Durable v4 (header CRC-32C + 2-segment Frame), and CoreState v7.
 
 mod common;
 
 use bytes::Bytes;
 use common::{T0, config, drain, settle};
 use quepaxa::{
-    Action, Config, Error, Frame, Input, NodeId, Outbound, OutboundClass, Replica, Slot, peek_header,
+    Action, Config, Error, Frame, Input, NodeId, Outbound, OutboundClass, PersistMode, Replica, Slot,
+    peek_header,
 };
 
 const CLUSTER: [u8; 16] = [0xAB; 16];
@@ -117,7 +118,7 @@ fn read_query_body(incarnation: u64, round: u64) -> Vec<u8> {
 }
 
 #[test]
-fn wire_v4_golden_headers_classes_broadcast_and_multi_msg() {
+fn wire_v5_golden_headers_classes_broadcast_and_multi_msg() {
     let mut cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]);
     let default_r = Replica::bootstrap(cfg.clone(), T0).unwrap();
     assert_eq!(&default_r.wire_cluster_id()[..8], &[7; 8]);
@@ -174,7 +175,7 @@ fn wire_v4_golden_headers_classes_broadcast_and_multi_msg() {
 }
 
 #[test]
-fn wire_v4_zero_copy_two_segment_broadcast_on_replica() {
+fn wire_v5_zero_copy_two_segment_broadcast_on_replica() {
     let (mut r0, _) = started(0, &[0, 1, 2]);
     r0.propose(T0, Bytes::from(vec![0x5Au8; 4096])).unwrap();
     let actions = drain(&mut r0);
@@ -194,7 +195,7 @@ fn wire_v4_zero_copy_two_segment_broadcast_on_replica() {
         sends[1].frame.tail_bytes().as_ptr(),
         "broadcast must share payload zero-copy"
     );
-    let hdr_info = peek_header(sends[0].frame.head()).expect("head carries Wire v4 header");
+    let hdr_info = peek_header(sends[0].frame.head()).expect("head carries Wire v5 header");
     assert!(hdr_info.is_broadcast());
     assert_eq!(hdr_info.cluster_id, r0.wire_cluster_id());
     assert_eq!(hdr_info.to, NodeId(u32::MAX));
@@ -208,7 +209,7 @@ fn wire_v4_zero_copy_two_segment_broadcast_on_replica() {
 }
 
 #[test]
-fn wire_v4_safe_skipping_and_rejections() {
+fn wire_v5_safe_skipping_and_rejections() {
     let (mut r, _disk) = started(0, &[0, 1, 2]);
     let w = r.wire_cluster_id();
 
@@ -306,7 +307,7 @@ fn wire_v4_safe_skipping_and_rejections() {
 }
 
 #[test]
-fn wire_v4_critical_sub_flag_accepted_on_known_kind_rejected_on_unknown() {
+fn wire_v5_critical_sub_flag_accepted_on_known_kind_rejected_on_unknown() {
     let (mut r, _disk) = started(0, &[0, 1, 2]);
     let w = r.wire_cluster_id();
     let crit_known =
@@ -341,8 +342,8 @@ fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
     while !pending.is_empty() {
         let mut acks = Vec::new();
         for a in pending.drain(..) {
-            if let Action::Persist { id, records, replace, .. } = a {
-                if replace {
+            if let Action::Persist { id, records, mode, .. } = a {
+                if mode.is_replace() {
                     disk.clear();
                 }
                 for rec in records {
@@ -372,7 +373,8 @@ fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
     assert_eq!(&cs[2..10], &r.wire_cluster_id()[..8]);
     r.compact(T0, Slot(0), cs.clone()).unwrap();
     let compact_actions = drain(&mut r);
-    let Action::Persist { records: compact_recs, replace: true, .. } = &compact_actions[0] else {
+    let Action::Persist { records: compact_recs, mode: PersistMode::Replace, .. } = &compact_actions[0]
+    else {
         panic!("expected replace Persist")
     };
     let compacted_frame = compact_recs.last().unwrap();
@@ -451,4 +453,42 @@ fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
     {
         assert_eq!(Replica::new(config(&[0]), [bad], T0).err(), Some(Error::CorruptRecord { index: 0 }));
     }
+}
+
+#[test]
+fn core_state_v7_and_frozen_golden_binary_fixtures() {
+    let golden_wire: &[u8] = include_bytes!("golden/wire_v5_packet.bin");
+    let golden_durable: &[u8] = include_bytes!("golden/durable_v4_incarnation.bin");
+    let golden_core_state: &[u8] = include_bytes!("golden/core_state_v7.bin");
+
+    let (mut r_net, _net_disk) = started(0, &[0, 1, 2]);
+    let w = r_net.wire_cluster_id();
+    let wire_pkt = wire_packet(hdr(0x00, w, 1, 0, 1), None, &sub_msg(8, 0, &read_query_body(1, 10)));
+    assert_eq!(wire_pkt.as_slice(), golden_wire, "Wire v5 golden bytes drifted");
+    let wire_actions = send_bytes(&mut r_net, golden_wire.to_vec());
+    assert_eq!(r_net.metrics().messages_rejected, 0);
+    assert!(wire_actions.iter().any(|a| matches!(a, Action::Send(o) if o.to == NodeId(1))));
+
+    let dur_inc = durable_record(4, 0, 1, &1u64.to_le_bytes(), None);
+    assert_eq!(dur_inc.as_slice(), golden_durable, "Durable v4 golden bytes drifted");
+    let restarted = Replica::new(
+        config(&[0]),
+        [Bytes::from_static(include_bytes!("golden/durable_v4_incarnation.bin"))],
+        T0,
+    )
+    .unwrap();
+    assert_eq!(restarted.incarnation(), 2);
+
+    let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
+    let mut disk = Vec::new();
+    settle(&mut r, &mut disk);
+    r.propose(T0, Bytes::from_static(b"golden-core-state")).unwrap();
+    settle(&mut r, &mut disk);
+    let cs = r.core_state();
+    assert_eq!(cs[0], 7, "CoreState v7");
+    assert_eq!(cs.as_ref(), golden_core_state, "CoreState v7 golden bytes drifted");
+    assert_eq!(
+        r.compact(T0, Slot(0), Bytes::from_static(include_bytes!("golden/core_state_v7.bin"))),
+        Ok(())
+    );
 }

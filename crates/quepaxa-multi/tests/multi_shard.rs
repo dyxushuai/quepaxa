@@ -354,7 +354,7 @@ fn observer_throttling_and_window_rebalance_and_leader_order() {
 
     for id in 0..3u64 {
         let mut c = Config::new(GroupId(id).to_cluster_id(), NodeId(9), vec![NodeId(0), NodeId(1)], [9; 32]);
-        c.follow_interval = 16 * MS;
+        c.follow_interval = Some(core::time::Duration::from_millis(16));
         let mut s = GroupSpec::new(GroupId(id), c);
         s.role = GroupRole::Observer;
         shard.create_group(Timestamp(0), s).unwrap();

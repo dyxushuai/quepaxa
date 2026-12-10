@@ -332,8 +332,8 @@ impl Node {
                     self.drain();
                 }
                 PersistOutcome::Failed { id } => {
-                    eprintln!("kv-tokio: storage failed; fencing this replica");
-                    let _ = self.replica.handle(now, Input::StorageFailed(id));
+                    eprintln!("kv-tokio: storage failed on persist {}; fencing this replica", id.0);
+                    let _ = self.replica.handle(now, Input::StorageFailed);
                     self.drain();
                 }
             }
@@ -419,8 +419,8 @@ impl Node {
         self.drain();
         if let Err(e) = self.snapshots.save_installed(through, bytes) {
             eprintln!("kv-tokio: cannot save the received snapshot ({e}); fencing this replica");
-            if let Some(last) = self.persist.fence_last_id() {
-                let _ = self.replica.handle(now, Input::StorageFailed(last));
+            if let Some(_last) = self.persist.fence_last_id() {
+                let _ = self.replica.handle(now, Input::StorageFailed);
             }
         }
     }
@@ -432,8 +432,8 @@ impl Node {
         for a in actions {
             match a {
                 Action::Send(o) => self.peers.send_outbound(o),
-                Action::Persist { id, records, then, replace } => {
-                    self.persist.queue(id, records, then, replace);
+                Action::Persist { id, records, then, mode } => {
+                    self.persist.queue(id, records, then, mode.is_replace());
                 }
                 Action::Commit { slot, entries } => {
                     if slot.0 >= self.applied {

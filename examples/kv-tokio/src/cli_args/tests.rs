@@ -23,7 +23,10 @@ fn a_replica_listed_twice_is_rejected() {
 fn wan_timers_reach_the_replica_config() {
     let base = "--id 0 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2";
     let wan = config(&args(&format!("{base} --retransmit-ms 400 --hedge-max-ms 3000")).unwrap());
-    assert_eq!((wan.retransmit_interval, wan.hedge_max), (400 * MILLI, 3_000 * MILLI));
+    assert_eq!(
+        (wan.retransmit_interval, wan.hedge_max),
+        (Duration::from_millis(400), Duration::from_secs(3))
+    );
     let pinned = config(&args(&format!("{base},1=127.0.0.1:3 --leader-order 1,0")).unwrap());
     assert_eq!(pinned.leader_order, vec![NodeId(1), NodeId(0)], "the leader stays pinned");
     let plain = config(&args(base).unwrap());
@@ -33,27 +36,35 @@ fn wan_timers_reach_the_replica_config() {
         (default.retransmit_interval, default.hedge_max)
     );
     let zero = config(&args(&format!("{base} --hedge-max-ms 0")).unwrap());
-    assert!(!wan.placement && config(&args(&format!("{base} --placement on")).unwrap()).placement);
+    assert!(
+        wan.placement.is_none()
+            && config(&args(&format!("{base} --placement on")).unwrap()).placement.is_some()
+    );
     assert!(args(&format!("{base} --placement yes")).is_err());
-    let periods = config(&args(&format!("{base} --placement-periods 30000,120000")).unwrap());
-    assert_eq!((periods.placement_sustain, periods.placement_hold), (30_000 * MILLI, 120_000 * MILLI));
+    let periods = config(&args(&format!("{base} --placement on --placement-periods 30000,120000")).unwrap())
+        .placement
+        .unwrap();
+    assert_eq!((periods.sustain, periods.hold), (Duration::from_secs(30), Duration::from_secs(120)));
     assert!(args(&format!("{base} --placement-periods 30000")).is_err());
     assert_eq!(config(&args(&format!("{base} --max-in-flight-slots 10")).unwrap()).max_in_flight_slots, 10);
     assert_eq!(plain.max_in_flight_slots, default.max_in_flight_slots);
     let pinned_delay = config(&args(&format!("{base} --hedge-min-ms 3000 --hedge-max-ms 3000")).unwrap());
-    assert_eq!((pinned_delay.hedge_min, plain.hedge_min), (3_000 * MILLI, default.hedge_min));
+    assert_eq!((pinned_delay.hedge_min, plain.hedge_min), (Duration::from_secs(3), default.hedge_min));
     assert_eq!(wan.inline_batch_bytes, 1024);
     assert_eq!(config(&args(&format!("{base} --inline-batch-bytes 4096")).unwrap()).inline_batch_bytes, 4096);
     assert!(args(&format!("{base} --inline-batch-bytes nope")).is_err());
-    assert_eq!(plain.follow_interval, 0, "members do not poll by default");
+    assert_eq!(plain.follow_interval, None, "members do not poll by default");
     let obs = config(
         &args("--id 3 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2 --peers 3=127.0.0.1:3").unwrap(),
     );
-    assert_eq!(obs.follow_interval, obs.retransmit_interval, "non-members follow by default");
-    assert_eq!(config(&args(&format!("{base} --follow-ms 25")).unwrap()).follow_interval, 25 * MILLI);
+    assert_eq!(obs.follow_interval, Some(obs.retransmit_interval), "non-members follow by default");
+    assert_eq!(
+        config(&args(&format!("{base} --follow-ms 25")).unwrap()).follow_interval,
+        Some(Duration::from_millis(25))
+    );
     assert_eq!(
         config(&args("--id 3 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2 --peers 3=127.0.0.1:3 --follow-ms 0").unwrap()).follow_interval,
-        0
+        None
     );
     assert!(Replica::bootstrap(zero, Timestamp(0)).is_err(), "the replica's own validation refuses it");
     let bad = args(&format!("{base} --retransmit-ms soon")).err().unwrap();

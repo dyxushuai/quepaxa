@@ -23,7 +23,8 @@ impl MultiShard {
             let priority = slot.priority;
             for action in raw.drain(..) {
                 match action {
-                    Action::Persist { id, records, then, replace } => {
+                    Action::Persist { id, records, then, mode } => {
+                        let replace = mode.is_replace();
                         let rec_bytes: u64 =
                             records.iter().fold(0u64, |acc, f| acc.saturating_add(f.len() as u64));
                         if let Some(s) = self.slots.get_mut(&group) {

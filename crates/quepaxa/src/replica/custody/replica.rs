@@ -45,16 +45,21 @@ fn fetch_ring_from(
 
 impl Replica {
     fn fetch_timing(&self) -> FetchTiming {
-        FetchTiming { now: self.now, interval: self.cfg.retransmit_interval, hedge_max: self.cfg.hedge_max }
+        FetchTiming {
+            now: self.now,
+            interval: self.cfg.retransmit_interval_ns(),
+            hedge_max: self.cfg.hedge_max_ns(),
+        }
     }
 
     pub(in crate::replica) fn fetch_grace(&self, from: NodeId) -> u64 {
         let reply = self.watch.reply_delay(from);
         let ack = self.watch.ack_delay(from);
-        if reply.is_some() || ack.is_some() || self.commit_latency.is_some() {
-            let floor = self.cfg.retransmit_interval;
-            let lat = self.commit_latency.unwrap_or(0).max(reply.unwrap_or(0)).max(ack.unwrap_or(0));
-            floor.max(lat.saturating_mul(2)).min(self.cfg.hedge_max.max(floor))
+        let commit_latency = self.pacing.commit_latency();
+        if reply.is_some() || ack.is_some() || commit_latency.is_some() {
+            let floor = self.cfg.retransmit_interval_ns();
+            let lat = commit_latency.unwrap_or(0).max(reply.unwrap_or(0)).max(ack.unwrap_or(0));
+            floor.max(lat.saturating_mul(2)).min(self.cfg.hedge_max_ns().max(floor))
         } else {
             0
         }
@@ -77,8 +82,12 @@ impl Replica {
     }
 
     pub(in crate::replica) fn disseminate_chunk(&mut self, items: Vec<Item>) -> Vec<Piece> {
-        match self.custody.disseminate(self.me, self.incarnation, items, self.cfg.inline_batch_bytes as usize)
-        {
+        match self.custody.disseminate(
+            self.me,
+            self.incarnation,
+            items,
+            self.cfg.as_config().inline_batch_bytes as usize,
+        ) {
             Disseminated::Inline(pieces) => pieces,
             Disseminated::Remote { piece, id, bytes } => {
                 let peers: Vec<NodeId> =

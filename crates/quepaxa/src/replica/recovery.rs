@@ -303,6 +303,7 @@ impl Replica {
     pub(super) fn probe_peers(&mut self) {
         let peers: BTreeSet<NodeId> = self
             .cfg
+            .as_config()
             .members
             .iter()
             .copied()
@@ -310,7 +311,7 @@ impl Replica {
             .filter(|&m| m != self.me)
             .collect();
         // Nobody to ask (a single member): nothing to wait for either.
-        self.phase.probed((!peers.is_empty()).then(|| self.now.after(self.cfg.retransmit_interval)));
+        self.phase.probed((!peers.is_empty()).then(|| self.now.after(self.cfg.retransmit_interval_ns())));
         let committed = Slot(self.log_state.committed());
         for peer in peers {
             self.send(peer, Body::CatchUp { from: committed });
@@ -340,7 +341,11 @@ impl Replica {
         if self.outside() {
             return 0;
         }
-        if self.last_committed_at.is_some_and(|t| self.now < t.after(self.cfg.retransmit_interval)) {
+        if self
+            .pacing
+            .last_committed_at()
+            .is_some_and(|t| self.now < t.after(self.cfg.retransmit_interval_ns()))
+        {
             self.catch_up_window()
         } else {
             1
@@ -349,7 +354,7 @@ impl Replica {
 
     /// Whether a bulk catch-up request may be (re)sent now.
     pub(super) fn catch_up_due(&self) -> bool {
-        self.catch_up.due(self.now, self.cfg.retransmit_interval)
+        self.catch_up.due(self.now, self.cfg.retransmit_interval_ns())
     }
 
     /// Known peers for catch-up: `preferred` (if any), current members, any known schedule
@@ -370,7 +375,7 @@ impl Replica {
         for &m in self.log_state.schedule().everyone() {
             push(m);
         }
-        for &m in &self.cfg.members {
+        for &m in &self.cfg.as_config().members {
             push(m);
         }
         ring

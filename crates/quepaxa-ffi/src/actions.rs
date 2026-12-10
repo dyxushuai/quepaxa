@@ -84,12 +84,12 @@ pub unsafe extern "C" fn qpx_poll(h: *mut qpx_replica, out: *mut qpx_action) -> 
             then_count: 0,
         };
         match a {
-            Action::Persist { id, records, then, replace } => {
+            Action::Persist { id, records, then, mode } => {
                 v.kind = QPX_ACTION_PERSIST;
                 v.id = id.0;
                 v.count = records.len();
                 v.then_count = then.len();
-                v.flags = if *replace { QPX_PERSIST_REPLACE } else { 0 };
+                v.flags = if mode.is_replace() { QPX_PERSIST_REPLACE } else { 0 };
             }
             Action::Send(o) => {
                 v.kind = QPX_ACTION_SEND;

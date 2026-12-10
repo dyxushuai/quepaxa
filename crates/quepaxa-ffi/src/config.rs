@@ -1,10 +1,11 @@
 //! The replica configuration: an opaque object built with setters, so no configuration
 //! layout is part of the ABI and a new setting is a new option, not a new struct.
 
+use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
-use quepaxa::{Config, NodeId};
+use quepaxa::{Config, NodeId, PlacementConfig, RttSource};
 
 use crate::{QPX_ERR_INVALID_ARGUMENT, QPX_OK, ffi_guard, ids_from, invalid, set_last_error, valid_mut};
 
@@ -15,6 +16,8 @@ use crate::{QPX_ERR_INVALID_ARGUMENT, QPX_OK, ffi_guard, ids_from, invalid, set_
 pub struct qpx_config {
     pub(crate) config: Config,
     pub(crate) bootstrap: bool,
+    pub(crate) placement_enabled: bool,
+    pub(crate) placement_cfg: PlacementConfig,
 }
 
 /// Largest batch of entries per slot, bytes (`u32`).
@@ -89,7 +92,12 @@ pub unsafe extern "C" fn qpx_config_new(
             ptr::copy_nonoverlapping(cluster_id, c.as_mut_ptr(), c.len());
             ptr::copy_nonoverlapping(seed, s.as_mut_ptr(), s.len());
         }
-        let cfg = Box::new(qpx_config { config: Config::new(c, NodeId(id), members, s), bootstrap: false });
+        let cfg = Box::new(qpx_config {
+            config: Config::new(c, NodeId(id), members, s),
+            bootstrap: false,
+            placement_enabled: false,
+            placement_cfg: PlacementConfig::default(),
+        });
         // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
         unsafe { out.write(Box::into_raw(cfg)) };
         QPX_OK
@@ -115,6 +123,8 @@ pub unsafe extern "C" fn qpx_config_set(cfg: *mut qpx_config, option: u32, value
         // SAFETY: checked non-null and aligned; guaranteed live and exclusive by the caller.
         let Some(cfg) = (unsafe { cfg.as_mut() }) else { return invalid() };
         let bootstrap = &mut cfg.bootstrap;
+        let placement_enabled = &mut cfg.placement_enabled;
+        let placement_cfg = &mut cfg.placement_cfg;
         let c = &mut cfg.config;
         let fits = match option {
             QPX_CONFIG_MAX_BATCH_BYTES => narrow(&mut c.max_batch_bytes, value),
@@ -122,28 +132,35 @@ pub unsafe extern "C" fn qpx_config_set(cfg: *mut qpx_config, option: u32, value
             QPX_CONFIG_MAX_IN_FLIGHT_SLOTS => narrow(&mut c.max_in_flight_slots, value),
             QPX_CONFIG_MAX_OUTSTANDING_PROPOSALS => narrow(&mut c.max_outstanding_proposals, value),
             QPX_CONFIG_RETRANSMIT_INTERVAL_NS => {
-                c.retransmit_interval = value;
+                c.retransmit_interval = Duration::from_nanos(value);
                 true
             }
             QPX_CONFIG_HEDGE_MIN_NS => {
-                c.hedge_min = value;
+                c.hedge_min = Duration::from_nanos(value);
                 true
             }
             QPX_CONFIG_HEDGE_MAX_NS => {
-                c.hedge_max = value;
+                c.hedge_max = Duration::from_nanos(value);
                 true
             }
             QPX_CONFIG_PLACEMENT if value <= 1 => {
-                c.placement = value == 1;
+                *placement_enabled = value == 1;
+                c.placement = (*placement_enabled).then_some(*placement_cfg);
                 true
             }
             QPX_CONFIG_PLACEMENT => false,
             QPX_CONFIG_PLACEMENT_SUSTAIN_NS => {
-                c.placement_sustain = value;
+                placement_cfg.sustain = Duration::from_nanos(value);
+                if *placement_enabled {
+                    c.placement = Some(*placement_cfg);
+                }
                 true
             }
             QPX_CONFIG_PLACEMENT_HOLD_NS => {
-                c.placement_hold = value;
+                placement_cfg.hold = Duration::from_nanos(value);
+                if *placement_enabled {
+                    c.placement = Some(*placement_cfg);
+                }
                 true
             }
             QPX_CONFIG_INLINE_BATCH_BYTES => narrow(&mut c.inline_batch_bytes, value),
@@ -164,11 +181,14 @@ pub unsafe extern "C" fn qpx_config_set(cfg: *mut qpx_config, option: u32, value
                 Err(_) => false,
             },
             QPX_CONFIG_FOLLOW_INTERVAL_NS => {
-                c.follow_interval = value;
+                c.follow_interval = (value > 0).then(|| Duration::from_nanos(value));
                 true
             }
             QPX_CONFIG_PROBE_PEER_RTT if value <= 1 => {
-                c.probe_peer_rtt = value == 1;
+                placement_cfg.rtt_source = if value == 1 { RttSource::Probe } else { RttSource::Injected };
+                if *placement_enabled {
+                    c.placement = Some(*placement_cfg);
+                }
                 true
             }
             QPX_CONFIG_PROBE_PEER_RTT => false,

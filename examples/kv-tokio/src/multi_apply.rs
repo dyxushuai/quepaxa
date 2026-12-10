@@ -354,7 +354,7 @@ impl MultiApplier {
     pub fn read(&self, group: GroupId, range: &RangeReq) -> Option<Reply> {
         let g = self.groups.get(&group)?;
         if !g.meta.range.contains_read_range(range) {
-            return Some(Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig(
+            return Some(Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange(
                 "key outside group range",
             ))));
         }

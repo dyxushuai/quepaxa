@@ -405,7 +405,7 @@ fn hot_group_isolation_snapshot_budget_observer_and_window_rebalance() {
     // Observer throttling under MultiShard.
     for id in 20..24u64 {
         let mut c = Config::new(GroupId(id).to_cluster_id(), NodeId(9), vec![NodeId(0), NodeId(1)], [9; 32]);
-        c.follow_interval = 20 * MS;
+        c.follow_interval = Some(std::time::Duration::from_millis(20));
         let mut spec = GroupSpec::new(GroupId(id), c);
         spec.role = GroupRole::Observer;
         shard.create_group(Timestamp(20), spec).unwrap();

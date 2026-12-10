@@ -192,8 +192,11 @@ impl Replica {
     /// [`Retirement::check`] decides. A barrier refused (busy or fenced) is tried again on
     /// the next event.
     pub(super) fn check_retired(&mut self) {
+        if self.phase.fenced() {
+            return;
+        }
         let removal = removal(self.log_state.schedule(), self.me, self.log_state.was_member());
-        match self.retirement.check(removal, self.now, self.cfg.retransmit_interval) {
+        match self.retirement.check(removal, self.now, self.cfg.retransmit_interval_ns()) {
             Next::Nothing => {}
             Next::Retire { epoch } => self.actions.push(Action::Retired { epoch }),
             Next::Submit { epoch } => {

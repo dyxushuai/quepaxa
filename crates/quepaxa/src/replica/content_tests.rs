@@ -2,10 +2,22 @@
 //! rotation, held prefix for catch-up/retirement, restart custody, and `on_compacted` on
 //! `emitted`.
 
+use bytes::Bytes;
+use core::time::Duration;
+
 use super::tests::{data_id, from_peer, msg_for, proposal, replica_as};
 use super::*;
-use crate::batch::Ref;
+use crate::api::{Config, Input, Outbound, PersistMode};
+use crate::batch::{self, Entry, Item, Kind, Piece, Ref};
+use crate::codec::{Envelope, Message};
+use crate::core_state::CoreState;
 use crate::crc::crc32c;
+use crate::dedup::Dedup;
+use crate::durable::Record;
+use crate::proposal::Proposal;
+use crate::recorder::Register;
+use crate::schedule::Schedule;
+use crate::types::ProposalId;
 
 fn decode_pkt(frame: &crate::frame::Frame) -> crate::codec::Packet {
     let bytes = frame.to_bytes();
@@ -144,7 +156,9 @@ fn a_checkpoint_rewrites_referenced_content_ahead_of_its_register() {
     r.compact(Timestamp(0), Slot(0), state).unwrap();
     out.clear();
     r.poll_actions(&mut out);
-    let Some(Action::Persist { records, replace: true, .. }) = out.last() else { panic!("{out:?}") };
+    let Some(Action::Persist { records, mode: PersistMode::Replace, .. }) = out.last() else {
+        panic!("{out:?}")
+    };
     let records: Vec<Record> = records.iter().map(|f| Record::decode(&f.to_bytes()).unwrap()).collect();
     let at = |want: &Record| records.iter().position(|r| r == want);
     assert!(at(&data()).unwrap() < at(&at_slot(1, referencing())).unwrap(), "{records:?}");
@@ -173,7 +187,9 @@ fn restart_pins_data_restored_after_decided_before_compaction() {
     r.compact(Timestamp(1), Slot(0), state).unwrap();
     out.clear();
     r.poll_actions(&mut out);
-    let Some(Action::Persist { records, replace: true, .. }) = out.last() else { panic!("{out:?}") };
+    let Some(Action::Persist { records, mode: PersistMode::Replace, .. }) = out.last() else {
+        panic!("{out:?}")
+    };
     let records: Vec<Record> = records.iter().map(|f| Record::decode(&f.to_bytes()).unwrap()).collect();
     assert!(records.contains(&data()), "slot 1's data must be rewritten in checkpoint: {records:?}");
 }
@@ -330,7 +346,7 @@ fn rule_p_holds_proposer_requests_until_adopted_content_arrives() {
 #[test]
 fn fetch_rotates_from_requester_to_origin_to_members() {
     let mut r = replica_as(2);
-    let interval = r.cfg.retransmit_interval;
+    let interval = r.cfg.retransmit_interval_ns();
     // Peer 0 asks recorder 2 to record a proposal referencing origin 1's data (1, 1, 0).
     let req = Body::RecordRequest { slot: Slot(0), step: 4, proposal: referencing() };
     r.handle(Timestamp(1), from_peer(0, 2, req)).unwrap();
@@ -731,7 +747,7 @@ fn lowering_in_flight_slots_at_runtime_does_not_evict_content_or_shrink_cap() {
 fn rule_r_parking_waits_for_arrival_grace_before_fetching() {
     let mut c = cfg();
     c.id = NodeId(2);
-    c.retransmit_interval = 400_000_000;
+    c.retransmit_interval = Duration::from_millis(400);
     let mut rep = Replica::bootstrap(c, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     rep.poll_actions(&mut out);
@@ -775,12 +791,12 @@ fn rule_r_parking_waits_for_arrival_grace_before_fetching() {
 #[test]
 fn staged_forward_defers_fetch_and_signals_liveness_without_acking_seq() {
     let mut c = cfg();
-    c.retransmit_interval = 400_000_000;
+    c.retransmit_interval = Duration::from_millis(400);
     let mut leader = Replica::bootstrap(c, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     leader.poll_actions(&mut out);
     drain_persists(&mut leader, &mut out, Timestamp(0));
-    leader.commit_latency = Some(80_000_000);
+    leader.pacing.set_commit_latency_for_test(80_000_000);
 
     let data_bytes = content();
     let id = data_id(1, 0);
@@ -820,7 +836,7 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
         let mut c = cfg();
         c.id = NodeId(2);
         c.max_in_flight_slots = 4;
-        c.retransmit_interval = 400_000_000;
+        c.retransmit_interval = Duration::from_millis(400);
         c
     };
     let mut rep = Replica::bootstrap(cfg_with_id_and_w(), Timestamp(0)).unwrap();
@@ -933,13 +949,13 @@ fn data_and_active_pipeline_lag_do_not_trigger_speculative_catch_up() {
 fn learn_respects_scaled_fetch_grace_for_missing_refs() {
     let mut c = cfg();
     c.id = NodeId(2);
-    c.retransmit_interval = 400_000_000;
-    c.hedge_max = 3_000_000_000;
+    c.retransmit_interval = Duration::from_millis(400);
+    c.hedge_max = Duration::from_secs(3);
     let mut rep = Replica::bootstrap(c.clone(), Timestamp(0)).unwrap();
     let mut out = Vec::new();
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(0));
-    rep.commit_latency = Some(300_000_000);
+    rep.pacing.set_commit_latency_for_test(300_000_000);
     rep.watch.seed_reply_delay(NodeId(0), 250_000_000);
 
     // Live Body::Decided referencing missing Data defers Fetch by max(retransmit, 2 * lat) = 600 ms.
@@ -971,7 +987,7 @@ fn learn_respects_scaled_fetch_grace_for_missing_refs() {
     out.clear();
     rec.poll_actions(&mut out);
     drain_persists(&mut rec, &mut out, Timestamp(0));
-    rec.commit_latency = Some(300_000_000);
+    rec.pacing.set_commit_latency_for_test(300_000_000);
     rec.watch.seed_reply_delay(NodeId(0), 250_000_000);
     let entries = Body::Entries { first: Slot(0), proposals: alloc::vec![p], content: Vec::new() };
     rec.handle(Timestamp(1_000_000), from_peer(0, 2, entries)).unwrap();
@@ -984,15 +1000,15 @@ fn learn_respects_scaled_fetch_grace_for_missing_refs() {
 fn evicted_batch_fetches_immediately_without_grace() {
     let mut c = cfg();
     c.id = NodeId(2);
-    c.retransmit_interval = 400_000_000;
-    c.hedge_max = 3_000_000_000;
+    c.retransmit_interval = Duration::from_millis(400);
+    c.hedge_max = Duration::from_secs(3);
     c.max_batch_bytes = 4096;
     c.content_cache_bytes = Some(4096);
     let mut rep = Replica::bootstrap(c, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(0));
-    rep.commit_latency = Some(300_000_000);
+    rep.pacing.set_commit_latency_for_test(300_000_000);
     rep.watch.seed_reply_delay(NodeId(0), 250_000_000);
 
     // Receive `Data` seq 0 from origin 0, then push newer unpinned data past the 4 KiB cap so seq 0
@@ -1331,9 +1347,9 @@ fn stage_forward_dedups_only_on_matching_sender_and_seq() {
     r.poll_actions(&mut out);
     let ttl = r
         .cfg
-        .retransmit_interval
+        .retransmit_interval_ns()
         .saturating_mul(4)
-        .min(r.cfg.hedge_max.max(r.cfg.retransmit_interval.saturating_mul(2)));
+        .min(r.cfg.hedge_max_ns().max(r.cfg.retransmit_interval_ns().saturating_mul(2)));
     r.now = Timestamp(20);
     r.stage_forward(
         NodeId(1),
@@ -1386,20 +1402,4 @@ fn stage_forward_dedups_only_on_matching_sender_and_seq() {
         .chain(r2.entries.batch_views().into_iter().flat_map(|b| b.entries))
         .collect();
     assert_eq!(keys2, alloc::vec![item_a.key(), item_b.key(), item_c.key()]);
-}
-#[test]
-fn on_fetch_validates_slot_bounds_nonempty_ids_and_metrics() {
-    let mut r = replica_as(0);
-    let id = data_id(1, 0);
-    r.custody.insert_test_batch(id, content());
-    r.on_fetch(NodeId(1), Slot(MAX_SLOT), alloc::vec![id]);
-    r.on_fetch(NodeId(1), Slot(MAX_SLOT), alloc::vec![id]);
-    assert_eq!(r.metrics().fetches_served, 2);
-    assert_eq!(r.metrics().messages_rejected, 0);
-    r.on_fetch(NodeId(1), Slot(0), Vec::new());
-    assert_eq!(r.metrics().messages_rejected, 1);
-    r.on_fetch(NodeId(1), Slot(MAX_SLOT + 1), alloc::vec![id]);
-    r.on_fetch(NodeId(1), Slot(MAX_SLOT + 1), alloc::vec![id]);
-    assert_eq!(r.metrics().messages_rejected, 3);
-    assert_eq!(r.metrics().fetches_served, 2);
 }

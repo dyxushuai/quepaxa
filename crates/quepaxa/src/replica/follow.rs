@@ -230,8 +230,10 @@ impl Replica {
     /// Starts following the log on startup when configured and outside the latest epoch.
     /// After a restart, `probe_peers` already sent the initial `CatchUp` to every peer.
     pub(super) fn start_follow(&mut self, already_probed: bool) {
-        let interval = self.cfg.follow_interval;
-        if interval == 0 || !self.outside() {
+        let Some(interval) = self.cfg.follow_interval_ns() else {
+            return;
+        };
+        if !self.outside() {
             return;
         }
         let peers = self.follow_peers();
@@ -248,8 +250,11 @@ impl Replica {
     /// unknown member) so the observer stays locked onto the fastest responder and resets
     /// its idle poll timer.
     pub(super) fn note_follow_heard(&mut self, from: NodeId, is_entries: bool, advanced: bool) {
-        let interval = self.cfg.follow_interval;
-        if interval == 0 || !self.outside() {
+        let Some(interval) = self.cfg.follow_interval_ns() else {
+            self.follow.stop();
+            return;
+        };
+        if !self.outside() {
             self.follow.stop();
             return;
         }
@@ -262,8 +267,11 @@ impl Replica {
     /// `catch_up.request`, so an empty reply never throttles a read-triggered catch-up.
     pub(super) fn fire_follow(&mut self) {
         let outside = self.outside();
-        let interval = self.cfg.follow_interval;
-        if !outside || interval == 0 {
+        let Some(interval) = self.cfg.follow_interval_ns() else {
+            self.follow.stop();
+            return;
+        };
+        if !outside {
             self.follow.stop();
             return;
         }

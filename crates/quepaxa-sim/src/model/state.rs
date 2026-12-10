@@ -285,10 +285,10 @@ impl State {
         for a in actions {
             match a {
                 Action::Send(o) => self.post(i, o.to.0 as usize, o.frame.into_bytes()),
-                Action::Persist { id, records, then, replace } => {
+                Action::Persist { id, records, then, mode } => {
                     let records = records.into_iter().map(quepaxa::Frame::into_bytes).collect();
                     let then = then.into_iter().map(|o| (o.to.0 as usize, o.frame.into_bytes())).collect();
-                    let data = Arc::new(PersistData { records, then, replace });
+                    let data = Arc::new(PersistData { records, then, replace: mode.is_replace() });
                     self.events.push_back(Event::Persisted { node: i, id, data });
                 }
                 Action::Commit { slot, entries } => {

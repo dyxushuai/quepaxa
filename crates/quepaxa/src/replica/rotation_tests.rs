@@ -2,10 +2,17 @@
 //! lagging-leader egress amplification, and handover routing during miss-based rotation.
 
 use alloc::collections::BinaryHeap;
+use alloc::vec::Vec;
+use bytes::Bytes;
 use core::cmp::Reverse;
 
 use super::tests::{proposal, r_wire, replica_as};
 use super::*;
+use crate::api::{Action, Config, Input, Outbound};
+use crate::batch::{self, Entry, Item, Kind};
+use crate::codec::{Body, Envelope, Message, WireCtx};
+use crate::schedule::Schedule;
+use crate::types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
 
 const US: u64 = 1_000;
 const MS: u64 = 1_000_000;

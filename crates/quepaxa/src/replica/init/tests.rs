@@ -1,8 +1,15 @@
+use alloc::vec::Vec;
+use bytes::Bytes;
+use core::time::Duration;
+
 use super::*;
-use crate::api::{Action, Input};
+use crate::api::{Action, Config, ConfigError, Error, Input, PersistMode, PlacementConfig};
+use crate::core_state::CoreState;
 use crate::dedup::Dedup;
+use crate::durable::Record;
 use crate::frame::Frame;
-use crate::types::{NodeId, PersistId, ProposalId};
+use crate::schedule::Schedule;
+use crate::types::{MAX_SLOT, NodeId, PersistId, ProposalId, Slot, Timestamp};
 
 fn make_old_core_state(cluster_id: [u8; 16], next: u64, leaders: Vec<NodeId>, dedup: Dedup) -> Bytes {
     let mut schedule = Schedule::with_order(leaders.clone());
@@ -22,7 +29,7 @@ fn recover_new_cluster_resets_schedule_preserves_dedup_and_persists_replace() {
 
     let mut cfg = Config::new(new_cluster, NodeId(5), alloc::vec![NodeId(5), NodeId(6)], [9; 32]);
     cfg.leader_order = alloc::vec![NodeId(6), NodeId(5)];
-    cfg.placement = true;
+    cfg.placement = Some(PlacementConfig::default());
     let expected_wire_id = cfg.wire_cluster_id();
 
     let mut r = Replica::recover_new_cluster(cfg.clone(), Slot(4), old_cs, Timestamp(100)).unwrap();
@@ -42,7 +49,7 @@ fn recover_new_cluster_resets_schedule_preserves_dedup_and_persists_replace() {
     r.poll_actions(&mut actions);
     assert_eq!(actions.len(), 1);
     let persisted = match actions.pop().unwrap() {
-        Action::Persist { id: PersistId(0), records, then, replace: true } => {
+        Action::Persist { id: PersistId(0), records, then, mode } if mode.is_replace() => {
             assert!(then.is_empty());
             assert_eq!(records.len(), 2);
             assert_eq!(Record::decode(&records[0].to_bytes()).unwrap(), Record::Incarnation(1));
@@ -62,7 +69,7 @@ fn recover_new_cluster_resets_schedule_preserves_dedup_and_persists_replace() {
     assert_eq!(r2.commit_index(), 5);
     let mut a2 = Vec::new();
     r2.poll_actions(&mut a2);
-    assert!(matches!(a2[..], [Action::Persist { id: PersistId(0), replace: false, .. }]));
+    assert!(matches!(a2[..], [Action::Persist { id: PersistId(0), mode: PersistMode::Append, .. }]));
 }
 
 #[test]
@@ -74,14 +81,14 @@ fn recover_new_cluster_rejects_invalid_inputs() {
     let mut bad_cfg = Config::new(new_cluster, NodeId(0), Vec::new(), [1; 32]);
     assert!(matches!(
         Replica::recover_new_cluster(bad_cfg.clone(), Slot(4), old_cs.clone(), Timestamp(0)),
-        Err(Error::InvalidConfig(_))
+        Err(Error::InvalidMembership(_))
     ));
     bad_cfg.members = alloc::vec![NodeId(0)];
 
     let same_cluster_cfg = Config::new(old_cluster, NodeId(0), alloc::vec![NodeId(0)], [1; 32]);
     assert_eq!(
         Replica::recover_new_cluster(same_cluster_cfg, Slot(4), old_cs.clone(), Timestamp(0)).unwrap_err(),
-        Error::InvalidConfig("cluster_id must differ from the recovered core_state")
+        Error::InvalidConfig(ConfigError::ClusterIdMismatch)
     );
 
     let good_cfg = Config::new(new_cluster, NodeId(0), alloc::vec![NodeId(0)], [1; 32]);
@@ -138,14 +145,14 @@ fn recover_new_cluster_single_node_commits_at_next_slot_and_observer_follows() {
     // Outside observer with follow_interval > 0 gates initial CatchUp behind Persist(0).
     let old_cs2 = make_old_core_state([1u8; 16], 3, alloc::vec![NodeId(0)], Dedup::default());
     let mut obs_cfg = Config::new([4u8; 16], NodeId(99), alloc::vec![NodeId(0), NodeId(1)], [6; 32]);
-    obs_cfg.follow_interval = 100;
+    obs_cfg.follow_interval = Some(Duration::from_nanos(100));
     let mut obs = Replica::recover_new_cluster(obs_cfg, Slot(2), old_cs2, Timestamp(10)).unwrap();
     assert!(!obs.log_state.was_member());
     let mut obs_actions = Vec::new();
     obs.poll_actions(&mut obs_actions);
     assert!(matches!(
         &obs_actions[..],
-        [Action::Persist { id: PersistId(0), replace: true, then, .. }] if then.len() == 2
+        [Action::Persist { id: PersistId(0), mode: PersistMode::Replace, then, .. }] if then.len() == 2
     ));
 }
 
@@ -164,7 +171,7 @@ fn recover_new_cluster_reused_node_id_advances_incarnation_past_old_dedup() {
     multi.poll_actions(&mut multi_actions);
     assert!(matches!(
         &multi_actions[..],
-        [Action::Persist { id: PersistId(0), then, replace: true, .. }] if then.is_empty()
+        [Action::Persist { id: PersistId(0), then, mode: PersistMode::Replace, .. }] if then.is_empty()
     ));
     multi_actions.clear();
     multi.handle_timeout(Timestamp(10)).unwrap();
@@ -179,7 +186,7 @@ fn recover_new_cluster_reused_node_id_advances_incarnation_past_old_dedup() {
 
     let mut actions = Vec::new();
     r.poll_actions(&mut actions);
-    let Action::Persist { id, records, then, replace: true } = actions.pop().unwrap() else {
+    let Action::Persist { id, records, then, mode: PersistMode::Replace } = actions.pop().unwrap() else {
         panic!("expected Persist");
     };
     assert!(then.is_empty());

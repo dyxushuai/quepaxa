@@ -38,7 +38,7 @@ fn is_test_only_file(path: &Path) -> bool {
     name.ends_with("tests.rs")
         || name.ends_with("_tests.rs")
         || name.ends_with("proofs.rs")
-        || matches!(name, "bug_props.rs" | "slot_sim.rs")
+        || matches!(name, "bug_props.rs" | "test_hooks.rs")
         || path.components().any(|c| {
             let s = c.as_os_str().to_string_lossy();
             s == "tests" || s == "tla_traces" || s.ends_with("_tests")

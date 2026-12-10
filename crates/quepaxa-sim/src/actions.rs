@@ -116,7 +116,8 @@ impl Sim {
     pub(crate) fn on_action(&mut self, i: usize, a: Action) {
         match a {
             Action::Send(out) => self.net_send(i, &out),
-            Action::Persist { id, records, then, replace } => {
+            Action::Persist { id, records, then, mode } => {
+                let replace = mode.is_replace();
                 // Group commit: writes issued while an fsync runs share the next one.
                 let max_ms = if self.during(&self.cfg.disk_slow, i).is_some() {
                     self.cfg.slow_persist_ms

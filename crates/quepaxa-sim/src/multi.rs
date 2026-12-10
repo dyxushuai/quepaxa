@@ -246,11 +246,10 @@ impl MultiSim {
             rcfg.leader_order = order.clone();
             rcfg.max_batch_bytes = 4096;
             rcfg.max_message_bytes = 2 * 4096 + 1024;
-            rcfg.probe_peer_rtt = false;
             let role = if node_idx < self.cfg.nodes {
                 GroupRole::Voter
             } else {
-                rcfg.follow_interval = rcfg.retransmit_interval;
+                rcfg.follow_interval = Some(rcfg.retransmit_interval);
                 GroupRole::Observer
             };
             let mut spec = GroupSpec::new(gid, rcfg);

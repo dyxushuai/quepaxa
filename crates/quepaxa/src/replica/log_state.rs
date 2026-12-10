@@ -115,8 +115,7 @@ pub(super) struct LogState {
     applied_schedule: Schedule,
     dedup: Dedup,
     was_member: bool,
-    #[cfg(quepaxa_model)]
-    decided_steps: BTreeMap<Slot, (Proposal, u32)>,
+    decided_steps: crate::probe::DecidedSteps,
 }
 
 impl LogState {
@@ -135,8 +134,7 @@ impl LogState {
             applied_schedule: schedule,
             dedup,
             was_member,
-            #[cfg(quepaxa_model)]
-            decided_steps: BTreeMap::new(),
+            decided_steps: Default::default(),
         }
     }
 

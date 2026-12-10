@@ -6,12 +6,13 @@ use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 use bytes::Bytes;
+use core::time::Duration;
 
 use super::tests::r_wire;
 use super::*;
 use crate::api::{Action, Config, Input};
 use crate::codec::Body;
-use crate::types::{NodeId, Slot, Timestamp};
+use crate::types::{NodeId, ProposalId, Slot, Timestamp};
 
 const MS: u64 = 1_000_000;
 
@@ -36,7 +37,7 @@ impl MiniCluster {
         for &id in voters.iter().chain(observers) {
             let mut cfg = Config::new([3; 16], NodeId(id), members.clone(), [id as u8 + 1; 32]);
             if observers.contains(&id) {
-                cfg.follow_interval = follow_ms * MS;
+                cfg.follow_interval = (follow_ms > 0).then(|| Duration::from_millis(follow_ms));
             }
             replicas[id as usize] = Some(Replica::bootstrap(cfg, Timestamp(0)).unwrap());
         }
@@ -77,8 +78,8 @@ impl MiniCluster {
                                 queue.push_back((to, Input::Message(raw)));
                             }
                         }
-                        Action::Persist { id, records, then, replace } => {
-                            if replace {
+                        Action::Persist { id, records, then, mode } => {
+                            if mode.is_replace() {
                                 self.disks[i].clear();
                             }
                             self.disks[i].extend(records.into_iter().map(crate::frame::Frame::into_bytes));
@@ -255,7 +256,7 @@ fn observer_installs_snapshot_when_voters_compact_and_keeps_following() {
 
     // Start a brand-new observer after all voters compacted slots 0..=snap_slot.
     let mut cfg = Config::new([3; 16], NodeId(3), vec![NodeId(0), NodeId(1), NodeId(2)], [4; 32]);
-    cfg.follow_interval = 50 * MS;
+    cfg.follow_interval = Some(Duration::from_millis(50));
     c.replicas.push(Some(Replica::bootstrap(cfg, c.now).unwrap()));
     c.disks.push(Vec::new());
     c.retired.push(None);
@@ -293,7 +294,7 @@ fn promoted_observer_stops_polling_and_retires_if_later_removed() {
         c.propose(0, alloc::format!("e1-{k}"));
     }
     assert!(c.r(3).is_member());
-    assert_eq!(c.r(3).follow.deadline(c.r(3).outside(), c.r(3).cfg.follow_interval), None);
+    assert_eq!(c.r(3).follow.deadline(c.r(3).outside(), c.r(3).cfg.follow_interval_ns().unwrap()), None);
     assert_eq!(c.retired[3], None);
 
     // Epoch 2: remove 3 -> since it WAS a voting member in epoch 1, it MUST retire.
@@ -314,7 +315,7 @@ fn restarted_observer_stays_non_retiring_and_resumes_following() {
 
     // Restart observer 3 from its durable records.
     let mut cfg = Config::new([3; 16], NodeId(3), vec![NodeId(0), NodeId(1), NodeId(2)], [99; 32]);
-    cfg.follow_interval = 50 * MS;
+    cfg.follow_interval = Some(Duration::from_millis(50));
     c.replicas[3] = Some(Replica::new(cfg, c.disks[3].clone(), c.now).unwrap());
     c.drain();
 
@@ -342,7 +343,7 @@ fn observer_read_barrier_completes_on_empty_cluster() {
     );
     // Initial CatchUp requests are gated behind the Incarnation persist.
     let mut cfg = Config::new([3; 16], NodeId(3), vec![NodeId(0), NodeId(1), NodeId(2)], [7; 32]);
-    cfg.follow_interval = 50 * MS;
+    cfg.follow_interval = Some(Duration::from_millis(50));
     let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
@@ -427,7 +428,7 @@ fn demoted_member_with_follow_interval_resumes_following() {
     assert!(c.r_mut(3).install_snapshot(now, snap_slot, core_state).unwrap());
     c.drain();
     assert!(
-        c.r(3).follow.deadline(c.r(3).outside(), c.r(3).cfg.follow_interval).is_some(),
+        c.r(3).follow.deadline(c.r(3).outside(), c.r(3).cfg.follow_interval_ns().unwrap()).is_some(),
         "demoted replica configured with follow_interval must keep Follow armed"
     );
 }

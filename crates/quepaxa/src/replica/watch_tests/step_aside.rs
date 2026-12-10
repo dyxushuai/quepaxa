@@ -195,7 +195,7 @@ fn a_stepped_aside_deputy_hands_on_what_it_is_handed() {
     // Replica 1 suspects leader 0, so the others hand it their entries; then its disk sticks.
     let mut r = replica_as(1);
     let mut out = Vec::new();
-    r.commit_latency = Some(5 * MS);
+    r.pacing.set_commit_latency_for_test(5 * MS);
     r.watch.assume_usual_disk(MS);
     r.watch.seed_suspect(NodeId(0), Timestamp(0));
     r.propose(Timestamp(MS), Bytes::from_static(b"own")).unwrap();

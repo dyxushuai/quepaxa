@@ -26,6 +26,87 @@ const ROTATE_AFTER: u32 = 8;
 /// Upper bound on members in one order (keeps decoding allocations bounded).
 pub(crate) const MAX_MEMBERS: usize = 1024;
 
+/// Why a membership list or leader order is invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MembershipError {
+    /// The member list is empty.
+    EmptyMembers,
+    /// More than 1024 members were provided.
+    TooManyMembers,
+    /// The member list contains duplicate node ids.
+    DuplicateMember,
+    /// The leader order is not a permutation of the member set.
+    OrderMismatch,
+}
+
+impl core::fmt::Display for MembershipError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::EmptyMembers => f.write_str("members must not be empty"),
+            Self::TooManyMembers => f.write_str("at most 1024 members"),
+            Self::DuplicateMember => f.write_str("members must be unique"),
+            Self::OrderMismatch => f.write_str("leader_order must list every member exactly once"),
+        }
+    }
+}
+
+impl core::error::Error for MembershipError {}
+
+/// Validated leader order: a non-empty list of unique [`NodeId`]s (at most [`MAX_MEMBERS`])
+/// forming a permutation of the corresponding member set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LeaderOrder {
+    order: Vec<NodeId>,
+}
+
+impl LeaderOrder {
+    /// Validates `members` (non-empty, unique, at most [`MAX_MEMBERS`]) and returns their
+    /// sorted canonical member list.
+    pub(crate) fn validate_members(members: &[NodeId]) -> Result<Vec<NodeId>, MembershipError> {
+        if members.is_empty() {
+            return Err(MembershipError::EmptyMembers);
+        }
+        if members.len() > MAX_MEMBERS {
+            return Err(MembershipError::TooManyMembers);
+        }
+        let mut sorted = members.to_vec();
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|w| w[0] == w[1]) {
+            return Err(MembershipError::DuplicateMember);
+        }
+        Ok(sorted)
+    }
+
+    /// Validates `members` and `order`, ensuring `order` is a permutation of `members`.
+    pub(crate) fn try_new(members: &[NodeId], order: Vec<NodeId>) -> Result<Self, MembershipError> {
+        let by_id = Self::validate_members(members)?;
+        Self::try_new_with_sorted(&by_id, order)
+    }
+
+    /// Validates `order` against an already-validated sorted member set `by_id`.
+    pub(crate) fn try_new_with_sorted(by_id: &[NodeId], order: Vec<NodeId>) -> Result<Self, MembershipError> {
+        if order.len() != by_id.len() {
+            return Err(MembershipError::OrderMismatch);
+        }
+        let mut sorted_order = order.clone();
+        sorted_order.sort_unstable();
+        if sorted_order != by_id {
+            return Err(MembershipError::OrderMismatch);
+        }
+        Ok(Self { order })
+    }
+
+    /// Default leader order (sorted by [`NodeId`]) for a validated member list.
+    pub(crate) fn by_id(members: &[NodeId]) -> Result<Self, MembershipError> {
+        Ok(Self { order: Self::validate_members(members)? })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[NodeId] {
+        &self.order
+    }
+}
+
 /// Whether a decided slot's batch was proposed while hedging around a talking leader (#258).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BatchKind {

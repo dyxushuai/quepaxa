@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 use bytes::Bytes;
 use core::fmt;
 
-pub use config::Config;
+pub use crate::schedule::MembershipError;
 pub(crate) use config::ValidatedConfig;
+pub use config::{Config, PlacementConfig, RttSource};
 
 use crate::batch::Entry;
 use crate::types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
@@ -20,10 +21,10 @@ pub enum Input {
     Message(Bytes),
     /// Every [`Action::Persist`] with an id up to and including `id` is durable.
     Persisted(PersistId),
-    /// Persisting `id` failed. The replica fences itself: it reports outstanding proposals
-    /// as [`Action::Dropped`], ignores further events and refuses requests with
+    /// Persisting records failed. The replica fences itself: it reports outstanding
+    /// proposals as [`Action::Dropped`], ignores further events and refuses requests with
     /// [`Error::Fenced`]. Restart it from its durable records.
-    StorageFailed(PersistId),
+    StorageFailed,
 }
 
 /// Traffic class of an [`Outbound`] message, for transports that separate streams per peer
@@ -117,13 +118,34 @@ pub enum DropReason {
     Unresolved,
 }
 
+/// How [`Action::Persist`] applies its records to durable storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PersistMode {
+    /// Append `records` after every previously persisted record.
+    Append,
+    /// Atomically replace every previously persisted record with `records` (e.g.,
+    /// write-new-then-rename), emitted after compaction or snapshot installation.
+    Replace,
+}
+
+impl PersistMode {
+    /// Whether this persist replaces all earlier durable records.
+    #[inline]
+    #[must_use]
+    pub const fn is_replace(self) -> bool {
+        matches!(self, Self::Replace)
+    }
+}
+
 /// Work the caller must carry out, in the order returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(quepaxa_model, derive(Hash))]
 #[non_exhaustive]
 pub enum Action {
-    /// Durably append `records` after every earlier `Persist`, then send `then`, then
-    /// report [`Input::Persisted`]. Never send `then` before `records` are durable.
+    /// Durably persist `records` (appending after earlier `Persist`s or atomically replacing
+    /// all earlier records according to `mode`), then send `then`, then report
+    /// [`Input::Persisted`]. Never send `then` before `records` are durable.
     Persist {
         /// Completion token to report back.
         id: PersistId,
@@ -131,9 +153,8 @@ pub enum Action {
         records: Vec<crate::frame::Frame>,
         /// Messages gated on this write.
         then: Vec<Outbound>,
-        /// Replace every previously persisted record with `records` (atomically, e.g.
-        /// write-new-then-rename) instead of appending. Emitted after compaction.
-        replace: bool,
+        /// How `records` are applied to durable storage (`Append` vs atomic `Replace`).
+        mode: PersistMode,
     },
     /// Send now; no durability required.
     Send(Outbound),
@@ -289,12 +310,83 @@ pub struct MemberView {
     pub last_heard: Option<Timestamp>,
 }
 
+/// Why a replica configuration or startup durable check failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// `max_batch_bytes` is below the 64-byte minimum.
+    BatchTooSmall,
+    /// `max_message_bytes` is smaller than `2 * max_batch_bytes + 1024`.
+    MessageTooSmall,
+    /// `inline_batch_bytes` is below the 64-byte minimum.
+    InlineBatchTooSmall,
+    /// `content_cache_bytes` is smaller than `max_batch_bytes`.
+    ContentCacheTooSmall,
+    /// `max_in_flight_slots` is `0` or exceeds `64`.
+    InFlightSlotsOutOfRange,
+    /// `max_outstanding_proposals` is `0`.
+    OutstandingProposalsZero,
+    /// `max_outstanding_bytes` is smaller than `max_batch_bytes`.
+    OutstandingBytesTooSmall,
+    /// `retransmit_interval` is zero or exceeds `u64::MAX` nanoseconds.
+    InvalidRetransmitInterval,
+    /// `hedge_min` / `hedge_max` violate `hedge_min <= hedge_max`, `hedge_max > 0`, or exceed `u64::MAX` nanoseconds.
+    InvalidHedgeBounds,
+    /// `follow_interval` is `Some(Duration::ZERO)` or exceeds `u64::MAX` nanoseconds.
+    InvalidFollowInterval,
+    /// `placement.sustain` or `placement.hold` exceeds `u64::MAX` nanoseconds.
+    InvalidPlacementInterval,
+    /// `durable` passed to [`crate::Replica::new`] is empty; use [`crate::Replica::bootstrap`].
+    EmptyDurable,
+    /// `Config::cluster_id` matches the recovered `old_core_state` in [`crate::Replica::recover_new_cluster`].
+    ClusterIdMismatch,
+    /// `Config::leader_order` differs from the one the durable state was built with.
+    LeaderOrderMismatch,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BatchTooSmall => f.write_str("max_batch_bytes must be at least 64"),
+            Self::MessageTooSmall => {
+                f.write_str("max_message_bytes must hold two full batches plus 1 KiB of framing")
+            }
+            Self::InlineBatchTooSmall => f.write_str("inline_batch_bytes must be at least 64"),
+            Self::ContentCacheTooSmall => f.write_str("content_cache_bytes must be at least max_batch_bytes"),
+            Self::InFlightSlotsOutOfRange => f.write_str("max_in_flight_slots must be in 1..=64"),
+            Self::OutstandingProposalsZero => f.write_str("max_outstanding_proposals must be positive"),
+            Self::OutstandingBytesTooSmall => {
+                f.write_str("max_outstanding_bytes must be at least max_batch_bytes")
+            }
+            Self::InvalidRetransmitInterval => {
+                f.write_str("retransmit_interval must be positive and fit in u64 nanoseconds")
+            }
+            Self::InvalidHedgeBounds => f.write_str(
+                "hedge bounds must satisfy hedge_min <= hedge_max, hedge_max > 0, and fit in u64 nanoseconds",
+            ),
+            Self::InvalidFollowInterval => {
+                f.write_str("follow_interval must be positive and fit in u64 nanoseconds")
+            }
+            Self::InvalidPlacementInterval => {
+                f.write_str("placement sustain and hold durations must fit in u64 nanoseconds")
+            }
+            Self::EmptyDurable => f.write_str("durable state is empty; use Replica::bootstrap"),
+            Self::ClusterIdMismatch => f.write_str("cluster_id must differ from the recovered core_state"),
+            Self::LeaderOrderMismatch => {
+                f.write_str("leader_order differs from the one this replica's durable state was built with")
+            }
+        }
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
 /// Why a call was refused. A refused call changes nothing in the replica.
 ///
 /// | Kind | Variants | What to do |
 /// |---|---|---|
 /// | Backpressure | [`Busy`](Error::Busy), [`ReconfigurationPending`](Error::ReconfigurationPending) | Retry later. |
-/// | Bad input | [`InvalidConfig`](Error::InvalidConfig), [`PayloadTooLarge`](Error::PayloadTooLarge), [`InvalidCoreState`](Error::InvalidCoreState) | Fix the argument. |
+/// | Bad input | [`InvalidConfig`](Error::InvalidConfig), [`InvalidMembership`](Error::InvalidMembership), [`OutOfRange`](Error::OutOfRange), [`PayloadTooLarge`](Error::PayloadTooLarge), [`InvalidCoreState`](Error::InvalidCoreState) | Fix the argument. |
 /// | Storage | [`CorruptRecord`](Error::CorruptRecord), [`Fenced`](Error::Fenced) | Repair or restore the data; restart. |
 /// | Identity exhaustion | [`RequestIdExhausted`](Error::RequestIdExhausted) | Restart from durable records. |
 /// | Driver bug | [`NotDrained`](Error::NotDrained), [`UnknownPersistId`](Error::UnknownPersistId) | Fix the event loop ([`guide::driving`](crate::guide::driving)). |
@@ -302,10 +394,12 @@ pub struct MemberView {
 #[must_use]
 #[non_exhaustive]
 pub enum Error {
-    /// The configuration (or a proposed membership) breaks a documented rule; the message
-    /// names it. This diagnostic string is informational only and is not part of the
-    /// stability contract.
-    InvalidConfig(&'static str),
+    /// The configuration (or durable state match) breaks a documented rule.
+    InvalidConfig(ConfigError),
+    /// A membership list or leader order breaks a membership rule.
+    InvalidMembership(MembershipError),
+    /// A numeric parameter is outside its allowed range.
+    OutOfRange(&'static str),
     /// A durable record handed to [`crate::Replica::new`] is corrupt; `index` is its position.
     CorruptRecord {
         /// Position in the records passed in.
@@ -334,10 +428,26 @@ pub enum Error {
     RequestIdExhausted,
 }
 
+impl From<ConfigError> for Error {
+    #[inline]
+    fn from(err: ConfigError) -> Self {
+        Self::InvalidConfig(err)
+    }
+}
+
+impl From<MembershipError> for Error {
+    #[inline]
+    fn from(err: MembershipError) -> Self {
+        Self::InvalidMembership(err)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::InvalidConfig(why) => write!(f, "invalid config: {why}"),
+            Error::InvalidMembership(why) => write!(f, "invalid membership: {why}"),
+            Error::OutOfRange(why) => write!(f, "out of range: {why}"),
             Error::CorruptRecord { index } => write!(f, "durable record {index} is corrupt"),
             Error::Busy => f.write_str("too many outstanding proposals"),
             Error::PayloadTooLarge => f.write_str("payload exceeds max_batch_bytes"),
@@ -373,4 +483,12 @@ impl Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidConfig(e) => Some(e),
+            Self::InvalidMembership(e) => Some(e),
+            _ => None,
+        }
+    }
+}

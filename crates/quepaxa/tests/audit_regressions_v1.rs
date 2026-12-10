@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use bytes::Bytes;
 use common::{T0, config, drain, msg, settle};
-use quepaxa::{Action, Config, Error, Input, NodeId, PersistId, Replica, Slot, peek_header};
+use quepaxa::{Action, Config, Error, Input, NodeId, Replica, Slot, peek_header};
 
 const SUB_KIND_RECORD_REQUEST: u8 = 1;
 const SUB_KIND_ENTRIES: u8 = 5;
@@ -84,8 +84,8 @@ fn run_cluster(rs: &mut [Replica], disks: &mut [Vec<Bytes>]) {
     for (i, r) in rs.iter_mut().enumerate() {
         for a in drain(r) {
             match a {
-                Action::Persist { id, records, then, replace } => {
-                    if replace {
+                Action::Persist { id, records, then, mode } => {
+                    if mode.is_replace() {
                         disks[i].clear();
                     }
                     disks[i].extend(records.into_iter().map(|f| f.into_bytes()));
@@ -103,8 +103,8 @@ fn run_cluster(rs: &mut [Replica], disks: &mut [Vec<Bytes>]) {
         rs[idx].handle(T0, inp).unwrap();
         for a in drain(&mut rs[idx]) {
             match a {
-                Action::Persist { id, records, then, replace } => {
-                    if replace {
+                Action::Persist { id, records, then, mode } => {
+                    if mode.is_replace() {
                         disks[idx].clear();
                     }
                     disks[idx].extend(records.into_iter().map(|f| f.into_bytes()));
@@ -130,12 +130,21 @@ fn is_fenced_reflects_storage_failure_and_blocks_snapshots() {
     settle(&mut r, &mut disk);
     let cs0 = r.core_state();
 
-    r.handle(T0, Input::StorageFailed(PersistId(1))).unwrap();
+    r.handle(T0, Input::StorageFailed).unwrap();
     let _ = drain(&mut r);
     assert!(r.is_fenced());
     assert!(!r.is_idle());
     assert_eq!(r.next_deadline(), None);
     assert_eq!(r.can_install_snapshot(Slot(0), &cs0), Err(Error::Fenced));
+
+    let mut r2 = Replica::bootstrap(config(&[0]), T0).unwrap();
+    settle(&mut r2, &mut Vec::new());
+    let pid2 = r2.propose(T0, Bytes::from_static(b"y")).unwrap();
+    drain(&mut r2);
+    r2.fence();
+    assert!(matches!(drain(&mut r2).as_slice(), [Action::Dropped { id, .. }] if *id == pid2));
+    assert!(r2.is_fenced() && !r2.is_idle() && r2.next_deadline().is_none());
+    assert_eq!(r2.propose(T0, Bytes::new()), Err(Error::Fenced));
 }
 
 #[test]

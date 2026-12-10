@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Trace validation:
-# - slot_sim (crates/quepaxa/src/slot_sim.rs) -> QuePaxaTrace.tla / QuePaxa.tla
+# - slot_sim (crates/quepaxa/src/slot_sim_tests.rs) -> QuePaxaTrace.tla / QuePaxa.tla
 # - Replica membership simulations (crates/quepaxa/src/replica/tla_traces/membership.rs)
 #   -> MembershipTrace.tla / Membership.tla (+ planted-deviation canaries)
 # - Replica content simulations (crates/quepaxa/src/replica/tla_traces/content_scenarios.rs)

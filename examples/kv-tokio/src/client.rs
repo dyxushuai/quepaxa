@@ -148,7 +148,7 @@ impl Pending {
             self.results
                 .entry(id)
                 .or_default()
-                .push((slot, Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig(reason)))));
+                .push((slot, Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange(reason)))));
         }
     }
 

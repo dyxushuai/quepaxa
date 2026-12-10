@@ -83,9 +83,9 @@ impl MultiShard {
 
         // Stagger observer `follow_interval` across 16 deterministic buckets (`FR-M10`).
         let is_observer = spec.role == GroupRole::Observer || !spec.config.members.contains(&spec.config.id);
-        if is_observer && spec.config.follow_interval > 0 {
-            let base = spec.config.follow_interval;
-            spec.config.follow_interval = base.saturating_add((spec.id.0 % 16).saturating_mul(base / 16));
+        if is_observer && let Some(base) = spec.config.follow_interval {
+            let bucket = (spec.id.0 % 16) as u32;
+            spec.config.follow_interval = Some(base.saturating_add((base / 16).saturating_mul(bucket)));
         }
 
         let max_in_flight_slots = spec.config.max_in_flight_slots;
@@ -295,8 +295,8 @@ impl MultiShard {
         }
         slot.fenced = true;
         slot.deferred_poll_at = None;
-        if let Some((now, pid)) = storage_failed {
-            let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed(pid));
+        if let Some((now, _pid)) = storage_failed {
+            let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed);
             self.drain_group_actions(group);
         }
         self.abort_lifecycle_on_fence(group);

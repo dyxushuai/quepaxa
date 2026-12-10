@@ -7,7 +7,7 @@ This reference describes the exact layouts implemented in the workspace:
 - Durable v4: [`crates/quepaxa/src/durable.rs`](../crates/quepaxa/src/durable.rs)
 - CoreState v7: [`crates/quepaxa/src/core_state.rs`](../crates/quepaxa/src/core_state.rs), [`crates/quepaxa/src/schedule.rs`](../crates/quepaxa/src/schedule.rs), [`crates/quepaxa/src/dedup.rs`](../crates/quepaxa/src/dedup.rs)
 - C ABI 1.2 header: [`crates/quepaxa-ffi/include/quepaxa.h`](../crates/quepaxa-ffi/include/quepaxa.h)
-- Golden compatibility fixtures: [`crates/quepaxa/tests/compat_v1.rs`](../crates/quepaxa/tests/compat_v1.rs)
+- Golden compatibility fixtures: [`crates/quepaxa/tests/format_freeze.rs`](../crates/quepaxa/tests/format_freeze.rs)
 - Host WAL (`QWAL` v1 and `tombstones.bin`): [`examples/kv-tokio/src/wal/format.rs`](../examples/kv-tokio/src/wal/format.rs), [`examples/kv-tokio/src/wal/tombstones.rs`](../examples/kv-tokio/src/wal/tombstones.rs)
 - Host multi-group snapshots (`QMSN` / `QRNG` v2): [`examples/kv-tokio/src/multi_apply.rs`](../examples/kv-tokio/src/multi_apply.rs), [`examples/kv-tokio/src/multi_node/io_offload.rs`](../examples/kv-tokio/src/multi_node/io_offload.rs), [`examples/kv-tokio/src/storage.rs`](../examples/kv-tokio/src/storage.rs)
 
@@ -27,7 +27,7 @@ Offset  Size  Field             Notes
                                 bits 4..7: CRITICAL_MASK (0xF0; must be 0, else DecodeError::BadTag)
 4       4     crc32c            u32 Castagnoli CRC-32C over [0..4] ++ [8..]
 8       16    cluster_id        16-byte wire_cluster_id (bytes [0..8] unchanged for routing; sorted
-                                members, max_batch_bytes, and custom leader_order mixed into [8..16])
+                                members, max_batch_bytes, max_message_bytes, and custom leader_order mixed into [8..16])
 24      4     from              u32 sender NodeId
 28      4     to                u32 destination NodeId (must be 0xFFFF_FFFF when FLAG_BROADCAST is set)
 32      8     commit_index      u64 sender held commit index

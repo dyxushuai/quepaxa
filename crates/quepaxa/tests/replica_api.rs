@@ -4,15 +4,19 @@ mod common;
 
 use bytes::Bytes;
 use common::{T0, config, drain, msg, ordered, settle};
-use quepaxa::{Action, Config, DropReason, Error, Frame, Input, NodeId, PersistId, Replica, Slot};
+use core::time::Duration;
+use quepaxa::{
+    Action, Config, DropReason, Error, Frame, Input, NodeId, PersistId, PersistMode, Replica, Slot,
+};
 
 #[test]
 fn fresh_replica_first_persists_its_incarnation() {
     let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let actions = drain(&mut r);
     assert!(
-        matches!(&actions[..], [Action::Persist { id: PersistId(0), records, then, replace: false }] if records.len() == 1 && then.is_empty())
+        matches!(&actions[..], [Action::Persist { id: PersistId(0), records, then, mode: PersistMode::Append }] if records.len() == 1 && then.is_empty())
     );
+    assert!(!PersistMode::Append.is_replace() && PersistMode::Replace.is_replace());
 }
 
 #[test]
@@ -83,7 +87,7 @@ fn storage_failure_fences_and_drops_outstanding_proposals() {
     settle(&mut r, &mut disk);
     let id = r.propose(T0, Bytes::from_static(b"x")).unwrap();
     drain(&mut r);
-    r.handle(T0, Input::StorageFailed(PersistId(1))).unwrap();
+    r.handle(T0, Input::StorageFailed).unwrap();
     assert_eq!(drain(&mut r), vec![Action::Dropped { id, reason: DropReason::Fenced }]);
     assert_eq!(r.propose(T0, Bytes::new()), Err(Error::Fenced));
     assert_eq!(r.next_deadline(), None);
@@ -112,14 +116,14 @@ fn backpressure_and_size_limits_are_enforced() {
 fn invalid_configs_are_rejected() {
     let mut dup = config(&[0, 0]);
     dup.id = NodeId(0);
-    assert!(matches!(Replica::bootstrap(dup, T0), Err(Error::InvalidConfig(_))));
+    assert!(matches!(Replica::bootstrap(dup, T0), Err(Error::InvalidMembership(_))));
     // A replica outside the configured members is a joining replica, not an error.
     let mut crowd = config(&[0]);
     crowd.members = (0..1025).map(NodeId).collect();
-    assert!(matches!(Replica::bootstrap(crowd, T0), Err(Error::InvalidConfig(_))));
+    assert!(matches!(Replica::bootstrap(crowd, T0), Err(Error::InvalidMembership(_))));
     let mut nobody = config(&[0]);
     nobody.members.clear();
-    assert!(matches!(Replica::bootstrap(nobody, T0), Err(Error::InvalidConfig(_))));
+    assert!(matches!(Replica::bootstrap(nobody, T0), Err(Error::InvalidMembership(_))));
     let mut joiner = config(&[0, 1]);
     joiner.id = NodeId(7);
     assert!(Replica::bootstrap(joiner, T0).is_ok());
@@ -161,8 +165,9 @@ fn compaction_rewrites_durable_state_once_and_restarts_from_the_snapshot() {
     assert_eq!(r.compact(T0, Slot(1), states[1].clone()), Ok(()));
     drain_and_ack(&mut r, &mut disk);
     assert_eq!(r.compact(T0, Slot(2), state.clone()), Ok(()));
-    let replaced =
-        |a: &[Action]| a.iter().filter(|a| matches!(a, Action::Persist { replace: true, .. })).count();
+    let replaced = |a: &[Action]| {
+        a.iter().filter(|a| matches!(a, Action::Persist { mode: PersistMode::Replace, .. })).count()
+    };
     assert_eq!(replaced(&drain_and_ack(&mut r, &mut disk)), 1);
     assert!(disk.len() < before, "{} records before, {} after", before, disk.len());
     r.compact(T0, Slot(2), state.clone()).unwrap();
@@ -179,8 +184,8 @@ fn compaction_rewrites_durable_state_once_and_restarts_from_the_snapshot() {
 fn drain_and_ack(r: &mut Replica, durable: &mut Vec<Bytes>) -> Vec<Action> {
     let actions = drain(r);
     for a in &actions {
-        if let Action::Persist { id, records, replace, .. } = a {
-            if *replace {
+        if let Action::Persist { id, records, mode, .. } = a {
+            if mode.is_replace() {
                 durable.clear();
             }
             durable.extend(records.iter().map(Frame::to_bytes));
@@ -193,15 +198,15 @@ fn drain_and_ack(r: &mut Replica, durable: &mut Vec<Bytes>) -> Vec<Action> {
 #[test]
 fn configs_that_would_misbehave_at_runtime_are_rejected() {
     let bad: [fn(&mut Config); 9] = [
-        |c| (c.hedge_min, c.hedge_max) = (10, 5),
-        |c| (c.hedge_min, c.hedge_max) = (0, 0),
+        |c| (c.hedge_min, c.hedge_max) = (Duration::from_nanos(10), Duration::from_nanos(5)),
+        |c| (c.hedge_min, c.hedge_max) = (Duration::ZERO, Duration::ZERO),
         |c| c.max_in_flight_slots = 65,
         |c| c.max_in_flight_slots = 0,
         |c| c.content_cache_bytes = Some(c.max_batch_bytes - 1),
         |c| c.max_message_bytes = 2 * c.max_batch_bytes,
         |c| c.max_batch_bytes = 63,
         |c| c.max_outstanding_proposals = 0,
-        |c| c.retransmit_interval = 0,
+        |c| c.retransmit_interval = Duration::ZERO,
     ];
     for tweak in bad {
         let mut cfg = config(&[0, 1, 2]);
@@ -255,8 +260,8 @@ fn run_cluster_on_disk(rs: &mut [Replica], disks: &mut [Vec<Bytes>]) {
             for a in drain(r) {
                 match a {
                     Action::Send(o) => queue.push_back(msg(o)),
-                    Action::Persist { id, then, records, replace } => {
-                        if replace {
+                    Action::Persist { id, then, records, mode } => {
+                        if mode.is_replace() {
                             disks[i].clear();
                         }
                         disks[i].extend(records.into_iter().map(Frame::into_bytes));
@@ -326,7 +331,7 @@ fn a_leader_order_must_list_every_member_once() {
     for order in [&[0, 1][..], &[0, 1, 1], &[0, 1, 2, 3], &[0, 1, 7]] {
         let mut cfg = config(&[0, 1, 2]);
         cfg.leader_order = order.iter().copied().map(NodeId).collect();
-        assert!(matches!(Replica::bootstrap(cfg, T0), Err(Error::InvalidConfig(_))), "{order:?}");
+        assert!(matches!(Replica::bootstrap(cfg, T0), Err(Error::InvalidMembership(_))), "{order:?}");
     }
 }
 
@@ -336,8 +341,8 @@ fn set_in_flight_slots_checks_bounds() {
     cfg.max_in_flight_slots = 8;
     let mut r = Replica::bootstrap(cfg, T0).unwrap();
     assert_eq!(r.in_flight_slots(), 8);
-    assert!(matches!(r.set_in_flight_slots(0), Err(Error::InvalidConfig(_))));
-    assert!(matches!(r.set_in_flight_slots(9), Err(Error::InvalidConfig(_))));
+    assert!(matches!(r.set_in_flight_slots(0), Err(Error::OutOfRange(_))));
+    assert!(matches!(r.set_in_flight_slots(9), Err(Error::OutOfRange(_))));
     assert_eq!(r.in_flight_slots(), 8);
     r.set_in_flight_slots(1).unwrap();
     assert_eq!(r.in_flight_slots(), 1);
@@ -468,7 +473,9 @@ fn error_traits_size_and_classification() {
     };
 
     let cases = [
-        (Error::InvalidConfig("bad"), false, false, false),
+        (Error::InvalidConfig(quepaxa::ConfigError::BatchTooSmall), false, false, false),
+        (Error::InvalidMembership(quepaxa::MembershipError::EmptyMembers), false, false, false),
+        (Error::OutOfRange("out of range"), false, false, false),
         (Error::PayloadTooLarge, false, false, false),
         (Error::InvalidCoreState, false, false, false),
         (Error::Busy, true, false, false),

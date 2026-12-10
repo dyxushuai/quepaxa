@@ -361,8 +361,8 @@ fn a_replica_removed_while_down_learns_it_when_restarted() {
                 for a in drain(r) {
                     match a {
                         Action::Send(o) => queue.push_back(msg(o)),
-                        Action::Persist { id, records, then, replace } => {
-                            if replace {
+                        Action::Persist { id, records, then, mode } => {
+                            if mode.is_replace() {
                                 disks[i].clear();
                             }
                             disks[i].extend(records.into_iter().map(Frame::into_bytes));
@@ -547,8 +547,8 @@ fn a_restarted_replica_keeps_asking_until_a_majority_answers() {
                 for a in drain(r) {
                     match a {
                         Action::Send(o) => queue.push_back(msg(o)),
-                        Action::Persist { id, records, then, replace } => {
-                            if replace {
+                        Action::Persist { id, records, then, mode } => {
+                            if mode.is_replace() {
                                 disks[i].clear();
                             }
                             disks[i].extend(records.into_iter().map(Frame::into_bytes));
@@ -602,8 +602,8 @@ fn a_restarted_replica_counts_answers_against_the_membership_it_catches_up_into(
                 for a in drain(r) {
                     if let Action::Send(o) = a {
                         queue.push_back(msg(o));
-                    } else if let Action::Persist { id, records, then, replace } = a {
-                        if replace {
+                    } else if let Action::Persist { id, records, then, mode } = a {
+                        if mode.is_replace() {
                             disks[i].clear();
                         }
                         disks[i].extend(records.into_iter().map(Frame::into_bytes));
@@ -673,7 +673,7 @@ fn membership_changes_are_validated() {
     for (members, order) in [(vec![], vec![]), (vec![1, 1], vec![]), (vec![1, 2], vec![2])] {
         let members = members.into_iter().map(NodeId).collect();
         let order = order.into_iter().map(NodeId).collect();
-        assert!(matches!(r.propose_reconfiguration(T0, members, order), Err(Error::InvalidConfig(_))));
+        assert!(matches!(r.propose_reconfiguration(T0, members, order), Err(Error::InvalidMembership(_))));
     }
 }
 
@@ -725,6 +725,6 @@ fn a_leader_order_must_name_exactly_the_members_in_force() {
     drain(&mut r);
     for order in [vec![0, 1], vec![0, 1, 2, 3], vec![0, 1, 1], vec![]] {
         let order = order.into_iter().map(NodeId).collect();
-        assert!(matches!(r.propose_leader_order(T0, order), Err(Error::InvalidConfig(_))), "accepted");
+        assert!(matches!(r.propose_leader_order(T0, order), Err(Error::InvalidMembership(_))), "accepted");
     }
 }

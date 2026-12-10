@@ -50,25 +50,25 @@ fn an_idle_spell_before_the_forward_is_not_silence() {
 fn sigma_counts_only_below_the_hedge_delay_and_covers_twice_r() {
     let mut r = with_latency(Some(60));
     assert_eq!(r.silence_wait(NodeId(0)), None, "2R past δ: silence says nothing δ does not");
-    r.cfg.hedge_max = 400 * MS;
-    r.commit_latency = Some(40 * MS);
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(400 * MS);
+    r.pacing.set_commit_latency_for_test(40 * MS);
     assert_eq!(r.silence_wait(NodeId(0)), Some(120 * MS), "a leader slow to answer (R = 60 ms) is given 2R");
     r.watch.seed_reply_delay(NodeId(0), MS);
-    r.cfg.retransmit_interval = 400 * MS;
+    r.cfg.as_config_mut().retransmit_interval = core::time::Duration::from_nanos(400 * MS);
     assert_eq!(
         r.silence_wait(NodeId(0)),
         Some(MS + 50 * MS),
         "R and the wait for a rate-limited ack (retransmit_interval / 8)"
     );
-    r.cfg.hedge_min = MS;
-    r.cfg.retransmit_interval = 10 * MS;
-    r.commit_latency = Some(5 * MS);
+    r.cfg.as_config_mut().hedge_min = core::time::Duration::from_nanos(MS);
+    r.cfg.as_config_mut().retransmit_interval = core::time::Duration::from_nanos(10 * MS);
+    r.pacing.set_commit_latency_for_test(5 * MS);
     r.watch.seed_reply_delay(NodeId(0), MS / 100);
     assert_eq!(r.silence_wait(NodeId(0)), Some(5 * MS), "a quick reply leaves the commit latency");
-    r.cfg.hedge_max = 2 * MS;
-    r.cfg.retransmit_interval = MS / 100;
-    r.commit_latency = Some(MS);
-    assert_eq!(r.silence_wait(NodeId(0)), Some(r.cfg.hedge_min), "nor below hedge_min");
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(2 * MS);
+    r.cfg.as_config_mut().retransmit_interval = core::time::Duration::from_nanos(MS / 100);
+    r.pacing.set_commit_latency_for_test(MS);
+    assert_eq!(r.silence_wait(NodeId(0)), Some(r.cfg.hedge_min_ns()), "nor below hedge_min");
     r.watch.clear_reply_delays();
     assert_eq!(r.silence_wait(NodeId(0)), None);
 }
@@ -99,7 +99,7 @@ fn a_leader_that_keeps_deciding_is_not_hedged_around() {
     let mut r = with_latency(Some(5));
     let mut out = Vec::new();
     // δ = 80 ms; 4δ stays under hedge_max.
-    r.cfg.hedge_max = 400 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(400 * MS);
     let id = r.propose(Timestamp(MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     // The leader took the forward.
@@ -150,7 +150,7 @@ fn only_a_new_decision_the_target_announces_counts_as_its_progress() {
 fn a_deputy_drives_the_whole_window_for_what_it_is_handed() {
     let mut r = with_latency(Some(5));
     let mut out = Vec::new();
-    r.cfg.max_batch_bytes = 128;
+    r.cfg.as_config_mut().max_batch_bytes = 128;
     let entries: Vec<_> = (0..4u8)
         .map(|i| batch::Item {
             entry: crate::batch::Entry {
@@ -174,7 +174,7 @@ fn a_deputy_drives_the_whole_window_for_what_it_is_handed() {
 fn hedging_around_a_talking_leader_drives_one_slot_at_a_time() {
     let mut r = with_latency(Some(5));
     let mut out = Vec::new();
-    r.cfg.max_batch_bytes = 128;
+    r.cfg.as_config_mut().max_batch_bytes = 128;
     for i in 0..4u8 {
         r.propose(Timestamp(MS), Bytes::from(alloc::vec![i; 80])).unwrap();
         r.poll_actions(&mut out);
@@ -233,7 +233,7 @@ fn sigma_equal_to_the_hedge_delay_does_not_count() {
 fn progress_announced_at_the_forward_itself_is_not_a_backlog() {
     let mut r = with_latency(None);
     // δ = 80 ms; 4δ stays under hedge_max.
-    r.cfg.hedge_max = 400 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(400 * MS);
     let at = Timestamp(10 * MS);
     r.watch.seed_progressed(at);
     assert_eq!(r.late_at(at, true), Some(at.after(80 * MS)), "nothing decided after the forward: δ");
@@ -288,7 +288,7 @@ fn a_leader_acknowledges_a_forward_before_its_writes_are_durable() {
             .filter(|a| matches!(a, Action::Send(o) if crate::codec::Packet::decode(&o.frame.to_bytes(), &r_wire()).is_ok_and(|p| p.bodies.iter().any(|b| matches!(b, Body::ForwardAck { .. })))))
             .count()
     };
-    let every = r.cfg.retransmit_interval / 8;
+    let every = r.cfg.retransmit_interval_ns() / 8;
     assert_eq!(acks(&mut r, 2 + every - 1), 0);
     assert_eq!(acks(&mut r, 2 + every), 1);
     assert_eq!(acks(&mut r, 3 + every), 0);

@@ -157,11 +157,10 @@ fn sim(min_lat_ms: u64, max_lat_ms: u64) -> turmoil::Sim<'static> {
 fn base_cfg(id: u32, count: u32) -> Config {
     let members: Vec<NodeId> = (0..count).map(NodeId).collect();
     let mut cfg = Config::new([1; 16], NodeId(id), members, [id as u8 + 11; 32]);
-    cfg.retransmit_interval = 25_000_000;
-    cfg.hedge_min = 10_000_000;
-    cfg.hedge_max = 40_000_000;
-    cfg.follow_interval = 50_000_000;
-    cfg.probe_peer_rtt = false;
+    cfg.retransmit_interval = Duration::from_millis(25);
+    cfg.hedge_min = Duration::from_millis(10);
+    cfg.hedge_max = Duration::from_millis(40);
+    cfg.follow_interval = Some(Duration::from_millis(50));
     cfg
 }
 
@@ -241,7 +240,7 @@ async fn get_out_of_range(slots: &NodeSlots, node: usize, group: GroupId, key: &
         let resp = await_reply(slots.submit(node, group, cmd)).await;
         if matches!(
             resp,
-            Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig("key outside group range")))
+            Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("key outside group range")))
         ) {
             return;
         }

@@ -386,8 +386,8 @@ impl Sim {
             chunk.copy_from_slice(&self.rng.next_u64().to_le_bytes());
         }
         let mut cfg = Config::new(cluster_id(), NodeId(i as u32), members, seed);
-        cfg.retransmit_interval = self.cfg.retransmit_ms * MS;
-        cfg.hedge_max = self.cfg.hedge_max_ms * MS;
+        cfg.retransmit_interval = core::time::Duration::from_nanos(self.cfg.retransmit_ms * MS);
+        cfg.hedge_max = core::time::Duration::from_nanos(self.cfg.hedge_max_ms * MS);
         cfg.max_in_flight_slots = self.cfg.in_flight_slots;
         cfg.tune_in_flight_slots = self.cfg.tune_in_flight_slots;
         cfg.max_batch_bytes = 4096;
@@ -395,12 +395,13 @@ impl Sim {
             self.cfg.inline_batch_bytes.unwrap_or_else(|| config::inline_batch_bytes(self.cfg.seed, i));
         cfg.max_message_bytes = self.cfg.max_message_bytes;
         if self.is_observer(i) {
-            cfg.follow_interval = self.cfg.retransmit_ms * MS;
+            cfg.follow_interval = Some(core::time::Duration::from_nanos(self.cfg.retransmit_ms * MS));
         }
         if let Some((sustain, hold)) = self.cfg.placement {
-            cfg.placement = true;
-            cfg.placement_sustain = sustain * MS;
-            cfg.placement_hold = hold * MS;
+            let mut p = quepaxa::PlacementConfig::default();
+            p.sustain = core::time::Duration::from_nanos(sustain * MS);
+            p.hold = core::time::Duration::from_nanos(hold * MS);
+            cfg.placement = Some(p);
         }
         cfg
     }

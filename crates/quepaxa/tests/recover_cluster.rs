@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use common::{T0, drain, msg, settle};
-use quepaxa::{Action, Config, Error, Frame, Input, NodeId, PersistId, ProposalId, Replica, Slot, Timestamp};
+use quepaxa::{
+    Action, Config, Error, Frame, Input, NodeId, PersistId, PersistMode, PlacementConfig, ProposalId,
+    Replica, Slot, Timestamp,
+};
 
 const T1: Timestamp = Timestamp(1_000_000);
 
@@ -66,8 +69,8 @@ fn handle_action(
     committed: &mut Vec<CommittedSlot>,
 ) {
     match action {
-        Action::Persist { id, records, then, replace } => {
-            if replace {
+        Action::Persist { id, records, then, mode } => {
+            if mode.is_replace() {
                 disk.clear();
             }
             disk.extend(records.into_iter().map(Frame::into_bytes));
@@ -122,8 +125,8 @@ fn build_old_cluster_checkpoint() -> (Slot, Bytes, Bytes) {
     for a in drain(&mut replicas[2]) {
         if let Action::Send(out) = a {
             sample_wire = Some(out.frame.clone().into_bytes());
-        } else if let Action::Persist { id, records, then, replace } = a {
-            if replace {
+        } else if let Action::Persist { id, records, then, mode } = a {
+            if mode.is_replace() {
                 disks[2].clear();
             }
             disks[2].extend(records.into_iter().map(Frame::into_bytes));
@@ -155,24 +158,24 @@ fn recover_new_cluster_rejects_invalid_configs_corrupt_state_and_mismatched_thro
         Err(Error::InvalidConfig(_))
     ));
 
-    // Invalid new_cfg (empty members, duplicate members, mismatched leader_order) -> InvalidConfig.
+    // Invalid new_cfg (empty members, duplicate members, mismatched leader_order) -> InvalidMembership.
     let mut empty_members = mk_cfg(new_cid, 10, &[10, 11], &[10, 11]);
     empty_members.members.clear();
     assert!(matches!(
         Replica::recover_new_cluster(empty_members, through, old_cs.clone(), T1),
-        Err(Error::InvalidConfig(_))
+        Err(Error::InvalidMembership(_))
     ));
 
     let dup_members = mk_cfg(new_cid, 10, &[10, 10, 11], &[10, 10, 11]);
     assert!(matches!(
         Replica::recover_new_cluster(dup_members, through, old_cs.clone(), T1),
-        Err(Error::InvalidConfig(_))
+        Err(Error::InvalidMembership(_))
     ));
 
     let bad_order = mk_cfg(new_cid, 10, &[10, 11, 12], &[10, 11]);
     assert!(matches!(
         Replica::recover_new_cluster(bad_order, through, old_cs.clone(), T1),
-        Err(Error::InvalidConfig(_))
+        Err(Error::InvalidMembership(_))
     ));
 
     // Corrupt / empty / truncated old_core_state -> InvalidCoreState.
@@ -229,7 +232,7 @@ fn cross_topology_recovery_resets_schedule_preserves_dedup_commits_at_next_and_r
         .iter()
         .map(|&id| {
             let mut cfg = mk_cfg(new_cid, id, &new_members, &new_order);
-            cfg.placement = true;
+            cfg.placement = Some(PlacementConfig::default());
             Replica::recover_new_cluster(cfg, through, old_cs.clone(), T1).unwrap()
         })
         .collect();
@@ -248,7 +251,7 @@ fn cross_topology_recovery_resets_schedule_preserves_dedup_commits_at_next_and_r
         let mut actions = drain(r);
         assert_eq!(actions.len(), 1);
         match actions.pop().unwrap() {
-            Action::Persist { id: PersistId(0), records, then, replace: true } => {
+            Action::Persist { id: PersistId(0), records, then, mode: PersistMode::Replace } => {
                 assert!(then.is_empty());
                 assert_eq!(records.len(), 2, "must emit Incarnation + Compacted");
                 disks[pos].extend(records.into_iter().map(Frame::into_bytes));
@@ -342,12 +345,14 @@ fn cross_topology_recovery_resets_schedule_preserves_dedup_commits_at_next_and_r
     assert_eq!(restarted.emitted_index(), next_before_restart);
     let restart_actions = drain(&mut restarted);
     assert!(
-        restart_actions.iter().any(|a| matches!(a, Action::Persist { id: PersistId(0), replace: false, .. })),
-        "expected Persist(0, replace: false) on restart, got: {restart_actions:?}"
+        restart_actions
+            .iter()
+            .any(|a| matches!(a, Action::Persist { id: PersistId(0), mode, .. } if !mode.is_replace())),
+        "expected Persist(0, Append) on restart, got: {restart_actions:?}"
     );
     for a in restart_actions {
-        if let Action::Persist { id, records, replace, .. } = a {
-            if replace {
+        if let Action::Persist { id, records, mode, .. } = a {
+            if mode.is_replace() {
                 disks[2].clear();
             }
             disks[2].extend(records.into_iter().map(Frame::into_bytes));
@@ -393,7 +398,7 @@ fn disjoint_topology_recovery_commits_and_restarts_from_replace_checkpoint() {
     // two records before any new proposals, verifying `Replica::new` boots cleanly from them.
     let init_actions = drain(&mut replicas[4]);
     let checkpoint_disk = match init_actions.into_iter().next().unwrap() {
-        Action::Persist { id: PersistId(0), records, replace: true, .. } => {
+        Action::Persist { id: PersistId(0), records, mode, .. } if mode.is_replace() => {
             assert_eq!(records.len(), 2);
             records.into_iter().map(Frame::into_bytes).collect::<Vec<_>>()
         }
@@ -464,31 +469,26 @@ fn reused_node_id_across_multiple_old_incarnations_commits_without_dedup_collisi
         }
         let mut persist_ids = Vec::new();
         for a in wave_actions {
-            match a {
-                Action::Persist { id, records, replace, .. } => {
-                    if replace {
-                        rec_disk.clear();
-                    }
-                    rec_disk.extend(records.into_iter().map(Frame::into_bytes));
-                    persist_ids.push(id);
+            if let Action::Persist { id, records, mode, .. } = a {
+                if mode.is_replace() {
+                    rec_disk.clear();
                 }
-                Action::Commit { entries, .. } => {
-                    committed_payloads.extend(entries.into_iter().map(|e| e.payload));
-                }
-                Action::Committed { id, .. } => committed_ids.push(id),
-                _ => {}
+                rec_disk.extend(records.into_iter().map(Frame::into_bytes));
+                persist_ids.push(id);
+            } else if let Action::Commit { entries, .. } = a {
+                committed_payloads.extend(entries.into_iter().map(|e| e.payload));
+            } else if let Action::Committed { id, .. } = a {
+                committed_ids.push(id);
             }
         }
         if let Some(&last_id) = persist_ids.last() {
             rec.handle(T1, Input::Persisted(last_id)).unwrap();
         }
         for a in settle(&mut rec, &mut rec_disk) {
-            match a {
-                Action::Commit { entries, .. } => {
-                    committed_payloads.extend(entries.into_iter().map(|e| e.payload));
-                }
-                Action::Committed { id, .. } => committed_ids.push(id),
-                _ => {}
+            if let Action::Commit { entries, .. } = a {
+                committed_payloads.extend(entries.into_iter().map(|e| e.payload));
+            } else if let Action::Committed { id, .. } = a {
+                committed_ids.push(id);
             }
         }
     }

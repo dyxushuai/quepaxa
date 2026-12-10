@@ -15,10 +15,11 @@ const MS: u64 = 1_000_000;
 fn spec(id: u64, members: Vec<NodeId>, me: NodeId) -> GroupSpec {
     let gid = GroupId(id);
     let mut cfg = Config::new(gid.to_cluster_id(), me, members, [(id as u8).wrapping_add(7); 32]);
-    cfg.retransmit_interval = 100 * MS;
-    cfg.hedge_max = 100 * MS;
-    cfg.placement = true;
-    cfg.probe_peer_rtt = false;
+    cfg.retransmit_interval = core::time::Duration::from_millis(100);
+    cfg.hedge_max = core::time::Duration::from_millis(100);
+    let mut placement = quepaxa::PlacementConfig::default();
+    placement.rtt_source = quepaxa::RttSource::Injected;
+    cfg.placement = Some(placement);
     GroupSpec::new(gid, cfg)
 }
 
@@ -258,7 +259,7 @@ fn multi_shard_tombstone_fence_all_note_peer_rtt_and_outbound_classes() {
     // Observer stagger sets a non-default follow deadline when spec.id % 16 != 0.
     let mut obs_spec = spec(8, vec![NodeId(1)], NodeId(0));
     obs_spec.role = GroupRole::Observer;
-    obs_spec.config.follow_interval = 160 * MS;
+    obs_spec.config.follow_interval = Some(core::time::Duration::from_millis(160));
     shard.create_group(Timestamp(0), obs_spec).unwrap();
     assert_eq!(shard.group_stats(GroupId(8)).unwrap().role, GroupRole::Observer);
 

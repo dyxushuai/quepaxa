@@ -42,7 +42,7 @@ impl Replica {
     /// 4δ, at most `hedge_max`, at least δ.
     fn busy_delay(&self) -> u64 {
         let d = self.hedge_delay();
-        d.saturating_mul(4).min(self.cfg.hedge_max).max(d)
+        d.saturating_mul(4).min(self.cfg.hedge_max_ns()).max(d)
     }
 
     pub(in crate::replica) fn stepped_aside(&self) -> bool {
@@ -91,7 +91,7 @@ impl Replica {
     /// A message arrived from `from`: a suspected member that speaks is alive, and its
     /// delayed reply still updates R.
     pub(in crate::replica) fn heard_from(&mut self, from: NodeId) {
-        self.watch.heard_from(from, self.now, self.cfg.hedge_max);
+        self.watch.heard_from(from, self.now, self.cfg.hedge_max_ns());
     }
 
     /// How long a follower coalesces subsequent forwards to `target` after sending one.
@@ -102,9 +102,10 @@ impl Replica {
         if let Some(r) = rtt {
             return (r / 8).min(cap);
         }
+        let cfg = self.cfg.as_config();
         if self.watch.unacked_forward_count(target) >= 2
-            && self.cfg.inline_batch_bytes < self.cfg.max_batch_bytes
-            && self.entries.pending_exceeds(self.cfg.inline_batch_bytes as usize)
+            && cfg.inline_batch_bytes < cfg.max_batch_bytes
+            && self.entries.pending_exceeds(cfg.inline_batch_bytes as usize)
         {
             return cap;
         }
@@ -127,7 +128,7 @@ impl Replica {
 
     /// How long a forward may wait for its acknowledgement after an earlier one was sent.
     pub(in crate::replica) fn ack_every(&self) -> u64 {
-        self.cfg.retransmit_interval / 8
+        self.cfg.retransmit_interval_ns() / 8
     }
 
     /// Acknowledges any taken forwards from `from` (or schedules coalescing) without waiting
@@ -158,7 +159,7 @@ impl Replica {
     /// How long to wait for `to` to acknowledge a forward before sending it again, after
     /// `resent` earlier resends (`None`: a first send).
     pub(in crate::replica) fn forward_wait(&self, to: NodeId, resent: Option<u32>) -> u64 {
-        let (retransmit, cap) = (self.cfg.retransmit_interval, self.cfg.hedge_max);
+        let (retransmit, cap) = (self.cfg.retransmit_interval_ns(), self.cfg.hedge_max_ns());
         let floor = self
             .watch
             .ack_delay(to)
@@ -211,9 +212,9 @@ impl Replica {
     /// σ for `node`, once the commit latency and its R have been observed, and only while it
     /// is shorter than δ.
     pub(in crate::replica) fn silence_wait(&self, node: NodeId) -> Option<u64> {
-        let (latency, reply) = (self.commit_latency?, self.watch.reply_delay(node)?);
+        let (latency, reply) = (self.pacing.commit_latency()?, self.watch.reply_delay(node)?);
         let answer = reply.saturating_mul(2).max(reply.saturating_add(self.ack_every()));
-        let sigma = latency.max(answer).max(self.cfg.hedge_min);
+        let sigma = latency.max(answer).max(self.cfg.hedge_min_ns());
         (sigma < self.hedge_delay()).then_some(sigma)
     }
 
@@ -239,7 +240,7 @@ impl Replica {
         let from = if acked { busy.unwrap_or(at) } else { at };
         let wait = if busy.is_some() { self.busy_delay() } else { d };
         let unbounded = from.max(resumed).after(wait);
-        let bound = at.max(resumed).after(self.cfg.hedge_max.saturating_mul(4));
+        let bound = at.max(resumed).after(self.cfg.hedge_max_ns().saturating_mul(4));
         let late = unbounded.min(bound);
         let held = !self.watch.is_aside()
             && self.is_member()

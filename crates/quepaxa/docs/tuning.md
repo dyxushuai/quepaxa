@@ -10,18 +10,17 @@ and returns [`Error::InvalidConfig`](crate::Error::InvalidConfig) with the reaso
 | `id`, `members` | — | This replica and the initial members (at most 1024). `id` need not be a member for a joining replica. |
 | `seed` | — | Randomness for priorities: fresh CSPRNG output on every start. |
 | `leader_order` | by id | Preferred leaders ([membership](crate::guide::membership)). |
-| `max_batch_bytes` | 1 MiB | Largest encoded batch (one slot). Must be the same on every member. |
-| `max_message_bytes` | 16 MiB | Largest accepted message; at least `2 * max_batch_bytes + 1024`. |
+| `max_batch_bytes` | 1 MiB | Largest encoded batch (one slot). Cluster-wide: folded into `wire_cluster_id`. |
+| `max_message_bytes` | 16 MiB | Largest accepted message; at least `2 * max_batch_bytes + 1024`. Cluster-wide: folded into `wire_cluster_id`. |
 | `max_in_flight_slots` | 8 | Maximum slots one replica drives at once (pipelining), at most 64; active concurrency can be adjusted within `1..=max_in_flight_slots` via [`Replica::set_in_flight_slots`](crate::Replica::set_in_flight_slots). |
 | `tune_in_flight_slots` | off | Adapt active `in_flight_slots` online within `1..=max_in_flight_slots` while leading, using batch saturation, smoothed bytes-per-RTT, leader slot residence, and live follower commit lag (`#175`). |
 | `max_outstanding_proposals` | 4096 | Local proposals not yet committed before [`Busy`](crate::Error::Busy). |
-| `retransmit_interval` | 50 ms | The shortest wait before an unanswered request is sent again; resends back off from there. |
-| `hedge_min`, `hedge_max` | 20 ms, 1 s | Bounds of the adaptive hedge delay. |
-| `placement` | off | Move the leader to the member that gives writers the lowest commit latency. Enable it on every member or on none. |
-| `placement_sustain`, `placement_hold` | 3 min, 10 min | How long a gain must last before a move, and how long any order change is left alone. |
+| `retransmit_interval` | 50 ms | The shortest wait (`Duration`) before an unanswered request is sent again; resends back off from there. |
+| `hedge_min`, `hedge_max` | 20 ms, 1 s | Bounds (`Duration`) of the adaptive hedge delay. |
+| `placement` | `None` (off) | Optional [`PlacementConfig`](crate::PlacementConfig) moving the leader to the member that gives writers the lowest commit latency (`rtt_source`, `sustain` = 3 min, `hold` = 10 min). Enable it on every member or on none. |
 | `inline_batch_bytes` | `1024` | Largest forwarded chunk (bytes, at least 64) sent inline; larger chunks travel directly to every member as data batches and by reference in consensus. Set to `u32::MAX` to keep every chunk inline. Per replica. |
 | `content_cache_bytes` | `None` (`max_batch_bytes × max_in_flight_slots`) | Per-origin byte budget for unpinned data batches in the content store (at least `max_batch_bytes`). Set explicitly to size the store independently of `max_in_flight_slots`; lowering active concurrency at runtime never shrinks it. |
-| `follow_interval` | `0` (off) | How often a replica outside the latest epoch (a non-voting observer or pre-join replica) polls a voting member (`CatchUp`) while idle to keep following the log indefinitely. Stops automatically once the replica becomes a member. Per replica. |
+| `follow_interval` | `None` (off) | Optional `Duration` controlling how often a replica outside the latest epoch (a non-voting observer or pre-join replica) polls a voting member (`CatchUp`) while idle to keep following the log indefinitely. Stops automatically once the replica becomes a member. Per replica. |
 
 ## Throughput
 
@@ -94,8 +93,8 @@ The defaults assume round trips of a few milliseconds.
   answer. The leader in force ranks every member by the commit latency it would give:
   each writer's round trip to it, weighted by how much that writer writes, plus its round
   trip to a majority for every write. When another member costs at most 80% of the
-  leader at every round for `placement_sustain`, no order change happened within
-  `placement_hold`, and at least about one write a second flows, the leader proposes an
+  leader at every round for `placement.sustain`, no order change happened within
+  `placement.hold`, and at least about one write a second flows, the leader proposes an
   order with that member first (a normal leader-order change, in force 64 slots later).
   The gain must also exceed 5 ms a write, so round trips within one datacenter, which
   differ by a fifth on noise alone, never move the leader. A member any writer cannot
