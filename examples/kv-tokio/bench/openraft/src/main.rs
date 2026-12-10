@@ -4,8 +4,9 @@
 //! Server mode:
 //!   openraft-kv --id 0 --members 0=172.31.251.10:7000,... --peer 0.0.0.0:7000
 //!               --etcd 0.0.0.0:2379 --data /data
-//!               [--heartbeat-ms 400] [--election-min-ms 1200] [--election-max-ms 2000]
-//!               [--snapshot-every 10000]
+//!               [--heartbeat-ms 400] [--election-min-ms 1000] [--election-max-ms 1500]
+//!               [--snapshot-every 10000] [--max-payload-entries 4096]
+//!               [--replication-lag-threshold N] [--purge-batch-size 10000]
 //!
 //! Control subcommand:
 //!   openraft-kv ctl --endpoint 172.31.251.10:7000 init
@@ -57,12 +58,20 @@ async fn run_ctl(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut cmd = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--endpoint" {
-            endpoint = args.get(i + 1).cloned().ok_or("--endpoint requires a value")?;
-            i += 2;
-        } else {
-            cmd.push(args[i].as_str());
-            i += 1;
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!("Usage: openraft-kv ctl --endpoint HOST:PORT <init|leader|transfer NODE_ID>");
+                return Ok(());
+            }
+            "--endpoint" => {
+                endpoint = args.get(i + 1).cloned().ok_or("--endpoint requires a value")?;
+                i += 2;
+            }
+            other if other.starts_with('-') => return Err(format!("unknown flag {other}").into()),
+            arg => {
+                cmd.push(arg);
+                i += 1;
+            }
         }
     }
     if endpoint.is_empty() {
@@ -115,25 +124,31 @@ async fn run_server(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].as_str();
-        let val = args.get(i + 1).ok_or_else(|| format!("missing value for {flag}"))?;
+        if flag == "-h" || flag == "--help" {
+            println!(
+                "Usage: openraft-kv --id ID --members ID=HOST:PORT,... [--peer 0.0.0.0:7000] [--etcd 0.0.0.0:2379] [--data /data] [--heartbeat-ms 400] [--election-min-ms 1000] [--election-max-ms 1500] [--snapshot-every 10000] [--max-payload-entries 4096] [--replication-lag-threshold N] [--purge-batch-size 10000]"
+            );
+            return Ok(());
+        }
+        let next = || args.get(i + 1).ok_or_else(|| format!("missing value for {flag}"));
         match flag {
-            "--id" => id = Some(val.parse()?),
+            "--id" => id = Some(next()?.parse()?),
             "--members" => {
-                for item in val.split(',').filter(|s| !s.is_empty()) {
+                for item in next()?.split(',').filter(|s| !s.is_empty()) {
                     let (nid, addr) = item.split_once('=').ok_or("expected id=host:port")?;
                     members.insert(nid.parse()?, BasicNode { addr: addr.to_owned() });
                 }
             }
-            "--peer" => peer_addr = val.parse()?,
-            "--etcd" => etcd_addr = val.parse()?,
-            "--data" => data_dir = PathBuf::from(val),
-            "--heartbeat-ms" => heartbeat_ms = val.parse()?,
-            "--election-min-ms" => election_min_ms = val.parse()?,
-            "--election-max-ms" => election_max_ms = val.parse()?,
-            "--snapshot-every" => snapshot_every = val.parse()?,
-            "--max-payload-entries" => max_payload_entries = val.parse()?,
-            "--replication-lag-threshold" => replication_lag_threshold = Some(val.parse()?),
-            "--purge-batch-size" => purge_batch_size = val.parse()?,
+            "--peer" => peer_addr = next()?.parse()?,
+            "--etcd" => etcd_addr = next()?.parse()?,
+            "--data" => data_dir = PathBuf::from(next()?),
+            "--heartbeat-ms" => heartbeat_ms = next()?.parse()?,
+            "--election-min-ms" => election_min_ms = next()?.parse()?,
+            "--election-max-ms" => election_max_ms = next()?.parse()?,
+            "--snapshot-every" => snapshot_every = next()?.parse()?,
+            "--max-payload-entries" => max_payload_entries = next()?.parse()?,
+            "--replication-lag-threshold" => replication_lag_threshold = Some(next()?.parse()?),
+            "--purge-batch-size" => purge_batch_size = next()?.parse()?,
             other => return Err(format!("unknown flag {other}").into()),
         }
         i += 2;

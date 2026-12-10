@@ -406,3 +406,265 @@ fn k6_maybe_gc_terminates_without_livelock_when_pinned_span_exceeds_threshold() 
     let rec = recover_dir(dir.path()).unwrap();
     assert_eq!(rec.groups.get(&GroupId(1)).map(Vec::len), Some(5));
 }
+
+#[test]
+fn corrupted_tombstone_and_sealed_gc_scan_fail_with_invalid_data() {
+    let dir = TempDir::new("corrupt-tombstone");
+    let mut cfg = WalConfig::new(dir.path());
+    cfg.segment_size = 16 * 1024;
+    cfg.gc_segment_threshold = 8;
+    cfg.prefer_io_uring = false;
+
+    let (mut w, _) = WalWriter::open_with_backend(cfg, VectoredSyncBackend::new()).unwrap();
+    w.write_coalesced(&[(
+        ShardId(0),
+        PersistBatch {
+            id: BatchPersistId(1),
+            groups: vec![gp(1, 1, false, &[b"k"]), gp(2, 1, false, &[b"x"])],
+        },
+    )])
+    .unwrap();
+    w.mark_group_removed(GroupId(2)).unwrap();
+    drop(w);
+
+    // Flip the first byte of the tombstone batch payload in seg0 and write a second segment
+    // (`seg1`) so `seg0` is sealed (`is_tail = false`): both `recover_dir` and GC's
+    // `scan_segment_for_groups(..., false)` must reject corruption instead of truncating.
+    let seg0 = dir.path().join(segment_file_name(0));
+    let mut raw = fs::read(&seg0).unwrap();
+    raw[SECTOR_SIZE + BATCH_HEADER_LEN] ^= 0xff;
+    fs::write(&seg0, &raw).unwrap();
+    let seg1 = dir.path().join(segment_file_name(1));
+    fs::write(&seg1, vec![0u8; 4096]).unwrap();
+    assert_eq!(recover_dir(dir.path()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+
+    let mut accum = std::collections::BTreeMap::new();
+    let mut pending = std::collections::BTreeMap::new();
+    let targets = BTreeSet::from([GroupId(1)]);
+    let err = super::recovery::scan_segment_for_groups(&seg0, &targets, &mut accum, &mut pending, false)
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn c2_single_sector_payload_ending_in_zeros_bitflip_fails_and_is_not_wiped() {
+    let dir = TempDir::new("c2-tail-bitflip");
+    let mut cfg = WalConfig::new(dir.path());
+    cfg.segment_size = 16 * 1024;
+    cfg.gc_segment_threshold = 8;
+    cfg.prefer_io_uring = false;
+
+    let (mut w, _) = WalWriter::open_with_backend(cfg.clone(), VectoredSyncBackend::new()).unwrap();
+    w.write_coalesced(&[(
+        ShardId(0),
+        PersistBatch { id: BatchPersistId(1), groups: vec![gp(1, 1, false, &[b"committed-1"])] },
+    )])
+    .unwrap();
+    // Single-sector payload whose tail ends in 7 `0x00` bytes (like Durable v4 `Incarnation(1)`).
+    w.write_coalesced(&[(
+        ShardId(0),
+        PersistBatch { id: BatchPersistId(2), groups: vec![gp(1, 2, false, &[&[1, 0, 0, 0, 0, 0, 0, 0]])] },
+    )])
+    .unwrap();
+    drop(w);
+
+    let seg0 = dir.path().join(segment_file_name(0));
+    let mut corrupted = fs::read(&seg0).unwrap();
+    // Flip a bit in the non-zero byte of the payload so trailing `0x00` bytes stay zero.
+    corrupted[SECTOR_SIZE + BATCH_HEADER_LEN + 24 + 4] ^= 0x02;
+    fs::write(&seg0, &corrupted).unwrap();
+
+    assert_eq!(recover_dir(dir.path()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        WalWriter::open_with_backend(cfg, VectoredSyncBackend::new()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&seg0).unwrap(), corrupted, "corrupted tail batch must not be zero-wiped");
+}
+
+#[test]
+fn h4_failed_relocation_write_scrubs_tail_and_allows_shorter_write_and_recovery() {
+    use std::io::{Seek, SeekFrom};
+
+    struct PartialFailRelocBackend {
+        inner: VectoredSyncBackend,
+        fail_at: u64,
+        writes: u64,
+    }
+    impl super::WalBackend for PartialFailRelocBackend {
+        fn name(&self) -> &'static str {
+            "partial-fail-reloc"
+        }
+        fn write_batch_and_sync(
+            &mut self,
+            file: &fs::File,
+            offset: u64,
+            slices: &[io::IoSlice<'_>],
+        ) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes == self.fail_at {
+                let total: usize = slices.iter().map(|s| s.len()).sum();
+                let mut f = file;
+                f.seek(SeekFrom::Start(offset))?;
+                f.write_all(&vec![0xA5u8; total.min(2048)])?;
+                f.sync_data()?;
+                return Err(io::Error::other("injected relocation write failure"));
+            }
+            self.inner.write_batch_and_sync(file, offset, slices)
+        }
+        fn stats(&self) -> super::vectored::BackendStats {
+            self.inner.stats()
+        }
+    }
+
+    let dir = TempDir::new("h4-scrub-reloc");
+    let mut cfg = WalConfig::new(dir.path());
+    cfg.segment_size = 4096;
+    cfg.gc_segment_threshold = 2;
+    cfg.prefer_io_uring = false;
+
+    let backend = PartialFailRelocBackend { inner: VectoredSyncBackend::new(), fail_at: 3, writes: 0 };
+    let (mut w, _) = WalWriter::open_with_backend(cfg, backend).unwrap();
+    let rec_a = vec![b'A'; 2400];
+    let rec_b = vec![b'B'; 2400];
+    w.write_coalesced(&[(
+        ShardId(0),
+        PersistBatch { id: BatchPersistId(1), groups: vec![gp(1, 1, false, &[&rec_a])] },
+    )])
+    .unwrap();
+    w.write_coalesced(&[(
+        ShardId(0),
+        PersistBatch { id: BatchPersistId(2), groups: vec![gp(2, 2, false, &[&rec_b])] },
+    )])
+    .unwrap();
+
+    // Write #3: relocation fails after leaving dirty bytes at head_offset; H4 must scrub them.
+    let err = w.relocate_pinned_groups(&BTreeSet::from([GroupId(1)])).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+
+    // Subsequent shorter write (512B < 2560B dirty region) succeeds and recovers cleanly.
+    w.write_coalesced_no_gc(&[(
+        ShardId(0),
+        PersistBatch { id: BatchPersistId(3), groups: vec![gp(2, 3, false, &[b"short"])] },
+    )])
+    .unwrap();
+    drop(w);
+
+    let rec = recover_dir(dir.path()).unwrap();
+    assert_eq!(rec.groups.get(&GroupId(1)), Some(&vec![Bytes::from(rec_a)]));
+    assert_eq!(rec.groups.get(&GroupId(2)), Some(&vec![Bytes::from(rec_b), Bytes::from_static(b"short")]));
+}
+
+#[test]
+fn wal_medium_6_wave_mixed_valid_and_tombstoned_preserves_fifo_completion_order() {
+    struct GateWriteNBackend {
+        inner: VectoredSyncBackend,
+        gate_on_write: u64,
+        writes: u64,
+        gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    }
+    impl super::WalBackend for GateWriteNBackend {
+        fn name(&self) -> &'static str {
+            "gate-write"
+        }
+        fn write_batch_and_sync(
+            &mut self,
+            file: &fs::File,
+            offset: u64,
+            slices: &[io::IoSlice<'_>],
+        ) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes == self.gate_on_write {
+                let (lk, cv) = &*self.gate;
+                let mut g = lk.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            self.inner.write_batch_and_sync(file, offset, slices)
+        }
+        fn stats(&self) -> super::vectored::BackendStats {
+            self.inner.stats()
+        }
+    }
+
+    let dir = TempDir::new("wal-m6-fifo");
+    let mut cfg = WalConfig::new(dir.path());
+    cfg.prefer_io_uring = false;
+
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let backend = GateWriteNBackend {
+        inner: VectoredSyncBackend::new(),
+        gate_on_write: 2,
+        writes: 0,
+        gate: gate.clone(),
+    };
+    let done = Arc::new((Mutex::new(Vec::<(ShardId, BatchPersistId, bool)>::new()), Condvar::new()));
+    let done_cb = done.clone();
+    let (engine, _) = WalEngine::open_with_backend(cfg, backend, move |s, bid, ok| {
+        let (lk, cv) = &*done_cb;
+        lk.lock().unwrap().push((s, bid, ok));
+        cv.notify_all();
+    })
+    .unwrap();
+
+    // Write #1: tombstone GroupId(2).
+    engine.mark_group_removed(GroupId(2)).unwrap();
+
+    // Write #2: warmup batch pauses inside backend so batches 11 (valid) and 12 (tombstoned)
+    // land together in the same drain wave.
+    engine
+        .submit_batch(
+            ShardId(0),
+            PersistBatch { id: BatchPersistId(10), groups: vec![gp(1, 1, false, &[b"warmup"])] },
+        )
+        .unwrap();
+    {
+        let (lk, cv) = &*gate;
+        let mut g = lk.lock().unwrap();
+        let dl = Instant::now() + Duration::from_secs(3);
+        while !g.0 {
+            assert!(Instant::now() < dl, "timed out waiting for gated write");
+            g = cv.wait_timeout(g, Duration::from_millis(25)).unwrap().0;
+        }
+    }
+
+    engine
+        .submit_batch(
+            ShardId(0),
+            PersistBatch { id: BatchPersistId(11), groups: vec![gp(1, 2, false, &[b"valid"])] },
+        )
+        .unwrap();
+    engine
+        .submit_batch(
+            ShardId(0),
+            PersistBatch { id: BatchPersistId(12), groups: vec![gp(2, 3, false, &[b"tombstoned"])] },
+        )
+        .unwrap();
+
+    {
+        let (lk, cv) = &*gate;
+        lk.lock().unwrap().1 = true;
+        cv.notify_all();
+    }
+
+    let (lk, cv) = &*done;
+    let mut g = lk.lock().unwrap();
+    let dl = Instant::now() + Duration::from_secs(3);
+    while g.len() < 3 {
+        assert!(Instant::now() < dl, "timed out waiting for wave completions: {g:?}");
+        g = cv.wait_timeout(g, Duration::from_millis(25)).unwrap().0;
+    }
+    assert_eq!(
+        *g,
+        vec![
+            (ShardId(0), BatchPersistId(10), true),
+            (ShardId(0), BatchPersistId(11), true),
+            (ShardId(0), BatchPersistId(12), false),
+        ]
+    );
+    drop(g);
+    engine.shutdown();
+}

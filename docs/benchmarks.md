@@ -205,7 +205,7 @@ over the three replicas. Measured 2026-11-14.
   commit: process context switches rose from 35k/s to 41k/s. On a disk, the commit path
   is dominated by fsync (milliseconds), so the 18 µs is a cost only in-memory setups see.
 - The single-owner alternative (all of a replica on one thread) used about 30% less CPU,
-  but lost 15% of saturation throughput with two CPUs per replica. See ADR 0005.
+  but lost 15% of saturation throughput with two CPUs per replica; `apply.rs` offloads state-machine execution and snapshot encoding to keep them off the event loop.
 
 `wan.sh calm` (QuePaxa only, five regions, 1,000 writes/s, one run per side, latencies in
 ms). Every case ran in the fast disk regime (fsync p50 2.5-2.9 ms). With one run per side,
@@ -480,7 +480,7 @@ including the client connections (so every client request also pays a 100 ms rou
 The median matches the path: client round trip (100 ms) + forward to the leader (50 ms) +
 leader fast path (100 ms) + decision broadcast to the client's replica (50 ms), plus fsync.
 
-## Simulated WAN placement (`cargo run --release -p quepaxa-sim --example wan_leaders`)
+## Simulated WAN placement (`RUSTFLAGS="--cfg=quepaxa_model" cargo run --release -p quepaxa-sim --example wan_leaders --`)
 
 Five replicas in five regions (rough public-cloud round trips: us-east, us-west, eu-west,
 ap-northeast, sa-east), fault-free, 20 s of about 100 writes/s spread over all replicas,
@@ -507,7 +507,7 @@ p99 reached 6-17 s. The library defaults (50 ms retransmit, 1 s hedge cap) are t
 LAN: on a WAN set `retransmit_interval` above the round trip to the farthest member of a
 majority, and `hedge_max` above the slowest client commit path.
 
-## Order change in time (`cargo test --release -p quepaxa-sim --test order_change -- --ignored --nocapture`)
+## Order change in time (`RUSTFLAGS="--cfg=quepaxa_model" cargo test --release -p quepaxa-sim --test order_change -- --ignored --nocapture`)
 
 A membership or leader-order change decided in slot `s` governs slots from `s + 64` on
 (`LAG`). How long that takes in time (#150): the leader (replica 0) proposes the same members
@@ -567,7 +567,7 @@ members):
 
 Writes: QuePaxa commits in fewer `fsync`s on the path (a decision is applied before its
 local record is durable), so 30% more throughput at lower latency. Linearizable reads ask
-a majority for its high-water mark and wait until the replica applied past it (ADR 0003):
+a majority for its high-water mark and wait until the replica applied past it (see `crates/quepaxa/docs/reads.md`):
 one round trip, no log slot, no write, so they run close to serializable ones. etcd
 confirms leadership with a heartbeat round (ReadIndex). Before this change every
 linearizable read went through the log, a slot per batch: 33,648/s at p50 6.9 ms on the
@@ -664,7 +664,7 @@ What the table says, and what it does not:
   delay (about 20 ms), the follower hedges every waiting entry at once (600 in 250 ms),
   and those proposals contend with the leader's for the same slots, stretching a hiccup of
   tens of ms to 150-300 ms. The code before the hedge-delay fix behaves alike (max 150-200 ms
-  in five reruns). The simulator reproduces it (`quepaxa-sim/tests/disk_faults.rs`): a
+  in five reruns). The simulator reproduces it (`crates/quepaxa-sim/tests/disk_faults.rs`): a
   shared disk that suddenly slows from 2 to 40 ms per write for half a second set off about
   400 hedges and writes up to 210-410 ms, where a disk that slow all along gives at most
   about 110 ms. Since `428a2e7`, a follower waits four hedge delays (at most `hedge_max`)
@@ -1430,9 +1430,10 @@ under `./scripts/heavy` on the 16-vCPU host (`Linux 7.0.14-30-pve`, ext4 disk).
 ### LAN (3 replicas on loopback, interleaved `3` runs per mode)
 
 Replicas pinned to CPUs `0-1`, `2-3`, `4-5`; `kv-bench` on `6-9`, 24 connections, `8 s` per
-run. Reproducible via `examples/kv-tokio/run-local.sh` with `KV_FLAGS=""` (TCP plain),
-`KV_FLAGS="--tls-self-signed"` (TCP mTLS), and `KV_FLAGS="--transport quic --tls-self-signed"`
-(QUIC).
+run. Reproducible via `examples/kv-tokio/run-local.sh` with `KV_FLAGS=""` (TCP plain), or
+after prebuilding `cargo build --release -p kv-tokio --features insecure-dev-tls` and setting
+`KV_BIN=target/release`, with `KV_FLAGS="--tls-self-signed"` (TCP mTLS) and
+`KV_FLAGS="--transport quic --tls-self-signed"` (QUIC; production deployments pass `--tls-ca`/`--tls-cert`/`--tls-key`).
 
 #### On ext4 disk (`target/kv-data`, with `fsync`)
 
@@ -1480,9 +1481,9 @@ lower median `p99` (`1.23 s`).
 
 ### Five-region WAN (`examples/kv-tokio/bench/etcd/wan.sh --smoke calm slow jitter`)
 
-Run with `BUILD=0 SYSTEMS=quepaxa` across `us-east`, `us-west`, `eu-west`, `ap-ne`, and
+Run with `SYSTEMS=quepaxa` across `us-east`, `us-west`, `eu-west`, `ap-ne`, and
 `sa-east` (`70–300 ms` RTT matrix, `1,000/s`, `17 B`, `8 s`, fast disk regime `2.5–3.3 ms`
-fsync p50), comparing TCP (`QUEPAXA_FLAGS=""`) vs QUIC (`QUEPAXA_FLAGS="--transport quic --tls-self-signed"`):
+fsync p50), comparing TCP (`QUEPAXA_FLAGS=""`) vs QUIC (`QUEPAXA_FLAGS="--transport quic --tls-self-signed"` after enabling `insecure-dev-tls`, or mTLS certs via `--tls-ca`/`--tls-cert`/`--tls-key`):
 
 | Scenario | Mode | Completed/s | Errors / unanswered | p50 | p99 | Longest gap |
 |---|---|---|---|---|---|---|
@@ -1542,7 +1543,7 @@ Note: single unpinned runs on the shared VM exhibited wide scheduling spikes (`r
 
 ### 2. Idle-group quiescence (`1,024` groups, `0` timer wakeups, `< 1%` CPU)
 
-- Deterministic DST check (`cargo test -p quepaxa-sim one_thousand_idle_groups_quiescence_zero_wakeups`): **PASS** (`0.56 s`).
+- Deterministic DST check (`RUSTFLAGS="--cfg=quepaxa_model" cargo test --profile sim -p quepaxa-sim one_thousand_idle_groups_quiescence_zero_wakeups`): **PASS** (`0.56 s`).
 - Live 3-node TCP cluster (`multi-bench --mode idle-groups --groups 1024 --shards 4 --secs 10 --io-uring on`): `settled=true` (`settle_ms=65`), `window_s=10`, **`wakeups=0`**, **`timeout_wakeups=0`**, `cpu_ms=0.11`, **`cpu_pct=0.0011%`** (**PASS**).
 
 ### 3. Group-commit WAL coalescing (`>= 5×`) and multi-core scaling

@@ -223,19 +223,19 @@ fn parse_words(words: &[&str]) -> Option<Cmd> {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let max_len = a.len().max(b.len());
+    let mut diff = (a.len() ^ b.len()) as u64;
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u64::from(std::hint::black_box(x ^ y));
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
 /// Pipelined client connection: requests go to the node as they arrive, replies are
 /// written in request order.
-#[allow(dead_code, reason = "used by unit tests and default client callers")]
+#[cfg(all(test, not(feature = "shuttle")))]
 pub async fn serve_line(
     r: impl AsyncRead + Unpin,
     w: impl AsyncWrite + Unpin + Send + 'static,
@@ -310,6 +310,7 @@ pub async fn serve_line_with_policy(
                     let _ = reply.send(Reply::Text("OK".to_owned()));
                 }
                 Some(_) => {
+                    authed = false;
                     let _ = reply.send(Reply::Text("ERR unauthorized".to_owned()));
                 }
                 None => {
@@ -333,7 +334,7 @@ pub async fn serve_line_with_policy(
                 }
                 None => {
                     let _ = reply.send(Reply::Text(
-                        "ERR expected PUT <k> <v> | GET <k> | STALE <k> | STATS | RECONFIGURE <ids> [LEADERS <ids>] | LEADERS <ids>"
+                        "ERR expected AUTH | PUT <k> <v> | GET <k> | STALE <k> | STATS | RECONFIGURE <ids> [LEADERS <ids>] | LEADERS <ids> | SPLIT | MERGE | @<gid> <cmd>"
                             .to_owned(),
                     ));
                 }

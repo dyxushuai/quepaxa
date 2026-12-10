@@ -136,7 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           for w in ci.yml nightly.yml; do
-            ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${w}/runs?head_sha=${GITHUB_SHA}&status=completed&per_page=100" \
+            ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${w}/runs?head_sha=${GITHUB_SHA}&status=completed&event=workflow_dispatch&per_page=100" \
               --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
             if [ "$ok" -lt 1 ]; then
               echo "::error::${w} has no successful completed run for commit ${GITHUB_SHA}" >&2
@@ -202,7 +202,25 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          for crate in ${{ steps.pending.outputs.crates }}; do cargo publish -p "$crate"; done
+          meta=$(cargo metadata --no-deps --format-version 1)
+          for crate in ${{ steps.pending.outputs.crates }}; do
+            cargo publish -p "$crate"
+            v=$(jq -r --arg crate "$crate" '.packages[] | select(.name==$crate) | .version' <<< "$meta")
+            test -n "$v"
+            ok=0
+            for _ in $(seq 1 24); do
+              code=$(curl -sS -o /dev/null -w '%{http_code}' -A "quepaxa-release (github.com/dyxushuai/quepaxa)" "https://crates.io/api/v1/crates/$crate/$v" || echo 000)
+              if [ "$code" = 200 ]; then
+                ok=1
+                break
+              fi
+              sleep 5
+            done
+            if [ "$ok" -ne 1 ]; then
+              echo "::error::crates.io did not serve $crate@$v within 120s (last HTTP $code)" >&2
+              exit 1
+            fi
+          done
       - name: GitHub release with prebuilt libraries
         env:
           GH_TOKEN: ${{ github.token }}

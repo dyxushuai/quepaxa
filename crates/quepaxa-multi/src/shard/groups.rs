@@ -169,6 +169,19 @@ impl MultiShard {
             self.dirty.retain(|&g| g != group);
         }
         self.staged_total = self.staged_total.saturating_sub(slot.staged_actions.len());
+        for action in slot.staged_actions.drain(..) {
+            if matches!(
+                action,
+                MultiAction::Dropped { .. }
+                    | MultiAction::Committed { .. }
+                    | MultiAction::ReadReady { .. }
+                    | MultiAction::SplitAborted { .. }
+                    | MultiAction::MergeAborted { .. }
+                    | MultiAction::GroupRetired { .. }
+            ) {
+                self.detached_actions.push_back(action);
+            }
+        }
         self.shard_outstanding_proposals =
             self.shard_outstanding_proposals.saturating_sub(slot.in_flight_props.len());
         self.shard_outstanding_bytes = self.shard_outstanding_bytes.saturating_sub(slot.outstanding_bytes);
@@ -212,6 +225,33 @@ impl MultiShard {
         Ok(())
     }
 
+    /// Returns the current runtime incarnation of `group`, if hosted on this shard.
+    #[must_use]
+    pub fn group_incarnation(&self, group: GroupId) -> Option<u64> {
+        self.slots.get(&group).map(|s| s.replica.incarnation())
+    }
+
+    /// Checks whether an application snapshot covering `0..=through` with `core_state` can be
+    /// installed on `group` without mutating shard or replica state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::UnknownGroup`], [`MultiError::Fenced`], or [`MultiError::Replica`].
+    pub fn can_install_snapshot(
+        &self,
+        group: GroupId,
+        through: Slot,
+        core_state: &[u8],
+    ) -> Result<bool, MultiError> {
+        let Some(slot) = self.slots.get(&group) else {
+            return Err(MultiError::UnknownGroup(group));
+        };
+        if self.fenced || slot.fenced {
+            return Err(MultiError::Fenced);
+        }
+        slot.replica.can_install_snapshot(through, core_state).map_err(MultiError::Replica)
+    }
+
     /// Installs an application snapshot on `group`, returning `true` if adopted.
     ///
     /// # Errors
@@ -243,6 +283,25 @@ impl MultiShard {
         Ok(adopted)
     }
 
+    /// Transitions `group` into permanently fenced state once, clearing pending persists,
+    /// optionally injecting `Input::StorageFailed`, draining actions, and aborting lifecycles.
+    pub(crate) fn fence_slot(&mut self, group: GroupId, storage_failed: Option<(Timestamp, PersistId)>) {
+        self.persist_table.remove_pending_for(group);
+        let Some(slot) = self.slots.get_mut(&group) else {
+            return;
+        };
+        if slot.fenced {
+            return;
+        }
+        slot.fenced = true;
+        slot.deferred_poll_at = None;
+        if let Some((now, pid)) = storage_failed {
+            let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed(pid));
+            self.drain_group_actions(group);
+        }
+        self.abort_lifecycle_on_fence(group);
+    }
+
     /// Fences only `group` without affecting other co-located groups (e.g. if persisting an
     /// installed snapshot failed on disk).
     ///
@@ -251,18 +310,11 @@ impl MultiShard {
     /// Returns [`MultiError::UnknownGroup`] if `group` is not hosted on this shard.
     pub fn fence_group(&mut self, now: Timestamp, group: GroupId) -> Result<(), MultiError> {
         self.now = self.now.max(now);
-        let Some(slot) = self.slots.get_mut(&group) else {
+        let Some(slot) = self.slots.get(&group) else {
             return Err(MultiError::UnknownGroup(group));
         };
-        if !slot.fenced {
-            slot.fenced = true;
-            slot.deferred_poll_at = None;
-            let pid = PersistId(slot.next_persist_id);
-            let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed(pid));
-            self.persist_table.remove_pending_for(group);
-            self.drain_group_actions(group);
-            self.abort_lifecycle_on_fence(group);
-        }
+        let pid = PersistId(slot.next_persist_id);
+        self.fence_slot(group, Some((now, pid)));
         Ok(())
     }
 
@@ -272,15 +324,9 @@ impl MultiShard {
         self.fenced = true;
         let ids: Vec<GroupId> = self.slots.keys().copied().collect();
         for gid in ids {
-            if let Some(slot) = self.slots.get_mut(&gid)
-                && !slot.fenced
-            {
-                slot.fenced = true;
-                slot.deferred_poll_at = None;
-                let _ = slot.replica.handle(now, quepaxa::Input::StorageFailed(quepaxa::PersistId(0)));
-            }
-            self.drain_group_actions(gid);
-            self.abort_lifecycle_on_fence(gid);
+            self.fence_slot(gid, Some((now, PersistId(0))));
         }
+        self.outbound.clear();
+        self.unknown_actions.clear();
     }
 }

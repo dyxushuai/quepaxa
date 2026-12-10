@@ -121,7 +121,10 @@ fn range_req(r: &RangeRequest) -> Result<RangeReq, Status> {
 
 fn put_req(r: &PutRequest) -> Result<Request, Status> {
     non_empty(&r.key)?;
-    if r.lease != 0 || r.ignore_value || r.ignore_lease {
+    if r.ignore_value {
+        return Err(Status::unimplemented("ignore_value is not supported"));
+    }
+    if r.lease != 0 || r.ignore_lease {
         return Err(Status::unimplemented("leases are not supported"));
     }
     Ok(Request::Put { key: r.key.clone(), value: r.value.clone(), prev_kv: r.prev_kv })
@@ -177,15 +180,44 @@ fn op_req(op: &RequestOp) -> Result<Request, Status> {
 
 /// etcd refuses a branch that writes a key twice: a key put twice, or put and deleted.
 fn distinct_writes(ops: &[Request]) -> Result<(), Status> {
-    let puts: Vec<&[u8]> = ops
-        .iter()
-        .filter_map(|r| if let Request::Put { key, .. } = r { Some(&key[..]) } else { None })
-        .collect();
-    for (i, key) in puts.iter().enumerate() {
-        let deleted =
-            ops.iter().any(|r| matches!(r, Request::Delete { key: k, end, .. } if in_range(k, end, key)));
-        if deleted || puts[..i].contains(key) {
-            return Err(Status::invalid_argument("duplicate key given in txn request"));
+    let mut puts: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    let mut has_delete = false;
+    let mut has_range_delete = false;
+    for r in ops {
+        match r {
+            Request::Put { key, .. } => {
+                if !puts.insert(key.as_slice()) {
+                    return Err(Status::invalid_argument("duplicate key given in txn request"));
+                }
+            }
+            Request::Delete { end, .. } => {
+                has_delete = true;
+                has_range_delete |= !end.is_empty();
+            }
+            _ => {}
+        }
+    }
+    if !has_delete || puts.is_empty() {
+        return Ok(());
+    }
+    if !has_range_delete {
+        for r in ops {
+            if let Request::Delete { key, .. } = r
+                && puts.contains(key.as_slice())
+            {
+                return Err(Status::invalid_argument("duplicate key given in txn request"));
+            }
+        }
+        return Ok(());
+    }
+    let mut sorted: Vec<&[u8]> = puts.into_iter().collect();
+    sorted.sort_unstable();
+    for r in ops {
+        if let Request::Delete { key, end, .. } = r {
+            let idx = sorted.partition_point(|&p| p < key.as_slice());
+            if sorted.get(idx).is_some_and(|&p| in_range(key, end, p)) {
+                return Err(Status::invalid_argument("duplicate key given in txn request"));
+            }
         }
     }
     Ok(())
@@ -218,7 +250,7 @@ fn op_response(r: Response, op: &RequestOp, header: Option<ResponseHeader>) -> R
             })
         }
         // Branches hold no transaction (decode refuses one).
-        Response::Txn { .. } | Response::Split | Response::Absorb => {
+        Response::Txn { .. } | Response::Split | Response::Absorb | Response::MergeFreeze => {
             unreachable!("unexpected response inside transaction/gRPC op")
         }
     };
@@ -378,5 +410,13 @@ mod tests {
         assert!(distinct_writes(&[put(b"a"), read, put(b"a")]).is_err());
         assert!(distinct_writes(&[delete(b"a", b"c"), put(b"b")]).is_err());
         assert!(distinct_writes(&[put(b"z"), delete(b"a", b"\0")]).is_err());
+        let many: Vec<_> = (0..512u32).map(|i| put(&i.to_le_bytes())).collect();
+        assert!(distinct_writes(&many).is_ok());
+        let mut dup_many = many;
+        dup_many.push(put(&42u32.to_le_bytes()));
+        assert!(distinct_writes(&dup_many).is_err());
+        assert!(distinct_writes(&[delete(b"a", b"c"), put(b"c"), put(b"0")]).is_ok());
+        assert!(distinct_writes(&[delete(b"z", b"a"), put(b"m")]).is_ok());
+        assert!(distinct_writes(&[delete(b"b", b""), put(b"b")]).is_err());
     }
 }

@@ -196,9 +196,9 @@ impl Entries {
                 }
             }
             hedged += 1;
-            self.changes += usize::from(super::is_change(&e));
+            self.changes += u32::from(super::is_change(&e));
             let piece = Piece::Entry(e);
-            self.pending_bytes = self.pending_bytes.saturating_add(batch::piece_weight(&piece) as u32);
+            self.pending_bytes = self.pending_bytes.saturating_add(batch::piece_weight(&piece) as u64);
             self.pending.push_front(piece);
         }
         hedged

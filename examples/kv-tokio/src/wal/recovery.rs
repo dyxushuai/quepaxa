@@ -6,10 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use quepaxa::Frame;
 use quepaxa_multi::GroupId;
 
 use super::format::{
-    FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, WalRecovery, parse_segment_seq, scan_segment_bytes,
+    FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, GROUP_SUBHEADER_LEN, WalRecovery, parse_segment_seq,
     scan_segment_bytes_with_tail, segment_file_name,
 };
 use super::tombstones::load_tombstones;
@@ -116,9 +117,10 @@ pub(crate) fn scan_segment_for_groups(
     targets: &BTreeSet<GroupId>,
     accum: &mut BTreeMap<GroupId, Vec<Bytes>>,
     pending_reloc: &mut BTreeMap<GroupId, Vec<Bytes>>,
+    is_tail: bool,
 ) -> io::Result<()> {
     let bytes = fs::read(path)?;
-    let (batches, _, _) = scan_segment_bytes(&bytes)?;
+    let (batches, _, _) = scan_segment_bytes_with_tail(&bytes, is_tail)?;
     for batch in batches {
         let is_reloc_partial = batch.flags & FLAG_RELOC_PARTIAL != 0;
         let is_reloc = batch.flags & FLAG_RELOCATION != 0;
@@ -162,7 +164,7 @@ pub(super) fn create_preallocated_segment(dir: &Path, seq: u64, size: u64) -> io
     Ok(file)
 }
 
-pub(super) fn create_dir_durably(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_dir_durably(dir: &Path) -> io::Result<()> {
     let dir = std::path::absolute(dir)?;
     let created: Vec<PathBuf> = dir.ancestors().take_while(|d| !d.exists()).map(Path::to_path_buf).collect();
     fs::create_dir_all(&dir)?;
@@ -178,11 +180,60 @@ pub(super) fn create_dir_durably(dir: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
 #[cfg(not(unix))]
-pub(super) fn sync_dir(_dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
+}
+
+/// Zero-fills and `fdatasync`s a failed WAL write region before reusing the tail offset.
+pub(crate) fn scrub_failed_write(file: &File, offset: u64, len: usize) -> io::Result<()> {
+    super::vectored::write_zeros_at(file, offset, len)
+}
+
+/// Splits pinned group frames into size-bounded relocation batch slices.
+pub(crate) fn chunk_reloc_groups(
+    frames_by_group: &[(GroupId, Vec<Frame>)],
+    max_reloc_bytes: usize,
+) -> Vec<Vec<(usize, bool, usize, usize)>> {
+    let mut chunks = Vec::new();
+    let mut cur_refs = Vec::new();
+    let mut cur_bytes = 0usize;
+    for (g_idx, (_, recs)) in frames_by_group.iter().enumerate() {
+        let (mut rec_start, mut first) = (0usize, true);
+        while rec_start < recs.len() {
+            let (mut rec_end, mut est) = (rec_start, GROUP_SUBHEADER_LEN);
+            while rec_end < recs.len() {
+                let rec_sz = 4usize.saturating_add(recs[rec_end].len());
+                if rec_end > rec_start && cur_bytes + est + rec_sz > max_reloc_bytes {
+                    break;
+                }
+                if rec_end == rec_start && !cur_refs.is_empty() && cur_bytes + est + rec_sz > max_reloc_bytes
+                {
+                    chunks.push(std::mem::take(&mut cur_refs));
+                    cur_bytes = 0;
+                }
+                est = est.saturating_add(rec_sz);
+                rec_end += 1;
+                if cur_bytes + est >= max_reloc_bytes {
+                    break;
+                }
+            }
+            cur_refs.push((g_idx, first, rec_start, rec_end));
+            cur_bytes = cur_bytes.saturating_add(est);
+            first = false;
+            rec_start = rec_end;
+            if cur_bytes >= max_reloc_bytes {
+                chunks.push(std::mem::take(&mut cur_refs));
+                cur_bytes = 0;
+            }
+        }
+    }
+    if !cur_refs.is_empty() {
+        chunks.push(cur_refs);
+    }
+    chunks
 }

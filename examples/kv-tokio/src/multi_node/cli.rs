@@ -10,9 +10,9 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc as tmpsc;
 
 use super::{MultiNodeConfig, MultiNodeHandle, start_multi_node};
-use crate::cli_args::serve_line_listeners;
+use crate::cli_args::{ShutdownToken, serve_line_listeners};
 use crate::client::{Cmd, Reply};
-use crate::ops::Request;
+use crate::ops::{Compare, Request};
 use crate::peer_io;
 use crate::peer_io::router::InboundRouter;
 use crate::sync::Arc;
@@ -34,28 +34,31 @@ pub struct MultiCliArgs {
     pub tls_mode: peer_io::tls::TlsMode,
 }
 
-/// Spawns a periodic physical peer RTT prober and shard `in_flight_slots` budget rebalancer.
+/// Spawns a periodic physical peer RTT prober (when `probe_tcp`) and shard `in_flight_slots` budget rebalancer.
 pub fn spawn_rtt_and_window_task(
     handle: Arc<MultiNodeHandle>,
     me: u32,
     addrs: Vec<(u32, SocketAddr)>,
     interval: Duration,
+    probe_tcp: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(interval);
         loop {
             tick.tick().await;
-            for &(peer_id, addr) in &addrs {
-                if peer_id == me {
-                    continue;
-                }
-                let start = Instant::now();
-                if tokio::time::timeout(Duration::from_millis(250), tokio::net::TcpStream::connect(addr))
-                    .await
-                    .is_ok_and(|r| r.is_ok())
-                {
-                    let rtt_ns = start.elapsed().as_nanos().max(1) as u64;
-                    handle.inject_peer_rtt(NodeId(peer_id), rtt_ns);
+            if probe_tcp {
+                for &(peer_id, addr) in &addrs {
+                    if peer_id == me {
+                        continue;
+                    }
+                    let start = Instant::now();
+                    if tokio::time::timeout(Duration::from_millis(250), tokio::net::TcpStream::connect(addr))
+                        .await
+                        .is_ok_and(|r| r.is_ok())
+                    {
+                        let rtt_ns = start.elapsed().as_nanos().max(1) as u64;
+                        handle.inject_peer_rtt(NodeId(peer_id), rtt_ns);
+                    }
                 }
             }
             handle.rebalance_windows();
@@ -63,17 +66,64 @@ pub fn spawn_rtt_and_window_task(
     })
 }
 
-fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> GroupId {
-    match cmd {
+fn route_txn(
+    handle: &MultiNodeHandle,
+    compares: &[Compare],
+    success: &[Request],
+    failure: &[Request],
+) -> Result<GroupId, &'static str> {
+    let mut target: Option<GroupId> = None;
+    let mut check_key = |key: &[u8]| -> Result<GroupId, &'static str> {
+        let gid = handle.route_key(key);
+        if let Some(prev) = target
+            && prev != gid
+        {
+            return Err("ERR cross-group txn not supported");
+        }
+        target = Some(gid);
+        Ok(gid)
+    };
+    for c in compares {
+        check_key(&c.key)?;
+    }
+    for req in success.iter().chain(failure) {
+        match req {
+            Request::Put { key, .. } => {
+                check_key(key)?;
+            }
+            Request::Delete { key, end, .. } => {
+                let gid = check_key(key)?;
+                if !end.is_empty() && !handle.group_contains_range(gid, key, end) {
+                    return Err("ERR cross-group txn not supported");
+                }
+            }
+            Request::Range(r) => {
+                let gid = check_key(&r.key)?;
+                if !r.end.is_empty() && !handle.group_contains_range(gid, &r.key, &r.end) {
+                    return Err("ERR cross-group txn not supported");
+                }
+            }
+            Request::Txn { .. }
+            | Request::Split { .. }
+            | Request::MergeFreeze { .. }
+            | Request::Absorb { .. } => {
+                return Err("ERR cross-group txn not supported");
+            }
+        }
+    }
+    Ok(target.unwrap_or_else(|| handle.active_groups().into_iter().next().unwrap_or(GroupId(1))))
+}
+
+pub(super) fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> Result<GroupId, &'static str> {
+    Ok(match cmd {
         Cmd::Scoped { group, .. } => GroupId(*group),
         Cmd::Write(req) => match req {
             Request::Put { key, .. } | Request::Delete { key, .. } => handle.route_key(key),
-            Request::Txn { compares, .. } => {
-                let k = compares.first().map_or(&[][..], |c| c.key.as_slice());
-                handle.route_key(k)
+            Request::Txn { compares, success, failure } => {
+                return route_txn(handle, compares, success, failure);
             }
             Request::Range(r) => handle.route_key(&r.key),
-            Request::Split { .. } | Request::Absorb { .. } => {
+            Request::Split { .. } | Request::MergeFreeze { .. } | Request::Absorb { .. } => {
                 handle.active_groups().into_iter().next().unwrap_or(GroupId(1))
             }
         },
@@ -83,7 +133,7 @@ fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> GroupId {
         }
         Cmd::Split { parent, .. } => GroupId(*parent),
         Cmd::Merge { source, .. } => GroupId(*source),
-    }
+    })
 }
 
 /// Runs the `kv-tokio` CLI in multi-shard / multi-group mode (`--shards` / `--groups`).
@@ -100,7 +150,10 @@ pub async fn run_cli(cli: MultiCliArgs) {
                 std::process::exit(2);
             });
             let (peers, _) = peer_io::tcp_peers(me, cli.all_addrs.clone(), tls.as_ref());
-            let listener = TcpListener::bind(cli.listen).await.expect("bind peer address");
+            let listener = TcpListener::bind(cli.listen).await.unwrap_or_else(|e| {
+                eprintln!("kv-tokio: bind peer {}: {e}", cli.listen);
+                std::process::exit(1);
+            });
             (Arc::new(peers), Some((listener, tls)), None)
         }
         peer_io::TransportKind::Quic => {
@@ -127,11 +180,20 @@ pub async fn run_cli(cli: MultiCliArgs) {
     } else if let Some(endpoint) = quic_endpoint {
         peer_io::quic::spawn_quic_inbound_routed(endpoint, router);
     }
-    let rtt_task = spawn_rtt_and_window_task(handle.clone(), me, cli.all_addrs, Duration::from_secs(1));
+    let probe_tcp = cli.transport == peer_io::TransportKind::Tcp
+        && matches!(cli.tls_mode, peer_io::tls::TlsMode::Disabled);
+    let rtt_task =
+        spawn_rtt_and_window_task(handle.clone(), me, cli.all_addrs, Duration::from_secs(1), probe_tcp);
 
-    let client_listener = TcpListener::bind(cli.client_addr).await.expect("bind client address");
+    let client_listener = TcpListener::bind(cli.client_addr).await.unwrap_or_else(|e| {
+        eprintln!("kv-tokio: bind client {}: {e}", cli.client_addr);
+        std::process::exit(1);
+    });
     let admin_listener = match cli.admin_listen {
-        Some(addr) => Some(TcpListener::bind(addr).await.expect("bind admin address")),
+        Some(addr) => Some(TcpListener::bind(addr).await.unwrap_or_else(|e| {
+            eprintln!("kv-tokio: bind admin {addr}: {e}");
+            std::process::exit(1);
+        })),
         None => None,
     };
     eprintln!(
@@ -142,15 +204,26 @@ pub async fn run_cli(cli: MultiCliArgs) {
         cli.listen,
         cli.client_addr
     );
+    const MAX_CONCURRENT_ADMIN_OPS: usize = 16;
     let (compat_tx, mut compat_rx) = tmpsc::channel::<crate::node::Ev>(1024);
     let h2 = handle.clone();
+    let admin_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ADMIN_OPS));
     tokio::spawn(async move {
         while let Some(ev) = compat_rx.recv().await {
             if let crate::node::Ev::Client { cmd, reply } = ev {
-                let h_req = h2.clone();
-                tokio::spawn(async move {
-                    match cmd {
-                        Cmd::Split { parent, child, key, members } => {
+                let (scoped_group, inner_cmd) = match cmd {
+                    Cmd::Scoped { group, inner } => (Some(GroupId(group)), *inner),
+                    other => (None, other),
+                };
+                match inner_cmd {
+                    Cmd::Split { parent, child, key, members } => {
+                        let Ok(permit) = admin_sem.clone().try_acquire_owned() else {
+                            let _ = reply.send(Reply::Text("ERR busy".to_owned()));
+                            continue;
+                        };
+                        let h_req = h2.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
                             let res = h_req
                                 .split_group(GroupId(parent), GroupId(child), key, members)
                                 .await
@@ -161,8 +234,16 @@ pub async fn run_cli(cli: MultiCliArgs) {
                                 Err(e) => format!("ERR {e:?}"),
                             };
                             let _ = reply.send(Reply::Text(msg));
-                        }
-                        Cmd::Merge { source, target } => {
+                        });
+                    }
+                    Cmd::Merge { source, target } => {
+                        let Ok(permit) = admin_sem.clone().try_acquire_owned() else {
+                            let _ = reply.send(Reply::Text("ERR busy".to_owned()));
+                            continue;
+                        };
+                        let h_req = h2.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
                             let res = h_req
                                 .merge_group(GroupId(source), GroupId(target))
                                 .await
@@ -173,23 +254,24 @@ pub async fn run_cli(cli: MultiCliArgs) {
                                 Err(e) => format!("ERR {e:?}"),
                             };
                             let _ = reply.send(Reply::Text(msg));
-                        }
-                        other => {
-                            let gid = route_client_cmd(&h_req, &other);
-                            let unwrapped = match other {
-                                Cmd::Scoped { inner, .. } => *inner,
-                                c => c,
-                            };
-                            if let Ok(r) = h_req.submit_client(gid, unwrapped).await {
-                                let _ = reply.send(r);
-                            }
-                        }
+                        });
                     }
-                });
+                    other => match scoped_group.map_or_else(|| route_client_cmd(&h2, &other), Ok) {
+                        Ok(gid) => h2.dispatch_client(gid, other, reply),
+                        Err(msg) => drop(reply.send(Reply::Text(msg.to_owned()))),
+                    },
+                }
             }
         }
     });
-    serve_line_listeners(client_listener, admin_listener, compat_tx, cli.admin_token).await;
+    serve_line_listeners(
+        client_listener,
+        admin_listener,
+        compat_tx,
+        cli.admin_token,
+        ShutdownToken::os_only(),
+    )
+    .await;
     rtt_task.abort();
     handle.shutdown();
 }

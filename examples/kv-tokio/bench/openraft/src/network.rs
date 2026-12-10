@@ -3,8 +3,10 @@
 
 use std::future::Future;
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::stream::unfold;
 use futures_util::{Stream, StreamExt};
 use openraft::BasicNode;
 use openraft::base::{BoxFuture, BoxStream};
@@ -117,13 +119,16 @@ impl RaftNetworkV2<TypeConfig> for NetworkClient {
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         let input = futures_util::stream::once(async move { rpc });
+        let ttl = option.hard_ttl();
+        let timeout_err = self.timeout_err(openraft::RPCTypes::AppendEntries);
         let mut out = self.stream_append(Box::pin(input), option).await?;
-        match out.next().await {
-            Some(res) => res,
-            None => Err(RPCError::Unreachable(Unreachable::new(&io::Error::new(
+        match tokio::time::timeout(ttl, out.next()).await {
+            Ok(Some(res)) => res,
+            Ok(None) => Err(RPCError::Unreachable(Unreachable::new(&io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "empty stream_append response",
             )))),
+            Err(_) => Err(timeout_err),
         }
     }
 
@@ -140,20 +145,40 @@ impl RaftNetworkV2<TypeConfig> for NetworkClient {
     {
         Box::pin(async move {
             let mut client = self.client()?;
-            let req_stream = input.filter_map(|req| async move {
-                encode_append_entries_req(&req).ok().map(|data| BytesMsg { data })
+            let encode_err: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
+            let err_slot = encode_err.clone();
+            let req_stream = unfold((input, err_slot), |(mut input, err_slot)| async move {
+                let req = input.next().await?;
+                match encode_append_entries_req(&req) {
+                    Ok(data) => Some((BytesMsg { data }, (input, err_slot))),
+                    Err(e) => {
+                        *err_slot.lock().expect("encode err lock poisoned") = Some(e);
+                        None
+                    }
+                }
             });
             let setup_ttl = option.hard_ttl().max(Duration::from_millis(500));
             let resp = tokio::time::timeout(setup_ttl, client.stream_append(req_stream))
                 .await
                 .map_err(|_| self.timeout_err(openraft::RPCTypes::AppendEntries))?
                 .map_err(status_err)?;
-            let inbound = resp.into_inner().map(|item| match item {
-                Ok(msg) => {
-                    let wire: WireAppendResult = serde_json::from_slice(&msg.data).map_err(json_err)?;
-                    Ok(wire.map_err(Into::into))
+            let inbound = unfold((resp.into_inner(), Some(encode_err)), |(mut strm, err_slot)| async move {
+                match strm.next().await {
+                    Some(Ok(msg)) => {
+                        let res = match serde_json::from_slice::<WireAppendResult>(&msg.data) {
+                            Ok(wire) => Ok(wire.map_err(Into::into)),
+                            Err(e) => Err(json_err(e)),
+                        };
+                        Some((res, (strm, err_slot)))
+                    }
+                    Some(Err(status)) => Some((Err(status_err(status)), (strm, err_slot))),
+                    None => {
+                        let e = err_slot
+                            .as_ref()
+                            .and_then(|lock| lock.lock().expect("encode err lock poisoned").take());
+                        e.map(|err| (Err(io_err(err)), (strm, None)))
+                    }
                 }
-                Err(status) => Err(status_err(status)),
             });
             Ok(Box::pin(inbound) as BoxStream<'s, _>)
         })

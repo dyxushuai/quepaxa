@@ -171,6 +171,12 @@ impl Forwards {
         *self = Self { next, ack_delay, ..Self::default() };
     }
 
+    /// Retains per-peer acknowledgement state only for peers matching `keep`.
+    pub(super) fn retain_peers(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
+        self.peer_acks.retain(|&id, _| keep(id));
+        self.ack_delay.retain(|&id, _| keep(id));
+    }
+
     /// When the next unacknowledged forward is due to be sent again.
     pub(super) fn due(&self) -> Option<Timestamp> {
         self.unacked.values().map(|u| u.due).min()

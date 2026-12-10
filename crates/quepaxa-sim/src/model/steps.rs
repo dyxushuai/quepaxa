@@ -252,11 +252,11 @@ pub(super) fn replay(cfg: &super::ModelConfig, path: &[Step]) {
             .skip(before.saturating_sub(1))
             .map(|e| match e {
                 Event::Deliver { to, bytes, .. } => {
-                    format!("msg->{to} k{}", bytes.get(3).copied().unwrap_or(0))
+                    format!("msg->{to} k{}", super::state::first_wire_sub_kind(bytes).unwrap_or(0))
                 }
                 Event::Persisted { node, data, .. } => {
                     let kinds: Vec<u8> =
-                        data.records.iter().map(|r| r.get(3).copied().unwrap_or(0)).collect();
+                        data.records.iter().map(|r| r.get(8).copied().unwrap_or(0)).collect();
                     format!("persist@{node} rec{kinds:?}")
                 }
             })

@@ -35,12 +35,16 @@ pub fn percentile(sorted: &[u64], p: f64) -> u64 {
 
 /// Per-interval rows, by intended send time: `(start_us, completed, errors, p50, p99, max)`.
 pub fn intervals(samples: &[Sample], width_us: u64) -> Vec<(u64, usize, usize, u64, u64, u64)> {
+    if width_us == 0 {
+        return Vec::new();
+    }
     let end = samples.iter().map(|s| s.due_us).max().unwrap_or(0);
     (0..=end / width_us)
         .map(|i| {
             let start = i * width_us;
+            let stop = start.saturating_add(width_us);
             let in_bucket: Vec<&Sample> =
-                samples.iter().filter(|s| s.due_us >= start && s.due_us < start + width_us).collect();
+                samples.iter().filter(|s| s.due_us >= start && s.due_us < stop).collect();
             let mut lat: Vec<u64> = in_bucket.iter().map(|s| s.latency_us()).collect();
             lat.sort_unstable();
             let completed = in_bucket.iter().filter(|s| s.outcome == Outcome::Ok).count();
@@ -79,15 +83,19 @@ pub fn longest_gap_us(samples: &[Sample], from_us: u64, end_us: u64) -> u64 {
 /// the `fault_us` before it. A brief stall long after the fault adds little; a cluster that
 /// stays degraded adds every bucket.
 pub fn degraded_us(samples: &[Sample], fault_us: u64, end_us: u64, width_us: u64) -> u64 {
+    if fault_us == 0 || width_us == 0 {
+        return 0;
+    }
     let ok: Vec<u64> = samples.iter().filter(|s| s.outcome == Outcome::Ok).map(|s| s.done_us).collect();
     let per_bucket = ok.iter().filter(|&&t| t < fault_us).count() as f64 * width_us as f64 / fault_us as f64;
     let mut low = 0;
     let mut t = fault_us;
-    while t + width_us <= end_us {
-        if (ok.iter().filter(|&&d| d >= t && d < t + width_us).count() as f64) < 0.8 * per_bucket {
+    while end_us.saturating_sub(t) >= width_us {
+        let stop = t.saturating_add(width_us);
+        if (ok.iter().filter(|&&d| d >= t && d < stop).count() as f64) < 0.8 * per_bucket {
             low += width_us;
         }
-        t += width_us;
+        t = stop;
     }
     low
 }
@@ -119,6 +127,14 @@ mod tests {
         assert_eq!(rows.len(), 6);
         assert!(rows[2].5 >= 1_999_000, "requests due when the stall began wait it out: {:?}", rows[2]);
         assert!(rows[1].4 < 2_000 && rows[5].4 < 2_000, "{rows:?}");
+    }
+
+    #[test]
+    fn zero_or_extreme_width_and_fault_bounds_do_not_panic_or_overflow() {
+        assert!(intervals(&[], 0).is_empty());
+        assert_eq!(degraded_us(&[], 0, 1_000_000, 250_000), 0);
+        assert_eq!(degraded_us(&[], 1_000, 1_000_000, 0), 0);
+        assert_eq!(degraded_us(&[], u64::MAX - 10, u64::MAX, 250_000), 0);
     }
 
     #[test]

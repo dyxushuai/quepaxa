@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use quepaxa::{Config, NodeId};
 use tokio::net::TcpListener;
@@ -13,8 +14,40 @@ use crate::node::Ev;
 use crate::peer_io;
 
 const MAX_CLIENT_CONNS: usize = 1024;
+const MAX_ADMIN_CONNS: usize = 64;
 
-pub(crate) async fn shutdown_signal() {
+pub(crate) const USAGE: &str = "\
+Usage: kv-tokio --id ID --members ID=ADDR,... --client ADDR --data DIR [--bootstrap] [OPTIONS]
+       kv-tokio redline --help
+
+Options:
+  --peers ID=ADDR,...          Non-voting / future peer addresses
+  --admin-listen ADDR          Separate listener for admin commands
+  --admin-token SECRET         Admin bearer token (or QUEPAXA_ADMIN_TOKEN env)
+  --etcd ADDR                  etcd v3 KV gRPC address (single-group mode only)
+  --snapshot-every SLOTS       Snapshot interval in slots (default: 10000; 0 disables)
+  --leader-order ID,...        Preferred leader order
+  --retransmit-ms MS           Retransmit timer in ms
+  --hedge-min-ms MS            Minimum read/write hedge delay in ms
+  --hedge-max-ms MS            Maximum hedge delay in ms
+  --placement on|off           Automatic WAN leader placement
+  --placement-periods A,B      Placement sustain,hold periods in ms
+  --max-in-flight-slots N      Pipeline window cap
+  --tune-in-flight-slots on|off  Online pipeline window tuner
+  --inline-batch-bytes BYTES   Inline batch threshold (default: 1024)
+  --admission-bytes BYTES      In-flight write admission cap
+  --follow-ms MS               Observer poll interval in ms
+  --transport tcp|quic         Peer transport (default: tcp)
+  --tls-ca PATH                CA certificate PEM for peer mTLS
+  --tls-cert PATH              Leaf certificate PEM (SAN URI urn:quepaxa:node:<id>)
+  --tls-key PATH               Leaf private key PEM
+  --tls-self-signed            Dev-only shared CA (requires --features insecure-dev-tls)
+  --shards N                   Multi-group shard worker count (default: 1)
+  --groups N                   Initial consensus groups (enables multi-group mode)
+  --io-uring on|off            Prefer Linux io_uring WAL (default: on)
+  -h, --help                   Show this help";
+
+async fn os_shutdown_signal() {
     #[cfg(unix)]
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -30,13 +63,49 @@ pub(crate) async fn shutdown_signal() {
     }
 }
 
+pub(crate) struct ShutdownSignal(tokio::sync::watch::Sender<bool>);
+
+impl ShutdownSignal {
+    pub(crate) fn trigger(&self) {
+        let _ = self.0.send(true);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ShutdownToken(Option<tokio::sync::watch::Receiver<bool>>);
+
+impl ShutdownToken {
+    pub(crate) fn os_only() -> Self {
+        Self(None)
+    }
+
+    pub(crate) async fn wait(&mut self) {
+        match &mut self.0 {
+            Some(rx) => {
+                tokio::select! {
+                    _ = os_shutdown_signal() => {}
+                    _ = rx.wait_for(|&done| done) => {}
+                }
+            }
+            None => os_shutdown_signal().await,
+        }
+    }
+}
+
+pub(crate) fn shutdown_channel() -> (ShutdownSignal, ShutdownToken) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    (ShutdownSignal(tx), ShutdownToken(Some(rx)))
+}
+
 pub(crate) async fn serve_line_listeners(
     client_listener: TcpListener,
     admin_listener: Option<TcpListener>,
     events: tmpsc::Sender<Ev>,
     admin_token: Option<String>,
+    mut shutdown: ShutdownToken,
 ) {
     let cap = Arc::new(Semaphore::new(MAX_CLIENT_CONNS));
+    let admin_cap = Arc::new(Semaphore::new(MAX_ADMIN_CONNS));
     let client_policy = if admin_listener.is_some() {
         AuthPolicy::public_client(None)
     } else {
@@ -44,10 +113,17 @@ pub(crate) async fn serve_line_listeners(
     };
     let admin_handle = admin_listener.map(|admin_listener| {
         let admin_events = events.clone();
-        let admin_cap = cap.clone();
         let admin_policy = AuthPolicy::admin(admin_token);
         tokio::spawn(async move {
-            while let Ok((s, _)) = admin_listener.accept().await {
+            loop {
+                let s = match admin_listener.accept().await {
+                    Ok((s, _)) => s,
+                    Err(err) => {
+                        eprintln!("admin listener accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = admin_cap.clone().try_acquire_owned() else {
                     drop(s);
                     continue;
@@ -63,14 +139,21 @@ pub(crate) async fn serve_line_listeners(
             }
         })
     });
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
+    let wait = shutdown.wait();
+    tokio::pin!(wait);
     loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => break,
+            _ = &mut wait => break,
             res = client_listener.accept() => {
-                let Ok((s, _)) = res else { break };
+                let s = match res {
+                    Ok((s, _)) => s,
+                    Err(err) => {
+                        eprintln!("client listener accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                };
                 let Ok(permit) = cap.clone().try_acquire_owned() else {
                     drop(s);
                     continue;
@@ -130,7 +213,12 @@ pub(crate) struct Args {
     pub io_uring: bool,
 }
 
-pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
+pub(crate) enum ParseOutcome {
+    Args(Box<Args>),
+    Help,
+}
+
+pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
     let (mut id, mut members, mut client, mut data, mut every) = (None, Vec::new(), None, None, 10_000);
     let (mut admin_listen, mut admin_token) = (None, None);
     let (mut leader_order, mut peers, mut etcd) = (Vec::new(), Vec::new(), None);
@@ -156,6 +244,9 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, S
             .collect()
     };
     while let Some(flag) = it.next() {
+        if flag == "-h" || flag == "--help" {
+            return Ok(ParseOutcome::Help);
+        }
         if flag == "--tls-self-signed" {
             tls_self_signed = true;
             continue;
@@ -183,9 +274,10 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, S
             "--etcd" => etcd = Some(value.parse().map_err(|e| format!("--etcd: {e}"))?),
             "--snapshot-every" => every = value.parse().map_err(|e| format!("--snapshot-every: {e}"))?,
             "--leader-order" => {
-                for i in value.split(',') {
-                    leader_order.push(NodeId(i.parse().map_err(|e| format!("--leader-order: {e}"))?));
-                }
+                leader_order = value
+                    .split(',')
+                    .map(|i| i.parse().map(NodeId).map_err(|e| format!("--leader-order: {e}")))
+                    .collect::<Result<Vec<_>, _>>()?;
             }
             "--retransmit-ms" => {
                 retransmit_ms = Some(value.parse().map_err(|e| format!("--retransmit-ms: {e}"))?)
@@ -236,8 +328,20 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, S
             "--tls-ca" => tls_ca = Some(PathBuf::from(value)),
             "--tls-cert" => tls_cert = Some(PathBuf::from(value)),
             "--tls-key" => tls_key = Some(PathBuf::from(value)),
-            "--shards" => shards = value.parse::<usize>().map_err(|e| format!("--shards: {e}"))?.max(1),
-            "--groups" => groups = Some(value.parse().map_err(|e| format!("--groups: {e}"))?),
+            "--shards" => {
+                let n: usize = value.parse().map_err(|e| format!("--shards: {e}"))?;
+                if n == 0 {
+                    return Err("--shards must be >= 1".to_owned());
+                }
+                shards = n;
+            }
+            "--groups" => {
+                let n: u64 = value.parse().map_err(|e| format!("--groups: {e}"))?;
+                if n == 0 {
+                    return Err("--groups must be >= 1".to_owned());
+                }
+                groups = Some(n);
+            }
             "--io-uring" => {
                 io_uring = match value.as_str() {
                     "on" => true,
@@ -259,13 +363,24 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, S
     if tls_self_signed {
         return Err("--tls-self-signed requires the insecure-dev-tls feature".to_owned());
     }
+    let id = id.ok_or("--id is required")?;
+    if members.is_empty() {
+        return Err("--members is required".to_owned());
+    }
+    if !members.iter().chain(&peers).any(|&(i, _)| i == id) {
+        return Err(format!("--id {id} is not listed in --members or --peers"));
+    }
+    if etcd.is_some() && (groups.is_some() || shards > 1) {
+        return Err("--etcd is only supported in single-group mode".to_owned());
+    }
     let mut ids: Vec<u32> = members.iter().chain(&peers).map(|(i, _)| *i).collect();
     ids.sort_unstable();
     if let Some(w) = ids.windows(2).find(|w| w[0] == w[1]) {
         return Err(format!("replica {} is listed twice in --members/--peers", w[0]));
     }
-    Ok(Args {
-        id: id.ok_or("--id is required")?,
+    let admin_token = resolve_admin_token(admin_token, std::env::var("QUEPAXA_ADMIN_TOKEN").ok());
+    Ok(ParseOutcome::Args(Box::new(Args {
+        id,
         client: client.ok_or("--client is required")?,
         admin_listen,
         admin_token,
@@ -295,7 +410,7 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, S
         shards,
         groups,
         io_uring,
-    })
+    })))
 }
 
 pub(crate) fn tls_mode(args: &Args) -> peer_io::tls::TlsMode {
@@ -350,102 +465,28 @@ pub(crate) fn config(args: &Args) -> Config {
     cfg
 }
 
+fn resolve_admin_token(flag: Option<String>, env_val: Option<String>) -> Option<String> {
+    flag.or_else(|| env_val.filter(|v| !v.is_empty()))
+}
+
 fn seed() -> [u8; 32] {
     let mut s = [0u8; 32];
     getrandom::fill(&mut s).expect("OS randomness");
     s
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
-mod tests {
-    use quepaxa::{Replica, Timestamp};
-
-    use super::*;
-
-    fn args(line: &str) -> Result<Args, String> {
-        parse_args(line.split_whitespace().map(str::to_owned))
-    }
+#[cfg(test)]
+mod admin_token_tests {
+    use super::resolve_admin_token;
 
     #[test]
-    fn a_replica_listed_twice_is_rejected() {
-        let base = "--id 0 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2,1=127.0.0.1:3";
-        assert!(args(base).is_ok());
-        assert!(args(&format!("{base} --peers 2=127.0.0.1:4")).is_ok());
-        let twice = args(&format!("{base} --peers 1=127.0.0.1:4")).err().unwrap();
-        assert!(twice.contains("replica 1 is listed twice"), "{twice}");
-        assert!(args("--id 0 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2,0=127.0.0.1:3").is_err());
-    }
-
-    #[test]
-    fn wan_timers_reach_the_replica_config() {
-        let base = "--id 0 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2";
-        let wan = config(&args(&format!("{base} --retransmit-ms 400 --hedge-max-ms 3000")).unwrap());
-        assert_eq!((wan.retransmit_interval, wan.hedge_max), (400 * MILLI, 3_000 * MILLI));
-        let pinned = config(&args(&format!("{base},1=127.0.0.1:3 --leader-order 1,0")).unwrap());
-        assert_eq!(pinned.leader_order, vec![NodeId(1), NodeId(0)], "the leader stays pinned");
-        let plain = config(&args(base).unwrap());
-        let default = Config::new([0; 16], NodeId(0), vec![NodeId(0)], [0; 32]);
-        assert_eq!(
-            (plain.retransmit_interval, plain.hedge_max),
-            (default.retransmit_interval, default.hedge_max)
-        );
-        let zero = config(&args(&format!("{base} --hedge-max-ms 0")).unwrap());
-        assert!(!wan.placement && config(&args(&format!("{base} --placement on")).unwrap()).placement);
-        assert!(args(&format!("{base} --placement yes")).is_err());
-        let periods = config(&args(&format!("{base} --placement-periods 30000,120000")).unwrap());
-        assert_eq!((periods.placement_sustain, periods.placement_hold), (30_000 * MILLI, 120_000 * MILLI));
-        assert!(args(&format!("{base} --placement-periods 30000")).is_err());
-        assert_eq!(
-            config(&args(&format!("{base} --max-in-flight-slots 10")).unwrap()).max_in_flight_slots,
-            10
-        );
-        assert_eq!(plain.max_in_flight_slots, default.max_in_flight_slots);
-        let pinned_delay = config(&args(&format!("{base} --hedge-min-ms 3000 --hedge-max-ms 3000")).unwrap());
-        assert_eq!((pinned_delay.hedge_min, plain.hedge_min), (3_000 * MILLI, default.hedge_min));
-        assert_eq!(wan.inline_batch_bytes, 1024);
-        assert_eq!(
-            config(&args(&format!("{base} --inline-batch-bytes 4096")).unwrap()).inline_batch_bytes,
-            4096
-        );
-        assert!(args(&format!("{base} --inline-batch-bytes nope")).is_err());
-        assert_eq!(plain.follow_interval, 0, "members do not poll by default");
-        let obs = config(
-            &args("--id 3 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2 --peers 3=127.0.0.1:3")
-                .unwrap(),
-        );
-        assert_eq!(obs.follow_interval, obs.retransmit_interval, "non-members follow by default");
-        assert_eq!(config(&args(&format!("{base} --follow-ms 25")).unwrap()).follow_interval, 25 * MILLI);
-        assert_eq!(
-            config(&args("--id 3 --client 127.0.0.1:1 --data d --members 0=127.0.0.1:2 --peers 3=127.0.0.1:3 --follow-ms 0").unwrap()).follow_interval,
-            0
-        );
-        assert!(Replica::bootstrap(zero, Timestamp(0)).is_err(), "the replica's own validation refuses it");
-        let bad = args(&format!("{base} --retransmit-ms soon")).err().unwrap();
-        assert!(bad.starts_with("--retransmit-ms"), "{bad}");
-        assert_eq!(args(base).unwrap().transport, peer_io::TransportKind::Tcp);
-        assert_eq!(
-            args(&format!("{base} --transport quic")).unwrap().transport,
-            peer_io::TransportKind::Quic
-        );
-        assert!(args(&format!("{base} --transport sctp")).is_err());
-        assert!(args(&format!("{base} --tls-ca ca.pem")).is_err());
-        assert!(args(&format!("{base} --tls-self-signed --tls-ca a --tls-cert b --tls-key c")).is_err());
-        assert!(args(&format!("{base} --bootstrap")).unwrap().bootstrap);
-        assert!(args(&format!("{base} --admin-listen 127.0.0.1:9000 --admin-token secret")).is_ok());
-        let empty_token = [
-            "--id",
-            "0",
-            "--client",
-            "127.0.0.1:1",
-            "--data",
-            "d",
-            "--members",
-            "0=127.0.0.1:2",
-            "--admin-token",
-            "",
-        ]
-        .into_iter()
-        .map(str::to_owned);
-        assert!(parse_args(empty_token).is_err());
+    fn env_fallback_respects_flag_and_ignores_empty() {
+        assert_eq!(resolve_admin_token(Some("cli".into()), Some("env".into())), Some("cli".into()));
+        assert_eq!(resolve_admin_token(None, Some("env".into())), Some("env".into()));
+        assert_eq!(resolve_admin_token(None, Some(String::new())), None);
+        assert_eq!(resolve_admin_token(None, None), None);
     }
 }
+
+#[cfg(test)]
+mod tests;

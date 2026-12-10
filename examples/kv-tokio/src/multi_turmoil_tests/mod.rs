@@ -17,7 +17,7 @@ use quepaxa_multi::GroupId;
 use tokio::sync::oneshot;
 use turmoil::net::{TcpListener, TcpStream};
 
-use crate::client::{Cmd, Reply};
+use crate::client::{Cmd, Failure, Reply};
 use crate::multi_node::{MultiNodeConfig, MultiNodeHandle, start_multi_node};
 use crate::ops::{Applied, RangeReq, Request, Response};
 use crate::peer_io::router::InboundRouter;
@@ -229,6 +229,24 @@ async fn get_eq(slots: &NodeSlots, node: usize, group: GroupId, key: &[u8], expe
         }
         if attempt == 39 {
             panic!("get_eq mismatch on node {node} {group:?} key={key:?} expected={expected:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+async fn get_out_of_range(slots: &NodeSlots, node: usize, group: GroupId, key: &[u8]) {
+    for attempt in 0..40 {
+        let cmd = Cmd::Read { range: RangeReq::key(key), linearizable: true };
+        let resp = await_reply(slots.submit(node, group, cmd)).await;
+        if matches!(
+            resp,
+            Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig("key outside group range")))
+        ) {
+            return;
+        }
+        if attempt == 39 {
+            panic!("expected out-of-range rejection on node {node} {group:?} key={key:?}, got {resp:?}");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
         std::thread::sleep(Duration::from_millis(2));

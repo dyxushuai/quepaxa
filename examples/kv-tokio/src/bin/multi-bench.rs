@@ -9,15 +9,19 @@ fn main() -> ExitCode {
 
     let status = match exe {
         Some(ref bin) if bin.exists() => Command::new(bin).arg("redline").args(&args).status(),
-        _ => Command::new("cargo")
-            .args(["run", "--release", "-p", "kv-tokio", "--features", "io-uring", "--", "redline"])
-            .args(&args)
-            .status(),
+        _ => {
+            let mut cmd = Command::new("cargo");
+            cmd.args(["run", "--release", "-p", "kv-tokio", "--bin", "kv-tokio"]);
+            if cfg!(target_os = "linux") {
+                cmd.args(["--features", "io-uring"]);
+            }
+            cmd.args(["--", "redline"]).args(&args).status()
+        }
     };
 
     match status {
         Ok(s) if s.success() => ExitCode::SUCCESS,
-        Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
+        Ok(s) => ExitCode::from(s.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)),
         Err(e) => {
             eprintln!("multi-bench: failed to launch kv-tokio redline: {e}");
             ExitCode::FAILURE

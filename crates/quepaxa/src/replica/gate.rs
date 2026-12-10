@@ -354,7 +354,7 @@ mod tests {
                 cluster_id: wire.cluster_id,
                 from: NodeId(0),
                 to: NodeId(1),
-                commit_index: slot,
+                commit_index: 1,
                 from_incarnation: 1,
                 broadcast: false,
             };

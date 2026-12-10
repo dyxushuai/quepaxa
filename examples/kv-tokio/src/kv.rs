@@ -247,6 +247,12 @@ impl Kv {
         self.shards.iter().map(Shard::len).sum()
     }
 
+    #[expect(dead_code, reason = "paired with Kv::len")]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Entry)> {
         self.shards.iter().flat_map(|s| s.range_from(Bound::Unbounded)).map(|(k, e)| (&**k, e))
     }

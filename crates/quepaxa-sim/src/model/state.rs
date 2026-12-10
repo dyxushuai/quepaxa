@@ -53,6 +53,46 @@ pub(super) struct State {
     pub(super) rival_change: Option<(usize, ProposalId)>,
 }
 
+/// Extracts the first Wire v5 sub-message kind from `bytes`.
+pub(super) fn first_wire_sub_kind(bytes: &[u8]) -> Option<u8> {
+    find_wire_sub_kind(bytes, |_| true)
+}
+
+/// Returns `true` if `bytes` is a Wire v5 packet containing at least one `target_kind` sub-message.
+pub(super) fn contains_wire_kind(bytes: &[u8], target_kind: u8) -> bool {
+    find_wire_sub_kind(bytes, |k| k == target_kind).is_some()
+}
+
+fn find_wire_sub_kind(bytes: &[u8], mut pred: impl FnMut(u8) -> bool) -> Option<u8> {
+    if bytes.len() < 50 || bytes[0..2] != *b"QP" || bytes[2] != 5 {
+        return None;
+    }
+    let msg_count = u16::from_le_bytes([bytes[48], bytes[49]]) as usize;
+    let mut pos = 50usize;
+    if (bytes[3] & 0x02) != 0 {
+        let ext = bytes.get(pos..pos.checked_add(2)?)?;
+        let ext_len = u16::from_le_bytes([ext[0], ext[1]]) as usize;
+        pos = pos.checked_add(2)?.checked_add(ext_len)?;
+        if pos > bytes.len() {
+            return None;
+        }
+    }
+    for _ in 0..msg_count {
+        let sub = bytes.get(pos..pos.checked_add(6)?)?;
+        let kind = sub[0];
+        let sub_len = u32::from_le_bytes([sub[2], sub[3], sub[4], sub[5]]) as usize;
+        let next = pos.checked_add(6)?.checked_add(sub_len)?;
+        if next > bytes.len() {
+            return None;
+        }
+        if pred(kind) {
+            return Some(kind);
+        }
+        pos = next;
+    }
+    None
+}
+
 impl State {
     pub(super) fn node_mut(&mut self, i: usize) -> &mut MNode {
         debug_assert!(i < 64, "model checker touched bitmask requires < 64 nodes");
@@ -132,7 +172,7 @@ impl State {
     /// Queues a message unless either end is cut off or down.
     pub(super) fn post(&mut self, from: usize, to: usize, bytes: Bytes) {
         if self.drop_data_to == Some(to)
-            && bytes.get(3) == Some(&KIND_DATA)
+            && contains_wire_kind(&bytes, KIND_DATA)
             && self.nodes[to].replica.metrics().fetches == 0
         {
             return;

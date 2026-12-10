@@ -8,8 +8,8 @@
 //!   (`group_id: u64`, `persist_id: u64`, `replace: u8`, `removed: u8`, `reserved: u16`,
 //!   `record_count: u32`), followed by `record_count` length-prefixed frames
 //!   (`[len: u32 LE][frame bytes]`).
-//! - Zero-padded to a 512-byte [`SECTOR_SIZE`] boundary so every batch begins on a distinct
-//!   hardware sector.
+//! - 4-byte non-zero trailer `b"LAWQ"`, then zero-padded to a 512-byte [`SECTOR_SIZE`]
+//!   boundary so every batch begins on a distinct hardware sector.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IoSlice};
@@ -26,6 +26,10 @@ pub const WAL_MAGIC: [u8; 4] = *b"QWAL";
 pub const WAL_VERSION: u16 = 1;
 /// Fixed batch header size in bytes.
 pub const BATCH_HEADER_LEN: usize = 40;
+/// Non-zero 4-byte batch trailer immediately after `payload` (before sector padding).
+pub const WAL_TRAILER: [u8; 4] = *b"LAWQ";
+/// Fixed batch trailer size in bytes.
+pub const BATCH_TRAILER_LEN: usize = 4;
 /// Fixed per-group subheader size in bytes.
 pub const GROUP_SUBHEADER_LEN: usize = 24;
 /// Disk sector size used for batch alignment and torn-tail zero-run detection.
@@ -148,7 +152,7 @@ impl<'a> EncodedBatch<'a> {
         header[32..36].copy_from_slice(&header_crc.to_le_bytes());
         header[36..40].copy_from_slice(&payload_crc.to_le_bytes());
 
-        let raw_len = BATCH_HEADER_LEN + payload_len;
+        let raw_len = BATCH_HEADER_LEN + payload_len + BATCH_TRAILER_LEN;
         let total_aligned_len = raw_len.next_multiple_of(SECTOR_SIZE);
         let padding_len = total_aligned_len - raw_len;
 
@@ -165,7 +169,7 @@ impl<'a> EncodedBatch<'a> {
     /// payloads, and trailing sector padding.
     #[must_use]
     pub fn io_slices(&self) -> Vec<IoSlice<'_>> {
-        let cap = 2 + self.subheaders.len() + self.record_lens.len() * 3;
+        let cap = 3 + self.subheaders.len() + self.record_lens.len() * 3;
         let mut out = Vec::with_capacity(cap);
         out.push(IoSlice::new(&self.header));
         let mut len_idx = 0usize;
@@ -182,6 +186,7 @@ impl<'a> EncodedBatch<'a> {
                 }
             }
         }
+        out.push(IoSlice::new(&WAL_TRAILER));
         if self.padding_len > 0 {
             out.push(IoSlice::new(&ZERO_SECTOR[..self.padding_len]));
         }
@@ -249,6 +254,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(arr)
 }
 
+#[cfg(all(test, not(feature = "shuttle")))]
 pub(crate) fn scan_segment_bytes(bytes: &[u8]) -> io::Result<(Vec<ScannedBatch>, usize, usize)> {
     scan_segment_bytes_with_tail(bytes, true)
 }
@@ -277,7 +283,9 @@ fn has_valid_batch_after(bytes: &[u8], after: usize) -> bool {
             let payload_len = u32_at(rest, 24) as usize;
             let payload_crc = u32_at(rest, 36);
             if let Some(end) = BATCH_HEADER_LEN.checked_add(payload_len)
+                && let Some(trailer_end) = end.checked_add(BATCH_TRAILER_LEN)
                 && let Some(payload) = rest.get(BATCH_HEADER_LEN..end)
+                && rest.get(end..trailer_end) == Some(&WAL_TRAILER[..])
                 && crc32c::crc32c(payload) == payload_crc
                 && decode_payload(payload, group_count).is_some()
             {
@@ -340,19 +348,25 @@ pub(crate) fn scan_segment_bytes_with_tail(
         let Some(end) = BATCH_HEADER_LEN.checked_add(payload_len) else {
             return Err(corrupt());
         };
-        let Some(payload) = rest.get(BATCH_HEADER_LEN..end) else {
+        let Some(trailer_end) = end.checked_add(BATCH_TRAILER_LEN) else {
+            return Err(corrupt());
+        };
+        let (Some(payload), Some(trailer)) = (rest.get(BATCH_HEADER_LEN..end), rest.get(end..trailer_end))
+        else {
             if is_tail && !has_valid_batch_after(bytes, pos + SECTOR_SIZE) {
                 break;
             }
             return Err(corrupt());
         };
-        let aligned_end = end.next_multiple_of(SECTOR_SIZE);
-        if crc32c::crc32c(payload) != payload_crc {
+        let aligned_end = trailer_end.next_multiple_of(SECTOR_SIZE);
+        if trailer != WAL_TRAILER || crc32c::crc32c(payload) != payload_crc {
             if !is_tail {
                 return Err(corrupt());
             }
             let sector_hole = has_zero_sector(bytes, pos + SECTOR_SIZE, pos + aligned_end);
-            if zero_run < pos + end || (sector_hole && !has_valid_batch_after(bytes, pos + aligned_end)) {
+            if zero_run < pos + trailer_end
+                || (sector_hole && !has_valid_batch_after(bytes, pos + aligned_end))
+            {
                 break;
             }
             return Err(corrupt());
@@ -360,7 +374,7 @@ pub(crate) fn scan_segment_bytes_with_tail(
 
         let Some(groups) = decode_payload(payload, group_count) else {
             if is_tail
-                && (zero_run < pos + end
+                && (zero_run < pos + trailer_end
                     || (has_zero_sector(bytes, pos + SECTOR_SIZE, pos + aligned_end)
                         && !has_valid_batch_after(bytes, pos + aligned_end)))
             {

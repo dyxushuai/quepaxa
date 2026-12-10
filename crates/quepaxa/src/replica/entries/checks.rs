@@ -244,11 +244,11 @@ impl Entries {
             .map(|(seq, _)| *seq)
             .collect();
         let foreign = self.relayed.iter().filter(|p| super::piece_origin(p) != self.me).count()
-            + self.batches.values().map(|b| self.foreign_in(b)).sum::<usize>();
+            + self.batches.values().map(|b| self.foreign_in(b) as usize).sum::<usize>();
         let changes = self.own.values().filter(|o| o.kind == Kind::Reconfigure).count()
             + self.pending.iter().chain(&self.relayed).filter(|p| super::piece_is_change(p)).count()
             + self.batches.values().map(|b| batch::changes(&b.value).len()).sum::<usize>();
-        if (&unslotted, foreign, changes) != (&self.unslotted, self.foreign, self.changes) {
+        if (&unslotted, foreign, changes) != (&self.unslotted, self.foreign as usize, self.changes as usize) {
             return Err(format!(
                 "E4: counts unslotted {:?}, foreign {}, changes {}; holds {unslotted:?}, {foreign}, {changes}",
                 self.unslotted, self.foreign, self.changes
@@ -320,7 +320,7 @@ impl Entries {
 
     /// An own entry with no place: the replica's checks reject it.
     pub(in crate::replica) fn insert_own(&mut self, id: ProposalId, since: Timestamp, kind: Kind) {
-        self.changes += usize::from(kind == Kind::Reconfigure);
+        self.changes += u32::from(kind == Kind::Reconfigure);
         self.flow.0 += 1;
         self.own.insert(id, Own { since, kind, hedged: false, at: At::Pending, bytes: 0, copied: false });
     }

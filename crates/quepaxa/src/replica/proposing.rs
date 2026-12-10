@@ -207,7 +207,7 @@ impl Replica {
     }
 
     pub(super) fn forward_cap(&self) -> usize {
-        self.cfg.max_outstanding_proposals as usize * self.log_state.committed_members().len()
+        (self.cfg.max_outstanding_proposals as usize).saturating_mul(self.log_state.committed_members().len())
     }
 
     pub(super) fn forward_bytes_cap(&self) -> usize {

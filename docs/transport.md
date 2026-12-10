@@ -19,7 +19,7 @@ Multi-group hosts route incoming packets without decoding message bodies by call
 | `ctrl` | `MSG_QUEUE` (`4096`) | `Unpaced` | `OutboundClass::Control` |
 | `msgs` | `MSG_QUEUE` (`4096`) | `Unpaced` | `OutboundClass::Consensus`, `PeerFrame::SnapshotRequest`, `PeerFrame::GroupSnapshotRequest` |
 | `data` | `DATA_QUEUE` (`64`) | `Unpaced` | `OutboundClass::Bulk` (`Data`, `Entries`) |
-| `bulk` | `BULK_QUEUE` (`1`) | `Paced` | `PeerFrame::Snapshot`, `PeerFrame::GroupSnapshot`, `PeerFrame::GroupSnapshotChunk` |
+| `bulk` | `BULK_QUEUE` (`4`) | `Paced` | `PeerFrame::Snapshot`, `PeerFrame::GroupSnapshot`, `PeerFrame::GroupSnapshotChunk` |
 
 `Peers::send` and `Peers::send_outbound` use `try_send` and drop frames when a peer queue is full rather than blocking the `Replica` event loop.
 

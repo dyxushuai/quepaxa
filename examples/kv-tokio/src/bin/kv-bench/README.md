@@ -1,7 +1,7 @@
 # kv-bench
 
 ## Overview
-Open-loop load generator supporting both `kv-tokio`'s line protocol and etcd's v3 KV gRPC API (`--protocol etcd`), measuring latency from each request's intended Poisson arrival time without coordinated omission.
+Open-loop load generator supporting both `kv-tokio`'s line protocol and etcd's v3 KV gRPC API (`--protocol etcd`), measuring `--protocol etcd` latency from each request's intended Poisson arrival time without coordinated omission (while `lines` times from actual send time and skips >1 s late arrivals as `missed`).
 
 ## Interface
 - `main`: CLI flags `--targets`, `--rate`, `--secs`, `--conns`, `--gets`, `--protocol` (`lines`|`etcd`), `--samples`, `--timeline`, `--fault-at`, `--start-at`, `--seed`, `--size`, `--rate-at`, and `parse_rate_at` `[main.rs:main]`, `[main.rs:parse_rate_at]`.

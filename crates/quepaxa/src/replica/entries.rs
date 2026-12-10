@@ -45,7 +45,7 @@ pub(super) struct LocalBatch {
     pub(super) refs: Vec<Ref>,
     pub(super) slot: Option<Slot>,
     /// Membership changes among the entries.
-    changes: usize,
+    changes: u32,
     /// Its entries were handed on when the replica stepped aside: a lost slot hands back
     /// none of the other members' (#187 D2).
     handed: bool,
@@ -121,9 +121,9 @@ pub(super) struct Entries {
     incarnation: u64,
     pending: VecDeque<Piece>,
     relayed: VecDeque<Piece>,
-    pending_bytes: u32,
-    relayed_bytes: u32,
-    own_bytes: u32,
+    pending_bytes: u64,
+    relayed_bytes: u64,
+    own_bytes: u64,
     oldest_pending: Option<Timestamp>,
     oldest_relayed: Option<Timestamp>,
     forwarded: BTreeMap<ProposalId, (Item, Timestamp)>,
@@ -134,9 +134,9 @@ pub(super) struct Entries {
     /// Batches with entries and no slot, which `drive` proposes before cutting a new one.
     unslotted: BTreeSet<u64>,
     /// Entries and references of other members in `relayed` and in batches.
-    foreign: usize,
+    foreign: u32,
     /// Membership changes in `own`, the queues and the batches.
-    changes: usize,
+    changes: u32,
     /// A batch without a slot may have no entry left to commit: one lost its slot, or the
     /// dedup state grew or was replaced while one waited.
     prune_due: bool,
@@ -200,9 +200,9 @@ impl Entries {
         }
     }
 
-    fn foreign_in(&self, b: &LocalBatch) -> usize {
-        b.entries.iter().filter(|&&(o, _, _)| o != self.me).count()
-            + b.refs.iter().filter(|r| r.id.origin != self.me).count()
+    fn foreign_in(&self, b: &LocalBatch) -> u32 {
+        (b.entries.iter().filter(|&&(o, _, _)| o != self.me).count()
+            + b.refs.iter().filter(|r| r.id.origin != self.me).count()) as u32
     }
 
     /// An entry of this replica's current incarnation.
@@ -221,8 +221,8 @@ impl Entries {
     /// Own entry `id` leaves `own`.
     fn leave(&mut self, id: ProposalId) -> Option<Left> {
         let own = self.own.remove(&id)?;
-        self.own_bytes = self.own_bytes.saturating_sub(own.bytes);
-        self.changes -= usize::from(own.kind == Kind::Reconfigure);
+        self.own_bytes = self.own_bytes.saturating_sub(u64::from(own.bytes));
+        self.changes = self.changes.saturating_sub(u32::from(own.kind == Kind::Reconfigure));
         #[cfg(any(test, quepaxa_model))]
         {
             self.flow.1 += 1;
@@ -233,23 +233,23 @@ impl Entries {
     // ---- queues and batches, with their counters ----
 
     fn push_pending(&mut self, p: Piece) {
-        self.changes += usize::from(piece_is_change(&p));
-        self.pending_bytes = self.pending_bytes.saturating_add(batch::piece_weight(&p) as u32);
+        self.changes += u32::from(piece_is_change(&p));
+        self.pending_bytes = self.pending_bytes.saturating_add(batch::piece_weight(&p) as u64);
         self.pending.push_back(p);
     }
 
     fn push_relayed(&mut self, p: Piece) {
-        self.changes += usize::from(piece_is_change(&p));
-        self.foreign += usize::from(piece_origin(&p) != self.me);
-        self.relayed_bytes = self.relayed_bytes.saturating_add(batch::piece_weight(&p) as u32);
+        self.changes += u32::from(piece_is_change(&p));
+        self.foreign += u32::from(piece_origin(&p) != self.me);
+        self.relayed_bytes = self.relayed_bytes.saturating_add(batch::piece_weight(&p) as u64);
         self.relayed.push_back(p);
     }
 
     fn pop(&mut self, relayed: bool) -> Option<Piece> {
         let p = if relayed { self.relayed.pop_front() } else { self.pending.pop_front() }?;
-        self.changes -= usize::from(piece_is_change(&p));
-        self.foreign -= usize::from(relayed && piece_origin(&p) != self.me);
-        let w = batch::piece_weight(&p) as u32;
+        self.changes -= u32::from(piece_is_change(&p));
+        self.foreign -= u32::from(relayed && piece_origin(&p) != self.me);
+        let w = batch::piece_weight(&p) as u64;
         if relayed {
             self.relayed_bytes = self.relayed_bytes.saturating_sub(w);
             if self.relayed.is_empty() {
@@ -273,7 +273,7 @@ impl Entries {
 
     /// Total encoded weight in bytes of own proposals awaiting commit.
     pub(super) fn own_bytes(&self) -> usize {
-        self.own_bytes as usize
+        usize::try_from(self.own_bytes).unwrap_or(usize::MAX)
     }
 
     /// Whether no local proposals, queued pieces, forwards, or local batches remain.
@@ -374,7 +374,7 @@ impl Entries {
         let bytes = batch::piece_weight(&Piece::Entry(item.clone())) as u32;
         let own = Own { since: now, kind: item.kind, hedged: false, at: At::Pending, bytes, copied: false };
         self.own.insert(item.entry.id, own);
-        self.own_bytes = self.own_bytes.saturating_add(bytes);
+        self.own_bytes = self.own_bytes.saturating_add(u64::from(bytes));
         #[cfg(any(test, quepaxa_model))]
         {
             self.flow.0 += 1;
@@ -406,8 +406,11 @@ impl Entries {
         }
         let queued = if to_pending { self.pending.len() } else { self.relayed.len() };
         let incoming_bytes: usize = pieces.iter().map(batch::piece_weight).sum();
-        let queued_bytes = if to_pending { self.pending_bytes } else { self.relayed_bytes } as usize;
-        if queued + pieces.len() > cap || queued_bytes.saturating_add(incoming_bytes) > bytes_cap {
+        let queued_bytes = usize::try_from(if to_pending { self.pending_bytes } else { self.relayed_bytes })
+            .unwrap_or(usize::MAX);
+        if queued.saturating_add(pieces.len()) > cap
+            || queued_bytes.saturating_add(incoming_bytes) > bytes_cap
+        {
             return false; // the origin hedges
         }
         for p in &pieces {
@@ -418,8 +421,8 @@ impl Entries {
                 o.copied = true;
             }
         }
-        self.changes += pieces.iter().filter(|p| piece_is_change(p)).count();
-        let add = incoming_bytes.min(u32::MAX as usize) as u32;
+        self.changes += pieces.iter().filter(|p| piece_is_change(p)).count() as u32;
+        let add = incoming_bytes as u64;
         if to_pending {
             if self.pending.is_empty() && !pieces.is_empty() {
                 self.oldest_pending = Some(now);
@@ -430,7 +433,7 @@ impl Entries {
             if self.relayed.is_empty() && !pieces.is_empty() {
                 self.oldest_relayed = Some(now);
             }
-            self.foreign += pieces.iter().filter(|p| piece_origin(p) != self.me).count();
+            self.foreign += pieces.iter().filter(|p| piece_origin(p) != self.me).count() as u32;
             self.relayed_bytes = self.relayed_bytes.saturating_add(add);
             self.relayed.extend(pieces);
         }
@@ -447,7 +450,7 @@ impl Entries {
         let mut pieces: Vec<Piece> = self.pending.drain(..).collect();
         self.pending_bytes = 0;
         self.oldest_pending = None;
-        self.changes -= pieces.iter().filter(|p| piece_is_change(p)).count();
+        self.changes -= pieces.iter().filter(|p| piece_is_change(p)).count() as u32;
         let (me, inc) = (self.me, self.incarnation);
         pieces.retain(|p| {
             let Piece::Entry(i) = p else { return true };

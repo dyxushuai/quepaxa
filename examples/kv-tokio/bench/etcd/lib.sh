@@ -69,9 +69,10 @@ sleep_until() {
 # in $results: the wall time of one dd, process start included. A shared virtual disk can
 # switch between fsync regimes that move every commit latency (docs/benchmarks.md).
 probe_disk() {
-  local cpus=${4:-${probe_cpus:-$gen_cpus}}
+  local cpus=${4:-${probe_cpus:-${gen_cpus:-}}} cpu_arg=()
+  [ -n "$cpus" ] && cpu_arg=(--cpuset-cpus "$cpus")
   # shellcheck disable=SC2016 # expanded in the container
-  docker run --rm --name qpx-disk --cpuset-cpus "$cpus" -v "$data:/d" -v "$results:/out" "$image" bash -c '
+  docker run --rm --name qpx-disk "${cpu_arg[@]}" -v "$data:/d" -v "$results:/out" "$image" bash -c '
     t0=$1 secs=$2 out=/out/$3 k=0
     now_us() { echo "${EPOCHREALTIME/[.,]/}"; }
     append() { dd if=/dev/zero of=/d/probe bs=512 count=1 oflag=append conv=notrunc,fsync 2>/dev/null; }

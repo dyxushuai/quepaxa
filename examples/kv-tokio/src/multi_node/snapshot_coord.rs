@@ -56,7 +56,7 @@ impl SnapshotCoordinator {
     }
 
     /// Returns `(active_count, inflight_bytes, queued_len)`.
-    #[allow(dead_code, reason = "exercised by M3.3 multi-group tests")]
+    #[cfg(test)]
     #[must_use]
     pub fn stats(&self) -> (usize, u64, usize) {
         let g = self.budget.lock().expect("snapshot budget lock poisoned");

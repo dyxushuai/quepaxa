@@ -9,11 +9,12 @@ use quepaxa::{Frame, PersistId};
 use quepaxa_multi::{GroupId, PersistBatch, ShardId};
 
 use super::format::{
-    BatchGroupRef, EncodedBatch, FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, GROUP_SUBHEADER_LEN,
-    SECTOR_SIZE, WalRecovery, segment_file_name,
+    BatchGroupRef, EncodedBatch, FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, SECTOR_SIZE,
+    WalRecovery, segment_file_name,
 };
 use super::recovery::{
-    create_dir_durably, create_preallocated_segment, recover_dir, scan_segment_for_groups, sync_dir,
+    chunk_reloc_groups, create_dir_durably, create_preallocated_segment, scan_segment_for_groups,
+    scrub_failed_write, sync_dir,
 };
 use super::tombstones::save_tombstones;
 use super::vectored::{self, WalBackend};
@@ -96,6 +97,7 @@ pub struct WalWriter<B: WalBackend> {
     gc_relocated_groups: u64,
     gc_relocated_batches: u64,
     gc_failures: u64,
+    corrupt_head: bool,
 }
 
 impl<B: WalBackend> WalWriter<B> {
@@ -105,14 +107,23 @@ impl<B: WalBackend> WalWriter<B> {
     /// # Errors
     ///
     /// Returns [`io::Error`] on directory/file errors or non-tail WAL checksum corruption.
-    pub fn open_with_backend(mut cfg: WalConfig, mut backend: B) -> io::Result<(Self, WalRecovery)> {
+    #[cfg(test)]
+    pub fn open_with_backend(cfg: WalConfig, backend: B) -> io::Result<(Self, WalRecovery)> {
+        let rec = super::recovery::recover_dir(&cfg.dir)?;
+        let writer = Self::open_with_backend_and_recovery(cfg, backend, &rec)?;
+        Ok((writer, rec))
+    }
+
+    pub(crate) fn open_with_backend_and_recovery(
+        mut cfg: WalConfig,
+        mut backend: B,
+        rec: &WalRecovery,
+    ) -> io::Result<Self> {
         if cfg.segment_size < 4096 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "segment_size must be >= 4096"));
         }
         cfg.gc_segment_threshold = cfg.gc_segment_threshold.max(1);
         create_dir_durably(&cfg.dir)?;
-
-        let rec = recover_dir(&cfg.dir)?;
         let mut seg_pin_counts: BTreeMap<u64, usize> = BTreeMap::new();
         for &seq in rec.group_pins.values() {
             *seg_pin_counts.entry(seq).or_insert(0) += 1;
@@ -121,6 +132,7 @@ impl<B: WalBackend> WalWriter<B> {
         let mut segments: VecDeque<u64> = rec.segment_seqs.iter().copied().collect();
         let mut segments_created = 0u64;
         let (head_seq, head_file, head_offset) = if let Some(&last_seq) = segments.back() {
+            sync_dir(&cfg.dir)?;
             let path = cfg.dir.join(segment_file_name(last_seq));
             let file = OpenOptions::new().read(true).write(true).open(&path)?;
             if rec.tail_dirty_end > rec.tail_valid_offset {
@@ -142,28 +154,26 @@ impl<B: WalBackend> WalWriter<B> {
         };
 
         backend.register_segment(&head_file)?;
-        Ok((
-            Self {
-                cfg,
-                backend,
-                head_seq,
-                head_file,
-                head_offset,
-                segments,
-                group_pins: rec.group_pins.clone(),
-                group_max_seg: rec.group_max_seg.clone(),
-                seg_pin_counts,
-                tombstones: rec.tombstones.clone(),
-                next_internal_batch: 1,
-                batches_submitted: 0,
-                segments_created,
-                segments_deleted: 0,
-                gc_relocated_groups: 0,
-                gc_relocated_batches: 0,
-                gc_failures: 0,
-            },
-            rec,
-        ))
+        Ok(Self {
+            cfg,
+            backend,
+            head_seq,
+            head_file,
+            head_offset,
+            segments,
+            group_pins: rec.group_pins.clone(),
+            group_max_seg: rec.group_max_seg.clone(),
+            seg_pin_counts,
+            tombstones: rec.tombstones.clone(),
+            next_internal_batch: 1,
+            batches_submitted: 0,
+            segments_created,
+            segments_deleted: 0,
+            gc_relocated_groups: 0,
+            gc_relocated_batches: 0,
+            gc_failures: 0,
+            corrupt_head: false,
+        })
     }
 
     /// Returns whether `batch` contains any non-removed write for a tombstoned group (K16).
@@ -184,6 +194,9 @@ impl<B: WalBackend> WalWriter<B> {
     ///
     /// Returns [`io::Error`] if a group is tombstoned, or encoding, rotation, or disk sync fails.
     pub fn write_coalesced_no_gc(&mut self, batches: &[(ShardId, PersistBatch)]) -> io::Result<()> {
+        if self.corrupt_head {
+            return Err(io::Error::other("wal head dirty after failed write"));
+        }
         if batches.is_empty() {
             return Ok(());
         }
@@ -245,7 +258,7 @@ impl<B: WalBackend> WalWriter<B> {
     /// # Errors
     ///
     /// Returns [`io::Error`] if a group is tombstoned or writing/syncing the batch fails.
-    #[allow(dead_code, reason = "used by WAL unit and regression tests")]
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub fn write_coalesced(&mut self, batches: &[(ShardId, PersistBatch)]) -> io::Result<()> {
         self.write_coalesced_no_gc(batches)?;
         if self.maybe_gc().is_err() {
@@ -374,6 +387,7 @@ impl<B: WalBackend> WalWriter<B> {
                 pinned,
                 &mut accum,
                 &mut pending_reloc,
+                seq == self.head_seq,
             )?;
         }
         let frames_by_group: Vec<(GroupId, Vec<Frame>)> = accum
@@ -385,44 +399,7 @@ impl<B: WalBackend> WalWriter<B> {
             return Ok(());
         }
         let max_reloc_bytes = (self.cfg.segment_size / 2).clamp(4096, 8 * 1024 * 1024) as usize;
-        let mut chunks: Vec<Vec<(usize, bool, usize, usize)>> = Vec::new();
-        let mut cur_refs: Vec<(usize, bool, usize, usize)> = Vec::new();
-        let mut cur_bytes = 0usize;
-        for (g_idx, (_, recs)) in frames_by_group.iter().enumerate() {
-            let (mut rec_start, mut first) = (0usize, true);
-            while rec_start < recs.len() {
-                let (mut rec_end, mut est) = (rec_start, GROUP_SUBHEADER_LEN);
-                while rec_end < recs.len() {
-                    let rec_sz = 4usize.saturating_add(recs[rec_end].len());
-                    if rec_end > rec_start && cur_bytes + est + rec_sz > max_reloc_bytes {
-                        break;
-                    }
-                    if rec_end == rec_start
-                        && !cur_refs.is_empty()
-                        && cur_bytes + est + rec_sz > max_reloc_bytes
-                    {
-                        chunks.push(std::mem::take(&mut cur_refs));
-                        cur_bytes = 0;
-                    }
-                    est = est.saturating_add(rec_sz);
-                    rec_end += 1;
-                    if cur_bytes + est >= max_reloc_bytes {
-                        break;
-                    }
-                }
-                cur_refs.push((g_idx, first, rec_start, rec_end));
-                cur_bytes = cur_bytes.saturating_add(est);
-                first = false;
-                rec_start = rec_end;
-                if cur_bytes >= max_reloc_bytes {
-                    chunks.push(std::mem::take(&mut cur_refs));
-                    cur_bytes = 0;
-                }
-            }
-        }
-        if !cur_refs.is_empty() {
-            chunks.push(cur_refs);
-        }
+        let chunks = chunk_reloc_groups(&frames_by_group, max_reloc_bytes);
         let multi = chunks.len() > 1;
         let flags = if multi { FLAG_RELOCATION | FLAG_RELOC_PARTIAL } else { FLAG_RELOCATION };
         let mut first_seq: BTreeMap<GroupId, u64> = BTreeMap::new();
@@ -465,6 +442,9 @@ impl<B: WalBackend> WalWriter<B> {
     }
 
     fn write_internal_reloc_batch(&mut self, flags: u16, refs: Vec<BatchGroupRef<'_>>) -> io::Result<u64> {
+        if self.corrupt_head {
+            return Err(io::Error::other("wal head dirty after failed write"));
+        }
         let bid = self.next_internal_batch;
         self.next_internal_batch += 1;
         let enc = EncodedBatch::encode(ShardId(u32::MAX), bid, flags, refs)?;
@@ -472,7 +452,16 @@ impl<B: WalBackend> WalWriter<B> {
             self.rotate_segment(self.cfg.segment_size.max(enc.aligned_len() as u64))?;
         }
         let slices = enc.io_slices();
-        let written = self.backend.write_batch_and_sync(&self.head_file, self.head_offset, &slices)?;
+        let total_len: usize = slices.iter().map(|s| s.len()).sum();
+        let written = match self.backend.write_batch_and_sync(&self.head_file, self.head_offset, &slices) {
+            Ok(n) => n,
+            Err(e) => {
+                if scrub_failed_write(&self.head_file, self.head_offset, total_len).is_err() {
+                    self.corrupt_head = true;
+                }
+                return Err(e);
+            }
+        };
         self.head_offset += written as u64;
         self.gc_relocated_batches += 1;
         Ok(self.head_seq)

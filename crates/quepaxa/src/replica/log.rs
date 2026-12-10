@@ -363,8 +363,12 @@ impl Replica {
                 }
                 Some(Ok(ok)) => ok,
             };
+            let reconfigured = !emitted.reconfigured.is_empty();
             for (epoch, from, members) in emitted.reconfigured {
                 self.actions.push(Action::Reconfigured { epoch, from, members });
+            }
+            if reconfigured {
+                self.retain_watch_peers();
             }
             self.entries.dedup_grew();
             {
@@ -462,6 +466,16 @@ impl Replica {
             batch::decode_content(bytes)
         })
         .map_err(|_| ())
+    }
+
+    pub(super) fn retain_watch_peers(&mut self) {
+        let log_state = &self.log_state;
+        let latest = log_state.schedule().members(Slot(log_state.schedule().epoch().1));
+        self.watch.retain_peers(|id| {
+            log_state.committed_members().contains(&id)
+                || log_state.applied_members().contains(&id)
+                || latest.contains(&id)
+        });
     }
 
     fn observe_latency(&mut self, sample: u64) {

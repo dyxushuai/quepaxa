@@ -11,7 +11,7 @@
 #   IDLE_SHARDS   shards for idle-groups (default 4; 2 in --smoke)
 #   WAL_GROUPS    groups for wal-scaling (default 32)
 #   WAL_SHARDS    comma-separated shard counts (default 1,2,4,8; 1,2 in --smoke)
-#   SNAP_MB       neighbor snapshot size in MiB (default 32; 8 in --smoke)
+#   SNAP_MB       neighbor snapshot size in MiB (default 8; 4 in --smoke)
 #   RATE          foreground ops/sec for snapshot-isolation (default 2000; 500 in --smoke)
 #   SECS          duration per stage in seconds (default 10; 2 in --smoke)
 #   IO_URING      on|off (default on)
@@ -52,8 +52,12 @@ data_root=${DATA_ROOT:-$root/target/bench-multi/data}
 mkdir -p "$results" "$data_root"
 
 export PATH="$HOME/.cargo/bin:$PATH"
-echo "Building kv-tokio + multi-bench (release, features=io-uring)..."
-(cd "$root" && cargo build --release --locked -p kv-tokio --bins --features io-uring)
+build_features=()
+if [ "$io_uring" = on ] && [ "$(uname -s)" = Linux ]; then
+  build_features=(--features io-uring)
+fi
+echo "Building kv-tokio + multi-bench (release${build_features[*]:+, ${build_features[*]}})..."
+(cd "$root" && cargo build --release --locked -p kv-tokio --bins "${build_features[@]}")
 
 bin="$root/target/release/multi-bench"
 

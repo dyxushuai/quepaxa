@@ -44,15 +44,17 @@ fn main() {
     cluster.snapshot_and_compact(1);
     cluster.propose(0, "w10");
     cluster.settle();
+    // On every restart with incarnation > 1, `Replica::new` automatically queues a
+    // catch-up probe (`Body::CatchUp`) inside its startup `Persist`'s `then`. Peers reply
+    // with `Body::Compacted`, replica 2 requests and installs node 0's snapshot via
+    // `SnapshotNeeded`, and fetches the remaining slot (`w10`) while settling.
     cluster.restart(2, 1);
     cluster.settle();
-    // In a quiet cluster nothing tells replica 2 it is behind: it catches up on demand.
-    // A linearizable read is such a demand: the barrier reaches the leader, the replica
-    // learns how far the log goes, installs a snapshot and fetches the rest, and the read
-    // is ready only once it has applied everything before the barrier.
+    println!("replica 2 caught up: {:?}", show(&cluster.nodes[2].applied));
+    assert_eq!(cluster.nodes[2].applied, cluster.nodes[0].applied);
+
+    // Issue a linearizable read on the recovered replica to verify quorum read readiness.
     cluster.read_barrier(2);
     cluster.run_for(1_000_000_000);
     assert_eq!(cluster.nodes[2].ready.len(), 1);
-    println!("replica 2 caught up: {:?}", show(&cluster.nodes[2].applied));
-    assert_eq!(cluster.nodes[2].applied, cluster.nodes[0].applied);
 }

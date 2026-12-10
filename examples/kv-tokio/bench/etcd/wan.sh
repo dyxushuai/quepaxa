@@ -12,9 +12,9 @@
 #     regions write five times as much for 10 s), speedup (heterogeneous with the quota
 #     lifted at 150 s: does the lead come back to the member that got faster), ladder (no WAN
 #     delay, every replica on its own CPU quota from LADDER_CPUS, the slowest leading first:
-#     paper Fig. 10); load (QuePaxa only, never by default: no fault, the leader in the
-#     best-placed region, one run per rate in LOAD_RATES: paper Fig. 6c-d); adversary (QuePaxa
-#     only, never by default: like load, with a changing minority delayed up to ADVERSARY_MAX_MS
+#     paper Fig. 10); load (no fault, the leader in the
+#     best-placed region, one run per rate in LOAD_RATES: paper Fig. 6c-d); adversary
+#     (like load, with a changing minority delayed up to ADVERSARY_MAX_MS
 #     every ADVERSARY_EPOCH_S seconds: paper Fig. 8); hedge-crash (QuePaxa only, never by
 #     default: best-placed leader crashed at HEDGE_FAULT_S across hedging delays in
 #     HEDGE_DELAYS: paper Fig. 9); and observer (QuePaxa only, never by default: 3 voting
@@ -73,8 +73,15 @@ else
   secs=40 fault=10 heal=25 repeats=${REPEATS:-3}
 fi
 rate=${RATE:-1000} base_rate=${RATE:-1000}
-read -r -a replica_cpus <<< "${REPLICA_CPUS:-0-1 2-3 4-5 6-7 8-9}"
-gen_cpus=${GEN_CPUS:-10-15}
+cpus_available=$(nproc)
+default_replica_cpus=""
+default_gen_cpus=""
+if [ "$cpus_available" -ge 16 ]; then
+  default_replica_cpus="0-1 2-3 4-5 6-7 8-9"
+  default_gen_cpus="10-15"
+fi
+read -r -a replica_cpus <<< "${REPLICA_CPUS:-$default_replica_cpus}"
+gen_cpus=${GEN_CPUS:-$default_gen_cpus}
 slow_ms=${SLOW_MS:-100}
 policy=${POLICY:---placement on --placement-periods 30000,120000}
 slow_cpus=${SLOW_CPUS:-0.5}
@@ -141,8 +148,10 @@ if [ -n "${LADDER_FIRST:-}" ]; then
   for i in $(seq 0 $((n - 1))); do [ "${regions[$i]}" = "$LADDER_FIRST" ] && slowest=$i; done
   [ "${regions[$slowest]}" = "$LADDER_FIRST" ] || { echo "unknown LADDER_FIRST $LADDER_FIRST" >&2; exit 2; }
 fi
-[ -z "$slow_region" ] || printf '%s\n' "${regions[@]}" | grep -qx -- "$slow_region" ||
-  { echo "unknown SLOW_REGION $slow_region" >&2; exit 2; }
+if [ -n "$slow_region" ]; then
+  grep -qx -- "$slow_region" <<< "$(printf '%s\n' "${regions[@]}")" ||
+    { echo "unknown SLOW_REGION $slow_region" >&2; exit 2; }
+fi
 rtt_of() { local row; read -r -a row <<< "${rtt[$1]}"; echo "${row[$2]}"; }
 # A majority is three of five: a leader waits for its second-nearest peer, the third
 # smallest entry of its row (counting itself).
@@ -186,7 +195,7 @@ docker network inspect "$net" >/dev/null 2>&1 || docker network create --subnet 
   echo "rate: $rate/s in total, size ${size}B, run ${secs}s, fault at ${fault}s, heal at ${heal}s, repeats $repeats, smoke=$smoke, interleave=$interleave"
   echo "slow: +${slow_ms}ms; jitter: ${jitter_ms}ms, ${loss}% loss"
   echo "policy: $policy (everywhere: ${POLICY_EVERYWHERE:-0}); policy runs ${policy_secs}s, change at ${change_at}s for ${change_for}s, settled from ${settled_from}s; heterogeneous and speedup quota $slow_cpus CPUs on ${slow_region:-the first leader} (speedup: until the change)"
-  echo "cpus: replicas ${replica_cpus[*]}, generators $gen_cpus, disk probe $probe_cpus"
+  echo "cpus: replicas ${replica_cpus[*]:-unpinned}, generators ${gen_cpus:-unpinned}, disk probe ${probe_cpus:-unpinned}"
   echo "quepaxa extra flags: ${quepaxa_flags[*]:-none}; openraft extra flags: ${openraft_flags[*]:-none}; snapshot_every: ${snapshot_every:-default}; load rates ${load_rates[*]} for ${load_secs}s each"
   echo "adversary: $adversary_victims of $n replicas delayed 1-${adversary_max_ms}ms every ${adversary_epoch_s}s for ${load_secs}s"
   echo "hedge-crash: delays ${hedge_delays[*]} ms, run ${hedge_secs}s, crash at ${hedge_fault}s, rate ${base_rate}/s"
@@ -249,22 +258,26 @@ start_quepaxa() {
         node_extra+=(--follow-ms "$observer_follow_ms")
       fi
     fi
+    local cpu_arg=()
+    [ -n "${replica_cpus[$i]:-}" ] && cpu_arg=(--cpuset-cpus "${replica_cpus[$i]}")
     read -r -a mount <<< "$(data_mount "$i")"
-    docker run -d --name "qpx-r$i" --network "$net" --ip "$(replica_ip "$i")" --cpuset-cpus "${replica_cpus[$i]}" \
+    docker run -d --name "qpx-r$i" --network "$net" --ip "$(replica_ip "$i")" "${cpu_arg[@]}" \
       "${quota[@]}" "${mount[@]}" "$image" \
       kv-tokio --id "$i" --members "$members" "${node_extra[@]}" --client 0.0.0.0:7100 --etcd 0.0.0.0:2379 --data /data \
-      --leader-order "$order" "${timers[@]}" "${snap[@]}" "${flags[@]}" \
+      --bootstrap --leader-order "$order" "${timers[@]}" "${snap[@]}" "${flags[@]}" \
       "${extra[@]}" "${quepaxa_flags[@]}" >/dev/null
   done
 }
 
 # start_etcd <heartbeat ms> <election ms>
 start_etcd() {
-  local cluster="" i mount
+  local cluster="" i mount cpu_arg=()
   for i in $(seq 0 $((n - 1))); do cluster+="${cluster:+,}r$i=http://$(replica_ip "$i"):2380"; done
   for i in $(seq 0 $((n - 1))); do
+    cpu_arg=()
+    [ -n "${replica_cpus[$i]:-}" ] && cpu_arg=(--cpuset-cpus "${replica_cpus[$i]}")
     read -r -a mount <<< "$(data_mount "$i")"
-    docker run -d --name "qpx-r$i" --network "$net" --ip "$(replica_ip "$i")" --cpuset-cpus "${replica_cpus[$i]}" \
+    docker run -d --name "qpx-r$i" --network "$net" --ip "$(replica_ip "$i")" "${cpu_arg[@]}" \
       "${mount[@]}" "$etcd_image" \
       etcd --name "r$i" --data-dir /data \
       --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls "http://$(replica_ip "$i"):2380" \
@@ -276,12 +289,14 @@ start_etcd() {
 
 # start_openraft <heartbeat ms> <election min ms> <election max ms>
 start_openraft() {
-  local members="" i mount snap=()
+  local members="" i mount snap=() cpu_arg=()
   [ -n "$snapshot_every" ] && snap=(--snapshot-every "$snapshot_every")
   for i in $(seq 0 $((n - 1))); do members+="${members:+,}$i=$(replica_ip "$i"):7000"; done
   for i in $(seq 0 $((n - 1))); do
+    cpu_arg=()
+    [ -n "${replica_cpus[$i]:-}" ] && cpu_arg=(--cpuset-cpus "${replica_cpus[$i]}")
     read -r -a mount <<< "$(data_mount "$i")"
-    docker run -d --name "qpx-r$i" --network "$net" --ip "$(replica_ip "$i")" --cpuset-cpus "${replica_cpus[$i]}" \
+    docker run -d --name "qpx-r$i" --network "$net" --ip "$(replica_ip "$i")" "${cpu_arg[@]}" \
       "${mount[@]}" "$openraft_image" \
       openraft-kv --id "$i" --members "$members" --peer 0.0.0.0:7000 --etcd 0.0.0.0:2379 --data /data \
       --heartbeat-ms "$1" --election-min-ms "$2" --election-max-ms "$3" \
@@ -612,6 +627,8 @@ run_case() {
     probe_disk "$t0" "$run_secs" "$name-disk.txt" &
     prober=$!
   fi
+  local gen_cpu_arg=()
+  [ -n "$gen_cpus" ] && gen_cpu_arg=(--cpuset-cpus "$gen_cpus")
   for i in $(seq 0 $((n - 1))); do
     if [ "$scenario" = observer ] && { [ "$i" = 0 ] || [ "$i" = 4 ]; }; then
       # Non-voting observer region: share the region container's WAN-shaped network namespace
@@ -619,9 +636,9 @@ run_case() {
       # link to the nearest voting member (us-west, replica 1).
       local target="127.0.0.1:2379"
       [ "$mode" = remote ] && target="$(replica_ip 1):2379"
-      docker run --rm --name "qpx-g$i" --network "container:qpx-r$i" --cpuset-cpus "$gen_cpus" \
+      docker run --rm --name "qpx-g$i" --network "container:qpx-r$i" "${gen_cpu_arg[@]}" \
         -v "$results:/out" "$image" \
-        kv-bench --protocol etcd --targets "$target" --rate "$observer_read_rate" --gets 100 --size "$size" --secs "$run_secs" \
+        kv-bench --protocol etcd --targets "$target" --rate "$observer_read_rate" --gets 1.0 --size "$size" --secs "$run_secs" \
         --conns "$conns" --start-at "$t0" --fault-at "$fault_at" --timeline 250 --seed $((run * 10 + i + 1)) \
         --samples "/out/$name-r$i.csv" > "$results/$name-r$i.txt" &
       pids+=($!)
@@ -632,7 +649,7 @@ run_case() {
     else
       read -r -a load <<< "$(region_load "$scenario" "$i")"
     fi
-    docker run --rm --name "qpx-g$i" --network "$net" --ip "$(gen_ip "$i")" --cpuset-cpus "$gen_cpus" \
+    docker run --rm --name "qpx-g$i" --network "$net" --ip "$(gen_ip "$i")" "${gen_cpu_arg[@]}" \
       -v "$results:/out" "$image" \
       kv-bench --protocol etcd --targets "$(replica_ip "$i"):2379" "${load[@]}" --gets 0 --size "$size" --secs "$run_secs" \
       --conns "$conns" --start-at "$t0" --fault-at "$fault_at" --timeline 250 --seed $((run * 10 + i + 1)) \

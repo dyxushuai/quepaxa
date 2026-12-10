@@ -28,13 +28,29 @@ bench_row() {
       field("errors") + field("unanswered") + field("missed") }' "$1"
 }
 
+sort_vu() {
+  if sort -V </dev/null >/dev/null 2>&1; then
+    LC_ALL=C sort -Vu
+  else
+    LC_ALL=C sort -u
+  fi
+}
+
+sort_n_mem() {
+  if sort -n -S 1G </dev/null >/dev/null 2>&1; then
+    sort -n -S 1G
+  else
+    sort -n
+  fi
+}
+
 # pct_csvs <from s> <to s> <csv...>: p50 and p99 (ms) of the successful requests due in that
 # window, merged over the generators' samples.
 pct_csvs() {
   local from=$1 to=$2
   shift 2
   awk -F, -v f="$from" -v t="$to" 'FNR > 1 && $3 == "Ok" && $1 >= f * 1e6 && $1 < t * 1e6 { print $2 - $1 }' "$@" |
-    sort -n -S 1G | awk '
+    sort_n_mem | awk '
       { v[NR] = $1 }
       function pct(p) { return NR ? v[int((NR - 1) * p + 0.5) + 1] / 1000 : 0 }
       END { printf "%.2f %.2f", pct(0.5), pct(0.99) }'
@@ -46,7 +62,7 @@ cluster_gap_ms() {
   local from=$1 to=$2
   shift 2
   awk -F, -v f="$from" -v t="$to" 'FNR > 1 && $3 == "Ok" && $2 >= f * 1e6 && $2 <= t * 1e6 { print $2 }' "$@" |
-    sort -n -S 1G | awk -v f="$from" -v t="$to" '
+    sort_n_mem | awk -v f="$from" -v t="$to" '
       BEGIN { prev = f * 1e6; gap = 0 }
       { d = $1 - prev; if (d > gap) gap = d; prev = $1 }
       END { d = t * 1e6 - prev; if (d > gap) gap = d; printf "%.1f", gap / 1000 }'
@@ -75,7 +91,7 @@ case $(basename "$dir") in
     host
     echo "| Offered | Throughput | p50 (ms) | p99 (ms) | Errors + unanswered + missed |"
     echo "|---|---|---|---|---|"
-    for rate in $(find "$dir" -name 'n3-*-*.txt' -printf '%f\n' | cut -d- -f2 | sort -nu); do
+    for rate in $(find "$dir" -name 'n3-*-*.txt' | sed 's|.*/||' | cut -d- -f2 | sort -nu); do
       echo "| $rate$(for f in "$dir"/n3-"$rate"-*.txt; do bench_row "$f"; done | combine)"
     done
     ;;
@@ -85,7 +101,7 @@ case $(basename "$dir") in
     host
     echo "| Replicas | Saturation throughput | p50 at it (ms) | p99 at it (ms) |"
     echo "|---|---|---|---|"
-    cut -d" " -f1 "$dir/capacity.txt" | sort -u -V | while read -r tag; do
+    cut -d" " -f1 "$dir/capacity.txt" | sort_vu | while read -r tag; do
       awk -v t="$tag" '$1 == t' "$dir/capacity.txt" | while read -r _ run best; do
         if [ "$best" -gt 0 ]; then echo "$best $(bench_row "$dir/$tag-$best-$run.txt" | cut -d' ' -f2,3)"; else echo "0 0 0"; fi
       done | { printf '| %s' "${tag#n}"; combine; }
@@ -98,7 +114,7 @@ case $(basename "$dir") in
     secs=$(sed -n 's/.*load rates .* for \([0-9]*\)s each/\1/p' "$dir/env.txt")
     echo "| Offered | Throughput | p50 (ms) | p99 (ms) | Errors + unanswered |"
     echo "|---|---|---|---|---|"
-    for rate in $(find "$dir" -name 'quepaxa-load-*-r0.txt' -printf '%f\n' | cut -d- -f3 | sort -nu); do
+    for rate in $(find "$dir" -name 'quepaxa-load-*-r0.txt' | sed 's|.*/||' | cut -d- -f3 | sort -nu); do
       for f in "$dir"/quepaxa-load-"$rate"-*-r0.txt; do
         name=${f%-r0.txt}
         tput=$(cat "$name"-r?.txt | awk '/^offered=/ { for (i = 1; i <= NF; i++) if ($i ~ /^throughput=/) { v = substr($i, 12); sub(/\/s$/, "", v); s += v } } END { print s + 0 }')
@@ -114,7 +130,7 @@ case $(basename "$dir") in
     secs=$(sed -n 's/.*adversary: .* for \([0-9]*\)s/\1/p' "$dir/env.txt")
     echo "| Offered | Throughput | p50 (ms) | p99 (ms) | Errors + unanswered |"
     echo "|---|---|---|---|---|"
-    for rate in $(find "$dir" -name 'quepaxa-adversary-*-r0.txt' -printf '%f\n' | cut -d- -f3 | sort -nu); do
+    for rate in $(find "$dir" -name 'quepaxa-adversary-*-r0.txt' | sed 's|.*/||' | cut -d- -f3 | sort -nu); do
       for f in "$dir"/quepaxa-adversary-"$rate"-*-r0.txt; do
         name=${f%-r0.txt}
         tput=$(cat "$name"-r?.txt | awk '/^offered=/ { for (i = 1; i <= NF; i++) if ($i ~ /^throughput=/) { v = substr($i, 12); sub(/\/s$/, "", v); s += v } } END { print s + 0 }')
@@ -138,7 +154,7 @@ case $(basename "$dir") in
     echo
     echo "| Hedging delay (ms) | Pre-crash (/s) | Post-crash (/s) | Recovery gap (ms) | Worst-region gap (ms) | Pre p50 (ms) | Post p50 (ms) | Post p99 (ms) | Errors + unanswered | Hedged | Egress (MiB) |"
     echo "|---|---|---|---|---|---|---|---|---|---|---|"
-    for delay in $(find "$dir" -name 'quepaxa-hedge-crash-*-r0.txt' -printf '%f\n' | sed 's/^quepaxa-hedge-crash-\(.*\)-[0-9]*-r0\.txt$/\1/' | sort -u -V); do
+    for delay in $(find "$dir" -name 'quepaxa-hedge-crash-*-r0.txt' | sed -e 's|.*/||' -e 's/^quepaxa-hedge-crash-\(.*\)-[0-9]*-r0\.txt$/\1/' | sort_vu); do
       for f in "$dir"/quepaxa-hedge-crash-"$delay"-[0-9]*-r0.txt; do
         name=${f%-r0.txt}
         surv_csvs=() surv_txts=()

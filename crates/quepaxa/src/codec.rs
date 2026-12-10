@@ -40,7 +40,7 @@ pub struct PacketHeader {
     pub version: u8,
     /// Header flags (`bit 0 = broadcast`, `bit 1 = has_ext`, `bits 2..3 = outbound class`).
     pub flags: u8,
-    /// Cluster identifier (with any custom `leader_order` mixed in).
+    /// Cluster identifier (`members`, `max_batch_bytes`, and custom `leader_order` mixed in).
     pub cluster_id: [u8; 16],
     /// Sender replica.
     pub from: NodeId,

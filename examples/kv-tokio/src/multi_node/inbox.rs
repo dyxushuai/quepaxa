@@ -162,7 +162,7 @@ pub struct ShardInbox {
 
 impl ShardInbox {
     /// Wraps `rx` with a default [`CtrlMailbox`].
-    #[allow(dead_code, reason = "used by shuttle multi-group tests")]
+    #[cfg(all(test, feature = "shuttle"))]
     #[must_use]
     pub fn new(rx: tmpsc::Receiver<ShardEv>) -> Self {
         Self::with_ctrl(rx, CtrlMailbox::default())
@@ -180,10 +180,14 @@ impl ShardInbox {
     pub fn recv(&mut self, deadline: Option<Instant>, out: &mut Vec<ShardEv>) -> RecvStatus {
         let mut cx = Context::from_waker(&self.waker);
         loop {
-            self.ctrl.drain_into(out);
             if self.ctrl.is_shutdown() {
                 return RecvStatus::Shutdown;
             }
+            if deadline.is_some_and(|t| t <= Instant::now()) {
+                self.ctrl.timeout_wakeups.fetch_add(1, Ordering::Relaxed);
+                return RecvStatus::Timeout;
+            }
+            self.ctrl.drain_into(out);
             let mut count = 0usize;
             while count < SHARD_BATCH_CAP {
                 match self.rx.poll_recv(&mut cx) {
@@ -199,10 +203,6 @@ impl ShardInbox {
             }
             if !out.is_empty() {
                 return RecvStatus::Events;
-            }
-            if deadline.is_some_and(|t| t <= Instant::now()) {
-                self.ctrl.timeout_wakeups.fetch_add(1, Ordering::Relaxed);
-                return RecvStatus::Timeout;
             }
             self.ctrl.bell.wait(deadline);
             self.ctrl.wakeups.fetch_add(1, Ordering::Relaxed);

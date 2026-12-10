@@ -271,13 +271,7 @@ fn build_rustls_pair(
     Ok(TlsConfig { server: Arc::new(server), client: Arc::new(client), server_name })
 }
 
-/// Builds a [`TlsConfig`] for `mode`, returning `Ok(None)` for [`TlsMode::Disabled`].
-#[allow(dead_code, reason = "convenience wrapper for tests and callers without node-specific dev certs")]
-pub fn build_tls_config(mode: &TlsMode) -> Result<Option<TlsConfig>, String> {
-    build_tls_config_for_node(mode, 0)
-}
-
-/// Builds a [`TlsConfig`] for `mode` bound to `node_id` (used for dev SAN URI when `insecure-dev-tls`).
+/// Builds a [`TlsConfig`] for `mode` bound to `node_id` (checking `urn:quepaxa:node:<id>` SAN URI).
 pub fn build_tls_config_for_node(mode: &TlsMode, node_id: u32) -> Result<Option<TlsConfig>, String> {
     match mode {
         TlsMode::Disabled => Ok(None),
@@ -289,9 +283,16 @@ pub fn build_tls_config_for_node(mode: &TlsMode, node_id: u32) -> Result<Option<
             build_rustls_pair(vec![ca], chain, key, Some(sni)).map(Some)
         }
         TlsMode::Custom { ca, cert, key } => {
-            let _ = node_id;
             let ca_certs = load_pem_certs(ca)?;
             let cert_chain = load_pem_certs(cert)?;
+            let leaf = cert_chain.first().ok_or_else(|| format!("no certificate in {}", cert.display()))?;
+            if !cert_matches_node_id(leaf, node_id) {
+                return Err(format!(
+                    "leaf certificate {} missing SAN URI {}",
+                    cert.display(),
+                    node_san_uri(node_id)
+                ));
+            }
             let key =
                 PrivateKeyDer::from_pem_file(key).map_err(|e| format!("parse key {}: {e}", key.display()))?;
             build_rustls_pair(ca_certs, cert_chain, key, None).map(Some)

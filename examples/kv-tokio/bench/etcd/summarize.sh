@@ -92,8 +92,8 @@ if [ "$has_steady" = 1 ]; then
 fi
 
 # --- Load curve ---
-load_rates=$(find "$dir" -maxdepth 1 -name '*-load-*.txt' ! -name '*-disk.txt' -printf '%f\n' |
-  sed -n 's/^.*-load-\([0-9][0-9]*\)\(-[0-9][0-9]*\)\?\.txt$/\1/p' | sort -Vu)
+load_rates=$(find "$dir" -maxdepth 1 -name '*-load-*.txt' ! -name '*-disk.txt' |
+  sed -nE 's|.*/||; s/^.*-load-([0-9]+)(-[0-9]+)?\.txt$/\1/p' | sort -nu)
 if [ -n "$load_rates" ]; then
   echo "### Load curve (open loop, 100% puts, all members; latency in ms)"
   echo

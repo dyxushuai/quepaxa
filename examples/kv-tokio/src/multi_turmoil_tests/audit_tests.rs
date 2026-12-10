@@ -8,7 +8,7 @@ use quepaxa::NodeId;
 use quepaxa_multi::GroupId;
 
 use super::{
-    NodeSlots, TempDir, await_lifecycle, await_reply, base_cfg, get_eq, host_start_node,
+    NodeSlots, TempDir, await_lifecycle, await_reply, base_cfg, get_eq, get_out_of_range, host_start_node,
     host_start_node_with_bootstrap, put_ok, sim,
 };
 use crate::client::{Cmd, Failure, Reply};
@@ -39,7 +39,7 @@ fn p0_2_replicated_split_single_node_and_restart() -> turmoil::Result {
 
             get_eq(&c_slots, 2, child, b"z-1", Some(b"vz")).await;
             get_eq(&c_slots, 2, parent, b"a-1", Some(b"va")).await;
-            get_eq(&c_slots, 2, parent, b"z-1", None).await;
+            get_out_of_range(&c_slots, 2, parent, b"z-1").await;
 
             // Out-of-range writes rejected on both parent and child.
             let r_parent = await_reply(c_slots.submit(
@@ -72,7 +72,7 @@ fn p0_2_replicated_split_single_node_and_restart() -> turmoil::Result {
         slots.shutdown_all();
     }
 
-    // Phase 2: restart without --bootstrap; split child, truncated parent, and range.bin survive.
+    // Phase 2: restart without --bootstrap; split child, truncated parent, and QMSN range metadata survive.
     let slots = NodeSlots::new(3);
     let mut s = sim(1, 5);
     for id in 0..3u32 {
@@ -100,7 +100,7 @@ fn p0_2_replicated_split_single_node_and_restart() -> turmoil::Result {
         .await;
         assert!(
             matches!(r_parent, Reply::Failed(Failure::Refused(_))),
-            "range.bin not enforced after restart: {r_parent:?}"
+            "QMSN range metadata not enforced after restart: {r_parent:?}"
         );
         Ok(())
     });
@@ -391,7 +391,7 @@ fn p0_2_cross_shard_split_clears_parent_in_flight_and_allows_parent_compaction()
         tokio::time::sleep(Duration::from_millis(35)).await;
         put_ok(&c_slots, 0, parent, b"a-0", b"v0").await;
         assert!(await_lifecycle(c_slots.split_one(0, parent, child, b"m", &members)).await.is_ok());
-        get_eq(&c_slots, 2, child, b"a-0", None).await;
+        get_out_of_range(&c_slots, 2, child, b"a-0").await;
 
         // Write > 16 KiB on `parent` after cross-shard split; compaction MUST NOT be blocked by stale `in_flight_child_splits`.
         let val = vec![b'C'; 24 * 1024];

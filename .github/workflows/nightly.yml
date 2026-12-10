@@ -311,7 +311,8 @@ jobs:
           git diff "${base}...HEAD" -- crates/quepaxa crates/quepaxa-multi > /tmp/mutants.diff
           echo "base=$base"
           if [[ -s /tmp/mutants.diff ]]; then
-            count=$(cargo mutants -p quepaxa -p quepaxa-multi --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/16 --list 2>/dev/null | wc -l || echo 0)
+            cargo mutants -p quepaxa -p quepaxa-multi --in-diff /tmp/mutants.diff --shard ${{ matrix.shard }}/16 --list > /tmp/mutants.list
+            count=$(wc -l < /tmp/mutants.list)
             echo "shard_mutants=$count"
             if [[ "$count" -gt 0 ]]; then
               echo "has_mutants=true" >> "$GITHUB_OUTPUT"

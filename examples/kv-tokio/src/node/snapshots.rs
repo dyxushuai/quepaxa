@@ -118,8 +118,9 @@ impl Snapshots {
     }
 
     pub fn save_installed(&mut self, through: u64, bytes: Bytes) -> Result<(), std::io::Error> {
-        self.writer.save(through, &bytes)?;
-        self.own = Some((through, bytes));
+        if self.writer.save(through, &bytes)? {
+            self.own = Some((through, bytes));
+        }
         Ok(())
     }
 
@@ -135,7 +136,11 @@ impl Snapshots {
 
     /// Returns a snapshot job when the applied interval has elapsed and no save is in flight.
     pub fn maybe_take(&mut self, applied: u64, core_state: impl FnOnce() -> Bytes) -> Option<Job> {
-        if self.save != SnapshotSave::Idle || applied == 0 || applied < self.last + self.every {
+        if self.every == 0
+            || self.save != SnapshotSave::Idle
+            || applied == 0
+            || applied < self.last.saturating_add(self.every)
+        {
             return None;
         }
         let through = applied - 1;

@@ -1,7 +1,7 @@
 # QuePaxa vs etcd
 
-Compares a three-replica `kv-tokio` cluster (QuePaxa) with a three-member etcd v3.7.2
-cluster on one host. Both are driven through etcd's v3 KV gRPC API by the same clients, so
+Compares `kv-tokio` (QuePaxa), etcd v3.7.2, and `openraft-kv` (`NODES=3` by default, or `NODES=5`)
+on one host. Both are driven through etcd's v3 KV gRPC API by the same clients, so
 the difference is the replication underneath. Results are measurements of one host and
 configuration: hypotheses to check on your own hardware, not production claims.
 

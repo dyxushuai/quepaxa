@@ -150,10 +150,12 @@ async fn connection(
     let mut write_failed = false;
     loop {
         // Exponential inter-arrival times give a Poisson process (open loop).
-        next += Duration::from_secs_f64(-(1.0 - rng.unit()).ln() / rate);
-        if next >= until {
-            break;
-        }
+        let gap_s = -(1.0 - rng.unit()).ln() / rate;
+        let Ok(gap) = Duration::try_from_secs_f64(gap_s) else { break };
+        next = match next.checked_add(gap) {
+            Some(t) if t < until => t,
+            _ => break,
+        };
         tokio::time::sleep_until(next.into()).await;
         if Instant::now() > next + Duration::from_secs(1) {
             stats.lock().expect("stats lock poisoned").missed += 1;
@@ -178,6 +180,7 @@ async fn connection(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     reader.abort();
+    let _ = reader.await;
     let _ = w.shutdown().await;
     let left = sent.lock().expect("sent lock poisoned").len() as u64;
     stats.lock().expect("stats lock poisoned").unanswered += left;
@@ -192,7 +195,7 @@ fn report(
     timeline_ms: Option<u64>,
     fault_at: Option<f64>,
     samples_path: Option<&str>,
-) {
+) -> std::io::Result<()> {
     use timeline::Outcome;
     let mut lat: Vec<u64> =
         samples.iter().filter(|s| s.outcome == Outcome::Ok).map(|s| s.latency_us()).collect();
@@ -228,8 +231,9 @@ fn report(
         for s in samples {
             out += &format!("{},{},{:?}\n", s.due_us, s.done_us, s.outcome);
         }
-        std::fs::write(path, out).expect("--samples: writable path");
+        std::fs::write(path, out)?;
     }
+    Ok(())
 }
 
 /// `SECS:RATE[,SECS:RATE...]`, in increasing time order.
@@ -240,8 +244,8 @@ fn parse_rate_at(v: &str) -> Result<Vec<(f64, f64)>, String> {
             let (secs, rate) = step.split_once(':').ok_or(format!("{step}: expected SECS:RATE"))?;
             let secs: f64 = secs.parse().map_err(|e| format!("{step}: {e}"))?;
             let rate: f64 = rate.parse().map_err(|e| format!("{step}: {e}"))?;
-            if secs < 0.0 || rate < 0.0 {
-                return Err(format!("{step}: negative"));
+            if !secs.is_finite() || !rate.is_finite() || secs < 0.0 || rate < 0.0 {
+                return Err(format!("{step}: expected finite non-negative SECS:RATE"));
             }
             Ok((secs, rate))
         })
@@ -252,72 +256,171 @@ fn parse_rate_at(v: &str) -> Result<Vec<(f64, f64)>, String> {
     Ok(steps)
 }
 
+const USAGE: &str = "\
+Usage: kv-bench --targets HOST:PORT[,...] [OPTIONS]
+
+Options:
+  --rate N               Requests per second (default: 1000)
+  --secs N               Run duration in seconds (default: 10)
+  --conns N              Concurrent connections >= 1 (default: 8)
+  --gets FRAC            GET fraction in [0.0, 1.0] (default: 0.5)
+  --protocol lines|etcd  Wire protocol (default: lines)
+  --size BYTES           Command size >= 17 (default: 17)
+  --timeline MS          Per-interval latency bucket width in ms (etcd)
+  --fault-at SECS        Fault time in seconds (etcd)
+  --samples PATH         Write CSV samples (etcd)
+  --start-at UNIX_MS     Start wall-clock timestamp in Unix ms (etcd)
+  --seed N               RNG seed (default: 1)
+  --rate-at SECS:RATE    Step rate schedule (etcd)
+  -h, --help             Show this help";
+
+fn exit_usage(msg: impl std::fmt::Display) -> ! {
+    eprintln!("kv-bench: {msg}");
+    std::process::exit(2);
+}
+
 #[tokio::main]
 async fn main() {
     let mut targets: Vec<SocketAddr> = Vec::new();
-    let (mut rate, mut secs, mut conns, mut gets) = (1000.0, 10.0, 8usize, 0.5);
+    let (mut rate, mut secs, mut conns, mut gets): (f64, f64, usize, f64) = (1000.0, 10.0, 8, 0.5);
     let (mut protocol, mut samples_path, mut timeline_ms, mut fault_at, mut start_at) =
         (String::from("lines"), None, None, None, None);
-    let (mut seed, mut size) = (1, 17);
+    let mut seed: u64 = 1;
+    let mut size: usize = 17;
     let mut rate_at = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
-        let v = it.next().unwrap_or_default();
+        let mut next_val = || it.next().unwrap_or_else(|| exit_usage(format!("{flag} needs a value")));
         match flag.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return;
+            }
             "--targets" => {
-                targets = v.split(',').map(|a| a.parse().expect("--targets: host:port list")).collect()
+                targets = next_val()
+                    .split(',')
+                    .map(|a| a.parse().unwrap_or_else(|e| exit_usage(format!("--targets {a:?}: {e}"))))
+                    .collect();
             }
-            "--rate" => rate = v.parse().expect("--rate: requests per second"),
-            "--secs" => secs = v.parse().expect("--secs: duration"),
-            "--conns" => conns = v.parse().expect("--conns: connections"),
-            "--gets" => gets = v.parse().expect("--gets: fraction of GETs"),
-            "--protocol" => protocol = v,
-            "--samples" => samples_path = Some(v),
-            "--timeline" => timeline_ms = Some(v.parse::<u64>().expect("--timeline: milliseconds")),
-            "--fault-at" => fault_at = Some(v.parse::<f64>().expect("--fault-at: seconds")),
+            "--rate" => rate = next_val().parse().unwrap_or_else(|e| exit_usage(format!("--rate: {e}"))),
+            "--secs" => secs = next_val().parse().unwrap_or_else(|e| exit_usage(format!("--secs: {e}"))),
+            "--conns" => conns = next_val().parse().unwrap_or_else(|e| exit_usage(format!("--conns: {e}"))),
+            "--gets" => gets = next_val().parse().unwrap_or_else(|e| exit_usage(format!("--gets: {e}"))),
+            "--protocol" => protocol = next_val(),
+            "--samples" => samples_path = Some(next_val()),
+            "--timeline" => {
+                timeline_ms =
+                    Some(next_val().parse::<u64>().unwrap_or_else(|e| exit_usage(format!("--timeline: {e}"))))
+            }
+            "--fault-at" => {
+                fault_at =
+                    Some(next_val().parse::<f64>().unwrap_or_else(|e| exit_usage(format!("--fault-at: {e}"))))
+            }
             "--start-at" => {
-                let ms = v.parse().expect("--start-at: Unix milliseconds");
-                start_at = Some(std::time::UNIX_EPOCH + Duration::from_millis(ms));
+                let ms = next_val().parse().unwrap_or_else(|e| exit_usage(format!("--start-at: {e}")));
+                start_at = Some(
+                    std::time::UNIX_EPOCH
+                        .checked_add(Duration::from_millis(ms))
+                        .unwrap_or_else(|| exit_usage("--start-at: timestamp out of range")),
+                );
             }
-            "--seed" => seed = v.parse().expect("--seed: integer"),
-            "--size" => size = v.parse().expect("--size: command bytes"),
-            "--rate-at" => rate_at.extend(parse_rate_at(&v).unwrap_or_else(|e| panic!("--rate-at: {e}"))),
-            other => panic!("unknown flag {other}"),
+            "--seed" => seed = next_val().parse().unwrap_or_else(|e| exit_usage(format!("--seed: {e}"))),
+            "--size" => size = next_val().parse().unwrap_or_else(|e| exit_usage(format!("--size: {e}"))),
+            "--rate-at" => rate_at
+                .extend(parse_rate_at(&next_val()).unwrap_or_else(|e| exit_usage(format!("--rate-at: {e}")))),
+            other => exit_usage(format!("unknown flag {other}")),
         }
     }
-    assert!(!targets.is_empty(), "--targets is required");
-    assert!(size >= 17, "--size: at least 17 bytes (an 8-byte value)");
+    if targets.is_empty() {
+        exit_usage("--targets is required");
+    }
+    if !(rate.is_finite() && rate > 0.0) {
+        exit_usage("--rate must be > 0");
+    }
+    let run_dur = Duration::try_from_secs_f64(secs)
+        .ok()
+        .filter(|_| secs.is_finite() && secs > 0.0)
+        .unwrap_or_else(|| exit_usage("--secs must be finite and > 0"));
+    if conns == 0 {
+        exit_usage("--conns must be >= 1");
+    }
+    let per_conn_rate = rate / conns as f64;
+    if !(per_conn_rate.is_finite() && per_conn_rate > 0.0) {
+        exit_usage("--rate / --conns must be positive");
+    }
+    if !(0.0..=1.0).contains(&gets) {
+        exit_usage("--gets must be in [0.0, 1.0]");
+    }
+    if size < 17 {
+        exit_usage("--size must be at least 17 bytes (an 8-byte value)");
+    }
+    if let Some(ms) = timeline_ms
+        && (ms == 0 || ms.checked_mul(1000).is_none())
+    {
+        exit_usage("--timeline must be > 0 ms and fit in microseconds");
+    }
+    if let Some(at) = fault_at
+        && (!at.is_finite() || at <= 0.0 || at > secs)
+    {
+        exit_usage("--fault-at must be finite and in (0, --secs]");
+    }
+    if rate_at.windows(2).any(|w| w[0].0 >= w[1].0) {
+        exit_usage("--rate-at steps must be in increasing time order across flags");
+    }
+    if samples_path.as_deref() == Some("") {
+        exit_usage("--samples path must not be empty");
+    }
     match protocol.as_str() {
         "lines" => {
-            assert!(start_at.is_none() && rate_at.is_empty(), "--start-at and --rate-at need --protocol etcd")
+            if start_at.is_some()
+                || !rate_at.is_empty()
+                || timeline_ms.is_some()
+                || fault_at.is_some()
+                || samples_path.is_some()
+            {
+                exit_usage(
+                    "--start-at, --rate-at, --timeline, --fault-at, and --samples require --protocol etcd",
+                );
+            }
         }
         "etcd" => {
             let load = etcd::Load { targets, rate, rate_at, secs, conns, gets, size, start_at, seed };
-            let (samples, end_us) = etcd::run(&load).await;
-            report(&samples, end_us, rate, secs, timeline_ms, fault_at, samples_path.as_deref());
+            let (samples, end_us) = match etcd::run(&load).await {
+                Ok(out) => out,
+                Err(e) => exit_usage(e),
+            };
+            if let Err(e) =
+                report(&samples, end_us, rate, secs, timeline_ms, fault_at, samples_path.as_deref())
+            {
+                eprintln!("kv-bench: failed to write --samples: {e}");
+                std::process::exit(1);
+            }
             return;
         }
-        other => panic!("--protocol: lines or etcd, not {other}"),
+        other => exit_usage(format!("--protocol: expected lines or etcd, not {other}")),
     }
     let stats = Arc::new(Mutex::new(Stats::default()));
     let start = Instant::now();
-    let until = start + Duration::from_secs_f64(secs);
+    let until = start + run_dur;
     let tasks: Vec<_> = (0..conns)
         .map(|c| {
             let addr = targets[c % targets.len()];
             tokio::spawn(connection(
                 addr,
-                rate / conns as f64,
+                per_conn_rate,
                 until,
                 gets,
                 size,
-                seed + c as u64,
+                seed.wrapping_add(c as u64),
                 stats.clone(),
             ))
         })
         .collect();
     for t in tasks {
-        let _ = t.await;
+        if let Err(e) = t.await {
+            eprintln!("kv-bench: worker task failed: {e}");
+            std::process::exit(1);
+        }
     }
     {
         let mut st = stats.lock().expect("stats lock poisoned");
@@ -361,7 +464,7 @@ mod tests {
 
     #[test]
     fn malformed_or_unordered_rate_steps_are_rejected() {
-        for bad in ["10", "x:1", "10:-1", "40:1,10:2", "10:1,10:2"] {
+        for bad in ["10", "x:1", "10:-1", "NaN:1", "inf:1", "10:inf", "10:NaN", "40:1,10:2", "10:1,10:2"] {
             assert!(parse_rate_at(bad).is_err(), "{bad}");
         }
     }

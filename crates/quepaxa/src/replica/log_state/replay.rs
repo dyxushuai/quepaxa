@@ -195,6 +195,33 @@ impl LogState {
         Ok(Some(state.next))
     }
 
+    fn validate_snapshot(
+        &self,
+        through: Slot,
+        core_state: &Bytes,
+        members: &[NodeId],
+        leaders: &[NodeId],
+        cluster_id: [u8; 16],
+    ) -> Result<Option<(CoreState, NonZeroU64)>, Error> {
+        let state = check_state(through, core_state, members, leaders, cluster_id)?;
+        if state.next <= self.watermarks.emitted {
+            return Ok(None);
+        }
+        Ok(NonZeroU64::new(state.next).map(|next| (state, next)))
+    }
+
+    pub(in crate::replica) fn can_install_snapshot(
+        &self,
+        through: Slot,
+        core_state: &[u8],
+        members: &[NodeId],
+        leaders: &[NodeId],
+        cluster_id: [u8; 16],
+    ) -> Result<bool, Error> {
+        let bytes = Bytes::copy_from_slice(core_state);
+        self.validate_snapshot(through, &bytes, members, leaders, cluster_id).map(|res| res.is_some())
+    }
+
     pub(in crate::replica) fn install_snapshot(
         &mut self,
         through: Slot,
@@ -204,11 +231,9 @@ impl LogState {
         cluster_id: [u8; 16],
         me: NodeId,
     ) -> Result<Option<InstalledSnapshot>, Error> {
-        let state = check_state(through, &core_state, members, leaders, cluster_id)?;
-        if state.next <= self.watermarks.emitted {
-            return Ok(None);
-        }
-        let Some(next) = NonZeroU64::new(state.next) else {
+        let Some((state, next)) =
+            self.validate_snapshot(through, &core_state, members, leaders, cluster_id)?
+        else {
             return Ok(None);
         };
         let committed_advanced = state.next > self.watermarks.committed;

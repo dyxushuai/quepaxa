@@ -7,7 +7,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use futures_util::{FutureExt, Stream, StreamExt};
 use openraft::EntryPayload;
@@ -45,6 +46,8 @@ struct StoredSnapshot {
 pub struct StateMachine {
     dir: PathBuf,
     inner: Arc<RwLock<SmInner>>,
+    snap_persist_lock: Arc<Mutex<Option<LogId>>>,
+    snap_seq: Arc<AtomicU64>,
 }
 
 impl StateMachine {
@@ -65,7 +68,13 @@ impl StateMachine {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        Ok(Self { dir: dir.to_path_buf(), inner: Arc::new(RwLock::new(inner)) })
+        let highest = inner.last_applied;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            inner: Arc::new(RwLock::new(inner)),
+            snap_persist_lock: Arc::new(Mutex::new(highest)),
+            snap_seq: Arc::new(AtomicU64::new(0)),
+        })
     }
 
     /// Reads one key (with per-key revision metadata) and the current store revision.
@@ -254,15 +263,30 @@ fn apply_kv_request(inner: &mut SmInner, req: KvRequest) -> KvResponse {
     }
 }
 
-fn persist_snapshot(dir: &Path, meta: &SnapshotMeta, data: &[u8]) -> io::Result<()> {
+fn persist_snapshot(
+    dir: &Path,
+    lock: &Mutex<Option<LogId>>,
+    seq: &AtomicU64,
+    meta: &SnapshotMeta,
+    data: &[u8],
+) -> io::Result<bool> {
     let encoded = encode_disk_snapshot(meta, data)?;
-    let tmp = dir.join("snapshot.tmp");
+    let tmp = dir.join(format!("snapshot.{}.tmp", seq.fetch_add(1, Ordering::Relaxed)));
+    let mut highest = lock.lock().expect("snapshot persist lock poisoned");
+    if let (Some(h), Some(cur)) = (&*highest, &meta.last_log_id)
+        && cur < h
+    {
+        return Ok(false);
+    }
     let mut f = File::create(&tmp)?;
     f.write_all(&encoded)?;
     f.sync_all()?;
     fs::rename(&tmp, dir.join("snapshot.bin"))?;
     sync_dir(dir)?;
-    Ok(())
+    if let Some(cur) = &meta.last_log_id {
+        *highest = Some(*cur);
+    }
+    Ok(true)
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
@@ -286,16 +310,20 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
 
         let dir = self.dir.clone();
         let meta_for_disk = meta.clone();
-        let data = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+        let lock = self.snap_persist_lock.clone();
+        let seq = self.snap_seq.clone();
+        let (data, persisted) = tokio::task::spawn_blocking(move || -> io::Result<(Vec<u8>, bool)> {
             let data = encode_snapshot_payload(&payload)?;
-            persist_snapshot(&dir, &meta_for_disk, &data)?;
-            Ok(data)
+            let persisted = persist_snapshot(&dir, &lock, &seq, &meta_for_disk, &data)?;
+            Ok((data, persisted))
         })
         .await
         .map_err(|e| io::Error::other(format!("snapshot task failed: {e}")))??;
 
-        self.inner.write().expect("state machine lock poisoned").current_snapshot =
-            Some(StoredSnapshot { meta: meta.clone(), data: data.clone() });
+        if persisted {
+            self.inner.write().expect("state machine lock poisoned").current_snapshot =
+                Some(StoredSnapshot { meta: meta.clone(), data: data.clone() });
+        }
 
         Ok(Snapshot { meta, snapshot: data })
     }
@@ -310,10 +338,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         Ok((inner.last_applied, inner.last_membership.clone()))
     }
 
-    async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
+    async fn apply<Strm>(&mut self, entries: Strm) -> Result<(), io::Error>
     where
         Strm: Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + Send,
     {
+        let mut entries = entries.fuse();
         let mut batch = Vec::with_capacity(64);
         let mut replies = Vec::with_capacity(64);
         while let Some(first) = entries.next().await {
@@ -357,7 +386,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let dir = self.dir.clone();
         let meta_clone = meta.clone();
         let snap_clone = snapshot.clone();
-        tokio::task::spawn_blocking(move || persist_snapshot(&dir, &meta_clone, &snap_clone))
+        let lock = self.snap_persist_lock.clone();
+        let seq = self.snap_seq.clone();
+        tokio::task::spawn_blocking(move || persist_snapshot(&dir, &lock, &seq, &meta_clone, &snap_clone))
             .await
             .map_err(|e| io::Error::other(format!("install_snapshot task failed: {e}")))??;
 

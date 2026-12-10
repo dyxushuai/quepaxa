@@ -402,6 +402,11 @@ impl Watch {
     pub(super) fn mark_resent(&mut self, seq: u64, now: Timestamp, wait: u64) -> Vec<Ref> {
         self.fwd.mark_resent(seq, now, wait)
     }
+
+    pub(in crate::replica) fn retain_peers(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
+        self.peers.retain(|&id, _| keep(id));
+        self.fwd.retain_peers(keep);
+    }
 }
 
 #[cfg(test)]

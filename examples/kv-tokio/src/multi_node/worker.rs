@@ -25,6 +25,8 @@ use crate::wal::WalEngine;
 
 const SNAPSHOT_COOLDOWN: Duration = Duration::from_secs(2);
 
+type PendingMergeFreezes = BTreeMap<GroupId, (ProposalId, GroupId, oneshot::Sender<Result<(), MultiError>>)>;
+
 /// Exclusive single-threaded worker driving one [`MultiShard`] partition.
 pub struct ShardWorker {
     pub(super) shard_id: ShardId,
@@ -46,11 +48,13 @@ pub struct ShardWorker {
     pub(super) incoming_snap_chunks: BTreeMap<(GroupId, u64), IncomingSnapshot>,
     pub(super) pending_reads: BTreeMap<(GroupId, ProposalId), (RangeReq, oneshot::Sender<Reply>)>,
     pub(super) pending_splits: BTreeMap<GroupId, PendingSplit>,
+    pub(super) pending_merge_freezes: PendingMergeFreezes,
     pub(super) pending_merges: BTreeMap<GroupId, oneshot::Sender<Result<(), MultiError>>>,
     pub(super) pending_absorbs: BTreeMap<(GroupId, ProposalId), (ShardId, GroupId)>,
     pub(super) known_groups: BTreeSet<GroupId>,
     pub(super) in_flight_child_splits: BTreeSet<(GroupId, GroupId)>,
     pub(super) compact_in_flight: BTreeSet<GroupId>,
+    pub(super) snap_save_in_flight: BTreeSet<GroupId>,
     actions: Vec<MultiAction>,
     wal_reports: Vec<(BatchPersistId, bool)>,
 }
@@ -95,11 +99,13 @@ impl ShardWorker {
             incoming_snap_chunks: BTreeMap::new(),
             pending_reads: BTreeMap::new(),
             pending_splits: BTreeMap::new(),
+            pending_merge_freezes: BTreeMap::new(),
             pending_merges: BTreeMap::new(),
             pending_absorbs: BTreeMap::new(),
             known_groups: BTreeSet::new(),
             in_flight_child_splits: BTreeSet::new(),
             compact_in_flight: BTreeSet::new(),
+            snap_save_in_flight: BTreeSet::new(),
             actions: Vec::with_capacity(128),
             wal_reports: Vec::with_capacity(64),
         }
@@ -144,7 +150,7 @@ impl ShardWorker {
     }
 
     /// Runs the exclusive shard loop until shutdown or channel close.
-    #[allow(dead_code, reason = "used by multi-group test harnesses")]
+    #[cfg(test)]
     pub fn run(self, rx: tmpsc::Receiver<ShardEv>) {
         self.run_with_ctrl(rx, CtrlMailbox::default());
     }
@@ -161,15 +167,27 @@ impl ShardWorker {
             batch.clear();
             match inbox.recv(deadline, &mut batch) {
                 RecvStatus::Events => {
-                    let drained = std::mem::take(&mut batch);
-                    let mut iter = drained.into_iter();
-                    while let Some(ev) = iter.next() {
-                        if matches!(ev, ShardEv::Shutdown) {
-                            for rem in iter {
-                                if let ShardEv::SnapshotPermitReady { permit } = rem {
+                    #[cfg(not(test))]
+                    for ev in std::mem::take(&mut batch) {
+                        self.on_event(ev);
+                    }
+                    #[cfg(test)]
+                    {
+                        let mut stopping = false;
+                        for ev in std::mem::take(&mut batch) {
+                            if !stopping && matches!(ev, ShardEv::Shutdown) {
+                                stopping = true;
+                                continue;
+                            }
+                            if stopping {
+                                if let ShardEv::SnapshotPermitReady { permit } = ev {
                                     self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
                                 }
+                                continue;
                             }
+                            self.on_event(ev);
+                        }
+                        if stopping {
                             inbox.drain_remaining(&mut batch);
                             for rem in batch.drain(..) {
                                 if let ShardEv::SnapshotPermitReady { permit } = rem {
@@ -178,7 +196,6 @@ impl ShardWorker {
                             }
                             return;
                         }
-                        self.on_event(ev);
                     }
                     self.drain_wal_and_actions();
                     ctrl.set_idle(self.shard.is_idle());
@@ -202,7 +219,7 @@ impl ShardWorker {
     }
 
     /// Processes a single event synchronously (also useful for deterministic step testing).
-    #[allow(dead_code, reason = "exercised by M3.3 shuttle/step tests")]
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub fn step(&mut self, ev: ShardEv) {
         self.on_event(ev);
         self.drain_wal_and_actions();
@@ -224,12 +241,27 @@ impl ShardWorker {
                 let _ = reply.send(res);
             }
             ShardEv::SplitSeedSaved { now: ts, spec, kv, meta, marker, parent, parent_group, ok, reply } => {
-                self.handle_split_seed_saved(ts, spec, kv, meta, marker, parent, parent_group, ok, reply);
+                self.handle_split_seed_saved(ts, *spec, kv, meta, marker, parent, parent_group, ok, reply);
             }
-            ShardEv::ChildSplitSeedSaved { parent, child } => {
+            ShardEv::ChildSplitSeedSaved { parent, child, succeeded } => {
                 self.in_flight_child_splits.remove(&(parent, child));
+                if !succeeded {
+                    self.known_groups.remove(&child);
+                }
             }
             ShardEv::SplitGroup { parent, child, split_key, members, reply } => {
+                if self.known_groups.contains(&child) {
+                    let _ = reply.send(Err(MultiError::GroupAlreadyExists(child)));
+                    return;
+                }
+                if members.is_empty() {
+                    let _ = reply.send(Err(MultiError::InvalidConfig("split members must not be empty")));
+                    return;
+                }
+                if members.iter().enumerate().any(|(i, m)| members[i + 1..].contains(m)) {
+                    let _ = reply.send(Err(MultiError::InvalidConfig("duplicate split member")));
+                    return;
+                }
                 if self.applier.can_split(parent, &split_key) == Some(false) {
                     let _ = reply.send(Err(MultiError::InvalidConfig("split key outside parent range")));
                     return;
@@ -246,17 +278,21 @@ impl ShardWorker {
                 }
             }
             ShardEv::MergeGroup { source, target, reply } => {
-                match self.shard.begin_merge_drain(now, source, target) {
-                    Ok(()) => drop(self.pending_merges.insert(source, reply)),
-                    Err(e) => drop(reply.send(Err(e))),
+                self.handle_merge_group(now, source, target, reply);
+            }
+            ShardEv::ProposeAbsorb { target, source, source_start, source_end, entries, ack_shard } => {
+                self.handle_propose_absorb(now, target, source, source_start, source_end, entries, ack_shard);
+            }
+            ShardEv::RetireAbsorbedSource { source } => self.handle_retire_absorbed_source(now, source),
+            ShardEv::CompleteMergeRemove { source } => {
+                if self.pending_merges.contains_key(&source) {
+                    self.complete_merge_remove(now, source);
                 }
             }
-            ShardEv::ProposeAbsorb { target, source, entries, ack_shard } => {
-                self.handle_propose_absorb(now, target, source, entries, ack_shard);
-            }
-            ShardEv::CompleteMergeRemove { source } => self.complete_merge_remove(now, source),
             ShardEv::AbortMerge { source, err } => self.abort_merge(source, err),
-            ShardEv::WalReady | ShardEv::Shutdown => {}
+            ShardEv::WalReady => {}
+            #[cfg(test)]
+            ShardEv::Shutdown => {}
             ShardEv::PeerRtt { peer, rtt_ns } => self.shard.note_peer_rtt(now, peer, rtt_ns),
             ShardEv::RebalanceWindows { total_budget } => self.shard.rebalance_in_flight_slots(total_budget),
             ShardEv::SnapshotPermitReady { permit } => self.serve_snapshot_with_permit(permit),
@@ -264,27 +300,34 @@ impl ShardWorker {
                 self.compact_in_flight.remove(&group);
                 match saved {
                     Ok(true) if self.shard.compact_group(now, group, through, core).is_ok() => {
-                        self.own_snapshots.insert(group, (through.0, bytes));
+                        if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
+                            self.own_snapshots.insert(group, (through.0, bytes));
+                        }
                     }
                     Ok(_) => {}
                     Err(_) => drop(self.shard.fence_group(now, group)),
                 }
             }
-            ShardEv::PeerSnapshotSaved { group, through, core, kv, meta, bytes, saved } => match saved {
-                Ok(true) => {
-                    if self.shard.install_snapshot(now, group, through, core) == Ok(true) {
-                        self.applier.install_snapshot(group, through.0, kv, meta.clone());
-                        self.update_group_range(group, Some(meta.range));
-                        self.snap_fetches.remove(&group);
-                        self.own_snapshots.insert(group, (through.0, bytes));
-                        if let Some(ctrl) = self.ctrl_mailboxes.get(self.shard_id.0 as usize) {
-                            ctrl.note_snapshot_installed();
+            ShardEv::PeerSnapshotSaved { group, through, core, kv, meta, bytes, saved } => {
+                self.snap_save_in_flight.remove(&group);
+                match saved {
+                    Ok(true) => {
+                        if self.shard.install_snapshot(now, group, through, core) == Ok(true) {
+                            self.applier.install_snapshot(group, through.0, kv, meta.clone());
+                            self.update_group_range(group, Some(meta.range));
+                            self.snap_fetches.remove(&group);
+                            if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
+                                self.own_snapshots.insert(group, (through.0, bytes));
+                            }
+                            if let Some(ctrl) = self.ctrl_mailboxes.get(self.shard_id.0 as usize) {
+                                ctrl.note_snapshot_installed();
+                            }
                         }
                     }
+                    Ok(false) => {}
+                    Err(_) => drop(self.shard.fence_group(now, group)),
                 }
-                Ok(false) => {}
-                Err(_) => drop(self.shard.fence_group(now, group)),
-            },
+            }
         }
     }
 
@@ -332,9 +375,16 @@ impl ShardWorker {
             }
             MultiAction::Committed { group, id, slot } => {
                 self.applier.on_committed(group, id, slot.0);
+                self.handle_merge_freeze_committed(now, group, id);
                 if let Some((ack_shard, source)) = self.pending_absorbs.remove(&(group, id)) {
-                    if ack_shard == self.shard_id {
-                        self.complete_merge_remove(now, source);
+                    if self.applier.frozen_merge_target(group).is_some()
+                        && !self.applier.has_absorbed_source(group, source)
+                    {
+                        self.notify_merge_abort(ack_shard, source, MultiError::GroupMerging(group));
+                    } else if ack_shard == self.shard_id {
+                        if self.pending_merges.contains_key(&source) {
+                            self.complete_merge_remove(now, source);
+                        }
                     } else {
                         self.send_ctrl_or_tx(ack_shard.0 as usize, ShardEv::CompleteMergeRemove { source });
                     }
@@ -348,18 +398,12 @@ impl ShardWorker {
             }
             MultiAction::Dropped { group, id, reason } => {
                 self.applier.on_dropped(group, id, reason);
+                self.handle_merge_freeze_dropped(group, id, reason);
                 if let Some((_, reply)) = self.pending_reads.remove(&(group, id)) {
                     let _ = reply.send(Reply::Failed(Failure::Fenced));
                 }
                 if let Some((ack_shard, source)) = self.pending_absorbs.remove(&(group, id)) {
-                    if ack_shard == self.shard_id {
-                        self.abort_merge(source, MultiError::Fenced);
-                    } else {
-                        self.send_ctrl_or_tx(
-                            ack_shard.0 as usize,
-                            ShardEv::AbortMerge { source, err: MultiError::Fenced },
-                        );
-                    }
+                    self.notify_merge_abort(ack_shard, source, MultiError::Fenced);
                 }
             }
             MultiAction::RecommendCompact { group, through, .. } => {

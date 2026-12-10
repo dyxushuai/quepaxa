@@ -209,6 +209,7 @@ fn safety_modules_never_read_clock_or_timing_params() {
         "crates/quepaxa/src/proposal.rs",
         "crates/quepaxa/src/proposer.rs",
         "crates/quepaxa/src/recorder.rs",
+        "crates/quepaxa/src/replica/custody.rs",
         "crates/quepaxa/src/replica/entries/back.rs",
         "crates/quepaxa/src/replica/gate.rs",
         "crates/quepaxa/src/replica/log_state.rs",

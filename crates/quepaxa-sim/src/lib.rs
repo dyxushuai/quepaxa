@@ -168,6 +168,7 @@ impl Sim {
     pub fn new(cfg: SimConfig) -> Self {
         let rng = SplitMix64::new(cfg.seed);
         let nodes_len = cfg.nodes + cfg.spares + cfg.observers;
+        assert!(nodes_len <= 64, "Sim supports at most 64 total replicas (got {nodes_len})");
         let initial: Vec<usize> = (0..cfg.nodes).collect();
         let nodes = (0..nodes_len)
             .map(|_| Node {
@@ -467,39 +468,70 @@ impl Sim {
         let Some(r) = node.replica.take() else { return Ok(()) };
         self.report.entry_probes += r.inspect().entries;
         self.history.forget(&self.epochs, i);
-        // The write in progress may be torn: a prefix of its records reaches the disk.
+        // A prefix of queued writes may finish before the write in progress tears.
         let pending = std::mem::take(&mut node.pending);
-        if let Some(first) = pending.into_iter().next() {
-            if first.replace {
-                // Replacement is atomic (write-new-then-rename): all or nothing.
-                if self.rng.below(2) == 0 {
-                    self.nodes[i].durable = first.records.into_iter().map(Frame::into_bytes).collect();
-                    self.custody.on_replace(i, &self.nodes[i].durable).map_err(|e| self.fail(&e))?;
-                }
-            } else {
-                let keep = self.rng.below(first.records.len() as u64 + 1) as usize;
-                let torn_candidate = (keep < first.records.len()
-                    && self.cfg.torn_tail_per_mille > 0
-                    && self.chance(self.cfg.torn_tail_per_mille))
-                .then(|| first.records[keep].to_bytes());
-                let prev = self.nodes[i].durable.len();
-                self.nodes[i].durable.extend(first.records.into_iter().take(keep).map(Frame::into_bytes));
-                self.custody.on_append(i, &self.nodes[i].durable[prev..]).map_err(|e| self.fail(&e))?;
-                if let Some(torn_bytes) = torn_candidate {
-                    let (stream, bad_tail) = if self.rng.below(2) == 0 && torn_bytes.len() > 1 {
-                        let cut_bytes = 1 + self.rng.below((torn_bytes.len() - 1) as u64) as usize;
-                        (
-                            disk::encode_with_torn_tail(&self.nodes[i].durable, &torn_bytes, 4 + cut_bytes),
-                            torn_bytes.slice(..cut_bytes),
-                        )
+        if !pending.is_empty() {
+            let tear_at = if pending.len() == 1 { 0 } else { self.rng.below(pending.len() as u64) as usize };
+            for (idx, batch) in pending.into_iter().enumerate() {
+                if idx < tear_at {
+                    if batch.replace {
+                        self.nodes[i].durable = batch.records.into_iter().map(Frame::into_bytes).collect();
+                        self.custody.on_replace(i, &self.nodes[i].durable).map_err(|e| self.fail(&e))?;
                     } else {
-                        let pos = self.rng.below(torn_bytes.len() as u64) as usize;
-                        let mut bad = torn_bytes.to_vec();
-                        bad[pos] ^= 0x5A;
-                        let bad = Bytes::from(bad);
-                        (disk::encode_with_torn_tail(&self.nodes[i].durable, &bad, 4 + bad.len()), bad)
-                    };
-                    self.nodes[i].torn_tail_stream = Some((stream, bad_tail));
+                        let prev = self.nodes[i].durable.len();
+                        self.nodes[i].durable.extend(batch.records.into_iter().map(Frame::into_bytes));
+                        self.custody
+                            .on_append(i, &self.nodes[i].durable[prev..])
+                            .map_err(|e| self.fail(&e))?;
+                    }
+                    continue;
+                }
+                if idx == tear_at {
+                    if batch.replace {
+                        // Replacement is atomic (write-new-then-rename): all or nothing.
+                        if self.rng.below(2) == 0 {
+                            self.nodes[i].durable =
+                                batch.records.into_iter().map(Frame::into_bytes).collect();
+                            self.custody.on_replace(i, &self.nodes[i].durable).map_err(|e| self.fail(&e))?;
+                        }
+                    } else {
+                        let keep = self.rng.below(batch.records.len() as u64 + 1) as usize;
+                        let torn_candidate = (keep < batch.records.len()
+                            && self.cfg.torn_tail_per_mille > 0
+                            && self.chance(self.cfg.torn_tail_per_mille))
+                        .then(|| batch.records[keep].to_bytes());
+                        let prev = self.nodes[i].durable.len();
+                        self.nodes[i]
+                            .durable
+                            .extend(batch.records.into_iter().take(keep).map(Frame::into_bytes));
+                        self.custody
+                            .on_append(i, &self.nodes[i].durable[prev..])
+                            .map_err(|e| self.fail(&e))?;
+                        if let Some(torn_bytes) = torn_candidate {
+                            let (stream, bad_tail) = if self.rng.below(2) == 0 && torn_bytes.len() > 1 {
+                                let cut_bytes = 1 + self.rng.below((torn_bytes.len() - 1) as u64) as usize;
+                                (
+                                    disk::encode_with_torn_tail(
+                                        &self.nodes[i].durable,
+                                        &torn_bytes,
+                                        4 + cut_bytes,
+                                    ),
+                                    torn_bytes.slice(..cut_bytes),
+                                )
+                            } else {
+                                let pos = self.rng.below(torn_bytes.len() as u64) as usize;
+                                let mut bad = torn_bytes.to_vec();
+                                bad[pos] ^= 0x5A;
+                                let bad = Bytes::from(bad);
+                                (
+                                    disk::encode_with_torn_tail(&self.nodes[i].durable, &bad, 4 + bad.len()),
+                                    bad,
+                                )
+                            };
+                            self.nodes[i].torn_tail_stream = Some((stream, bad_tail));
+                        }
+                    }
+                    break;
                 }
             }
         }

@@ -1,4 +1,4 @@
-//! Quantitative Phase 4 multi-group redline benchmark suite (`idle-groups`, `wal-scaling`,
+//! Quantitative multi-group redline benchmark suite (`idle-groups`, `wal-scaling`,
 //! `snapshot-isolation`), invoked via `multi-bench` or `kv-tokio redline`.
 
 use std::fs;
@@ -36,20 +36,26 @@ struct RedlineArgs {
     data: Option<PathBuf>,
 }
 
-fn parse_args(mut it: impl Iterator<Item = String>) -> Result<RedlineArgs, String> {
-    let mut mode = None;
-    let mut groups = None;
-    let mut shards = None;
-    let mut secs = None;
-    let mut snap_mb = 4usize;
-    let mut rate = 400u64;
-    let mut io_uring = true;
-    let mut data = None;
+const REDLINE_USAGE: &str = "\
+Usage: kv-tokio redline --mode <idle-groups|wal-scaling|snapshot-isolation> [OPTIONS]
+  --groups N           Groups per cluster       --shards LIST      Comma-separated shard counts
+  --secs N             Duration in seconds      --snap-mb N        MiB per snapshot
+  --rate N             Foreground ops/s (400)   --io-uring on|off  Linux io_uring WAL (on)
+  --data DIR           Temp base dir            -h, --help         Show help";
+
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Option<RedlineArgs>, String> {
+    let (mut mode, mut groups, mut shards, mut secs) = (None, None, None, None);
+    let (mut snap_mb, mut rate, mut io_uring, mut data) = (4usize, 400u64, true, None);
 
     while let Some(flag) = it.next() {
-        let val = it.next().ok_or_else(|| format!("{flag} requires a value"))?;
+        let mut next_val = || it.next().ok_or_else(|| format!("{flag} requires a value"));
         match flag.as_str() {
+            "-h" | "--help" => {
+                println!("{REDLINE_USAGE}");
+                return Ok(None);
+            }
             "--mode" => {
+                let val = next_val()?;
                 mode = Some(match val.as_str() {
                     "idle-groups" => Mode::IdleGroups,
                     "wal-scaling" => Mode::WalScaling,
@@ -57,51 +63,52 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<RedlineArgs, Strin
                     other => return Err(format!("unknown mode {other}")),
                 });
             }
-            "--groups" => groups = Some(val.parse::<u64>().map_err(|e| format!("--groups: {e}"))?),
+            "--groups" => {
+                let n: u64 = next_val()?.parse().map_err(|e| format!("--groups: {e}"))?;
+                if n == 0 {
+                    return Err("--groups must be >= 1".to_owned());
+                }
+                groups = Some(n);
+            }
             "--shards" => {
-                let parsed = val
+                let parsed = next_val()?
                     .split(',')
                     .map(|s| s.parse::<usize>().map(|n| n.max(1)).map_err(|e| format!("--shards: {e}")))
                     .collect::<Result<Vec<_>, _>>()?;
                 shards = Some(parsed);
             }
-            "--secs" => secs = Some(val.parse::<u64>().map_err(|e| format!("--secs: {e}"))?.max(1)),
-            "--snap-mb" => snap_mb = val.parse::<usize>().map_err(|e| format!("--snap-mb: {e}"))?.max(1),
-            "--rate" => rate = val.parse::<u64>().map_err(|e| format!("--rate: {e}"))?.max(1),
+            "--secs" => secs = Some(next_val()?.parse::<u64>().map_err(|e| format!("--secs: {e}"))?.max(1)),
+            "--snap-mb" => {
+                snap_mb = next_val()?.parse::<usize>().map_err(|e| format!("--snap-mb: {e}"))?.max(1)
+            }
+            "--rate" => rate = next_val()?.parse::<u64>().map_err(|e| format!("--rate: {e}"))?.max(1),
             "--io-uring" => {
-                io_uring = match val.as_str() {
+                io_uring = match next_val()?.as_str() {
                     "on" => true,
                     "off" => false,
                     _ => return Err("--io-uring: expected on or off".to_owned()),
                 };
             }
-            "--data" => data = Some(PathBuf::from(val)),
+            "--data" => data = Some(PathBuf::from(next_val()?)),
             other => return Err(format!("unknown flag {other}")),
         }
     }
     let mode = mode.ok_or("--mode <idle-groups|wal-scaling|snapshot-isolation> is required")?;
-    Ok(RedlineArgs {
+    let (d_groups, d_shards, d_secs) = match mode {
+        Mode::IdleGroups => (1024, vec![4], 10),
+        Mode::WalScaling => (32, vec![1, 2, 4, 8], 5),
+        Mode::SnapshotIsolation => (2, vec![2], 8),
+    };
+    Ok(Some(RedlineArgs {
         mode,
-        groups: groups.unwrap_or(match mode {
-            Mode::IdleGroups => 1024,
-            Mode::WalScaling => 32,
-            Mode::SnapshotIsolation => 2,
-        }),
-        shards: shards.unwrap_or_else(|| match mode {
-            Mode::IdleGroups => vec![4],
-            Mode::WalScaling => vec![1, 2, 4, 8],
-            Mode::SnapshotIsolation => vec![2],
-        }),
-        secs: secs.unwrap_or(match mode {
-            Mode::IdleGroups => 10,
-            Mode::WalScaling => 5,
-            Mode::SnapshotIsolation => 8,
-        }),
+        groups: groups.unwrap_or(d_groups),
+        shards: shards.unwrap_or(d_shards),
+        secs: secs.unwrap_or(d_secs),
         snap_mb,
         rate,
         io_uring,
         data,
-    })
+    }))
 }
 
 fn cpu_time_us() -> u64 {
@@ -112,13 +119,15 @@ fn cpu_time_us() -> u64 {
         if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
             // SAFETY: `getrusage` succeeded and initialized `usage`.
             let u = unsafe { usage.assume_init() };
-            return (u.ru_utime.tv_sec as u64) * 1_000_000
-                + (u.ru_utime.tv_usec as u64)
-                + (u.ru_stime.tv_sec as u64) * 1_000_000
-                + (u.ru_stime.tv_usec as u64);
+            return ((u.ru_utime.tv_sec + u.ru_stime.tv_sec) as u64) * 1_000_000
+                + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) as u64;
         }
     }
     0
+}
+
+fn put_cmd(key: Vec<u8>, value: &[u8]) -> Cmd {
+    Cmd::Write(Request::Put { key, value: value.to_vec(), prev_kv: false })
 }
 
 fn temp_work_dir(base: Option<&Path>, tag: &str) -> PathBuf {
@@ -136,16 +145,6 @@ fn make_cfg(id: u32, count: u32) -> Config {
     cfg.follow_interval = 0;
     cfg.probe_peer_rtt = false;
     cfg
-}
-
-async fn start_tcp_cluster(
-    nodes: u32,
-    shards: usize,
-    groups: u64,
-    io_uring: bool,
-    root: &Path,
-) -> (Vec<Arc<MultiNodeHandle>>, Vec<Arc<Peers>>) {
-    start_tcp_cluster_with(nodes, shards, groups, io_uring, root, None, None).await
 }
 
 async fn start_tcp_cluster_with(
@@ -193,7 +192,8 @@ async fn run_idle_groups(args: &RedlineArgs) -> Result<(), String> {
     let shards = args.shards[0];
     let dir = temp_work_dir(args.data.as_deref(), "idle");
     let t_start = Instant::now();
-    let (handles, _peers) = start_tcp_cluster(3, shards, args.groups, args.io_uring, &dir).await;
+    let (handles, _peers) =
+        start_tcp_cluster_with(3, shards, args.groups, args.io_uring, &dir, None, None).await;
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -225,9 +225,7 @@ async fn run_idle_groups(args: &RedlineArgs) -> Result<(), String> {
     let cpu_pct = cpu_ms / (args.secs as f64 * 1000.0) * 100.0;
     let pass = settled && wakeups == 0 && timeouts == 0 && cpu_pct < 1.0;
 
-    for h in &handles {
-        h.shutdown();
-    }
+    handles.iter().for_each(|h| h.shutdown());
     let _ = fs::remove_dir_all(&dir);
 
     println!(
@@ -283,9 +281,7 @@ async fn run_wal_scaling(args: &RedlineArgs) -> Result<(), String> {
                     for p in 0..8u64 {
                         let gid = GroupId(((w as u64 + seq + p) % groups) + 1);
                         let key = format!("k-{w}-{}", (seq + p) % 256).into_bytes();
-                        let cmd =
-                            Cmd::Write(Request::Put { key, value: b"val12345".to_vec(), prev_kv: false });
-                        inflight.push(h.submit_client(gid, cmd));
+                        inflight.push(h.submit_client(gid, put_cmd(key, b"val12345")));
                     }
                     seq += 8;
                     for rx in inflight {
@@ -335,31 +331,34 @@ async fn run_wal_scaling(args: &RedlineArgs) -> Result<(), String> {
 }
 
 async fn drive_foreground(handle: &Arc<MultiNodeHandle>, group: GroupId, secs: u64, rate: u64) -> Vec<u64> {
-    let mut lats = Vec::with_capacity((secs * rate) as usize);
     let interval = Duration::from_secs_f64(1.0 / rate as f64);
     let end = Instant::now() + Duration::from_secs(secs);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Instant, tokio::sync::oneshot::Receiver<Reply>)>(4096);
+    let collector = tokio::spawn(async move {
+        let mut lats = Vec::with_capacity((secs * rate) as usize);
+        while let Some((due, reply_rx)) = rx.recv().await {
+            if matches!(reply_rx.await, Ok(Reply::Done(Applied { response: Response::Put { .. }, .. }))) {
+                lats.push(due.elapsed().as_micros() as u64);
+            }
+        }
+        lats
+    });
     let mut next = Instant::now();
     let mut seq = 0u64;
-    while Instant::now() < end {
+    while next < end {
         let now = Instant::now();
         if now < next {
             tokio::time::sleep(next - now).await;
         }
-        let sent_at = Instant::now();
-        let cmd = Cmd::Write(Request::Put {
-            key: format!("fg-{}", seq % 128).into_bytes(),
-            value: b"fg-value".to_vec(),
-            prev_kv: false,
-        });
+        let cmd = put_cmd(format!("fg-{}", seq % 128).into_bytes(), b"fg-value");
         seq += 1;
-        if matches!(
-            handle.submit_client(group, cmd).await,
-            Ok(Reply::Done(Applied { response: Response::Put { .. }, .. }))
-        ) {
-            lats.push(sent_at.elapsed().as_micros() as u64);
+        if tx.send((next, handle.submit_client(group, cmd))).await.is_err() {
+            break;
         }
         next += interval;
     }
+    drop(tx);
+    let mut lats = collector.await.unwrap_or_default();
     lats.sort_unstable();
     lats
 }
@@ -382,12 +381,7 @@ async fn run_snapshot_isolation(args: &RedlineArgs) -> Result<(), String> {
         start_tcp_cluster_with(3, 2, 1, args.io_uring, &dir, Some(compact_trigger), Some(budget)).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     for i in 0..16u32 {
-        let cmd = Cmd::Write(Request::Put {
-            key: format!("warm-{i}").into_bytes(),
-            value: b"w".to_vec(),
-            prev_kv: false,
-        });
-        let _ = handles[0].submit_client(GroupId(1), cmd).await;
+        let _ = handles[0].submit_client(GroupId(1), put_cmd(format!("warm-{i}").into_bytes(), b"w")).await;
     }
 
     let phase_secs = (args.secs / 2).max(1);
@@ -406,11 +400,7 @@ async fn run_snapshot_isolation(args: &RedlineArgs) -> Result<(), String> {
         let val = chunk_val.clone();
         seed_tasks.push(tokio::spawn(async move {
             for i in 0..writes_per_group {
-                let cmd = Cmd::Write(Request::Put {
-                    key: format!("n-{g_idx}-{i:04}").into_bytes(),
-                    value: val.clone(),
-                    prev_kv: false,
-                });
+                let cmd = put_cmd(format!("n-{g_idx}-{i:04}").into_bytes(), &val);
                 let _ = h0.submit_client(gid, cmd).await;
             }
         }));
@@ -434,11 +424,7 @@ async fn run_snapshot_isolation(args: &RedlineArgs) -> Result<(), String> {
         for g_idx in 2..=(1 + NEIGHBORS) {
             let gid = GroupId(g_idx);
             let _ = h2.create_group(GroupSpec::new(gid, group_config_for(&cfg2, gid))).await;
-            let cmd = Cmd::Write(Request::Put {
-                key: format!("trig-{g_idx}").into_bytes(),
-                value: b"sync".to_vec(),
-                prev_kv: false,
-            });
+            let cmd = put_cmd(format!("trig-{g_idx}").into_bytes(), b"sync");
             let _ = h0.submit_client(gid, cmd).await;
             tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
         }
@@ -453,9 +439,7 @@ async fn run_snapshot_isolation(args: &RedlineArgs) -> Result<(), String> {
 
     let bytes_tx = (peers[0].sent_bytes(2) + peers[1].sent_bytes(2)).saturating_sub(bytes0);
     let installed = handles[2].snapshots_installed().saturating_sub(inst0);
-    for h in &handles {
-        h.shutdown();
-    }
+    handles.iter().for_each(|h| h.shutdown());
     let _ = fs::remove_dir_all(&dir);
 
     let base_p50 = pct_ms(&base_lats, 0.50);
@@ -479,7 +463,8 @@ async fn run_snapshot_isolation(args: &RedlineArgs) -> Result<(), String> {
 /// CLI entrypoint (`kv-tokio redline ...`).
 pub async fn run_cli() {
     let args = match parse_args(std::env::args().skip(2)) {
-        Ok(a) => a,
+        Ok(Some(a)) => a,
+        Ok(None) => return,
         Err(e) => {
             eprintln!("multi-bench: {e}");
             std::process::exit(2);
@@ -493,5 +478,21 @@ pub async fn run_cli() {
     if let Err(e) = res {
         eprintln!("multi-bench: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    #[test]
+    fn groups_zero_is_rejected() {
+        let err = parse_args(["--mode", "wal-scaling", "--groups", "0"].into_iter().map(str::to_owned))
+            .err()
+            .expect("--groups 0 must fail");
+        assert!(err.contains("--groups must be >= 1"), "{err}");
+        assert!(
+            parse_args(["--mode", "wal-scaling", "--groups", "2"].into_iter().map(str::to_owned)).is_ok()
+        );
     }
 }

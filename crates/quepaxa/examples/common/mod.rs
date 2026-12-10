@@ -54,7 +54,8 @@ pub struct Cluster {
 }
 
 /// The configuration every example uses: same cluster id and members everywhere, and a
-/// seed that differs per replica *and per start* (here: derived from the start count).
+/// deterministic demo seed that differs per replica *and per start*. Production hosts must
+/// generate each replica's seed from an OS CSPRNG.
 pub fn config(id: u32, members: &[u32], start: u8) -> Config {
     let members = members.iter().copied().map(NodeId).collect();
     let mut seed = [0u8; 32];
@@ -82,6 +83,7 @@ impl Cluster {
 
     /// Adds and starts a replica.
     pub fn add(&mut self, cfg: Config) {
+        assert_eq!(cfg.id.0 as usize, self.nodes.len(), "configs must use dense NodeId(0..n)");
         let replica = Replica::bootstrap(cfg.clone(), Timestamp(self.now)).expect("valid config");
         self.configs.push(cfg);
         self.nodes.push(Node {
@@ -143,18 +145,15 @@ impl Cluster {
         // The same configuration, except a fresh seed.
         let mut cfg = self.configs[i].clone();
         cfg.seed[1] = start;
-        let mut replica =
-            Replica::new(cfg, self.nodes[i].disk.clone(), Timestamp(self.now)).expect("recovers");
+        let replica = Replica::new(cfg, self.nodes[i].disk.clone(), Timestamp(self.now)).expect("recovers");
         let node = &mut self.nodes[i];
         // The application restores its own snapshot first, then tells the replica about it:
         // the snapshot may be newer than the replica's last durable compaction.
         if let Some((through, payloads, core_state)) = node.snapshot.clone() {
             node.applied = payloads;
             node.next_slot = through + 1;
-            let mut actions = Vec::new();
-            replica.poll_actions(&mut actions); // drain the startup actions first
             node.replica = Some(replica);
-            self.execute(i, actions);
+            self.drain(i);
             let now = Timestamp(self.now);
             let installed = self.replica(i).install_snapshot(now, Slot(through), core_state);
             assert!(installed.is_ok(), "own snapshot is valid");
@@ -176,8 +175,8 @@ impl Cluster {
         self.drain(i);
     }
 
-    /// Delivers messages and completes writes until nothing is left; then, if `timers`,
-    /// advances the clock to the earliest deadline and repeats, up to `limit` nanoseconds.
+    /// Delivers messages and completes writes until nothing is left, then advances the clock
+    /// to the earliest timer deadline and repeats, up to `limit` nanoseconds.
     pub fn run_for(&mut self, limit: u64) {
         let end = self.now + limit;
         loop {
@@ -216,16 +215,20 @@ impl Cluster {
     }
 
     /// Takes replica `i`'s pending actions and carries them out.
-    fn drain(&mut self, i: usize) {
+    fn poll_into(&mut self, i: usize, queue: &mut VecDeque<Action>) {
         let mut actions = Vec::new();
         if let Some(r) = self.nodes[i].replica.as_mut() {
             r.poll_actions(&mut actions);
         }
-        self.execute(i, actions);
+        queue.extend(actions);
     }
 
-    fn execute(&mut self, i: usize, actions: Vec<Action>) {
-        for action in actions {
+    /// Drains pending actions in FIFO order so follow-up actions from `Persisted` or
+    /// `install_snapshot` execute after the current batch finishes.
+    fn drain(&mut self, i: usize) {
+        let mut queue = VecDeque::new();
+        self.poll_into(i, &mut queue);
+        while let Some(action) = queue.pop_front() {
             match action {
                 Action::Persist { id, records, then, replace } => {
                     // 1. Make the records durable (a real disk: append + fsync, or for
@@ -240,7 +243,7 @@ impl Cluster {
                     // 3. Report completion; this may produce more actions.
                     let now = Timestamp(self.now);
                     self.replica(i).handle(now, Input::Persisted(id)).expect("issued id");
-                    self.drain(i);
+                    self.poll_into(i, &mut queue);
                 }
                 Action::Send(out) => self.net.push_back((out.to, out.frame.into_bytes())),
                 Action::Commit { slot, entries } => {
@@ -257,15 +260,17 @@ impl Cluster {
                     self.nodes[i].reconfigured.push((epoch, from, members))
                 }
                 Action::Retired { epoch } => self.nodes[i].retired = Some(epoch),
-                Action::SnapshotNeeded { peer, through } => self.install_from(i, peer.0 as usize, through),
-                Action::Dropped { .. } => {} // only after a storage failure
+                Action::SnapshotNeeded { peer, through } => {
+                    self.install_from(i, peer.0 as usize, through, &mut queue);
+                }
+                Action::Dropped { .. } => {} // storage failure, superseded reconfiguration, or unresolved state
                 _ => {}                      // `Action` is non-exhaustive
             }
         }
     }
 
     /// Ships `peer`'s application snapshot to replica `i` (out of band, e.g. over HTTP).
-    fn install_from(&mut self, i: usize, peer: usize, through: Slot) {
+    fn install_from(&mut self, i: usize, peer: usize, through: Slot, queue: &mut VecDeque<Action>) {
         let snapshot = self.nodes[peer].snapshot.clone();
         let Some((snap_through, payloads, core_state)) = snapshot.clone() else { return };
         if snap_through < through.0 {
@@ -283,7 +288,7 @@ impl Cluster {
             // `Persist` the replica just queued.
             node.snapshot = snapshot;
         }
-        self.drain(i);
+        self.poll_into(i, queue);
     }
 }
 

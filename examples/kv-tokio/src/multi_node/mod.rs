@@ -49,7 +49,6 @@ pub enum ShardEv {
     /// Client write, read, stats, or membership command targeting `group`.
     Client { group: GroupId, cmd: Cmd, reply: oneshot::Sender<Reply> },
     /// Dynamically creates `spec` on its owning shard.
-    #[allow(dead_code, reason = "exercised by M3.3 multi-group tests")]
     CreateGroup {
         spec: GroupSpec,
         initial_kv: Option<(u64, Kv)>,
@@ -58,7 +57,7 @@ pub enum ShardEv {
     /// Completes split child creation once its seed/meta have been durably written off-thread.
     SplitSeedSaved {
         now: Timestamp,
-        spec: GroupSpec,
+        spec: Box<GroupSpec>,
         kv: Kv,
         meta: GroupMeta,
         marker: Option<quepaxa_multi::SplitMarker>,
@@ -68,9 +67,8 @@ pub enum ShardEv {
         reply: Option<oneshot::Sender<Result<(), MultiError>>>,
     },
     /// Clears `(parent, child)` from `parent`'s shard `in_flight_child_splits` after cross-shard split completion.
-    ChildSplitSeedSaved { parent: GroupId, child: GroupId },
+    ChildSplitSeedSaved { parent: GroupId, child: GroupId, succeeded: bool },
     /// Initiates a replicated split on `parent`.
-    #[allow(dead_code, reason = "exercised by M3.3 multi-group tests")]
     SplitGroup {
         parent: GroupId,
         child: GroupId,
@@ -79,10 +77,18 @@ pub enum ShardEv {
         reply: oneshot::Sender<Result<(), MultiError>>,
     },
     /// Initiates a three-phase merge drain from `source` into `target`.
-    #[allow(dead_code, reason = "exercised by M3.3 multi-group tests")]
     MergeGroup { source: GroupId, target: GroupId, reply: oneshot::Sender<Result<(), MultiError>> },
     /// Proposes replicated `Request::Absorb` onto `target`'s log during merge.
-    ProposeAbsorb { target: GroupId, source: GroupId, entries: Vec<(Vec<u8>, Vec<u8>)>, ack_shard: ShardId },
+    ProposeAbsorb {
+        target: GroupId,
+        source: GroupId,
+        source_start: Vec<u8>,
+        source_end: Option<Vec<u8>>,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        ack_shard: ShardId,
+    },
+    /// Retires and tombstones `source` on every replica once `Request::Absorb` commits on `target`.
+    RetireAbsorbedSource { source: GroupId },
     /// Completes source group removal after `Request::Absorb` commits on `target`.
     CompleteMergeRemove { source: GroupId },
     /// Aborts merge on `source` if `Request::Absorb` failed/dropped on `target`.
@@ -108,7 +114,7 @@ pub enum ShardEv {
         saved: Result<bool, String>,
     },
     /// Graceful worker shutdown signal.
-    #[allow(dead_code, reason = "used by multi-group test harnesses")]
+    #[cfg(test)]
     Shutdown,
 }
 
@@ -120,10 +126,11 @@ pub enum ShardEv {
 /// Returns [`io::Error`] if WAL open/recovery or group initialization fails.
 pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<MultiNodeHandle> {
     let pre_rec = crate::wal::format::recover_dir(&cfg.wal.dir)?;
+    let has_disk_state = has_any_group_state(&cfg.data_dir);
     let has_durable = !pre_rec.groups.is_empty()
         || !pre_rec.tombstones.is_empty()
         || pre_rec.recovered_batches > 0
-        || has_any_group_state(&cfg.data_dir);
+        || has_disk_state;
     if cfg.bootstrap && has_durable {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -154,15 +161,16 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
     let cb_ctrls = ctrl_mailboxes.clone();
     let cb_mailboxes = wal_mailboxes.clone();
 
-    let (wal, recovery) = WalEngine::open(cfg.wal.clone(), move |shard_id, batch_id, ok| {
-        let idx = shard_id.0 as usize;
-        if let Some(mb) = cb_mailboxes.get(idx) {
-            mb.push(batch_id, ok);
-        }
-        if let Some(ctrl) = cb_ctrls.get(idx) {
-            ctrl.push(ShardEv::WalReady);
-        }
-    })?;
+    let (wal, recovery) =
+        WalEngine::open_recovered(cfg.wal.clone(), pre_rec, move |shard_id, batch_id, ok| {
+            let idx = shard_id.0 as usize;
+            if let Some(mb) = cb_mailboxes.get(idx) {
+                mb.push(batch_id, ok);
+            }
+            if let Some(ctrl) = cb_ctrls.get(idx) {
+                ctrl.push(ShardEv::WalReady);
+            }
+        })?;
 
     let mut shards: Vec<MultiShard> = (0..num_shards)
         .map(|i| {
@@ -188,7 +196,7 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
 
     let mut known_groups: BTreeSet<GroupId> = recovery.tombstones.clone();
     let mut recovered_wal_groups = BTreeSet::new();
-    if recovery.groups.is_empty() && recovery.tombstones.is_empty() {
+    if recovery.groups.is_empty() && recovery.tombstones.is_empty() && !has_disk_state {
         for raw_id in 1..=cfg.initial_groups {
             let gid = GroupId(raw_id);
             if recovery.tombstones.contains(&gid) {
@@ -211,9 +219,10 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
             recovered_wal_groups.insert(gid);
             known_groups.insert(gid);
             let idx = shard_for_group(gid, num_shards);
-            let gcfg = group_config_for(&cfg.base_cfg, gid);
-            let me = gcfg.id;
             let state = load_group_state(&cfg.data_dir, gid)?;
+            let custom_members = state.as_ref().map(|s| s.meta().members.clone()).unwrap_or_default();
+            let gcfg = group_config_with_members(&cfg.base_cfg, gid, custom_members);
+            let me = gcfg.id;
             shards[idx]
                 .recover_group(Timestamp(0), GroupSpec::new(gid, gcfg), records)
                 .map_err(|e| io::Error::other(format!("recover_group {gid:?}: {e:?}")))?;
@@ -230,23 +239,33 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
                 }
                 None => appliers[idx].register_group_with_meta(gid, me, None, GroupMeta::default()),
             }
-            appliers[idx].seal_recovered_incarnations(gid);
+            let live_incarnation = shards[idx].group_incarnation(gid).unwrap_or(2);
+            appliers[idx].seal_recovered_incarnations(gid, live_incarnation);
         }
-        for seed in load_orphan_split_seeds(&cfg.data_dir, &recovered_wal_groups, &recovery.tombstones)? {
+        let orphan_seeds =
+            load_orphan_split_seeds(&cfg.data_dir, &recovered_wal_groups, &recovery.tombstones)?;
+        if recovered_wal_groups.is_empty()
+            && recovery.tombstones.is_empty()
+            && orphan_seeds.is_empty()
+            && has_disk_state
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "data dir has persisted group state but WAL is empty",
+            ));
+        }
+        for seed in orphan_seeds {
             let gid = seed.group;
             known_groups.insert(gid);
             let idx = shard_for_group(gid, num_shards);
-            let mut gcfg = group_config_for(&cfg.base_cfg, gid);
-            if !seed.members.is_empty() {
-                gcfg.leader_order = balanced_leader_order(gid, &seed.members);
-                gcfg.members = seed.members;
-            }
+            let gcfg = group_config_with_members(&cfg.base_cfg, gid, seed.meta.members.clone());
             let me = gcfg.id;
             shards[idx]
                 .create_group(Timestamp(0), GroupSpec::new(gid, gcfg))
                 .map_err(|e| io::Error::other(format!("recover_split_seed {gid:?}: {e:?}")))?;
             appliers[idx].register_fresh_group_with_meta(gid, me, seed.kv, seed.meta);
-            appliers[idx].seal_recovered_incarnations(gid);
+            let live_incarnation = shards[idx].group_incarnation(gid).unwrap_or(2);
+            appliers[idx].seal_recovered_incarnations(gid, live_incarnation);
         }
     }
 
@@ -259,6 +278,11 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
     let group_ranges = Arc::new(Mutex::new(initial_ranges));
     let io_offload =
         Arc::new(IoOffloader::new(cfg.data_dir.clone(), ctrl_mailboxes.clone(), shard_txs.clone()));
+    for snaps in &own_snaps {
+        for (&gid, &(through, _)) in snaps {
+            io_offload.seed_snapshot(gid, through);
+        }
+    }
     let snap_coord = Arc::new(SnapshotCoordinator::new(cfg.snapshot_budget));
     let mut handles = Vec::with_capacity(num_shards);
     for (idx, (((shard, applier), snaps), rx)) in
@@ -290,10 +314,18 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
         shard_txs,
         ctrl_mailboxes,
         wal,
-        snap_coord,
         io_offload,
         group_ranges,
         workers: Mutex::new(handles),
         total_window_budget: cfg.total_window_budget,
     })
+}
+
+fn group_config_with_members(base: &quepaxa::Config, gid: GroupId, members: Vec<NodeId>) -> quepaxa::Config {
+    let mut gcfg = group_config_for(base, gid);
+    if !members.is_empty() {
+        gcfg.leader_order = balanced_leader_order(gid, &members);
+        gcfg.members = members;
+    }
+    gcfg
 }

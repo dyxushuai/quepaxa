@@ -1,6 +1,6 @@
 [package]
 name = "kv-tokio"
-description = "Reference runtime for quepaxa: TCP transport, fsync'd file storage and a toy KV store"
+description = "Reference Tokio KV runtime for quepaxa and quepaxa-multi (TCP/mTLS/QUIC, WAL/io_uring, etcd v3 gRPC)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,11 +18,10 @@ mimalloc = { version = "0.1.52", default-features = false }
 quepaxa = { path = "../../crates/quepaxa" }
 quepaxa-multi = { path = "../../crates/quepaxa-multi" }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"], optional = true }
-rustls = { version = "=0.23.46", default-features = false, features = ["logging", "std", "tls12", "ring"] }
-rustls-pki-types = "1.16.0"
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"], optional = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["logging", "std", "ring"] }
 tokio = { version = "1.53.3", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "ring"] }
 # etcd v3 KV gRPC front end (src/grpc.rs); pinned to releases at least two weeks old.
 prost = "0.14.4"
 tonic = { version = "0.14.6", default-features = false, features = ["codegen", "router", "server", "channel", "transport"] }

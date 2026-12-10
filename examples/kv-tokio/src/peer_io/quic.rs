@@ -24,9 +24,11 @@ use super::{
 };
 use crate::node::Ev;
 
-fn transport_config() -> TransportConfig {
+fn transport_config(is_client: bool) -> TransportConfig {
     let mut cfg = TransportConfig::default();
-    cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    if is_client {
+        cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    }
     if let Ok(idle) = Duration::from_secs(30).try_into() {
         cfg.max_idle_timeout(Some(idle));
     }
@@ -38,12 +40,12 @@ pub fn bind_endpoint(listen: SocketAddr, tls: &TlsConfig) -> Result<(Endpoint, C
     let quic_server =
         QuicServerConfig::try_from(tls.server.clone()).map_err(|e| format!("QUIC server TLS config: {e}"))?;
     let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server));
-    server_cfg.transport_config(Arc::new(transport_config()));
+    server_cfg.transport_config(Arc::new(transport_config(false)));
 
     let quic_client =
         QuicClientConfig::try_from(tls.client.clone()).map_err(|e| format!("QUIC client TLS config: {e}"))?;
     let mut client_cfg = ClientConfig::new(Arc::new(quic_client));
-    client_cfg.transport_config(Arc::new(transport_config()));
+    client_cfg.transport_config(Arc::new(transport_config(true)));
 
     let endpoint = Endpoint::server(server_cfg, listen).map_err(|e| format!("bind QUIC {listen}: {e}"))?;
     Ok((endpoint, client_cfg))
@@ -281,7 +283,11 @@ async fn snapshot_stream_sender(me: u32, peer: Arc<PeerConn>, mut rx: Receiver<B
             },
         };
         let Ok((gen_id, conn)) = peer.get_or_connect().await else {
-            pending = Some(first);
+            if first.guard.is_none() {
+                pending = Some(first);
+            } else {
+                drop(first);
+            }
             if rx.is_closed() {
                 return;
             }
@@ -290,13 +296,21 @@ async fn snapshot_stream_sender(me: u32, peer: Arc<PeerConn>, mut rx: Receiver<B
         };
         let Some(unprefaced) = QuicRoleWriter::open(&conn, StreamRole::QuicSnapshot).await else {
             peer.invalidate(gen_id).await;
-            pending = Some(first);
+            if first.guard.is_none() {
+                pending = Some(first);
+            } else {
+                drop(first);
+            }
             backoff.sleep_and_step().await;
             continue;
         };
         let Some(mut writer) = unprefaced.send_preface(me).await else {
             peer.invalidate(gen_id).await;
-            pending = Some(first);
+            if first.guard.is_none() {
+                pending = Some(first);
+            } else {
+                drop(first);
+            }
             backoff.sleep_and_step().await;
             continue;
         };

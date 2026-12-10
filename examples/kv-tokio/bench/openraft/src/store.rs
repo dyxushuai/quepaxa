@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, mpsc};
@@ -69,12 +69,15 @@ impl LogStore {
             apply_record(&mut inner, rec);
         }
 
-        let log = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut log = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path)?;
+        log.seek(SeekFrom::Start(valid as u64))?;
         log.sync_all()?;
         sync_dir(dir)?;
 
         let (tx, rx) = mpsc::channel();
-        thread::Builder::new().name("openraft-wal".to_owned()).spawn(move || writer_loop(log, rx))?;
+        thread::Builder::new()
+            .name("openraft-wal".to_owned())
+            .spawn(move || writer_loop(log, valid as u64, rx))?;
 
         Ok(Self { inner: Arc::new(RwLock::new(inner)), writer: tx })
     }
@@ -101,14 +104,16 @@ fn apply_record(inner: &mut LogInner, rec: WalRecord) {
     }
 }
 
-fn frame_payload(payload: &[u8]) -> Vec<u8> {
-    let len = (payload.len() as u32).to_le_bytes();
+fn frame_payload(payload: &[u8]) -> io::Result<Vec<u8>> {
+    let n = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL frame exceeds u32::MAX"))?;
+    let len = n.to_le_bytes();
     let mut buf = Vec::with_capacity(HEADER + payload.len());
     buf.extend_from_slice(&len);
     buf.extend_from_slice(&crc32fast::hash(&len).to_le_bytes());
     buf.extend_from_slice(&crc32fast::hash(payload).to_le_bytes());
     buf.extend_from_slice(payload);
-    buf
+    Ok(buf)
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -151,24 +156,41 @@ fn read_frames(bytes: &[u8]) -> io::Result<(Vec<Vec<u8>>, usize)> {
 
 /// Group-commit writer loop: drains all queued WAL records, writes them in one syscall,
 /// calls `sync_data()` once, and notifies all waiters in submission order.
-fn writer_loop(mut log: File, rx: mpsc::Receiver<WriteOp>) {
+fn writer_loop(mut log: File, mut synced_len: u64, rx: mpsc::Receiver<WriteOp>) {
     let mut batch = Vec::with_capacity(64);
     let mut buf = Vec::with_capacity(64 * 1024);
+    let mut broken: Option<String> = None;
     while let Ok(first) = rx.recv() {
         batch.push(first);
         while let Ok(more) = rx.try_recv() {
             batch.push(more);
         }
-        buf.clear();
-        for op in &batch {
-            let bytes = match op {
-                WriteOp::Vote { bytes, .. } | WriteOp::Append { bytes, .. } | WriteOp::Sync { bytes, .. } => {
-                    bytes
+        let res = if let Some(ref reason) = broken {
+            Err(io::Error::other(reason.clone()))
+        } else {
+            buf.clear();
+            for op in &batch {
+                let bytes = match op {
+                    WriteOp::Vote { bytes, .. }
+                    | WriteOp::Append { bytes, .. }
+                    | WriteOp::Sync { bytes, .. } => bytes,
+                };
+                buf.extend_from_slice(bytes);
+            }
+            match log.write_all(&buf).and_then(|()| log.sync_data()) {
+                Ok(()) => {
+                    synced_len += buf.len() as u64;
+                    Ok(())
                 }
-            };
-            buf.extend_from_slice(bytes);
-        }
-        let res = log.write_all(&buf).and_then(|()| log.sync_data());
+                Err(e) => {
+                    let _ = log.set_len(synced_len);
+                    let _ = log.seek(SeekFrom::Start(synced_len));
+                    let _ = log.sync_all();
+                    broken = Some(e.to_string());
+                    Err(e)
+                }
+            }
+        };
         for op in batch.drain(..) {
             let item_res = match &res {
                 Ok(()) => Ok(()),
@@ -257,13 +279,14 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), io::Error> {
-        self.inner.write().expect("log lock poisoned").vote = Some(*vote);
-        let bytes = frame_payload(&encode_wal_vote(vote)?);
+        let bytes = frame_payload(&encode_wal_vote(vote)?)?;
         let (tx, rx) = oneshot::channel();
         self.writer
             .send(WriteOp::Vote { bytes, done: tx })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer stopped"))?;
-        rx.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer dropped reply"))?
+        rx.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer dropped reply"))??;
+        self.inner.write().expect("log lock poisoned").vote = Some(*vote);
+        Ok(())
     }
 
     async fn append<I>(&mut self, entries: I, callback: IOFlushed<TypeConfig>) -> Result<(), io::Error>
@@ -272,7 +295,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I::IntoIter: Send,
     {
         let batch: Vec<Entry> = entries.into_iter().collect();
-        let bytes = frame_payload(&encode_wal_append(&batch)?);
+        let bytes = frame_payload(&encode_wal_append(&batch)?)?;
         {
             let mut inner = self.inner.write().expect("log lock poisoned");
             for e in batch {
@@ -286,35 +309,33 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), io::Error> {
-        {
-            let mut inner = self.inner.write().expect("log lock poisoned");
-            match last_log_id {
-                None => inner.entries.clear(),
-                Some(id) => {
-                    inner.entries.split_off(&(id.index + 1));
-                }
-            }
-        }
-        let bytes = frame_payload(&encode_wal_truncate(last_log_id));
+        let bytes = frame_payload(&encode_wal_truncate(last_log_id))?;
         let (tx, rx) = oneshot::channel();
         self.writer
             .send(WriteOp::Sync { bytes, done: tx })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer stopped"))?;
-        rx.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer dropped reply"))?
+        rx.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer dropped reply"))??;
+        let mut inner = self.inner.write().expect("log lock poisoned");
+        match last_log_id {
+            None => inner.entries.clear(),
+            Some(id) => {
+                inner.entries.split_off(&(id.index + 1));
+            }
+        }
+        Ok(())
     }
 
     async fn purge(&mut self, log_id: LogId) -> Result<(), io::Error> {
-        {
-            let mut inner = self.inner.write().expect("log lock poisoned");
-            inner.last_purged = Some(log_id);
-            inner.entries = inner.entries.split_off(&(log_id.index + 1));
-        }
-        let bytes = frame_payload(&encode_wal_purge(log_id));
+        let bytes = frame_payload(&encode_wal_purge(log_id))?;
         let (tx, rx) = oneshot::channel();
         self.writer
             .send(WriteOp::Sync { bytes, done: tx })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer stopped"))?;
-        rx.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer dropped reply"))?
+        rx.await.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "wal writer dropped reply"))??;
+        let mut inner = self.inner.write().expect("log lock poisoned");
+        inner.last_purged = Some(log_id);
+        inner.entries = inner.entries.split_off(&(log_id.index + 1));
+        Ok(())
     }
 }
 

@@ -314,6 +314,7 @@ impl LogState {
     #[inline]
     pub(super) fn record(&mut self, slot: Slot, step: u32, proposal: Proposal) -> Recorded {
         let reg = self.registers.entry(slot).or_default();
+        self.was_member = true;
         let before = reg.step;
         let record = reg.record(step, proposal).then(|| Record::encode_recorder(slot, reg));
         let summary = reg.summary();

@@ -24,7 +24,7 @@ impl ShardRouter {
     }
 
     /// Total inbound frames dropped via non-blocking `try_send` when a target shard queue was full.
-    #[allow(dead_code, reason = "verified by inbound isolation regression tests")]
+    #[cfg(all(test, not(feature = "shuttle")))]
     #[must_use]
     pub fn dropped_inbound(&self) -> u64 {
         self.dropped_inbound.load(Ordering::Relaxed)
@@ -57,8 +57,14 @@ impl ShardRouter {
     /// Dispatches `frame` from `from` directly to the owning shard's bounded channel via non-blocking
     /// `try_send` so one full shard never head-of-line blocks sibling shards (K8).
     ///
-    /// Returns `false` only if the target shard channel has shut down.
+    /// Drops `PeerFrame::Msg` frames whose inner `PacketHeader.from` disagrees with the
+    /// authenticated `from` sender (C1), and returns `false` only if the target shard channel
+    /// has shut down.
     pub async fn dispatch(&self, from: u32, frame: PeerFrame) -> bool {
+        if !peer_frame_matches_sender(from, &frame) {
+            self.dropped_inbound.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         let Some(idx) = Self::target_shard(&frame, self.shards.len()) else {
             return true;
         };
@@ -76,6 +82,22 @@ impl ShardRouter {
     }
 }
 
+/// Verifies that a [`PeerFrame::Msg`]'s inner `PacketHeader.from` matches the authenticated
+/// connection/stream peer `from`; non-`Msg` frames and unparseable frames pass through for
+/// downstream protocol validation.
+#[must_use]
+pub(crate) fn peer_frame_matches_sender(from: u32, frame: &PeerFrame) -> bool {
+    let PeerFrame::Msg(f) = frame else {
+        return true;
+    };
+    let hdr = if f.tail().is_empty() {
+        quepaxa::peek_header(f.head())
+    } else {
+        quepaxa::peek_header(&f.to_bytes())
+    };
+    hdr.is_none_or(|h| h.from.0 == from)
+}
+
 /// Inbound frame dispatch target supporting both legacy single-group `Node` and multi-shard pools.
 #[derive(Clone, Debug)]
 pub enum InboundRouter {
@@ -86,10 +108,16 @@ pub enum InboundRouter {
 }
 
 impl InboundRouter {
-    /// Routes a decoded [`PeerFrame`] from `from`; returns `false` if the receiver closed.
+    /// Routes a decoded [`PeerFrame`] from `from`; drops sender-spoofed `Msg` frames and
+    /// returns `false` if the receiver closed.
     pub async fn dispatch(&self, from: u32, frame: PeerFrame) -> bool {
         match self {
-            Self::Single(tx) => tx.send(Ev::Peer { from, frame }).await.is_ok(),
+            Self::Single(tx) => {
+                if !peer_frame_matches_sender(from, &frame) {
+                    return true;
+                }
+                tx.send(Ev::Peer { from, frame }).await.is_ok()
+            }
             Self::Multi(router) => router.dispatch(from, frame).await,
         }
     }

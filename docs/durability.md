@@ -20,7 +20,7 @@ This runbook summarizes the deployment, WAL, and recovery requirements across `q
 
 Multi-group hosts persist coalesced `PersistBatch` writes in `wal-<seq:016>.seg` (`QWAL` v1) alongside an atomic `tombstones.bin` (`QTMB` v1) store (layouts in [`docs/formats.md`](formats.md)):
 
-- **Backend selection:** `AutoWalBackend` uses Linux `io_uring` (`IoUringBackend`) by default and falls back to `VectoredSyncBackend` (`write_vectored` + `fdatasync`) on `EPERM` / `ENOSYS`.
+- **Backend selection:** When built with the optional `io-uring` Cargo feature (off by default), `AutoWalBackend` probes Linux `io_uring` (`IoUringBackend`) and falls back to `VectoredSyncBackend` (`write_vectored` + `fdatasync`) on probe failure or runtime `EPERM`, `ENOSYS`, `EOPNOTSUPP`, or `EINVAL`.
 - **Segment GC and tombstones:** Before unlinking an old segment exceeding `gc_segment_threshold`, `WalWriter` relocates live pinned group records in chunked relocation batches and updates `tombstones.bin` atomically (`tombstones.tmp` + `sync_all` + `rename` + `sync_dir`). Retired groups reject subsequent non-removal WAL writes so deleted groups never resurrect.
 - **Torn-tail recovery:** Only the active tail segment (`is_tail == true`) tolerates an incomplete or sector-reordered tail when no valid batch follows; any corruption in a sealed non-tail segment or mid-log fails startup with `InvalidData`.
 - **GC error isolation:** A failed background `maybe_gc()` never suppresses positive acks for already-synced `PersistBatch` entries.

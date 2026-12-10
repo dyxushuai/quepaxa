@@ -71,7 +71,10 @@ impl Cluster {
     }
 
     fn build(n: usize, members: usize, etcd: bool) -> Self {
-        let dir = std::env::temp_dir().join(format!("kv-tokio-cluster-{}-{n}-{members}", std::process::id()));
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("kv-tokio-cluster-{}-{seq}-{n}-{members}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (mut ports, locks) = reserve_ports(if etcd { 4 * n } else { 3 * n });
         let etcd = ports.split_off(3 * n);
@@ -126,8 +129,8 @@ impl Cluster {
 
     pub fn kill(&mut self, i: usize) {
         if let Some(mut c) = self.nodes[i].take() {
-            c.kill().unwrap(); // SIGKILL
-            c.wait().unwrap();
+            let _ = c.kill(); // SIGKILL
+            let _ = c.wait();
         }
     }
 
