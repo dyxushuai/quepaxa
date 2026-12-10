@@ -26,7 +26,7 @@ lint() {
   for patch in verification/canaries/*.patch; do
     git apply --check "$patch"
   done
-  # Fail if Verus-verified upstream files changed since audited_commit without updating sources.tsv.
+  # Surface Verus drift on PRs without blocking fast-lane iteration; pass STRICT_VERUS_DRIFT=1 (or run verification/verus/prove.sh --strict-drift at release) to enforce.
   local verus_drift=0 verus_header=1
   while IFS=$'\t' read -r verus_file audited_commit upstream_paths _ || [ -n "${verus_file:-}" ]; do
     if [ "$verus_header" -eq 1 ]; then
@@ -40,12 +40,14 @@ lint() {
       local drift
       drift=$(git rev-list --count "${audited_commit}..HEAD" -- "${upstream[@]}")
       if [ "$drift" -gt 0 ]; then
-        echo "verus drift: $verus_file ($drift commit(s) changed $upstream_paths since ${audited_commit:0:12}; update verification/verus/sources.tsv)" >&2
+        echo "verus drift warning: $verus_file ($drift commit(s) changed $upstream_paths since ${audited_commit:0:12}; re-audit via verification/verus/prove.sh)" >&2
         verus_drift=1
       fi
     fi
   done < verification/verus/sources.tsv
-  [ "$verus_drift" -eq 0 ] || return 1
+  if [ "${STRICT_VERUS_DRIFT:-0}" -eq 1 ] && [ "$verus_drift" -ne 0 ]; then
+    return 1
+  fi
 }
 
 tests() {

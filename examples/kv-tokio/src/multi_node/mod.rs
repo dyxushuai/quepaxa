@@ -8,6 +8,8 @@ pub mod handle;
 pub mod inbox;
 pub mod io_offload;
 pub mod lifecycle;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod lifecycle_tests;
 mod merge;
 mod peer_handlers;
 mod recovery;
