@@ -8,6 +8,7 @@
 #[cfg(all(test, not(feature = "shuttle")))]
 mod audit_tests;
 pub mod format;
+pub(crate) mod fsutil;
 pub(crate) mod recovery;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod regression_tests;

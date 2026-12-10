@@ -40,6 +40,8 @@ pub const FLAG_RELOCATION: u16 = 1 << 0;
 pub const FLAG_INTERNAL: u16 = 1 << 1;
 /// Batch flag marking an uncommitted chunk of a multi-batch WAL GC relocation.
 pub const FLAG_RELOC_PARTIAL: u16 = 1 << 2;
+/// Bitmask of all defined `QWAL` v1 batch header flags.
+pub const WAL_KNOWN_FLAGS: u16 = FLAG_RELOCATION | FLAG_INTERNAL | FLAG_RELOC_PARTIAL;
 
 const ZERO_SECTOR: [u8; SECTOR_SIZE] = [0u8; SECTOR_SIZE];
 
@@ -97,6 +99,9 @@ impl<'a> EncodedBatch<'a> {
         flags: u16,
         groups: Vec<BatchGroupRef<'a>>,
     ) -> io::Result<Self> {
+        if flags & !WAL_KNOWN_FLAGS != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown WAL batch flags"));
+        }
         let group_count = u32::try_from(groups.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many groups in WAL batch"))?;
         let mut subheaders = Vec::with_capacity(groups.len());
@@ -279,10 +284,14 @@ fn has_valid_batch_after(bytes: &[u8], after: usize) -> bool {
         let version_ok = u16_at(rest, 4) == WAL_VERSION;
         let hdr_crc_ok = crc32c::crc32c(&rest[0..32]) == u32_at(rest, 32);
         if magic_ok && version_ok && hdr_crc_ok {
+            let flags = u16_at(rest, 6);
+            let reserved = u32_at(rest, 28);
             let group_count = u32_at(rest, 20) as usize;
             let payload_len = u32_at(rest, 24) as usize;
             let payload_crc = u32_at(rest, 36);
-            if let Some(end) = BATCH_HEADER_LEN.checked_add(payload_len)
+            if flags & !WAL_KNOWN_FLAGS == 0
+                && reserved == 0
+                && let Some(end) = BATCH_HEADER_LEN.checked_add(payload_len)
                 && let Some(trailer_end) = end.checked_add(BATCH_TRAILER_LEN)
                 && let Some(payload) = rest.get(BATCH_HEADER_LEN..end)
                 && rest.get(end..trailer_end) == Some(&WAL_TRAILER[..])
@@ -339,6 +348,10 @@ pub(crate) fn scan_segment_bytes_with_tail(
         }
 
         let flags = u16_at(rest, 6);
+        let reserved = u32_at(rest, 28);
+        if flags & !WAL_KNOWN_FLAGS != 0 || reserved != 0 {
+            return Err(corrupt());
+        }
         let shard_id = ShardId(u32_at(rest, 8));
         let batch_id = u64_at(rest, 12);
         let group_count = u32_at(rest, 20) as usize;
@@ -373,13 +386,6 @@ pub(crate) fn scan_segment_bytes_with_tail(
         }
 
         let Some(groups) = decode_payload(payload, group_count) else {
-            if is_tail
-                && (zero_run < pos + trailer_end
-                    || (has_zero_sector(bytes, pos + SECTOR_SIZE, pos + aligned_end)
-                        && !has_valid_batch_after(bytes, pos + aligned_end)))
-            {
-                break;
-            }
             return Err(corrupt());
         };
         batches.push(ScannedBatch { flags, shard_id, batch_id, groups });
@@ -401,8 +407,19 @@ fn decode_payload(payload: &[u8], group_count: usize) -> Option<Vec<ScannedGroup
         let sub = payload.get(pos..pos.checked_add(GROUP_SUBHEADER_LEN)?)?;
         pos += GROUP_SUBHEADER_LEN;
         let group = GroupId(u64_at(sub, 0));
-        let replace = sub[16] != 0;
-        let removed = sub[17] != 0;
+        let replace = match sub[16] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let removed = match sub[17] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        if u16_at(sub, 18) != 0 {
+            return None;
+        }
         let rec_count = u32_at(sub, 20) as usize;
         let mut records = Vec::with_capacity(rec_count.min(4096));
         for _ in 0..rec_count {

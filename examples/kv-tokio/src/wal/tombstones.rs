@@ -7,6 +7,8 @@ use std::path::Path;
 
 use quepaxa_multi::GroupId;
 
+use super::fsutil::sync_dir;
+
 const TOMBSTONE_MAGIC: [u8; 4] = *b"QTMB";
 const TOMBSTONE_VERSION: u16 = 1;
 const TOMBSTONE_FILE: &str = "tombstones.bin";
@@ -61,6 +63,7 @@ fn decode_tombstones(bytes: &[u8]) -> Option<BTreeSet<GroupId>> {
     }
     if body.get(0..4)? != TOMBSTONE_MAGIC
         || u16::from_le_bytes(body.get(4..6)?.try_into().ok()?) != TOMBSTONE_VERSION
+        || u16::from_le_bytes(body.get(6..8)?.try_into().ok()?) != 0
     {
         return None;
     }
@@ -76,14 +79,4 @@ fn decode_tombstones(bytes: &[u8]) -> Option<BTreeSet<GroupId>> {
         out.insert(GroupId(gid));
     }
     Some(out)
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
 }

@@ -12,9 +12,10 @@ use super::format::{
     BatchGroupRef, EncodedBatch, FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, SECTOR_SIZE,
     WalRecovery, segment_file_name,
 };
+use super::fsutil::{create_dir_durably, sync_dir};
 use super::recovery::{
-    chunk_reloc_groups, create_dir_durably, create_preallocated_segment, scan_segment_for_groups,
-    scrub_failed_write, sync_dir,
+    chunk_reloc_groups, cleanup_stale_tmp_files, create_preallocated_segment, scan_segment_for_groups,
+    scrub_failed_write,
 };
 use super::tombstones::save_tombstones;
 use super::vectored::{self, WalBackend};
@@ -124,6 +125,7 @@ impl<B: WalBackend> WalWriter<B> {
         }
         cfg.gc_segment_threshold = cfg.gc_segment_threshold.max(1);
         create_dir_durably(&cfg.dir)?;
+        cleanup_stale_tmp_files(&cfg.dir)?;
         let mut seg_pin_counts: BTreeMap<u64, usize> = BTreeMap::new();
         for &seq in rec.group_pins.values() {
             *seg_pin_counts.entry(seq).or_insert(0) += 1;
@@ -131,6 +133,7 @@ impl<B: WalBackend> WalWriter<B> {
 
         let mut segments: VecDeque<u64> = rec.segment_seqs.iter().copied().collect();
         let mut segments_created = 0u64;
+        let mut created_initial = false;
         let (head_seq, head_file, head_offset) = if let Some(&last_seq) = segments.back() {
             sync_dir(&cfg.dir)?;
             let path = cfg.dir.join(segment_file_name(last_seq));
@@ -150,10 +153,18 @@ impl<B: WalBackend> WalWriter<B> {
             let file = create_preallocated_segment(&cfg.dir, seq, cfg.segment_size)?;
             segments.push_back(seq);
             segments_created = 1;
+            created_initial = true;
             (seq, file, 0u64)
         };
 
-        backend.register_segment(&head_file)?;
+        if let Err(err) = backend.register_segment(&head_file) {
+            if created_initial {
+                drop(head_file);
+                let _ = fs::remove_file(cfg.dir.join(segment_file_name(head_seq)));
+                let _ = sync_dir(&cfg.dir);
+            }
+            return Err(err);
+        }
         Ok(Self {
             cfg,
             backend,
@@ -470,7 +481,12 @@ impl<B: WalBackend> WalWriter<B> {
     fn rotate_segment(&mut self, min_size: u64) -> io::Result<()> {
         let next_seq = self.head_seq + 1;
         let file = create_preallocated_segment(&self.cfg.dir, next_seq, min_size)?;
-        self.backend.register_segment(&file)?;
+        if let Err(err) = self.backend.register_segment(&file) {
+            drop(file);
+            let _ = fs::remove_file(self.cfg.dir.join(segment_file_name(next_seq)));
+            let _ = sync_dir(&self.cfg.dir);
+            return Err(err);
+        }
         self.head_seq = next_seq;
         self.head_file = file;
         self.head_offset = 0;
