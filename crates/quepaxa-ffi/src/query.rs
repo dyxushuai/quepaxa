@@ -1,11 +1,11 @@
 //! C ABI query, header inspection, and member view accessors over [`qpx_replica`].
 
-use std::{ptr, slice};
+use std::ptr;
 
 use crate::actions::outbound_class;
 use crate::{
-    QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_OK, ffi_guard, invalid, max_slice_len, qpx_replica,
-    set_last_error, valid_const, valid_mut, with,
+    QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_OK, byte_slice, ffi_guard, invalid, qpx_replica, set_last_error,
+    valid_mut, with,
 };
 
 /// Decoded fixed Wire v5 packet header, for multi-group routing without decoding the body.
@@ -32,6 +32,8 @@ pub struct qpx_packet_header {
     pub outbound_class: u8,
     /// Reserved alignment padding (zeroed).
     pub reserved: [u8; 2],
+    /// Sender's incarnation counter (ABI 1.2).
+    pub from_incarnation: u64,
 }
 
 /// One member of the epoch in force as this replica sees it, from [`qpx_member`].
@@ -120,14 +122,9 @@ pub unsafe extern "C" fn qpx_peek_header(bytes: *const u8, len: usize, out: *mut
         if !valid_mut(out) {
             return invalid();
         }
-        let slice = if len == 0 {
-            &[]
-        } else if !valid_const(bytes) || len > max_slice_len::<u8>() {
+        // SAFETY: caller guarantees `bytes` points to `len` readable bytes (or `len == 0`).
+        let Some(slice) = (unsafe { byte_slice(bytes, len) }) else {
             return invalid();
-        } else {
-            // SAFETY: checked non-null (`u8` alignment 1) and within `isize::MAX` bytes;
-            // caller guarantees `len` readable bytes.
-            unsafe { slice::from_raw_parts(bytes, len) }
         };
         let Some(hdr) = quepaxa::peek_header(slice) else {
             return QPX_EMPTY;
@@ -143,6 +140,7 @@ pub unsafe extern "C" fn qpx_peek_header(bytes: *const u8, len: usize, out: *mut
             is_broadcast: u8::from(hdr.is_broadcast()),
             outbound_class: outbound_class(hdr.class()) as u8,
             reserved: [0; 2],
+            from_incarnation: hdr.from_incarnation,
         };
         // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
         unsafe { out.write(view) };
@@ -216,6 +214,23 @@ pub unsafe extern "C" fn qpx_is_idle(h: *mut qpx_replica, out_idle: *mut u8) -> 
         let idle = u8::from(h.drained && h.replica.is_idle());
         // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
         unsafe { out_idle.write(idle) };
+        QPX_OK
+    })
+}
+
+/// Whether this replica is a voting member of the epoch in force at the committed prefix
+/// (ABI 1.2).
+///
+/// # Safety
+/// `h` must be a live handle; `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_is_member(h: *mut qpx_replica, out: *mut bool) -> i32 {
+    if !valid_mut(out) {
+        return invalid();
+    }
+    with(h, |h| {
+        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
+        unsafe { out.write(h.replica.is_member()) };
         QPX_OK
     })
 }

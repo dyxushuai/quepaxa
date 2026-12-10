@@ -1,4 +1,4 @@
-//! C ABI operations, compaction/snapshots, and metrics over [`qpx_replica`].
+//! C ABI operations, compaction, and snapshots over [`qpx_replica`].
 
 use std::ptr;
 use std::slice;
@@ -6,61 +6,9 @@ use std::slice;
 use quepaxa::{NodeId, PersistId, Replica, Slot, Timestamp};
 
 use crate::{
-    QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_IGNORED, QPX_OK, bytes_from, code,
-    ffi_guard, invalid, max_slice_len, mutate, mutate_with, qpx_config, qpx_replica, set_last_error,
-    valid_const, valid_mut, with,
+    QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_IGNORED, QPX_OK, byte_slice, bytes_from, code, init_replica,
+    invalid, max_slice_len, mutate, mutate_with, qpx_config, qpx_replica, valid_const, valid_mut, with,
 };
-
-/// Network messages rejected (malformed, foreign or from non-members).
-pub const QPX_METRIC_MESSAGES_REJECTED: u32 = 1;
-/// Record requests re-sent.
-pub const QPX_METRIC_RETRANSMITS: u32 = 2;
-/// Catch-up requests re-sent.
-pub const QPX_METRIC_CATCH_UP_RETRIES: u32 = 3;
-/// Slots learned as decided.
-pub const QPX_METRIC_SLOTS_DECIDED: u32 = 4;
-/// Own decisions on the leader fast path.
-pub const QPX_METRIC_FAST_PATH_DECISIONS: u32 = 5;
-/// Decided batches that failed to decode.
-pub const QPX_METRIC_CORRUPT_BATCHES: u32 = 6;
-/// Batches forwarded to the leader.
-pub const QPX_METRIC_FORWARDED: u32 = 7;
-/// Own entries proposed directly after the leader was too slow.
-pub const QPX_METRIC_HEDGED: u32 = 8;
-/// Gauge: decided slots held in memory.
-pub const QPX_METRIC_RETAINED_SLOTS: u32 = 9;
-/// Gauge: recorder registers held in memory.
-pub const QPX_METRIC_LIVE_REGISTERS: u32 = 10;
-/// Times this replica stepped aside because a write waited too long on its disk.
-pub const QPX_METRIC_STEPPED_ASIDE: u32 = 11;
-/// Times this replica suspected the member it hands entries to of being silent (ABI 0.10).
-pub const QPX_METRIC_SUSPICIONS: u32 = 12;
-/// Leader-order changes leader placement proposed from this replica (ABI 0.10).
-pub const QPX_METRIC_PLACEMENT_MOVES: u32 = 13;
-/// Gauge: membership epoch in force (ABI 0.10).
-pub const QPX_METRIC_EPOCH: u32 = 14;
-/// Gauge: this replica's position in the leader order in force, 0 when it leads (ABI 0.10).
-pub const QPX_METRIC_LEADER_POSITION: u32 = 15;
-/// Data batches sent to members as their origin, one per member (ABI 0.11).
-pub const QPX_METRIC_DATA_SENT: u32 = 16;
-/// Data batches asked of a holder (ABI 0.11).
-pub const QPX_METRIC_FETCHES: u32 = 17;
-/// Data-batch fetches retried on the next holder (ABI 0.11).
-pub const QPX_METRIC_FETCH_RETRIES: u32 = 18;
-/// Data batches served to a fetching member (ABI 0.11).
-pub const QPX_METRIC_FETCHES_SERVED: u32 = 19;
-/// Record requests held back until referenced content arrived (ABI 0.11).
-pub const QPX_METRIC_PARKED_REQUESTS: u32 = 20;
-/// Gauge: active in-flight slot limit (ABI 0.12).
-pub const QPX_METRIC_IN_FLIGHT_SLOTS: u32 = 21;
-/// Times the online pipeline tuner adjusted `in_flight_slots` (ABI 0.12).
-pub const QPX_METRIC_PIPELINE_ADJUSTMENTS: u32 = 22;
-/// Hedges emitted only because 4 · `hedge_max` elapsed since the forward (ABI 0.13).
-pub const QPX_METRIC_HEDGES_AT_BOUND: u32 = 23;
-/// Forwards sent again because the target had not acknowledged them (ABI 0.13).
-pub const QPX_METRIC_FORWARD_RESENDS: u32 = 24;
-/// Bytes of entries carried by resent forwards (ABI 0.13).
-pub const QPX_METRIC_FORWARD_RESENT_BYTES: u32 = 25;
 
 /// Queues a write; its id is written to `out_id`.
 ///
@@ -218,13 +166,26 @@ pub unsafe extern "C" fn qpx_persisted(h: *mut qpx_replica, now_ns: u64, id: u64
     mutate(h, |r| r.handle(Timestamp(now_ns), quepaxa::Input::Persisted(PersistId(id))))
 }
 
-/// Reports that persist `id` failed; the replica fences itself.
+/// Reports that a storage operation failed; the replica fences itself.
 ///
 /// # Safety
 /// `h` must be a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn qpx_storage_failed(h: *mut qpx_replica, now_ns: u64, _id: u64) -> i32 {
+pub unsafe extern "C" fn qpx_storage_failed(h: *mut qpx_replica, now_ns: u64) -> i32 {
     mutate(h, |r| r.handle(Timestamp(now_ns), quepaxa::Input::StorageFailed))
+}
+
+/// Permanently fences the replica, dropping pending proposals and reads and queuing any
+/// resulting `QPX_ACTION_DROPPED` actions (ABI 1.2).
+///
+/// # Safety
+/// `h` must be a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_fence(h: *mut qpx_replica) -> i32 {
+    mutate(h, |r| {
+        r.fence();
+        Ok(())
+    })
 }
 
 /// Fires timers due at `now_ns`.
@@ -314,6 +275,40 @@ pub unsafe extern "C" fn qpx_compact(
     )
 }
 
+/// Checks whether a snapshot covering slots up to `through` with `state` is valid and
+/// newer than what this replica has already emitted, without mutating the replica or
+/// requiring `qpx_poll` to be drained (ABI 1.2).
+///
+/// # Safety
+/// `h` must be a live handle; `state` must point to `len` readable bytes (or be null when
+/// `len` is 0); `out` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_can_install_snapshot(
+    h: *mut qpx_replica,
+    through: u64,
+    state: *const u8,
+    len: usize,
+    out: *mut bool,
+) -> i32 {
+    if !valid_mut(out) {
+        return invalid();
+    }
+    with(h, |h| {
+        // SAFETY: `state` / `len` validity is checked by `byte_slice`.
+        let Some(state) = (unsafe { byte_slice(state, len) }) else {
+            return invalid();
+        };
+        match h.replica.can_install_snapshot(Slot(through), state) {
+            Ok(can) => {
+                // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
+                unsafe { out.write(can) };
+                QPX_OK
+            }
+            Err(e) => code(e),
+        }
+    })
+}
+
 /// Adopts a snapshot covering slots up to `through`; `QPX_IGNORED` if the replica already
 /// emitted past it (do not rewind the application state in that case).
 ///
@@ -356,24 +351,10 @@ pub unsafe extern "C" fn qpx_recover_new_cluster(
     now_ns: u64,
     out: *mut *mut qpx_replica,
 ) -> i32 {
-    ffi_guard(|| {
-        if !valid_mut(out) || !valid_const(cfg) {
-            return invalid();
-        }
-        // SAFETY: checked non-null and aligned; guaranteed live by the caller.
-        let Some(cfg) = (unsafe { cfg.as_ref() }) else { return invalid() };
+    init_replica(cfg, out, |config| {
         // SAFETY: guaranteed by the caller.
-        let Some(old_state) = (unsafe { bytes_from(old_core_state, old_core_state_len) }) else {
-            return invalid();
-        };
-        match Replica::recover_new_cluster(cfg.config.clone(), Slot(through), old_state, Timestamp(now_ns)) {
-            Ok(replica) => {
-                // SAFETY: checked non-null and aligned above; caller guarantees it is writable.
-                unsafe { out.write(qpx_replica::from_replica(replica)) };
-                QPX_OK
-            }
-            Err(e) => code(e),
-        }
+        let old_state = unsafe { bytes_from(old_core_state, old_core_state_len) }?;
+        Some(Replica::recover_new_cluster(config, Slot(through), old_state, Timestamp(now_ns)))
     })
 }
 
@@ -403,55 +384,6 @@ pub unsafe extern "C" fn qpx_set_in_flight_slots(h: *mut qpx_replica, slots: u32
 pub unsafe extern "C" fn qpx_note_peer_rtt(h: *mut qpx_replica, now_ns: u64, peer: u32, rtt_ns: u64) -> i32 {
     with(h, |h| {
         h.replica.note_peer_rtt(Timestamp(now_ns), NodeId(peer), rtt_ns);
-        QPX_OK
-    })
-}
-
-/// Reads counter or gauge `metric` (`QPX_METRIC_*`, see the Rust `Metrics`) into `out`; an
-/// unknown metric is `QPX_ERR_INVALID_ARGUMENT`.
-///
-/// # Safety
-/// `h` must be a live handle; `out` writable.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn qpx_metric(h: *mut qpx_replica, metric: u32, out: *mut u64) -> i32 {
-    if !valid_mut(out) {
-        return invalid();
-    }
-    with(h, |h| {
-        let m = h.replica.metrics();
-        let v = match metric {
-            QPX_METRIC_MESSAGES_REJECTED => m.messages_rejected,
-            QPX_METRIC_RETRANSMITS => m.retransmits,
-            QPX_METRIC_CATCH_UP_RETRIES => m.catch_up_retries,
-            QPX_METRIC_SLOTS_DECIDED => m.slots_decided,
-            QPX_METRIC_FAST_PATH_DECISIONS => m.fast_path_decisions,
-            QPX_METRIC_CORRUPT_BATCHES => m.corrupt_batches,
-            QPX_METRIC_FORWARDED => m.forwarded,
-            QPX_METRIC_HEDGED => m.hedged,
-            QPX_METRIC_RETAINED_SLOTS => m.retained_slots,
-            QPX_METRIC_LIVE_REGISTERS => m.live_registers,
-            QPX_METRIC_STEPPED_ASIDE => m.stepped_aside,
-            QPX_METRIC_SUSPICIONS => m.suspicions,
-            QPX_METRIC_PLACEMENT_MOVES => m.placement_moves,
-            QPX_METRIC_EPOCH => m.epoch,
-            QPX_METRIC_LEADER_POSITION => m.leader_position,
-            QPX_METRIC_DATA_SENT => m.data_sent,
-            QPX_METRIC_FETCHES => m.fetches,
-            QPX_METRIC_FETCH_RETRIES => m.fetch_retries,
-            QPX_METRIC_FETCHES_SERVED => m.fetches_served,
-            QPX_METRIC_PARKED_REQUESTS => m.parked_requests,
-            QPX_METRIC_IN_FLIGHT_SLOTS => m.in_flight_slots,
-            QPX_METRIC_PIPELINE_ADJUSTMENTS => m.pipeline_adjustments,
-            QPX_METRIC_HEDGES_AT_BOUND => m.hedges_at_bound,
-            QPX_METRIC_FORWARD_RESENDS => m.forward_resends,
-            QPX_METRIC_FORWARD_RESENT_BYTES => m.forward_resent_bytes,
-            _ => {
-                set_last_error(&format!("unknown metric {metric}"));
-                return QPX_ERR_INVALID_ARGUMENT;
-            }
-        };
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out.write(v) };
         QPX_OK
     })
 }

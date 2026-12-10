@@ -10,7 +10,9 @@ use crate::{
     QPX_PERSIST_REPLACE, invalid, qpx_bytes, qpx_replica, valid_mut, with,
 };
 
-/// One action. Borrowed fields stay valid until the next call on the handle.
+/// One action. Borrowed fields stay valid until the next `qpx_poll`, any mutating call,
+/// or `qpx_replica_free` (pure queries and repeated `qpx_action_*` calls do not
+/// invalidate prior borrowed pointers).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct qpx_action {
