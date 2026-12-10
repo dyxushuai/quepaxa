@@ -3,11 +3,11 @@
 mod config;
 mod lifecycle;
 mod step;
+mod tick;
 
 pub use config::{MultiSimConfig, MultiSimReport};
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 use quepaxa::{Config, NodeId, ProposalId, Slot, Timestamp};
@@ -16,55 +16,52 @@ use quepaxa_multi::{
     ShardId, SnapshotBudget, SnapshotPermitId, balanced_leader_order, shard_for_group,
 };
 
+use crate::disk::TornTail;
 use crate::kv::State;
 use crate::multi_invariants::{MultiGroupOracle, check_shard_invariants};
 use crate::rng::SplitMix64;
+use crate::sim_core::{Clock, Faults, MS};
 
-pub(crate) const MS: u64 = 1_000_000;
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SnapshotDoneEvent {
+    pub(crate) node: usize,
+    pub(crate) shard: usize,
+    pub(crate) generation: u64,
+    pub(crate) group: GroupId,
+    pub(crate) permit_id: SnapshotPermitId,
+    pub(crate) snap: GroupSnap,
+}
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum MultiEvent {
-    Deliver {
-        to_node: usize,
-        bytes: Bytes,
-    },
-    PersistDone {
-        node: usize,
-        shard: usize,
-        generation: u64,
-        batch_id: BatchPersistId,
-        fail: bool,
-    },
-    Timer {
-        node: usize,
-        shard: usize,
-        generation: u64,
-        at: u64,
-    },
-    SnapshotDone {
-        node: usize,
-        shard: usize,
-        generation: u64,
-        group: GroupId,
-        permit_id: SnapshotPermitId,
-        through: Slot,
-        core: Bytes,
-        state: State,
-    },
-    Restart {
-        node: usize,
-    },
-    Blackout {
-        targets: Vec<usize>,
-    },
+    Deliver { to_node: usize, bytes: Bytes },
+    PersistDone { node: usize, shard: usize, generation: u64, batch_id: BatchPersistId, fail: bool },
+    Timer { node: usize, shard: usize, generation: u64, at: u64 },
+    SnapshotDone(SnapshotDoneEvent),
+    Restart { node: usize },
+    Blackout { targets: Vec<usize> },
     Tick,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct GroupSnap {
     pub(crate) through: Slot,
     pub(crate) core: Bytes,
     pub(crate) state: State,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SplitScript {
+    #[default]
+    Idle,
+    Splitting {
+        child: GroupId,
+    },
+    SplitDone {
+        child: GroupId,
+    },
+    Merging,
+    Done,
 }
 
 pub(crate) struct SimNode {
@@ -79,7 +76,7 @@ pub(crate) struct SimNode {
     pub(crate) pending_batches: BTreeMap<(usize, BatchPersistId), PersistBatch>,
     pub(crate) buffered_persists: BTreeMap<(usize, BatchPersistId), PersistBatch>,
     pub(crate) has_persisted_group: BTreeSet<GroupId>,
-    pub(crate) torn_tail_streams: BTreeMap<GroupId, (Vec<u8>, Bytes)>,
+    pub(crate) torn_tails: BTreeMap<GroupId, TornTail>,
     pub(crate) timer_at: Vec<Option<Timestamp>>,
     pub(crate) snapshots: BTreeMap<GroupId, GroupSnap>,
     pub(crate) snapshot_budget: SnapshotBudget,
@@ -91,43 +88,32 @@ pub(crate) struct SimNode {
     pub(crate) pending_replace_snaps: BTreeMap<(GroupId, quepaxa::PersistId), GroupSnap>,
 }
 
-/// Deterministic multi-group simulator driving real [`MultiShard`] instances.
-pub struct MultiSim {
+pub(crate) struct MultiState {
     pub(crate) cfg: MultiSimConfig,
     pub(crate) rng: SplitMix64,
-    pub(crate) now: u64,
-    pub(crate) seq: u64,
     pub(crate) next_tag: u64,
-    pub(crate) queue: BinaryHeap<Reverse<(u64, u64, MultiEvent)>>,
     pub(crate) nodes: Vec<SimNode>,
-    pub(crate) cut: BTreeSet<usize>,
-    pub(crate) directed_cut: BTreeSet<(usize, usize)>,
-    pub(crate) faults_on: bool,
+    pub(crate) faults: Faults,
     pub(crate) oracle: MultiGroupOracle,
     pub(crate) group_members: BTreeMap<GroupId, Vec<NodeId>>,
-    pub(crate) c_split_phase: u8,
-    pub(crate) split_child: Option<GroupId>,
-    pub(crate) compact_recommendations: u64,
-    pub(crate) snapshots_installed: u64,
-    pub(crate) splits_completed: u64,
-    pub(crate) merges_completed: u64,
-    pub(crate) groups_retired: u64,
-    pub(crate) timer_wakeups: u64,
-    pub(crate) crashes: u64,
-    pub(crate) storage_failures: u64,
-    pub(crate) unknown_group_msgs: u64,
-    pub(crate) ooo_persist_probed: u64,
-    pub(crate) blackouts: u64,
-    pub(crate) torn_tails_recovered: u64,
+    pub(crate) split_script: SplitScript,
+    pub(crate) touched_nodes: u64,
+    pub(crate) report: MultiSimReport,
+}
+
+/// Deterministic multi-group simulator driving real [`MultiShard`] instances.
+pub struct MultiSim {
+    clock: Clock<MultiEvent>,
+    st: MultiState,
 }
 
 impl std::fmt::Debug for MultiSim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MultiSim")
-            .field("seed", &self.cfg.seed)
-            .field("nodes", &self.nodes.len())
-            .field("shards_per_node", &self.cfg.shards_per_node)
-            .field("now", &self.now)
+            .field("seed", &self.st.cfg.seed)
+            .field("nodes", &self.st.nodes.len())
+            .field("shards_per_node", &self.st.cfg.shards_per_node)
+            .field("now", &self.clock.now)
             .finish_non_exhaustive()
     }
 }
@@ -137,17 +123,19 @@ impl MultiSim {
     ///
     /// # Panics
     ///
-    /// Panics if `cfg.nodes == 0` or `cfg.shards_per_node == 0` or initial group specs fail validation.
+    /// Panics if `cfg.nodes == 0`, `cfg.shards_per_node == 0`, total nodes exceed 64,
+    /// or initial group specs fail validation.
     #[must_use]
     pub fn new(cfg: MultiSimConfig) -> Self {
         assert!(cfg.nodes > 0, "MultiSimConfig::nodes must be positive");
         assert!(cfg.shards_per_node > 0, "MultiSimConfig::shards_per_node must be positive");
         let total_nodes = cfg.nodes + cfg.observer_nodes;
+        assert!(total_nodes <= 64, "MultiSim supports at most 64 nodes (got {total_nodes})");
         let rng = SplitMix64::new(cfg.seed ^ 0x517c_c1b7_2722_0a95);
         let mut nodes = Vec::with_capacity(total_nodes);
         for _ in 0..total_nodes {
             let shards = (0..cfg.shards_per_node)
-                .map(|s| MultiShard::new(Self::shard_cfg(&cfg, s)).expect("valid MultiShardConfig"))
+                .map(|s| MultiShard::new(MultiState::shard_cfg(&cfg, s)).expect("valid MultiShardConfig"))
                 .collect();
             nodes.push(SimNode {
                 shards,
@@ -160,7 +148,7 @@ impl MultiSim {
                 pending_batches: BTreeMap::new(),
                 buffered_persists: BTreeMap::new(),
                 has_persisted_group: BTreeSet::new(),
-                torn_tail_streams: BTreeMap::new(),
+                torn_tails: BTreeMap::new(),
                 timer_at: vec![None; cfg.shards_per_node],
                 snapshots: BTreeMap::new(),
                 snapshot_budget: SnapshotBudget::new(cfg.snapshot_budget),
@@ -170,55 +158,121 @@ impl MultiSim {
             });
         }
 
-        let mut sim = Self {
+        let faults = Faults::new(cfg.directed_cuts.clone());
+        let mut clock = Clock::new();
+        let mut st = MultiState {
             rng,
-            now: 0,
-            seq: 0,
             next_tag: 0,
-            queue: BinaryHeap::new(),
             nodes,
-            cut: BTreeSet::new(),
-            directed_cut: BTreeSet::new(),
-            faults_on: true,
+            faults,
             oracle: MultiGroupOracle::new(total_nodes),
             group_members: BTreeMap::new(),
-            c_split_phase: 0,
-            split_child: None,
-            compact_recommendations: 0,
-            snapshots_installed: 0,
-            splits_completed: 0,
-            merges_completed: 0,
-            groups_retired: 0,
-            timer_wakeups: 0,
-            crashes: 0,
-            storage_failures: 0,
-            unknown_group_msgs: 0,
-            ooo_persist_probed: 0,
-            blackouts: 0,
-            torn_tails_recovered: 0,
+            split_script: SplitScript::Idle,
+            touched_nodes: 0,
+            report: MultiSimReport::default(),
             cfg,
         };
 
-        let voting_members: Vec<NodeId> = (0..sim.cfg.nodes).map(|i| NodeId(i as u32)).collect();
-        for g in 1..=(sim.cfg.groups as u64) {
+        let voting_members: Vec<NodeId> = (0..st.cfg.nodes).map(|i| NodeId(i as u32)).collect();
+        for g in 1..=(st.cfg.groups as u64) {
             let gid = GroupId(g);
             let priority = if g == 1 { GroupPriority::High } else { GroupPriority::Normal };
-            sim.create_cluster_group(gid, &voting_members, priority);
+            st.create_cluster_group(&mut clock, gid, &voting_members, priority);
         }
-        if let Some(absent) = sim.cfg.absent_node
-            && absent < sim.nodes.len()
+        if let Some(absent) = st.cfg.absent_node
+            && absent < st.nodes.len()
         {
-            sim.cut.insert(absent);
+            st.faults.cut.insert(absent);
         }
-        if sim.cfg.fault_phase_ms > 0 {
-            for (at, targets) in sim.cfg.blackouts.clone() {
-                sim.push(at * MS, MultiEvent::Blackout { targets });
+        if st.cfg.fault_phase_ms > 0 {
+            for (at, targets) in st.cfg.blackouts.clone() {
+                clock.push(at * MS, MultiEvent::Blackout { targets });
             }
-            sim.push(sim.cfg.tick_ms * MS, MultiEvent::Tick);
+            clock.push(st.cfg.tick_ms * MS, MultiEvent::Tick);
         }
-        sim
+        Self { clock, st }
     }
 
+    /// Creates `gid` across all voting and observer nodes with balanced `leader_order`.
+    pub fn create_cluster_group(&mut self, gid: GroupId, members: &[NodeId], priority: GroupPriority) {
+        self.st.create_cluster_group(&mut self.clock, gid, members, priority);
+    }
+
+    /// Returns a reference to `(node, shard_idx)`'s [`MultiShard`].
+    #[must_use]
+    pub fn shard(&self, node: usize, shard_idx: usize) -> &MultiShard {
+        &self.st.nodes[node].shards[shard_idx]
+    }
+
+    /// Returns a mutable reference to `(node, shard_idx)`'s [`MultiShard`].
+    pub fn shard_mut(&mut self, node: usize, shard_idx: usize) -> &mut MultiShard {
+        &mut self.st.nodes[node].shards[shard_idx]
+    }
+
+    /// Executes the full simulation (fault phase + heal + settle phase) and validates invariants.
+    ///
+    /// # Errors
+    ///
+    /// Returns an invariant or liveness failure message if any safety or linearizability check fails.
+    pub fn run(mut self) -> Result<MultiSimReport, String> {
+        let fault_end = self.st.cfg.fault_phase_ms * MS;
+        let settle_end = fault_end + self.st.cfg.settle_phase_ms * MS;
+
+        self.clock.run_until(fault_end, false, &mut self.st, |clock, st, ev| {
+            st.dispatch(clock, ev)?;
+            Ok(false)
+        })?;
+        self.st.heal_and_stop_faults(fault_end, &mut self.clock)?;
+        self.clock.run_until(settle_end, true, &mut self.st, |clock, st, ev| {
+            st.dispatch(clock, ev)?;
+            Ok(false)
+        })?;
+
+        self.st.oracle.check_all()?;
+        self.st.check_all_shards()?;
+        Ok(self.st.finish_report())
+    }
+
+    /// Runs only until all live shards converge to idle or `max_ms` elapses.
+    ///
+    /// # Errors
+    ///
+    /// Returns any invariant error encountered while settling.
+    pub fn settle_until_idle(&mut self, max_ms: u64) -> Result<(), String> {
+        self.st.faults.heal();
+        let limit = self.clock.now + max_ms * MS;
+        self.clock.run_until(limit, true, &mut self.st, |clock, st, ev| {
+            st.dispatch(clock, ev)?;
+            Ok(st.all_shards_idle())
+        })?;
+        self.st.oracle.check_all()
+    }
+
+    /// Advances virtual time by `duration_ms` without injecting traffic and returns timer wakeups fired.
+    ///
+    /// # Errors
+    ///
+    /// Returns any invariant violation triggered while checking idle shards.
+    pub fn check_idle_window(&mut self, duration_ms: u64) -> Result<u64, String> {
+        let before = self.st.report.timer_wakeups;
+        let end = self.clock.now + duration_ms * MS;
+        self.clock.run_until(end, true, &mut self.st, |clock, st, ev| {
+            st.dispatch(clock, ev)?;
+            Ok(false)
+        })?;
+        self.clock.now = self.clock.now.max(end);
+        self.st.check_all_shards()?;
+        Ok(self.st.report.timer_wakeups - before)
+    }
+
+    /// Whether every shard on every non-crashed node reports `is_idle() == true`.
+    #[must_use]
+    pub fn all_shards_idle(&self) -> bool {
+        self.st.all_shards_idle()
+    }
+}
+
+impl MultiState {
     pub(crate) fn shard_cfg(cfg: &MultiSimConfig, shard_idx: usize) -> MultiShardConfig {
         let mut sc = MultiShardConfig::new(ShardId(shard_idx as u32), cfg.shards_per_node);
         sc.max_ops_per_group_turn = cfg.max_ops_per_group_turn;
@@ -230,151 +284,73 @@ impl MultiSim {
         sc
     }
 
-    /// Creates `gid` across all voting and observer nodes with balanced `leader_order`.
-    pub fn create_cluster_group(&mut self, gid: GroupId, members: &[NodeId], priority: GroupPriority) {
+    pub(crate) fn build_group_spec(
+        &mut self,
+        gid: GroupId,
+        node_idx: usize,
+        members: &[NodeId],
+        order: &[NodeId],
+        priority: GroupPriority,
+    ) -> GroupSpec {
+        let mut seed = [0u8; 32];
+        for chunk in seed.as_chunks_mut::<8>().0 {
+            chunk.copy_from_slice(&self.rng.next_u64().to_le_bytes());
+        }
+        let mut rcfg = Config::new(gid.to_cluster_id(), NodeId(node_idx as u32), members.to_vec(), seed);
+        rcfg.leader_order = order.to_vec();
+        rcfg.max_batch_bytes = 4096;
+        rcfg.max_message_bytes = 2 * 4096 + 1024;
+        let role = if node_idx < self.cfg.nodes {
+            GroupRole::Voter
+        } else {
+            rcfg.follow_interval = Some(rcfg.retransmit_interval);
+            GroupRole::Observer
+        };
+        let mut spec = GroupSpec::new(gid, rcfg);
+        spec.role = role;
+        spec.priority = priority;
+        spec
+    }
+
+    pub(crate) fn create_cluster_group(
+        &mut self,
+        clock: &mut Clock<MultiEvent>,
+        gid: GroupId,
+        members: &[NodeId],
+        priority: GroupPriority,
+    ) {
         let order = balanced_leader_order(gid, members);
         self.group_members.insert(gid, members.to_vec());
         self.oracle.ensure_group(gid);
         let shard_idx = shard_for_group(gid, self.cfg.shards_per_node);
 
         for node_idx in 0..self.nodes.len() {
-            let mut seed = [0u8; 32];
-            for chunk in seed.as_chunks_mut::<8>().0 {
-                chunk.copy_from_slice(&self.rng.next_u64().to_le_bytes());
-            }
-            let mut rcfg = Config::new(gid.to_cluster_id(), NodeId(node_idx as u32), members.to_vec(), seed);
-            rcfg.leader_order = order.clone();
-            rcfg.max_batch_bytes = 4096;
-            rcfg.max_message_bytes = 2 * 4096 + 1024;
-            let role = if node_idx < self.cfg.nodes {
-                GroupRole::Voter
-            } else {
-                rcfg.follow_interval = Some(rcfg.retransmit_interval);
-                GroupRole::Observer
-            };
-            let mut spec = GroupSpec::new(gid, rcfg);
-            spec.role = role;
-            spec.priority = priority;
+            let spec = self.build_group_spec(gid, node_idx, members, &order, priority);
             self.nodes[node_idx].live_specs.insert(gid, spec.clone());
             self.nodes[node_idx].wal.entry(gid).or_default();
             if !self.nodes[node_idx].crashed {
                 self.nodes[node_idx].shards[shard_idx]
-                    .create_group(Timestamp(self.now), spec)
+                    .create_group(Timestamp(clock.now), spec)
                     .expect("create_group");
-                self.drain_shard(node_idx, shard_idx);
+                self.drain_shard(clock, node_idx, shard_idx).expect("drain after create_group");
             }
         }
     }
 
-    /// Returns a reference to `(node, shard_idx)`'s [`MultiShard`].
-    #[must_use]
-    pub fn shard(&self, node: usize, shard_idx: usize) -> &MultiShard {
-        &self.nodes[node].shards[shard_idx]
-    }
-
-    /// Returns a mutable reference to `(node, shard_idx)`'s [`MultiShard`].
-    pub fn shard_mut(&mut self, node: usize, shard_idx: usize) -> &mut MultiShard {
-        &mut self.nodes[node].shards[shard_idx]
-    }
-
-    /// Executes the full simulation (fault phase + heal + settle phase) and validates invariants.
-    ///
-    /// # Errors
-    ///
-    /// Returns an invariant or liveness failure message if any safety or linearizability check fails.
-    pub fn run(mut self) -> Result<MultiSimReport, String> {
-        let fault_end = self.cfg.fault_phase_ms * MS;
-        let settle_end = fault_end + self.cfg.settle_phase_ms * MS;
-
-        while let Some(&Reverse((at, _, _))) = self.queue.peek() {
-            if at >= fault_end && self.faults_on {
-                self.heal_and_stop_faults(fault_end)?;
-            }
-            if at > settle_end {
-                break;
-            }
-            let Reverse((at, _, ev)) = self.queue.pop().expect("peeked");
-            self.now = self.now.max(at);
-            self.dispatch(ev)?;
-        }
-
-        if self.faults_on {
-            self.heal_and_stop_faults(fault_end)?;
-            while let Some(&Reverse((at, _, _))) = self.queue.peek() {
-                if at > settle_end {
-                    break;
-                }
-                let Reverse((at, _, ev)) = self.queue.pop().expect("peeked");
-                self.now = self.now.max(at);
-                self.dispatch(ev)?;
-            }
-        }
-
-        self.oracle.check_all()?;
-        for node in &self.nodes {
-            for shard in &node.shards {
-                check_shard_invariants(shard)?;
-            }
-        }
-        Ok(self.build_report())
-    }
-
-    /// Runs only until all live shards converge to idle or `max_ms` elapses.
-    ///
-    /// # Errors
-    ///
-    /// Returns any invariant error encountered while settling.
-    pub fn settle_until_idle(&mut self, max_ms: u64) -> Result<(), String> {
-        self.faults_on = false;
-        self.cut.clear();
-        self.directed_cut.clear();
-        let limit = self.now + max_ms * MS;
-        while let Some(&Reverse((at, _, _))) = self.queue.peek() {
-            if at > limit {
-                break;
-            }
-            let Reverse((at, _, ev)) = self.queue.pop().expect("peeked");
-            self.now = self.now.max(at);
-            self.dispatch(ev)?;
-            if self.all_shards_idle() {
-                break;
-            }
-        }
-        self.oracle.check_all()
-    }
-
-    /// Advances virtual time by `duration_ms` without injecting traffic and returns timer wakeups fired.
-    ///
-    /// # Errors
-    ///
-    /// Returns any invariant violation triggered while checking idle shards.
-    pub fn check_idle_window(&mut self, duration_ms: u64) -> Result<u64, String> {
-        let before = self.timer_wakeups;
-        let end = self.now + duration_ms * MS;
-        while let Some(&Reverse((at, _, _))) = self.queue.peek() {
-            if at > end {
-                break;
-            }
-            let Reverse((at, _, ev)) = self.queue.pop().expect("peeked");
-            self.now = self.now.max(at);
-            self.dispatch(ev)?;
-        }
-        self.now = self.now.max(end);
-        for node in &self.nodes {
-            for shard in &node.shards {
-                check_shard_invariants(shard)?;
-            }
-        }
-        Ok(self.timer_wakeups - before)
-    }
-
-    /// Whether every shard on every non-crashed node reports `is_idle() == true`.
-    #[must_use]
-    pub fn all_shards_idle(&self) -> bool {
+    pub(crate) fn all_shards_idle(&self) -> bool {
         self.nodes.iter().all(|n| !n.crashed && n.shards.iter().all(MultiShard::is_idle))
     }
 
-    fn build_report(&self) -> MultiSimReport {
+    pub(crate) fn check_all_shards(&self) -> Result<(), String> {
+        for (nidx, node) in self.nodes.iter().enumerate() {
+            for shard in &node.shards {
+                check_shard_invariants(shard).map_err(|e| format!("node {nidx}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_report(mut self) -> MultiSimReport {
         let mut shard_fps = Vec::new();
         let mut metrics_fps = Vec::new();
         let mut persist_batches = 0u64;
@@ -398,28 +374,15 @@ impl MultiSim {
             }
         }
 
-        MultiSimReport {
-            fingerprint: fp,
-            shard_fingerprints: shard_fps,
-            metrics_fingerprints: metrics_fps,
-            commits_total: self.oracle.total_committed_slots(),
-            reads_total: self.oracle.total_reads(),
-            persist_batches,
-            persist_groups_coalesced: persist_groups,
-            malformed_dropped: malformed,
-            tombstone_drops: tombstone,
-            unknown_group_msgs: self.unknown_group_msgs,
-            compact_recommendations: self.compact_recommendations,
-            snapshots_installed: self.snapshots_installed,
-            splits_completed: self.splits_completed,
-            merges_completed: self.merges_completed,
-            groups_retired: self.groups_retired,
-            timer_wakeups: self.timer_wakeups,
-            crashes: self.crashes,
-            storage_failures: self.storage_failures,
-            ooo_persist_probed: self.ooo_persist_probed,
-            blackouts: self.blackouts,
-            torn_tails_recovered: self.torn_tails_recovered,
-        }
+        self.report.fingerprint = fp;
+        self.report.shard_fingerprints = shard_fps;
+        self.report.metrics_fingerprints = metrics_fps;
+        self.report.commits_total = self.oracle.total_committed_slots();
+        self.report.reads_total = self.oracle.total_reads();
+        self.report.persist_batches = persist_batches;
+        self.report.persist_groups_coalesced = persist_groups;
+        self.report.malformed_dropped = malformed;
+        self.report.tombstone_drops = tombstone;
+        self.report
     }
 }

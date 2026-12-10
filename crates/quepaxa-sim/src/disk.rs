@@ -3,6 +3,91 @@
 use bytes::Bytes;
 use quepaxa::{Config, Error, Replica, Timestamp};
 
+use crate::rng::SplitMix64;
+
+/// A simulated byte-level torn or corrupt trailing WAL frame paired with its unstripped tail.
+#[derive(Clone, Debug)]
+pub struct TornTail {
+    /// Byte stream containing `prefix` followed by the torn or corrupt trailing frame.
+    pub stream: Vec<u8>,
+    /// Unstripped trailing record bytes that direct recovery must reject as `CorruptRecord`.
+    pub unstripped_tail: Bytes,
+}
+
+/// Injects either a truncated trailing frame or a bit-flipped trailing frame after `prefix`.
+#[must_use]
+pub fn tear(rng: &mut SplitMix64, prefix: &[Bytes], torn_bytes: &Bytes) -> TornTail {
+    let (stream, unstripped_tail) = if rng.below(2) == 0 && torn_bytes.len() > 1 {
+        let cut_bytes = 1 + rng.below((torn_bytes.len() - 1) as u64) as usize;
+        (encode_with_torn_tail(prefix, torn_bytes, 4 + cut_bytes), torn_bytes.slice(..cut_bytes))
+    } else {
+        let pos = rng.below(torn_bytes.len() as u64) as usize;
+        let mut bad = torn_bytes.to_vec();
+        bad[pos] ^= 0x5A;
+        let bad = Bytes::from(bad);
+        (encode_with_torn_tail(prefix, &bad, 4 + bad.len()), bad)
+    };
+    TornTail { stream, unstripped_tail }
+}
+
+impl TornTail {
+    /// Verifies that unstripped recovery rejects `unstripped_tail` with `CorruptRecord` at
+    /// `prefix.len()`, and that byte-log recovery recovers `prefix` verbatim.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if the unstripped tail is accepted or recovery alters `prefix`.
+    pub fn verify(self, cfg: &Config, prefix: &[Bytes], now: Timestamp) -> Result<(), String> {
+        self.verify_with(
+            cfg,
+            prefix,
+            now,
+            |recs| Replica::new(cfg.clone(), recs, now).map(|_| ()),
+            |err, expected_idx| matches!(err, Error::CorruptRecord { index } if *index == expected_idx),
+        )
+    }
+
+    /// Verifies torn-tail rejection using a custom recovery closure (e.g. `MultiShard::recover_group`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error description if the unstripped tail is not rejected at `prefix.len()` or
+    /// byte-log recovery alters `prefix`.
+    pub fn verify_with<E: core::fmt::Debug>(
+        self,
+        cfg: &Config,
+        prefix: &[Bytes],
+        now: Timestamp,
+        recover: impl FnOnce(Vec<Bytes>) -> Result<(), E>,
+        is_corrupt_at: impl FnOnce(&E, usize) -> bool,
+    ) -> Result<(), String> {
+        let expected_idx = prefix.len();
+        let mut combined = prefix.to_vec();
+        combined.push(self.unstripped_tail);
+        check_unstripped_rejected(expected_idx, recover(combined), is_corrupt_at)?;
+        let recovered = recover_byte_log(cfg, &self.stream, now)
+            .map_err(|e| format!("torn tail recovery failed: {e}"))?;
+        if recovered != prefix {
+            return Err("torn tail recovery altered committed prefix".to_string());
+        }
+        Ok(())
+    }
+}
+
+fn check_unstripped_rejected<E: core::fmt::Debug>(
+    expected_idx: usize,
+    res: Result<(), E>,
+    is_corrupt_at: impl FnOnce(&E, usize) -> bool,
+) -> Result<(), String> {
+    match res {
+        Err(ref e) if is_corrupt_at(e, expected_idx) => Ok(()),
+        Err(other) => Err(format!("expected CorruptRecord {{ index: {expected_idx} }}, got {other:?}")),
+        Ok(()) => {
+            Err(format!("Replica::new unexpectedly accepted torn/corrupt tail at index {expected_idx}"))
+        }
+    }
+}
+
 /// Encodes durable `Record` frames into a length-prefixed byte stream (`[len: u32 LE][bytes]`).
 #[must_use]
 pub fn encode_byte_log(records: &[Bytes]) -> Vec<u8> {
@@ -89,9 +174,9 @@ pub fn assert_unstripped_tail_rejected(
     let expected_idx = prefix.len();
     let mut combined = prefix.to_vec();
     combined.push(bad_tail);
-    match Replica::new(cfg.clone(), combined, now) {
-        Err(Error::CorruptRecord { index }) if index == expected_idx => Ok(()),
-        Err(other) => Err(format!("expected CorruptRecord {{ index: {expected_idx} }}, got {other:?}")),
-        Ok(_) => Err(format!("Replica::new unexpectedly accepted torn/corrupt tail at index {expected_idx}")),
-    }
+    check_unstripped_rejected(
+        expected_idx,
+        Replica::new(cfg.clone(), combined, now).map(|_| ()),
+        |e, idx| matches!(e, Error::CorruptRecord { index } if *index == idx),
+    )
 }
