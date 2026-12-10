@@ -12,9 +12,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc as tmpsc;
 use tokio_rustls::TlsConnector;
 
-use super::router::{InboundRouter, ShardRouter, send_outbound_batch};
+use super::router::{InboundRouter, InboundSink, ShardRouter, send_outbound_batch};
 use super::tcp::{inbound_routed_checked, outbound_bulk_tracked, peer_link};
-use super::tcp_net::spawn_tcp_inbound_routed;
+use super::tcp_net::{
+    InboundPolicy, spawn_tcp_inbound_routed, spawn_tcp_inbound_with_peers, spawn_tcp_inbound_with_policy,
+};
 use super::tests::build_test_mtls;
 use super::{
     BulkItem, PeerFrame, Peers, PriorityRx, QXTP_LEN, StreamRole, dial_tcp, encode_preface, quic, read_frame,
@@ -434,4 +436,146 @@ async fn tcp_hello_rejects_oversized_length_immediately_without_allocating() {
         assert!(rx.try_recv().is_err());
         drop(server);
     }
+}
+
+#[tokio::test]
+async fn quic_lane_open_failure_exits_when_rx_closed() {
+    use quinn::crypto::rustls::QuicServerConfig;
+    use quinn::{Endpoint, ServerConfig, TransportConfig};
+
+    let cfgs = build_test_mtls("quic-leak", &[0, 1]);
+    let (tls0, tls1) = (&cfgs[0], &cfgs[1]);
+    let (_, client_cfg) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls0).unwrap();
+    let (ep0, _) = quic::bind_endpoint("127.0.0.1:0".parse().unwrap(), tls0).unwrap();
+
+    // Server refuses all uni streams (`max_concurrent_uni_streams = 0`), then closes the connection
+    // so client `QuicRoleWriter::open` fails while `rx` is already closed.
+    let quic_server = QuicServerConfig::try_from(tls1.server.clone()).unwrap();
+    let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server));
+    let mut tcfg = TransportConfig::default();
+    tcfg.max_concurrent_uni_streams(0u32.into());
+    server_cfg.transport_config(Arc::new(tcfg));
+    let ep1 = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr1 = ep1.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        if let Some(inc) = ep1.accept().await
+            && let Ok(conn) = inc.await
+        {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            conn.close(0u32.into(), b"no streams");
+        }
+    });
+
+    let (tx, rx) = tmpsc::channel(2);
+    tx.send(PeerFrame::SnapshotRequest).await.unwrap();
+    let tls0_owned = tls0.clone();
+    let task = tokio::spawn(async move {
+        quic::test_run_quic_lane(&ep0, &client_cfg, &tls0_owned, addr1, rx).await;
+    });
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("QUIC lane task must exit cleanly on open failure when rx is closed")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn m4_pre_auth_flood_per_ip_cap_and_reserved_peer_slots() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tmpsc::channel(16);
+    let policy = InboundPolicy {
+        max_total: 6,
+        max_pre_auth: 4,
+        max_pre_auth_per_ip: 2,
+        pre_auth_timeout: Duration::from_millis(120),
+        reserved_per_peer: 2,
+        idle_timeout: Duration::from_secs(10),
+    };
+    spawn_tcp_inbound_with_policy(listener, InboundRouter::Single(tx), None, [1], policy);
+
+    // 1. Per-source-IP pre-auth cap (2): 3rd silent pre-auth connection from 127.0.0.1 is dropped.
+    let s1 = TcpStream::connect(addr).await.unwrap();
+    let s2 = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut s3 = TcpStream::connect(addr).await.unwrap();
+    let mut one = [0u8; 1];
+    let res = tokio::time::timeout(Duration::from_millis(500), s3.read(&mut one)).await.unwrap();
+    assert!(matches!(res, Ok(0) | Err(_)), "3rd pre-auth conn from same IP must be rejected: {res:?}");
+
+    // 2. Pre-auth timeout drops silent connections s1/s2 and frees their pre-auth slots.
+    let mut s1 = s1;
+    let mut s2 = s2;
+    for (idx, sock) in [&mut s1, &mut s2].into_iter().enumerate() {
+        let r = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut one)).await.unwrap();
+        assert!(matches!(r, Ok(0) | Err(_)), "stalled pre-auth conn #{idx} must time out: {r:?}");
+    }
+    drop((s1, s2, s3));
+
+    // 3. Saturate all 4 shared authenticated slots (6 total - 2 reserved for peer 1) with peer 999.
+    async fn send_hello(s: &mut TcpStream, id: u32) {
+        let mut buf = Vec::with_capacity(16);
+        buf.extend_from_slice(&encode_preface(StreamRole::TcpPeer));
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&id.to_le_bytes());
+        s.write_all(&buf).await.unwrap();
+    }
+    let mut unknown_conns = Vec::new();
+    for _ in 0..4 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        send_hello(&mut s, 999).await;
+        unknown_conns.push(s);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // A 5th unknown peer (999) cannot steal peer 1's reserved slots and is closed.
+    let mut extra_unknown = TcpStream::connect(addr).await.unwrap();
+    send_hello(&mut extra_unknown, 999).await;
+    let r = tokio::time::timeout(Duration::from_millis(500), extra_unknown.read(&mut one)).await.unwrap();
+    assert!(matches!(r, Ok(0) | Err(_)), "unknown peer must not take reserved slot: {r:?}");
+
+    // Configured peer 1 still connects via its dedicated reserved slot and delivers frames.
+    let mut peer1 = TcpStream::connect(addr).await.unwrap();
+    send_hello(&mut peer1, 1).await;
+    let hdr = PeerFrame::SnapshotRequest.wire_header();
+    peer1.write_all(&hdr).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(ev, crate::node::Ev::Peer { from: 1, frame: PeerFrame::SnapshotRequest }));
+    drop((unknown_conns, extra_unknown, peer1));
+}
+
+#[tokio::test]
+async fn m4_spawn_tcp_inbound_with_peers_and_inbound_sink_work() {
+    struct TestSink(tmpsc::Sender<(u32, PeerFrame)>);
+    impl InboundSink for TestSink {
+        async fn deliver(&self, from: u32, frame: PeerFrame) -> bool {
+            self.0.send((from, frame)).await.is_ok()
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tmpsc::channel(4);
+    spawn_tcp_inbound_with_peers(listener, InboundRouter::Single(tx), None, [7]);
+
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&encode_preface(StreamRole::TcpPeer));
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&7u32.to_le_bytes());
+    buf.extend_from_slice(&PeerFrame::SnapshotRequest.wire_header());
+    s.write_all(&buf).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+    assert!(matches!(ev, crate::node::Ev::Peer { from: 7, frame: PeerFrame::SnapshotRequest }));
+
+    let (client, server) = tokio::io::duplex(256);
+    let (stx, mut srx) = tmpsc::channel(4);
+    let task = tokio::spawn(super::tcp::inbound_sink(client, TestSink(stx)));
+    let mut server = server;
+    server.write_all(&buf).await.unwrap();
+    drop(server);
+    let got = tokio::time::timeout(Duration::from_secs(2), srx.recv()).await.unwrap().unwrap();
+    assert_eq!(got, (7, PeerFrame::SnapshotRequest));
+    task.await.unwrap();
 }

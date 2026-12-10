@@ -86,7 +86,7 @@ impl ShardRouter {
 /// connection/stream peer `from`; non-`Msg` frames and unparseable frames pass through for
 /// downstream protocol validation.
 #[must_use]
-pub(crate) fn peer_frame_matches_sender(from: u32, frame: &PeerFrame) -> bool {
+pub fn peer_frame_matches_sender(from: u32, frame: &PeerFrame) -> bool {
     let PeerFrame::Msg(f) = frame else {
         return true;
     };
@@ -96,6 +96,28 @@ pub(crate) fn peer_frame_matches_sender(from: u32, frame: &PeerFrame) -> bool {
         quepaxa::peek_header(&f.to_bytes())
     };
     hdr.is_none_or(|h| h.from.0 == from)
+}
+
+/// Decoupled inbound peer-frame sink implemented by runtime event loops and shard routers.
+///
+/// Transport listeners (`tcp_net`, `quic`) accept [`InboundSink`] so `peer_io` does not need to
+/// depend on concrete `Node` or `MultiNode` event types.
+pub trait InboundSink: Send + Sync + 'static {
+    /// Delivers a decoded [`PeerFrame`] from authenticated peer `from`.
+    /// Returns `false` only if the sink has shut down and the inbound stream should close.
+    fn deliver(&self, from: u32, frame: PeerFrame) -> impl Future<Output = bool> + Send;
+}
+
+impl<T: InboundSink + ?Sized> InboundSink for Arc<T> {
+    fn deliver(&self, from: u32, frame: PeerFrame) -> impl Future<Output = bool> + Send {
+        (**self).deliver(from, frame)
+    }
+}
+
+impl InboundSink for ShardRouter {
+    fn deliver(&self, from: u32, frame: PeerFrame) -> impl Future<Output = bool> + Send {
+        self.dispatch(from, frame)
+    }
 }
 
 /// Inbound frame dispatch target supporting both legacy single-group `Node` and multi-shard pools.
@@ -120,6 +142,12 @@ impl InboundRouter {
             }
             Self::Multi(router) => router.dispatch(from, frame).await,
         }
+    }
+}
+
+impl InboundSink for InboundRouter {
+    fn deliver(&self, from: u32, frame: PeerFrame) -> impl Future<Output = bool> + Send {
+        self.dispatch(from, frame)
     }
 }
 

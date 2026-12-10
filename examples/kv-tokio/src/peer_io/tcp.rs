@@ -1,4 +1,4 @@
-//! TCP (and optional `tokio-rustls` mTLS) peer links with vectored batch writes and
+//! TCP (and optional `tokio-rustls` mTLS) peer lane adapter with vectored batch writes and
 //! bounded `BytesMut` slab reading.
 
 use std::io::{self, IoSlice};
@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::time::Duration;
 
 use bytes::Bytes;
+#[cfg(all(test, not(feature = "shuttle")))]
 use rustls::pki_types::CertificateDer;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc as tmpsc;
@@ -14,14 +15,17 @@ use tokio::sync::mpsc::Sender;
 
 #[cfg(all(test, not(feature = "shuttle")))]
 use super::MAX_FRAME;
+use super::lane::{Lane, LaneStream, run_bulk_lane, run_frame_lane, within_stall, within_stall_val};
+#[cfg(all(test, not(feature = "shuttle")))]
 use super::router::InboundRouter;
-use super::tls::peer_certs_match_node_id;
+use super::router::InboundSink;
 use super::{
-    BULK_CHUNK, BULK_QUEUE, Backoff, BulkItem, BulkPayload, DATA_QUEUE, DialMode, FramePacing, FrameSlab,
-    HI_DATA_QUEUE, HI_QUEUE, MSG_QUEUE, PEER_IDLE_READ_TIMEOUT, PeerFrame, PeerLink, Prefaced, PriorityRx,
-    QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_group_snapshot_chunk_hdr,
-    encode_group_snapshot_req, encode_preface,
+    BULK_QUEUE, BulkItem, DATA_QUEUE, DialMode, FramePacing, FrameSlab, HI_DATA_QUEUE, HI_QUEUE, MSG_QUEUE,
+    PeerFrame, PeerLink, Prefaced, PriorityRx, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface,
+    encode_group_snapshot_chunk_hdr, encode_group_snapshot_req, encode_preface,
 };
+#[cfg(all(test, not(feature = "shuttle")))]
+use super::{PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT, tls::peer_certs_match_node_id};
 #[cfg(all(test, not(feature = "shuttle")))]
 use crate::node::Ev;
 
@@ -29,14 +33,23 @@ use crate::node::Ev;
 pub use super::tcp_net::{dial_tcp, spawn_turmoil_inbound, spawn_turmoil_inbound_routed};
 pub use super::tcp_net::{spawn_tcp_inbound, spawn_tcp_inbound_routed, tcp_peers};
 
-const MAX_BATCH_FRAMES: usize = 64;
-const MAX_BATCH_BYTES: usize = 256 << 10;
+struct TcpLane<F> {
+    me: u32,
+    connect: F,
+}
 
-enum OutboundState {
-    /// Idle until the first queued frame arrives (`DialMode::Lazy`).
-    Idle,
-    /// Ready to dial; carries an unsent frame if dequeued while idle or before handshake.
-    Dialing { pending: Option<PeerFrame>, backoff: Backoff },
+impl<S, C, F> Lane for TcpLane<F>
+where
+    S: AsyncWrite + Unpin,
+    C: Future<Output = io::Result<S>>,
+    F: Fn() -> C,
+{
+    type Stream = OutboundStream<S, Prefaced>;
+
+    async fn connect(&mut self) -> Option<Self::Stream> {
+        let w = tokio::time::timeout(STALL, (self.connect)()).await.ok()?.ok()?;
+        OutboundStream::new(w).send_hello(self.me).await
+    }
 }
 
 /// Outbound TCP writer stream enforcing `QXTP` preface + node hello before sending frames.
@@ -71,7 +84,7 @@ struct WireFrameMeta {
     req_len: u8,
 }
 
-impl<W: AsyncWrite + Unpin> OutboundStream<W, Prefaced> {
+impl<W: AsyncWrite + Unpin> LaneStream for OutboundStream<W, Prefaced> {
     async fn send_unpaced_batch(&mut self, batch: &[PeerFrame]) -> bool {
         let metas: Vec<WireFrameMeta> = batch
             .iter()
@@ -114,71 +127,73 @@ impl<W: AsyncWrite + Unpin> OutboundStream<W, Prefaced> {
             && within_stall(self.writer.flush()).await
     }
 
-    /// Sends a batch starting with `first`, coalescing any already-queued unpaced frames into one
-    /// vectored write before flushing.
-    async fn send_batch(&mut self, rx: &mut PriorityRx, first: PeerFrame, pacing: FramePacing) -> bool {
-        if pacing == FramePacing::Paced {
-            if !send_paced_frame(&mut self.writer, &first).await {
-                return false;
-            }
-            while let Some(frame) = rx.try_recv() {
-                if !send_paced_frame(&mut self.writer, &frame).await {
-                    return false;
-                }
-            }
-            return within_stall(self.writer.flush()).await;
-        }
-        let mut batch = Vec::with_capacity(16);
-        let mut total = first.payload_len();
-        batch.push(first);
-        while batch.len() < MAX_BATCH_FRAMES && total < MAX_BATCH_BYTES {
-            let Some(frame) = rx.try_recv() else { break };
-            total += frame.payload_len();
-            batch.push(frame);
-        }
-        self.send_unpaced_batch(&batch).await
+    async fn write_header(&mut self, hdr: &[u8]) -> bool {
+        within_stall(self.writer.write_all(hdr)).await
+    }
+
+    async fn write_paced_chunk(&mut self, chunk: Bytes) -> bool {
+        within_stall(async {
+            self.writer.write_all(&chunk).await?;
+            self.writer.flush().await
+        })
+        .await
+    }
+
+    async fn flush(&mut self) -> bool {
+        within_stall(self.writer.flush()).await
     }
 }
 
 /// Inbound TCP reader stream enforcing `QXTP` preface + peer hello before yielding frames.
-struct InboundStream<R, S = Unprefaced> {
+pub(super) struct InboundStream<R, S = Unprefaced> {
     reader: R,
     slab: FrameSlab,
     _state: PhantomData<S>,
 }
 
 impl<R: AsyncRead + Unpin> InboundStream<R, Unprefaced> {
-    fn new(reader: R) -> Self {
+    pub(super) fn new(reader: R) -> Self {
         Self { reader, slab: FrameSlab::new(), _state: PhantomData }
     }
 
-    async fn read_hello(mut self) -> Option<(u32, InboundStream<R, Prefaced>)> {
+    /// Reads the `QXTP` preface and hello without an inner timeout (caller applies outer deadline).
+    pub(super) async fn read_hello_unbounded(mut self) -> Option<(u32, InboundStream<R, Prefaced>)> {
         let mut preface = [0u8; QXTP_LEN];
-        let Ok(Ok(_)) =
-            tokio::time::timeout(Duration::from_secs(5), self.reader.read_exact(&mut preface)).await
-        else {
-            return None;
-        };
+        self.reader.read_exact(&mut preface).await.ok()?;
         if decode_preface(&preface).ok() != Some(StreamRole::TcpPeer) {
             return None;
         }
         let mut hello = [0u8; 8];
-        let Ok(Ok(_)) =
-            tokio::time::timeout(Duration::from_secs(5), self.reader.read_exact(&mut hello)).await
-        else {
-            return None;
-        };
+        self.reader.read_exact(&mut hello).await.ok()?;
         if u32::from_le_bytes(hello[0..4].try_into().ok()?) != 4 {
             return None;
         }
         let from = u32::from_le_bytes(hello[4..8].try_into().ok()?);
         Some((from, InboundStream { reader: self.reader, slab: self.slab, _state: PhantomData }))
     }
+
+    #[cfg(all(test, not(feature = "shuttle")))]
+    async fn read_hello(self) -> Option<(u32, InboundStream<R, Prefaced>)> {
+        tokio::time::timeout(PEER_PRE_AUTH_TIMEOUT, self.read_hello_unbounded()).await.ok().flatten()
+    }
 }
 
 impl<R: AsyncRead + Unpin> InboundStream<R, Prefaced> {
-    async fn read_frame(&mut self) -> io::Result<Bytes> {
-        self.slab.read_frame(&mut self.reader).await
+    pub(super) async fn read_frames_into(
+        mut self,
+        from: u32,
+        sink: &impl InboundSink,
+        idle_timeout: Duration,
+    ) {
+        while let Ok(Ok(frame)) =
+            tokio::time::timeout(idle_timeout, self.slab.read_frame(&mut self.reader)).await
+        {
+            if let Some(frame) = PeerFrame::decode(frame)
+                && !sink.deliver(from, frame).await
+            {
+                return;
+            }
+        }
     }
 }
 
@@ -197,17 +212,7 @@ pub async fn read_frame(s: &mut (impl AsyncRead + Unpin)) -> io::Result<Bytes> {
     Ok(Bytes::from(buf))
 }
 
-/// Returns `Some(v)` if `io` finished, successfully, within `STALL`.
-async fn within_stall_val<T>(io: impl Future<Output = io::Result<T>>) -> Option<T> {
-    tokio::time::timeout(STALL, io).await.ok().and_then(Result::ok)
-}
-
-/// Whether `io` finished, successfully, within `STALL`.
-async fn within_stall(io: impl Future<Output = io::Result<()>>) -> bool {
-    within_stall_val(io).await.is_some()
-}
-
-/// Writes all `slices` using `write_vectored`, requiring forward progress within `STALL` on
+/// Writes all `slices` using `write_vectored`, requiring forward progress within [`STALL`] on
 /// each write call.
 async fn write_all_vectored_stalled(
     w: &mut (impl AsyncWrite + Unpin),
@@ -225,39 +230,6 @@ async fn write_all_vectored_stalled(
             Some(n) => IoSlice::advance_slices(&mut slices, n),
         }
     }
-}
-
-async fn send_paced_slice(w: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> bool {
-    for chunk in bytes.chunks(BULK_CHUNK) {
-        let started = tokio::time::Instant::now();
-        if !within_stall(async {
-            w.write_all(chunk).await?;
-            w.flush().await
-        })
-        .await
-        {
-            return false;
-        }
-        tokio::time::sleep(started.elapsed()).await;
-    }
-    true
-}
-
-async fn send_paced_frame(w: &mut (impl AsyncWrite + Unpin), frame: &PeerFrame) -> bool {
-    let hdr = frame.wire_header();
-    if !within_stall(w.write_all(&hdr)).await {
-        return false;
-    }
-    if let PeerFrame::GroupSnapshotRequest { cluster_id, slot } = frame {
-        let req = encode_group_snapshot_req(*cluster_id, *slot);
-        return send_paced_slice(w, &req).await;
-    }
-    if let PeerFrame::GroupSnapshotChunk { cluster_id, through, offset, total_len, data } = frame {
-        let chdr = encode_group_snapshot_chunk_hdr(*cluster_id, *through, *offset, *total_len);
-        return send_paced_slice(w, &chdr).await && send_paced_slice(w, data).await;
-    }
-    let (head, tail) = frame.as_slices();
-    send_paced_slice(w, head).await && send_paced_slice(w, tail).await
 }
 
 /// Keeps a connection to `peer`, reconnecting forever with exponential backoff.
@@ -287,133 +259,18 @@ pub async fn outbound_with<S, C>(
     S: AsyncWrite + Unpin,
     C: Future<Output = io::Result<S>>,
 {
-    outbound_prioritized(me, connect, PriorityRx::new(None, rx), pacing, dial).await;
-}
-
-async fn outbound_prioritized<S, C>(
-    me: u32,
-    connect: impl Fn() -> C,
-    mut rx: PriorityRx,
-    pacing: FramePacing,
-    dial: DialMode,
-) where
-    S: AsyncWrite + Unpin,
-    C: Future<Output = io::Result<S>>,
-{
-    let mut state = match dial {
-        DialMode::Lazy => OutboundState::Idle,
-        #[cfg(all(test, not(feature = "shuttle")))]
-        DialMode::Eager => OutboundState::Dialing { pending: None, backoff: Backoff::new() },
-    };
-    loop {
-        match state {
-            OutboundState::Idle => {
-                let Some(frame) = rx.recv().await else { return };
-                state = OutboundState::Dialing { pending: Some(frame), backoff: Backoff::new() };
-            }
-            OutboundState::Dialing { mut pending, mut backoff } => {
-                if let Ok(Ok(w)) = tokio::time::timeout(STALL, connect()).await
-                    && let Some(mut stream) = OutboundStream::new(w).send_hello(me).await
-                {
-                    let mut ok = true;
-                    if let Some(frame) = pending.take() {
-                        ok = stream.send_batch(&mut rx, frame, pacing).await;
-                        if ok {
-                            backoff.reset();
-                        }
-                    }
-                    if ok {
-                        loop {
-                            let Some(frame) = rx.recv().await else { return };
-                            if !stream.send_batch(&mut rx, frame, pacing).await {
-                                break;
-                            }
-                            backoff.reset();
-                        }
-                    }
-                }
-                if rx.is_closed() {
-                    return;
-                }
-                backoff.sleep_and_step().await;
-                state = match (dial, pending) {
-                    (DialMode::Lazy, None) => OutboundState::Idle,
-                    (_, pending) => OutboundState::Dialing { pending, backoff },
-                };
-            }
-        }
-    }
-}
-
-async fn send_bulk_payload(w: &mut (impl AsyncWrite + Unpin), payload: &BulkPayload) -> bool {
-    match payload {
-        BulkPayload::Frame(frame) => send_paced_frame(w, frame).await && within_stall(w.flush()).await,
-        BulkPayload::Chunked { cluster_id, through, data, chunk_bytes } => {
-            let total_len = data.len() as u64;
-            let step = (*chunk_bytes).max(1);
-            let mut offset = 0usize;
-            while offset < data.len() {
-                let end = (offset + step).min(data.len());
-                let frame = PeerFrame::GroupSnapshotChunk {
-                    cluster_id: *cluster_id,
-                    through: *through,
-                    offset: offset as u64,
-                    total_len,
-                    data: data.slice(offset..end),
-                };
-                if !send_paced_frame(w, &frame).await {
-                    return false;
-                }
-                offset = end;
-            }
-            within_stall(w.flush()).await
-        }
-    }
+    run_frame_lane(TcpLane { me, connect }, PriorityRx::new(None, rx), pacing, dial).await;
 }
 
 pub(super) async fn outbound_bulk_tracked<S, C>(
     me: u32,
     connect: impl Fn() -> C,
-    mut rx: tmpsc::Receiver<BulkItem>,
+    rx: tmpsc::Receiver<BulkItem>,
 ) where
     S: AsyncWrite + Unpin,
     C: Future<Output = io::Result<S>>,
 {
-    let mut pending: Option<BulkItem> = None;
-    let mut backoff = Backoff::new();
-    loop {
-        let first = match pending.take() {
-            Some(item) => item,
-            None => match rx.recv().await {
-                Some(item) => item,
-                None => return,
-            },
-        };
-        if let Ok(Ok(w)) = tokio::time::timeout(STALL, connect()).await
-            && let Some(mut stream) = OutboundStream::new(w).send_hello(me).await
-        {
-            if send_bulk_payload(&mut stream.writer, &first.payload).await {
-                drop(first.guard);
-                backoff.reset();
-                while let Some(item) = rx.recv().await {
-                    if !send_bulk_payload(&mut stream.writer, &item.payload).await {
-                        break;
-                    }
-                    drop(item.guard);
-                    backoff.reset();
-                }
-            }
-        } else if first.guard.is_none() {
-            pending = Some(first);
-        } else {
-            // Release snapshot budget permit immediately instead of starving healthy peers on retry.
-            drop(first);
-        }
-        if rx.is_closed() {
-            return;
-        }
-        backoff.sleep_and_step().await;
-    }
+    run_bulk_lane(TcpLane { me, connect }, rx).await;
 }
 
 /// Starts four connections to a peer: `ctrl`, `msgs`, `data` unpaced (with high-priority queues),
@@ -425,27 +282,24 @@ where
 {
     let (hi_ctrl, hi_ctrl_rx) = tmpsc::channel(HI_QUEUE);
     let (ctrl, ctrl_rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_prioritized(
-        me,
-        connect.clone(),
+    tokio::spawn(run_frame_lane(
+        TcpLane { me, connect: connect.clone() },
         PriorityRx::new(Some(hi_ctrl_rx), ctrl_rx),
         FramePacing::Unpaced,
         DialMode::Lazy,
     ));
     let (hi_msgs, hi_msgs_rx) = tmpsc::channel(HI_QUEUE);
     let (msgs, msgs_rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(outbound_prioritized(
-        me,
-        connect.clone(),
+    tokio::spawn(run_frame_lane(
+        TcpLane { me, connect: connect.clone() },
         PriorityRx::new(Some(hi_msgs_rx), msgs_rx),
         FramePacing::Unpaced,
         DialMode::Lazy,
     ));
     let (hi_data, hi_data_rx) = tmpsc::channel(HI_DATA_QUEUE);
     let (data, data_rx) = tmpsc::channel(DATA_QUEUE);
-    tokio::spawn(outbound_prioritized(
-        me,
-        connect.clone(),
+    tokio::spawn(run_frame_lane(
+        TcpLane { me, connect: connect.clone() },
         PriorityRx::new(Some(hi_data_rx), data_rx),
         FramePacing::Unpaced,
         DialMode::Lazy,
@@ -457,22 +311,35 @@ where
 
 #[cfg(all(test, not(feature = "shuttle")))]
 pub async fn inbound(s: impl AsyncRead + Unpin, events: Sender<Ev>) {
-    inbound_routed(s, InboundRouter::Single(events)).await;
+    inbound_sink(s, InboundRouter::Single(events)).await;
 }
 
-/// Reads inbound frames from `s` and dispatches them via `router`.
-pub async fn inbound_routed(s: impl AsyncRead + Unpin, router: InboundRouter) {
-    inbound_routed_checked(s, router, None, PEER_IDLE_READ_TIMEOUT).await;
+/// Reads inbound frames from `s` and delivers them into `sink`.
+#[cfg(all(test, not(feature = "shuttle")))]
+pub async fn inbound_sink(s: impl AsyncRead + Unpin, sink: impl InboundSink) {
+    inbound_sink_checked(s, sink, None, PEER_IDLE_READ_TIMEOUT).await;
 }
 
 /// Reads inbound frames with explicit peer cert SAN URI check and idle timeout (K7, K15).
+#[cfg(all(test, not(feature = "shuttle")))]
 pub(crate) async fn inbound_routed_checked(
     s: impl AsyncRead + Unpin,
     router: InboundRouter,
     peer_certs: Option<&[CertificateDer<'_>]>,
     idle_timeout: Duration,
 ) {
-    let Some((from, mut stream)) = InboundStream::new(s).read_hello().await else {
+    inbound_sink_checked(s, router, peer_certs, idle_timeout).await;
+}
+
+/// Reads inbound frames into `sink` with explicit peer cert SAN URI check and idle timeout.
+#[cfg(all(test, not(feature = "shuttle")))]
+pub(crate) async fn inbound_sink_checked(
+    s: impl AsyncRead + Unpin,
+    sink: impl InboundSink,
+    peer_certs: Option<&[CertificateDer<'_>]>,
+    idle_timeout: Duration,
+) {
+    let Some((from, stream)) = InboundStream::new(s).read_hello().await else {
         return;
     };
     if let Some(certs) = peer_certs
@@ -480,11 +347,5 @@ pub(crate) async fn inbound_routed_checked(
     {
         return;
     }
-    while let Ok(Ok(frame)) = tokio::time::timeout(idle_timeout, stream.read_frame()).await {
-        if let Some(frame) = PeerFrame::decode(frame)
-            && !router.dispatch(from, frame).await
-        {
-            return;
-        }
-    }
+    stream.read_frames_into(from, &sink, idle_timeout).await;
 }

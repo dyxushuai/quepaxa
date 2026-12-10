@@ -1,6 +1,7 @@
 //! Peer framing, priority queues, zero-RTT `QXTP` preface, bounded slab reader, and
 //! TCP / mTLS / QUIC transport adapters.
 
+mod lane;
 mod link;
 pub mod quic;
 pub mod router;
@@ -30,6 +31,18 @@ pub const SNAPSHOT_CHUNK_BYTES: usize = 4 << 20;
 
 /// Maximum concurrent inbound peer connections accepted per listener (K15).
 pub const MAX_INBOUND_PEER_CONNS: usize = 256;
+
+/// Maximum concurrent pre-auth inbound TCP connections awaiting handshake/hello (M4).
+pub const MAX_PRE_AUTH_PEER_CONNS: usize = 64;
+
+/// Maximum concurrent pre-auth inbound TCP connections per source IP (M4).
+pub const MAX_PRE_AUTH_PER_IP: usize = 32;
+
+/// Maximum time an inbound peer stream may spend completing pre-auth TLS + QXTP hello (M4).
+pub const PEER_PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Dedicated inbound slots reserved per configured peer ID so floods cannot block reconnects (M4).
+pub const RESERVED_SLOTS_PER_PEER: usize = 8;
 
 /// Idle read timeout before closing an inactive inbound peer stream (K15).
 pub const PEER_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);

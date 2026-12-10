@@ -12,14 +12,15 @@ use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
 use rustls::pki_types::CertificateDer;
-use tokio::sync::mpsc::{self as tmpsc, Receiver, Sender};
+use tokio::sync::mpsc::{self as tmpsc, Sender};
 use tokio::sync::{Mutex, Semaphore};
 
-use super::router::InboundRouter;
+use super::lane::{Lane, LaneStream, run_bulk_lane, run_frame_lane, within_stall};
+use super::router::{InboundRouter, InboundSink};
 use super::tls::{TlsConfig, peer_certs_match_node_id, tls_server_name};
 use super::{
-    BULK_CHUNK, BULK_QUEUE, Backoff, BulkItem, BulkPayload, DATA_QUEUE, FramePacing, FrameSlab,
-    HI_DATA_QUEUE, HI_QUEUE, MAX_INBOUND_PEER_CONNS, MSG_QUEUE, PEER_IDLE_READ_TIMEOUT, PeerFrame, PeerLink,
+    BULK_QUEUE, DATA_QUEUE, DialMode, FramePacing, FrameSlab, HI_DATA_QUEUE, HI_QUEUE,
+    MAX_INBOUND_PEER_CONNS, MSG_QUEUE, PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT, PeerFrame, PeerLink,
     Peers, Prefaced, PriorityRx, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_preface,
 };
 use crate::node::Ev;
@@ -64,6 +65,46 @@ struct PeerConn {
     addr: SocketAddr,
     server_name: String,
     state: Mutex<ConnState>,
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+pub(super) async fn test_run_quic_lane(
+    endpoint: &Endpoint,
+    client_cfg: &ClientConfig,
+    tls: &TlsConfig,
+    addr: SocketAddr,
+    rx: tmpsc::Receiver<PeerFrame>,
+) {
+    let conn = new_peer_conn(endpoint, client_cfg, tls, 1, addr);
+    run_frame_lane(
+        QuicLane { me: 0, role: StreamRole::QuicControl, peer: conn },
+        PriorityRx::new(None, rx),
+        FramePacing::Unpaced,
+        DialMode::Lazy,
+    )
+    .await;
+}
+
+fn new_peer_conn(
+    endpoint: &Endpoint,
+    client_cfg: &ClientConfig,
+    tls: &TlsConfig,
+    peer_id: u32,
+    addr: SocketAddr,
+) -> Arc<PeerConn> {
+    let server_name = match tls_server_name(tls, addr) {
+        rustls::pki_types::ServerName::DnsName(d) => d.as_ref().to_owned(),
+        rustls::pki_types::ServerName::IpAddress(ip) => std::net::IpAddr::from(ip).to_string(),
+        _ => addr.ip().to_string(),
+    };
+    Arc::new(PeerConn {
+        endpoint: endpoint.clone(),
+        client_cfg: client_cfg.clone(),
+        peer_id,
+        addr,
+        server_name,
+        state: Mutex::default(),
+    })
 }
 
 impl PeerConn {
@@ -130,10 +171,6 @@ impl QuicRoleWriter<Unprefaced> {
 }
 
 impl QuicRoleWriter<Prefaced> {
-    async fn send_frame(&mut self, frame: &PeerFrame, pacing: FramePacing) -> bool {
-        send_quic_frame(&mut self.stream, frame, pacing).await
-    }
-
     fn finish(mut self) {
         let _ = self.stream.finish();
     }
@@ -163,208 +200,99 @@ async fn write_chunks_stalled(send: &mut SendStream, mut chunks: &mut [Bytes]) -
     true
 }
 
-async fn send_paced_bytes(send: &mut SendStream, bytes: Bytes) -> bool {
-    let mut off = 0;
-    while off < bytes.len() {
-        let end = (off + BULK_CHUNK).min(bytes.len());
-        let chunk = bytes.slice(off..end);
-        let started = tokio::time::Instant::now();
-        if !write_chunks_stalled(send, &mut [chunk]).await {
-            return false;
-        }
-        tokio::time::sleep(started.elapsed()).await;
-        off = end;
-    }
-    true
-}
-
-async fn send_quic_frame(send: &mut SendStream, frame: &PeerFrame, pacing: FramePacing) -> bool {
-    let hdr = Bytes::copy_from_slice(&frame.wire_header());
-    let (head, tail) = frame.as_bytes_parts();
-    if pacing == FramePacing::Unpaced {
-        return write_chunks_stalled(send, &mut [hdr, head, tail]).await;
-    }
-    write_chunks_stalled(send, &mut [hdr]).await
-        && send_paced_bytes(send, head).await
-        && send_paced_bytes(send, tail).await
-}
-
-async fn stream_sender(
+struct QuicLane {
     me: u32,
     role: StreamRole,
-    pacing: FramePacing,
     peer: Arc<PeerConn>,
-    mut rx: PriorityRx,
-) {
-    let mut pending: Option<PeerFrame> = None;
-    let mut backoff = Backoff::new();
-    loop {
-        let first = match pending.take() {
-            Some(f) => f,
-            None => match rx.recv().await {
-                Some(f) => f,
-                None => return,
-            },
+}
+
+struct QuicLaneStream {
+    writer: QuicRoleWriter<Prefaced>,
+    peer: Arc<PeerConn>,
+    gen_id: u64,
+}
+
+impl Lane for QuicLane {
+    type Stream = QuicLaneStream;
+
+    async fn connect(&mut self) -> Option<Self::Stream> {
+        let (gen_id, conn) = self.peer.get_or_connect().await.ok()?;
+        let Some(unprefaced) = QuicRoleWriter::open(&conn, self.role).await else {
+            self.peer.invalidate(gen_id).await;
+            return None;
         };
-        let Ok((gen_id, conn)) = peer.get_or_connect().await else {
-            pending = Some(first);
-            if rx.is_closed() {
-                return;
-            }
-            backoff.sleep_and_step().await;
-            continue;
+        let Some(writer) = unprefaced.send_preface(self.me).await else {
+            self.peer.invalidate(gen_id).await;
+            return None;
         };
-        let Some(unprefaced) = QuicRoleWriter::open(&conn, role).await else {
-            peer.invalidate(gen_id).await;
-            pending = Some(first);
-            backoff.sleep_and_step().await;
-            continue;
-        };
-        let Some(mut writer) = unprefaced.send_preface(me).await else {
-            peer.invalidate(gen_id).await;
-            pending = Some(first);
-            backoff.sleep_and_step().await;
-            continue;
-        };
-        if !writer.send_frame(&first, pacing).await {
-            writer.abandon(&peer, gen_id).await;
-            backoff.sleep_and_step().await;
-            continue;
-        }
-        backoff.reset();
-        loop {
-            let Some(frame) = rx.recv().await else {
-                writer.finish();
-                return;
-            };
-            if !writer.send_frame(&frame, pacing).await {
-                writer.abandon(&peer, gen_id).await;
-                break;
-            }
-        }
+        Some(QuicLaneStream { writer, peer: Arc::clone(&self.peer), gen_id })
     }
 }
 
-async fn send_quic_bulk_payload(writer: &mut QuicRoleWriter<Prefaced>, payload: &BulkPayload) -> bool {
-    match payload {
-        BulkPayload::Frame(frame) => writer.send_frame(frame, FramePacing::Paced).await,
-        BulkPayload::Chunked { cluster_id, through, data, chunk_bytes } => {
-            let total_len = data.len() as u64;
-            let step = (*chunk_bytes).max(1);
-            let mut offset = 0usize;
-            while offset < data.len() {
-                let end = (offset + step).min(data.len());
-                let frame = PeerFrame::GroupSnapshotChunk {
-                    cluster_id: *cluster_id,
-                    through: *through,
-                    offset: offset as u64,
-                    total_len,
-                    data: data.slice(offset..end),
-                };
-                if !writer.send_frame(&frame, FramePacing::Paced).await {
-                    return false;
-                }
-                offset = end;
+impl LaneStream for QuicLaneStream {
+    async fn send_unpaced_batch(&mut self, batch: &[PeerFrame]) -> bool {
+        let mut chunks = Vec::with_capacity(batch.len() * 3);
+        for frame in batch {
+            chunks.push(Bytes::copy_from_slice(&frame.wire_header()));
+            let (head, tail) = frame.as_bytes_parts();
+            if !head.is_empty() {
+                chunks.push(head);
             }
-            true
+            if !tail.is_empty() {
+                chunks.push(tail);
+            }
         }
+        write_chunks_stalled(&mut self.writer.stream, &mut chunks).await
     }
-}
 
-async fn snapshot_stream_sender(me: u32, peer: Arc<PeerConn>, mut rx: Receiver<BulkItem>) {
-    let mut pending: Option<BulkItem> = None;
-    let mut backoff = Backoff::new();
-    loop {
-        let first = match pending.take() {
-            Some(item) => item,
-            None => match rx.recv().await {
-                Some(item) => item,
-                None => return,
-            },
-        };
-        let Ok((gen_id, conn)) = peer.get_or_connect().await else {
-            if first.guard.is_none() {
-                pending = Some(first);
-            } else {
-                drop(first);
-            }
-            if rx.is_closed() {
-                return;
-            }
-            backoff.sleep_and_step().await;
-            continue;
-        };
-        let Some(unprefaced) = QuicRoleWriter::open(&conn, StreamRole::QuicSnapshot).await else {
-            peer.invalidate(gen_id).await;
-            if first.guard.is_none() {
-                pending = Some(first);
-            } else {
-                drop(first);
-            }
-            backoff.sleep_and_step().await;
-            continue;
-        };
-        let Some(mut writer) = unprefaced.send_preface(me).await else {
-            peer.invalidate(gen_id).await;
-            if first.guard.is_none() {
-                pending = Some(first);
-            } else {
-                drop(first);
-            }
-            backoff.sleep_and_step().await;
-            continue;
-        };
-        if !send_quic_bulk_payload(&mut writer, &first.payload).await {
-            writer.abandon(&peer, gen_id).await;
-            backoff.sleep_and_step().await;
-            continue;
-        }
-        drop(first.guard);
-        backoff.reset();
-        loop {
-            let Some(item) = rx.recv().await else {
-                writer.finish();
-                return;
-            };
-            if !send_quic_bulk_payload(&mut writer, &item.payload).await {
-                writer.abandon(&peer, gen_id).await;
-                break;
-            }
-            drop(item.guard);
-        }
+    async fn write_header(&mut self, hdr: &[u8]) -> bool {
+        write_chunks_stalled(&mut self.writer.stream, &mut [Bytes::copy_from_slice(hdr)]).await
+    }
+
+    async fn write_paced_chunk(&mut self, chunk: Bytes) -> bool {
+        write_chunks_stalled(&mut self.writer.stream, &mut [chunk]).await
+    }
+
+    async fn flush(&mut self) -> bool {
+        within_stall(async { Ok(()) }).await
+    }
+
+    fn finish(self) {
+        self.writer.finish();
+    }
+
+    async fn abandon(self) {
+        self.writer.abandon(&self.peer, self.gen_id).await;
     }
 }
 
 fn spawn_peer_link(me: u32, peer: Arc<PeerConn>) -> PeerLink {
     let (hi_ctrl, hi_ctrl_rx) = tmpsc::channel(HI_QUEUE);
     let (ctrl, ctrl_rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(stream_sender(
-        me,
-        StreamRole::QuicControl,
-        FramePacing::Unpaced,
-        peer.clone(),
+    tokio::spawn(run_frame_lane(
+        QuicLane { me, role: StreamRole::QuicControl, peer: peer.clone() },
         PriorityRx::new(Some(hi_ctrl_rx), ctrl_rx),
+        FramePacing::Unpaced,
+        DialMode::Lazy,
     ));
     let (hi_msgs, hi_msgs_rx) = tmpsc::channel(HI_QUEUE);
     let (msgs, msgs_rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(stream_sender(
-        me,
-        StreamRole::QuicConsensus,
-        FramePacing::Unpaced,
-        peer.clone(),
+    tokio::spawn(run_frame_lane(
+        QuicLane { me, role: StreamRole::QuicConsensus, peer: peer.clone() },
         PriorityRx::new(Some(hi_msgs_rx), msgs_rx),
+        FramePacing::Unpaced,
+        DialMode::Lazy,
     ));
     let (hi_data, hi_data_rx) = tmpsc::channel(HI_DATA_QUEUE);
     let (data, data_rx) = tmpsc::channel(DATA_QUEUE);
-    tokio::spawn(stream_sender(
-        me,
-        StreamRole::QuicBulk,
-        FramePacing::Unpaced,
-        peer.clone(),
+    tokio::spawn(run_frame_lane(
+        QuicLane { me, role: StreamRole::QuicBulk, peer: peer.clone() },
         PriorityRx::new(Some(hi_data_rx), data_rx),
+        FramePacing::Unpaced,
+        DialMode::Lazy,
     ));
     let (bulk, bulk_rx) = tmpsc::channel(BULK_QUEUE);
-    tokio::spawn(snapshot_stream_sender(me, peer, bulk_rx));
+    tokio::spawn(run_bulk_lane(QuicLane { me, role: StreamRole::QuicSnapshot, peer }, bulk_rx));
     PeerLink::new_prioritized(hi_ctrl, ctrl, hi_msgs, msgs, hi_data, data, bulk)
 }
 
@@ -381,27 +309,15 @@ pub fn quic_peers(
         if id == me {
             continue;
         }
-        let server_name = match tls_server_name(tls, addr) {
-            rustls::pki_types::ServerName::DnsName(d) => d.as_ref().to_owned(),
-            rustls::pki_types::ServerName::IpAddress(ip) => std::net::IpAddr::from(ip).to_string(),
-            _ => addr.ip().to_string(),
-        };
-        let conn = Arc::new(PeerConn {
-            endpoint: endpoint.clone(),
-            client_cfg: client_cfg.clone(),
-            peer_id: id,
-            addr,
-            server_name,
-            state: Mutex::default(),
-        });
+        let conn = new_peer_conn(endpoint, client_cfg, tls, id, addr);
         peers.insert(id, spawn_peer_link(me, conn));
     }
     peers
 }
 
-async fn handle_uni_stream(conn: Connection, mut recv: RecvStream, router: InboundRouter) {
+async fn handle_uni_stream<S: InboundSink>(conn: Connection, mut recv: RecvStream, sink: Arc<S>) {
     let mut hdr = [0u8; QXTP_LEN + 4];
-    let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut hdr)).await else {
+    let Ok(Ok(_)) = tokio::time::timeout(PEER_PRE_AUTH_TIMEOUT, recv.read_exact(&mut hdr)).await else {
         return;
     };
     let preface: &[u8; QXTP_LEN] = hdr[..QXTP_LEN].try_into().expect("8 bytes");
@@ -422,7 +338,7 @@ async fn handle_uni_stream(conn: Connection, mut recv: RecvStream, router: Inbou
     let mut slab = FrameSlab::new();
     while let Ok(Ok(frame)) = tokio::time::timeout(PEER_IDLE_READ_TIMEOUT, slab.read_frame(&mut recv)).await {
         if let Some(frame) = PeerFrame::decode(frame)
-            && !router.dispatch(from, frame).await
+            && !sink.deliver(from, frame).await
         {
             return;
         }
@@ -436,6 +352,12 @@ pub fn spawn_quic_inbound(endpoint: Endpoint, events: Sender<Ev>) {
 
 /// Accepts incoming QUIC peer connections and unidirectional streams into `router` (K7, K15).
 pub fn spawn_quic_inbound_routed(endpoint: Endpoint, router: InboundRouter) {
+    spawn_quic_inbound_sink(endpoint, router);
+}
+
+/// Accepts incoming QUIC peer connections and unidirectional streams into `sink` (K7, K15).
+pub fn spawn_quic_inbound_sink<S: InboundSink>(endpoint: Endpoint, sink: S) {
+    let sink = Arc::new(sink);
     let conn_cap = Arc::new(Semaphore::new(MAX_INBOUND_PEER_CONNS));
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
@@ -443,12 +365,12 @@ pub fn spawn_quic_inbound_routed(endpoint: Endpoint, router: InboundRouter) {
                 incoming.refuse();
                 continue;
             };
-            let router = router.clone();
+            let sink = Arc::clone(&sink);
             tokio::spawn(async move {
                 let _permit = permit;
                 let Ok(conn) = incoming.await else { return };
                 while let Ok(recv) = conn.accept_uni().await {
-                    tokio::spawn(handle_uni_stream(conn.clone(), recv, router.clone()));
+                    tokio::spawn(handle_uni_stream(conn.clone(), recv, Arc::clone(&sink)));
                 }
             });
         }
