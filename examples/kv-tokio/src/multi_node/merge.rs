@@ -207,11 +207,30 @@ impl ShardWorker {
     }
 
     pub(super) fn handle_retire_absorbed_source(&mut self, now: Timestamp, source: GroupId) {
-        if self.pending_merges.contains_key(&source) {
-            self.complete_merge_remove(now, source);
-        } else if self.shard.contains_group(source) || self.applier.contains_group(source) {
-            let _ = self.shard.remove_group(source);
-            let _ = self.retire_local_group(now, source);
+        let freeze_reply = self.pending_merge_freezes.remove(&source).map(|(_, _, r)| r);
+        let merge_reply = self.pending_merges.remove(&source);
+        let had_group = self.shard.contains_group(source) || self.applier.contains_group(source);
+        let res = if !had_group {
+            Ok(())
+        } else {
+            let mut r = if merge_reply.is_some() {
+                match self.shard.complete_merge_remove(source) {
+                    Err(MultiError::InvalidLifecycleState(_)) => self.shard.remove_group(source),
+                    other => other,
+                }
+            } else {
+                self.shard.remove_group(source)
+            };
+            if !self.retire_local_group(now, source) && r.is_ok() {
+                r = Err(MultiError::Fenced);
+            }
+            r
+        };
+        if let Some(tx) = merge_reply {
+            let _ = tx.send(res);
+        }
+        if let Some(tx) = freeze_reply {
+            let _ = tx.send(res);
         }
     }
 
