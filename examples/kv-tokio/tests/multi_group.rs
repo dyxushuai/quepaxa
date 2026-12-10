@@ -133,6 +133,29 @@ impl MgCluster {
         }
     }
 
+    fn client_any_retry(&self, i: usize, line: &str) -> String {
+        let dl = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(mut s) = TcpStream::connect(("127.0.0.1", self.clients[i])).and_then(|s| {
+                if s.local_addr().ok() == s.peer_addr().ok() {
+                    Err(std::io::Error::other("self-connect"))
+                } else {
+                    Ok(s)
+                }
+            }) {
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                if s.write_all(format!("{line}\n").as_bytes()).is_ok() {
+                    let mut out = String::new();
+                    if BufReader::new(&s).read_line(&mut out).is_ok() && !out.is_empty() {
+                        return out.trim().to_owned();
+                    }
+                }
+            }
+            assert!(Instant::now() < dl, "client {i} timed out on {line}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn admin_retry(&self, i: usize, line: &str) -> String {
         let dl = Instant::now() + Duration::from_secs(20);
         loop {
@@ -315,7 +338,7 @@ fn multi_group_multisplit_range_guards_and_follower_merge_retirement() {
     let dl = Instant::now() + Duration::from_secs(10);
     for node in 0..3 {
         loop {
-            let resp = c.client_once(node, "@3 GET n");
+            let resp = c.client_any_retry(node, "@3 GET n");
             if resp.starts_with("ERR ") {
                 break;
             }
@@ -330,6 +353,6 @@ fn multi_group_multisplit_range_guards_and_follower_merge_retirement() {
     }
     assert_eq!(c.client_retry(0, "@1 GET n2"), "VALUE vn2");
     assert_eq!(c.client_retry(1, "@4 GET z"), "VALUE vz");
-    let after_restart = c.client_once(2, "@3 GET n");
+    let after_restart = c.client_any_retry(2, "@3 GET n");
     assert!(after_restart.starts_with("ERR "), "retired group 3 resurrected: {after_restart}");
 }

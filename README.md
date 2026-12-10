@@ -209,7 +209,7 @@ Android (emulator) and iOS (simulator); the core builds for `wasm32-unknown-unkn
 
 ## Status
 
-`1.0.0-rc.2` (1.0 release candidate, audit-hardening in progress). Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI 1.2 are frozen for 1.0; additive, backwards-compatible changes bump minor versions, and the
+`1.0.0-rc.2` (1.0 release candidate). Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI 1.2 are frozen for 1.0; additive, backwards-compatible changes bump minor versions, and the
 [changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) records every
 release. Not supported: Byzantine faults, witnesses (vote-only members).
 
