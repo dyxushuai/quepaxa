@@ -1,10 +1,11 @@
 //! Targeted 1.0 audit regression tests for `quepaxa-multi` (split from `audit_regressions.rs`).
 
 use bytes::Bytes;
-use quepaxa::{Config, DropReason, Frame, NodeId, Replica, Slot, Timestamp};
+use quepaxa::{Config, DropReason, Frame, NodeId, PersistMode, Replica, Slot, Timestamp};
 use quepaxa_multi::{
-    GroupId, GroupSpec, MultiAction, MultiError, MultiShard, MultiShardConfig, ShardId, SnapshotBudget,
-    SnapshotBudgetConfig, SnapshotRequest, balanced_leader_order, shard_for, shard_for_group,
+    ConfigError, GroupId, GroupPriority, GroupRole, GroupSpec, MultiAction, MultiError, MultiShard,
+    MultiShardConfig, ShardId, SnapshotBudget, SnapshotBudgetConfig, SnapshotRequest, SplitInit,
+    balanced_leader_order, shard_for, shard_for_group,
 };
 
 fn spec(gid: GroupId, members: Vec<NodeId>, me: NodeId) -> GroupSpec {
@@ -342,4 +343,59 @@ fn cancel_group_waiters_wakes_unblocked_tail_in_fifo_order() {
     assert!(budget.release(active.id).is_empty());
     assert!(budget.release(woken[0].id).is_empty());
     assert_eq!((budget.active_count(), budget.inflight_bytes(), budget.queued_len()), (0, 0, 0));
+}
+
+#[test]
+fn wave2_multi_cleanup_invariants_errors_and_follower_split() {
+    // ConfigError typed variants + Error::source().
+    let mut bad_cfg = MultiShardConfig::new(ShardId(0), 1);
+    bad_cfg.num_shards = 0;
+    let err = MultiShard::new(bad_cfg).unwrap_err();
+    assert_eq!(err, MultiError::InvalidConfig(ConfigError::ZeroShards));
+    assert!(core::error::Error::source(&err).is_some());
+
+    // GroupSpec::new stamps [0..8] while preserving [8..16], and register_group enforces it.
+    let gid = GroupId(42);
+    let mut raw_cfg = Config::new([0xFF; 16], NodeId(0), vec![NodeId(0)], [3; 32]);
+    let spec_stamped = GroupSpec::new(gid, raw_cfg.clone());
+    assert_eq!(&spec_stamped.config.cluster_id[0..8], &gid.0.to_le_bytes());
+    assert_eq!(&spec_stamped.config.cluster_id[8..16], &[0xFF; 8]);
+    assert!(!spec_stamped.is_observer());
+
+    let mut obs_cfg = raw_cfg.clone();
+    obs_cfg.id = NodeId(9);
+    assert!(GroupSpec::new(gid, obs_cfg).is_observer());
+
+    // WrongShard returns typed MultiError::WrongShard(gid).
+    let mut shard0 = MultiShard::new(MultiShardConfig::new(ShardId(0), 2)).unwrap();
+    let mut wrong_gid = GroupId(1);
+    while shard_for_group(wrong_gid, 2) == 0 {
+        wrong_gid = GroupId(wrong_gid.0 + 1);
+    }
+    raw_cfg.cluster_id = [0xAA; 16];
+    let manual_spec =
+        GroupSpec { id: wrong_gid, config: raw_cfg, role: GroupRole::Voter, priority: GroupPriority::Normal };
+    assert_eq!(shard0.create_group(Timestamp(0), manual_spec), Err(MultiError::WrongShard(wrong_gid)));
+
+    // can_install_snapshot prioritizes Fenced over UnknownGroup when shard is fenced.
+    let mut fenced_shard = MultiShard::new(MultiShardConfig::new(ShardId(0), 1)).unwrap();
+    fenced_shard.fence_all(Timestamp(1));
+    assert_eq!(fenced_shard.can_install_snapshot(GroupId(999), Slot(0), &[]), Err(MultiError::Fenced));
+
+    // complete_split_follower creates child group cleanly without parent SplitMarker.
+    let mut follower_shard = MultiShard::new(MultiShardConfig::new(ShardId(0), 1)).unwrap();
+    let child = GroupId(50);
+    let child_cfg = Config::new(child.to_cluster_id(), NodeId(0), vec![NodeId(0)], [4; 32]);
+    follower_shard
+        .complete_split_follower(Timestamp(0), GroupSpec::new(child, child_cfg), SplitInit::Fresh)
+        .unwrap();
+    assert!(follower_shard.contains_group(child));
+    assert_eq!(follower_shard.metrics().splits_completed, 1);
+    let actions = drain_all(&mut follower_shard, Timestamp(1));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        MultiAction::Persist(pb) if pb.groups.iter().any(|gp| gp.mode == PersistMode::Append)
+    )));
+    assert!(MultiAction::GroupRetired { group: child, epoch: 1 }.is_terminal_report());
+    assert!(!MultiAction::Commit { group: child, slot: Slot(0), entries: Vec::new() }.is_terminal_report());
 }

@@ -34,7 +34,7 @@
 //!         match action {
 //!             MultiAction::Persist(batch) => {
 //!                 for gp in batch.groups {
-//!                     if gp.replace {
+//!                     if gp.mode.is_replace() {
 //!                         disk.clear();
 //!                     }
 //!                     disk.extend(gp.records.into_iter().map(Frame::into_bytes));
@@ -80,15 +80,15 @@ mod types;
 mod window;
 
 pub use budget::{SnapshotBudget, SnapshotBudgetConfig, SnapshotPermit, SnapshotRequest};
-pub use lifecycle::{MergeState, SplitMarker, SplitState, balanced_leader_order};
+pub use lifecycle::{SplitMarker, balanced_leader_order};
 pub use metrics::{GroupStats, MultiMetrics};
 pub use outbound::OutboundBatch;
 pub use persist::{GroupPersist, PersistBatch};
 pub use routing::{RouteTarget, Router, shard_for, shard_for_group};
 pub use shard::{MultiAction, MultiShard, MultiShardConfig};
 pub use types::{
-    BatchPersistId, CompactReason, GroupId, GroupPriority, GroupRole, GroupSpec, MultiError, ShardId,
-    SnapshotPermitId, SplitInit,
+    BatchPersistId, CompactReason, ConfigError, GroupId, GroupPriority, GroupRole, GroupSpec, MultiError,
+    ShardId, SnapshotPermitId, SplitInit,
 };
 pub use window::{RttCache, WindowCoordinator};
 
@@ -106,6 +106,7 @@ const _: () = {
     assert_send_sync::<MultiMetrics>();
     assert_send_sync::<GroupStats>();
     assert_send_sync::<MultiError>();
+    assert_send_sync::<ConfigError>();
     assert_send_sync::<Router>();
     assert_send_sync::<RttCache>();
     assert_send_sync::<SplitMarker>();

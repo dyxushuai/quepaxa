@@ -24,18 +24,17 @@ impl MultiShard {
             for action in raw.drain(..) {
                 match action {
                     Action::Persist { id, records, then, mode } => {
-                        let replace = mode.is_replace();
                         let rec_bytes: u64 =
                             records.iter().fold(0u64, |acc, f| acc.saturating_add(f.len() as u64));
                         if let Some(s) = self.slots.get_mut(&group) {
-                            if replace {
+                            if mode.is_replace() {
                                 s.durable_bytes_since_compact = rec_bytes;
                             } else {
                                 s.durable_bytes_since_compact =
                                     s.durable_bytes_since_compact.saturating_add(rec_bytes);
                             }
                         }
-                        self.persist_table.push(group, id, records, then, replace);
+                        self.persist_table.push(group, id, records, then, mode);
                     }
                     Action::Send(out) => {
                         self.outbound.push(out, priority);
@@ -80,19 +79,16 @@ impl MultiShard {
                         self.push_staged(group, MultiAction::Dropped { group, id, reason });
                         self.on_group_dropped(group, id, reason);
                     }
-                    _ => {
+                    other => {
                         self.metrics.unknown_replica_actions += 1;
-                        debug_assert!(
-                            false,
-                            "unhandled quepaxa::Action variant in MultiShard::drain_group_actions"
-                        );
+                        self.push_staged(group, MultiAction::Replica { group, action: other });
                     }
                 }
             }
             self.maybe_advance_merge_drain(group);
         }
-        if self.slots.get(&group).is_some_and(|s| !s.fenced && s.replica.is_fenced()) {
-            self.fence_slot(group, None);
+        if self.slots.get(&group).is_some_and(|s| s.replica.is_fenced()) {
+            self.fence_slot(group);
         }
         self.check_straggler(group);
         self.sync_group_accounting(group);
@@ -102,10 +98,15 @@ impl MultiShard {
         let Some(slot) = self.slots.get_mut(&group) else {
             return;
         };
+        let was_empty = slot.staged_actions.is_empty();
+        debug_assert_eq!(
+            was_empty,
+            !self.dirty.contains(&group),
+            "dirty queue out of sync with staged_actions before push for group {}",
+            group.0
+        );
         slot.staged_actions.push_back(action);
-        self.staged_total += 1;
-        if !slot.in_dirty {
-            slot.in_dirty = true;
+        if was_empty {
             self.dirty.push_back(group);
         }
     }
@@ -124,7 +125,7 @@ impl MultiShard {
         let Some(slot) = self.slots.get_mut(&group) else {
             return;
         };
-        if slot.fenced {
+        if slot.replica.is_fenced() {
             return;
         }
         let emitted = slot.replica.emitted_index();
@@ -178,13 +179,12 @@ impl MultiShard {
             }
             self.metrics.active_groups = self.active_groups as u64;
         }
-        Self::sync_slot_timer(slot, &mut self.timers, &mut self.active_timers);
+        Self::sync_slot_timer(slot, &mut self.timers);
     }
 
     pub(crate) fn sync_slot_timer(
         slot: &mut GroupSlot,
         timers: &mut alloc::collections::BTreeSet<(quepaxa::Timestamp, GroupId)>,
-        active_timers: &mut usize,
     ) {
         let new_dl = slot.effective_deadline();
         if new_dl != slot.scheduled_deadline {
@@ -196,15 +196,7 @@ impl MultiShard {
                 slot.scheduled_deadline = Some(dl);
             }
         }
-        let has_now = new_dl.is_some();
-        if has_now != slot.has_timer {
-            slot.has_timer = has_now;
-            if has_now {
-                *active_timers += 1;
-            } else {
-                *active_timers = active_timers.saturating_sub(1);
-            }
-        }
+        debug_assert_eq!(slot.scheduled_deadline.is_some(), new_dl.is_some());
     }
 
     /// Drains ready actions into `out` in causal order:
@@ -246,15 +238,18 @@ impl MultiShard {
                 let Some(action) = slot.staged_actions.pop_front() else {
                     break;
                 };
-                self.staged_total = self.staged_total.saturating_sub(1);
                 out.push(action);
                 drained += 1;
             }
-            if slot.staged_actions.is_empty() {
-                slot.in_dirty = false;
-            } else {
+            if !slot.staged_actions.is_empty() {
                 self.dirty.push_back(group);
             }
+            debug_assert_eq!(
+                slot.staged_actions.is_empty(),
+                !self.dirty.contains(&group),
+                "dirty queue out of sync with staged_actions after poll_actions for group {}",
+                group.0
+            );
         }
     }
 }

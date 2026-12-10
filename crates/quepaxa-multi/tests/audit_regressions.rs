@@ -233,10 +233,7 @@ fn merge_drain_validates_target_and_whole_group_freeze_barrier() {
     shard.fence_group(Timestamp(1), g_fenced).unwrap();
     shard.begin_merge_drain(Timestamp(1), g_merging, g_tgt).unwrap();
 
-    assert_eq!(
-        shard.begin_merge_drain(Timestamp(2), g_src, g_src),
-        Err(MultiError::InvalidConfig("merge source and target must differ"))
-    );
+    assert_eq!(shard.begin_merge_drain(Timestamp(2), g_src, g_src), Err(MultiError::SelfMerge));
     assert_eq!(shard.begin_merge_drain(Timestamp(2), g_src, g_tomb), Err(MultiError::Tombstoned(g_tomb)));
     assert_eq!(
         shard.begin_merge_drain(Timestamp(2), g_src, g_missing_local),

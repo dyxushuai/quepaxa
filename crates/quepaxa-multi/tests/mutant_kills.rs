@@ -3,7 +3,7 @@
 //! `PersistBatch` accounting, `MultiShardConfig` validation, and `MultiShard` lifecycle guards.
 
 use bytes::Bytes;
-use quepaxa::{Config, Frame, NodeId, OutboundClass, PersistId, Slot, Timestamp};
+use quepaxa::{Config, Frame, NodeId, OutboundClass, PersistId, PersistMode, Slot, Timestamp};
 use quepaxa_multi::{
     BatchPersistId, GroupId, GroupPersist, GroupPriority, GroupRole, GroupSpec, MultiAction, MultiError,
     MultiShard, MultiShardConfig, PersistBatch, RouteTarget, Router, RttCache, ShardId, SnapshotBudget,
@@ -150,10 +150,15 @@ fn persist_batch_total_records_and_config_validation() {
             GroupPersist {
                 group: GroupId(1),
                 persist_id: PersistId(1),
-                replace: false,
+                mode: PersistMode::Append,
                 records: vec![f.clone(), f.clone()],
             },
-            GroupPersist { group: GroupId(2), persist_id: PersistId(2), replace: false, records: vec![f] },
+            GroupPersist {
+                group: GroupId(2),
+                persist_id: PersistId(2),
+                mode: PersistMode::Append,
+                records: vec![f],
+            },
         ],
     };
     assert_eq!(non_empty.total_records(), 3);
