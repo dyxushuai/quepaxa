@@ -144,41 +144,85 @@ fn strip_non_prod_tokens(src: &str) -> String {
     strip_cfg_test_blocks(&String::from_utf8_lossy(&out))
 }
 
+fn balanced_end(s: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        if ch == open {
+            depth += 1;
+        } else if ch == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn is_test_only_cfg_pred(pred: &str) -> bool {
+    let p = pred.trim();
+    if p == "test" || p == "doctest" {
+        return true;
+    }
+    let Some(inner) = p.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (idx, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if inner[start..idx].trim() == "test" {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    inner[start..].trim() == "test"
+}
+
+fn find_next_test_cfg(src: &str) -> Option<(usize, usize)> {
+    let mut cursor = 0usize;
+    while let Some(rel) = src[cursor..].find("#[cfg(") {
+        let attr_start = cursor + rel;
+        let pe = attr_start + 5 + balanced_end(&src[attr_start + 5..], '(', ')')?;
+        let after_paren = src[pe + 1..].trim_start();
+        let ws = src[pe + 1..].len() - after_paren.len();
+        if after_paren.starts_with(']') && is_test_only_cfg_pred(&src[attr_start + 6..pe]) {
+            return Some((attr_start, pe + 1 + ws + 1));
+        }
+        cursor = attr_start + 6;
+    }
+    None
+}
+
+fn skip_cfg_item(trimmed: &str) -> &str {
+    let (mut paren_depth, mut bracket_depth) = (0usize, 0usize);
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ';' if paren_depth == 0 && bracket_depth == 0 => return &trimmed[idx + 1..],
+            '{' if paren_depth == 0 && bracket_depth == 0 => {
+                return balanced_end(&trimmed[idx..], '{', '}').map_or("", |end| &trimmed[idx + end + 1..]);
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
 fn strip_cfg_test_blocks(src: &str) -> String {
     let mut result = String::with_capacity(src.len());
     let mut rest = src;
-    while let Some(pos) = rest.find("#[cfg(test)]") {
-        result.push_str(&rest[..pos]);
-        let after_attr = &rest[pos + "#[cfg(test)]".len()..];
-        let trimmed = after_attr.trim_start();
-        if let Some(semi) = trimmed.find(';')
-            && !trimmed[..semi].contains('{')
-        {
-            rest = &trimmed[semi + 1..];
-            continue;
-        }
-        if let Some(open) = trimmed.find('{') {
-            let mut depth = 0usize;
-            let mut end = None;
-            for (idx, ch) in trimmed[open..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(open + idx + 1);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(end_idx) = end {
-                rest = &trimmed[end_idx..];
-                continue;
-            }
-        }
-        break;
+    while let Some((attr_start, attr_end)) = find_next_test_cfg(rest) {
+        result.push_str(&rest[..attr_start]);
+        rest = skip_cfg_item(rest[attr_end..].trim_start());
     }
     result.push_str(rest);
     result
@@ -188,37 +232,41 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn read_ident(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut end = start;
+    while end < bytes.len() && is_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    (end > start).then(|| (String::from_utf8_lossy(&bytes[start..end]).into_owned(), end))
+}
+
 fn parse_declared_top_modules(lib_rs_prod: &str) -> BTreeSet<String> {
     let mut mods = BTreeSet::new();
     let bytes = lib_rs_prod.as_bytes();
-    let mut i = 0;
-    let mut depth = 0usize;
+    let (mut i, mut depth) = (0, 0usize);
     while i < bytes.len() {
         match bytes[i] {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
-            _ if depth == 0 && bytes[i..].starts_with(b"mod") => {
-                let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-                let next_ok = i + 3 < bytes.len() && bytes[i + 3].is_ascii_whitespace();
-                if prev_ok && next_ok {
-                    let mut j = i + 3;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                    let start = j;
-                    while j < bytes.len() && is_ident_byte(bytes[j]) {
-                        j += 1;
-                    }
-                    if j > start {
-                        let mut k = j;
-                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        if k < bytes.len() && bytes[k] == b';' {
-                            mods.insert(String::from_utf8_lossy(&bytes[start..j]).into_owned());
-                            i = k + 1;
-                            continue;
-                        }
+            _ if depth == 0
+                && bytes[i..].starts_with(b"mod")
+                && (i == 0 || !is_ident_byte(bytes[i - 1]))
+                && i + 3 < bytes.len()
+                && bytes[i + 3].is_ascii_whitespace() =>
+            {
+                if let Some((name, end)) = read_ident(bytes, skip_ws(bytes, i + 3)) {
+                    let k = skip_ws(bytes, end);
+                    if k < bytes.len() && bytes[k] == b';' {
+                        mods.insert(name);
+                        i = k + 1;
+                        continue;
                     }
                 }
             }
@@ -242,27 +290,15 @@ fn collect_crate_module_refs(
             && (i == 0 || !is_ident_byte(bytes[i - 1]))
             && (i + 5 == bytes.len() || !is_ident_byte(bytes[i + 5]))
         {
-            let mut j = i + 5;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if bytes[j..].starts_with(b"::") {
-                j += 2;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
+            let j = skip_ws(bytes, i + 5);
+            if bytes[j..].starts_with(b"::")
+                && let Some((name, end)) = read_ident(bytes, skip_ws(bytes, j + 2))
+            {
+                if name != current && mods.contains(&name) {
+                    deps.insert(name);
                 }
-                let start = j;
-                while j < bytes.len() && is_ident_byte(bytes[j]) {
-                    j += 1;
-                }
-                if j > start {
-                    let name = String::from_utf8_lossy(&bytes[start..j]);
-                    if name != current && mods.contains(name.as_ref()) {
-                        deps.insert(name.into_owned());
-                    }
-                    i = j;
-                    continue;
-                }
+                i = end;
+                continue;
             }
         }
         i += 1;
@@ -315,10 +351,11 @@ fn tarjan_scc(node: &str, graph: &BTreeMap<String, BTreeSet<String>>, state: &mu
     }
 }
 
-fn non_trivial_sccs(crate_src: &Path, label: &str) -> Vec<Vec<String>> {
-    let lib_rs = fs::read_to_string(crate_src.join("lib.rs")).expect("read lib.rs");
-    let mods = parse_declared_top_modules(&strip_non_prod_tokens(&lib_rs));
-    assert!(!mods.is_empty(), "{label}: no top-level modules found in lib.rs");
+fn non_trivial_sccs(crate_src: &Path, entry_file: &str, label: &str) -> Vec<Vec<String>> {
+    let entry_rs = fs::read_to_string(crate_src.join(entry_file))
+        .unwrap_or_else(|e| panic!("read {label}/{entry_file}: {e}"));
+    let mods = parse_declared_top_modules(&strip_non_prod_tokens(&entry_rs));
+    assert!(!mods.is_empty(), "{label}: no top-level modules found in {entry_file}");
 
     let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for m in &mods {
@@ -363,14 +400,16 @@ fn non_trivial_sccs(crate_src: &Path, label: &str) -> Vec<Vec<String>> {
 #[test]
 fn top_level_module_dependencies_are_acyclic() {
     let root = repo_root();
-    let core_sccs = non_trivial_sccs(&root.join("crates/quepaxa/src"), "crates/quepaxa/src");
-    assert!(core_sccs.is_empty(), "crates/quepaxa/src: top-level module dependency cycles: {core_sccs:?}");
-
-    let multi_sccs = non_trivial_sccs(&root.join("crates/quepaxa-multi/src"), "crates/quepaxa-multi/src");
-    assert!(
-        multi_sccs.is_empty(),
-        "crates/quepaxa-multi/src: top-level module dependency cycles: {multi_sccs:?}"
-    );
+    for (rel_src, entry_file) in [
+        ("crates/quepaxa/src", "lib.rs"),
+        ("crates/quepaxa-multi/src", "lib.rs"),
+        ("crates/quepaxa-ffi/src", "lib.rs"),
+        ("crates/quepaxa-sim/src", "lib.rs"),
+        ("examples/kv-tokio/src", "main.rs"),
+    ] {
+        let sccs = non_trivial_sccs(&root.join(rel_src), entry_file, rel_src);
+        assert!(sccs.is_empty(), "{rel_src}: top-level module dependency cycles: {sccs:?}");
+    }
 }
 
 #[test]
@@ -407,26 +446,15 @@ fn canaries_tsv_and_patches_match_bidirectionally() {
 
 fn contains_fn_def(src: &str, method: &str) -> bool {
     let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
+    for i in 0..bytes.len() {
         if bytes[i..].starts_with(b"fn")
             && (i == 0 || !is_ident_byte(bytes[i - 1]))
             && i + 2 < bytes.len()
             && bytes[i + 2].is_ascii_whitespace()
+            && read_ident(bytes, skip_ws(bytes, i + 2)).is_some_and(|(name, _)| name == method)
         {
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let start = j;
-            while j < bytes.len() && is_ident_byte(bytes[j]) {
-                j += 1;
-            }
-            if &src[start..j] == method {
-                return true;
-            }
+            return true;
         }
-        i += 1;
     }
     false
 }

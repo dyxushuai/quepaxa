@@ -5,12 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("repo root").to_path_buf()
 }
 
 fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
@@ -29,6 +24,17 @@ fn collect_files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
             out.push(path);
         }
     }
+}
+
+fn collect_in_dirs(root: &Path, rels: &[&str], ext: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for rel in rels {
+        let dir = root.join(rel);
+        if dir.exists() {
+            collect_files(&dir, ext, &mut out);
+        }
+    }
+    out
 }
 
 fn is_test_only_file(path: &Path) -> bool {
@@ -152,30 +158,22 @@ fn strip_cfg_test_blocks(src: &str) -> String {
         result.push_str(&rest[..pos]);
         let after_attr = &rest[pos + "#[cfg(test)]".len()..];
         let trimmed = after_attr.trim_start();
-        if let Some(semi) = trimmed.find(';') {
-            let before_semi = &trimmed[..semi];
-            if !before_semi.contains('{') {
-                rest = &trimmed[semi + 1..];
-                continue;
-            }
+        if let Some(semi) = trimmed.find(';')
+            && !trimmed[..semi].contains('{')
+        {
+            rest = &trimmed[semi + 1..];
+            continue;
         }
         if let Some(open) = trimmed.find('{') {
             let mut depth = 0usize;
-            let mut end = None;
-            for (idx, ch) in trimmed[open..].char_indices() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = Some(open + idx + 1);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(end_idx) = end {
+            if let Some(end_idx) = trimmed[open..].char_indices().find_map(|(idx, ch)| {
+                depth = match ch {
+                    '{' => depth + 1,
+                    '}' => depth - 1,
+                    _ => depth,
+                };
+                (depth == 0).then_some(open + idx + 1)
+            }) {
                 rest = &trimmed[end_idx..];
                 continue;
             }
@@ -256,12 +254,17 @@ fn rel_path(root: &Path, path: &Path) -> String {
 #[test]
 fn production_source_files_respect_500_loc_budget() {
     let root = repo_root();
-    let mut files = Vec::new();
-    for rel in
-        ["crates/quepaxa/src", "crates/quepaxa-multi/src", "crates/quepaxa-ffi/src", "examples/kv-tokio/src"]
-    {
-        collect_files(&root.join(rel), "rs", &mut files);
-    }
+    let files = collect_in_dirs(
+        &root,
+        &[
+            "crates/quepaxa/src",
+            "crates/quepaxa-multi/src",
+            "crates/quepaxa-ffi/src",
+            "crates/quepaxa-sim/src",
+            "examples/kv-tokio/src",
+        ],
+        "rs",
+    );
 
     for path in files {
         if is_test_only_file(&path) {
@@ -284,24 +287,35 @@ fn test_files_respect_shrinking_loc_ratchet() {
         ("crates/quepaxa/src/replica/proposing_tests.rs", 757),
         ("crates/quepaxa/src/replica/tests.rs", 1277),
         ("crates/quepaxa/tests/membership_api.rs", 732),
+        ("crates/quepaxa-ffi/tests/abi_freeze.rs", 633),
+        ("crates/quepaxa-ffi/tests/c_abi.rs", 1555),
+        // Note: update or split if Wave 3A regression tests grow an existing kv-tokio test file past its cap.
+        ("examples/kv-tokio/src/multi_node/audit_tests.rs", 705),
+        ("examples/kv-tokio/src/peer_io/audit_tests.rs", 581),
+        ("examples/kv-tokio/src/wal/audit_tests.rs", 950),
     ]);
 
-    let mut files = Vec::new();
-    for rel in [
-        "crates/quepaxa/src",
-        "crates/quepaxa/tests",
-        "crates/quepaxa-multi/src",
-        "crates/quepaxa-multi/tests",
-    ] {
-        let dir = root.join(rel);
-        if dir.exists() {
-            collect_files(&dir, "rs", &mut files);
-        }
-    }
+    let files = collect_in_dirs(
+        &root,
+        &[
+            "crates/quepaxa/src",
+            "crates/quepaxa/tests",
+            "crates/quepaxa-multi/src",
+            "crates/quepaxa-multi/tests",
+            "crates/quepaxa-ffi/tests",
+            "crates/quepaxa-sim/tests",
+            "examples/kv-tokio/src",
+            "examples/kv-tokio/tests",
+        ],
+        "rs",
+    );
 
     for path in files {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let in_tests_dir = path.components().any(|c| c.as_os_str() == "tests");
+        let in_tests_dir = path.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            s == "tests" || s.ends_with("_tests")
+        });
         if !(in_tests_dir || name.ends_with("tests.rs") || name.ends_with("_tests.rs")) {
             continue;
         }
@@ -337,26 +351,19 @@ fn parse_deps_section(cargo_toml: &str) -> Vec<String> {
 #[test]
 fn core_crate_stays_no_std_sans_io_single_dep() {
     let root = repo_root();
-    let lib_rs = fs::read_to_string(root.join("crates/quepaxa/src/lib.rs")).unwrap();
-    assert!(lib_rs.contains("#![no_std]"), "crates/quepaxa/src/lib.rs must retain #![no_std]");
+    for (crate_rel, expected_deps) in [
+        ("crates/quepaxa", vec!["bytes".to_string()]),
+        ("crates/quepaxa-multi", vec!["bytes".to_string(), "quepaxa".to_string()]),
+    ] {
+        let lib_rs = fs::read_to_string(root.join(crate_rel).join("src/lib.rs")).unwrap();
+        assert!(lib_rs.contains("#![no_std]"), "{crate_rel}/src/lib.rs must retain #![no_std]");
+        let mut deps =
+            parse_deps_section(&fs::read_to_string(root.join(crate_rel).join("Cargo.toml")).unwrap());
+        deps.sort();
+        assert_eq!(deps, expected_deps, "{crate_rel} [dependencies] must contain only {expected_deps:?}");
+    }
 
-    let deps = parse_deps_section(&fs::read_to_string(root.join("crates/quepaxa/Cargo.toml")).unwrap());
-    assert_eq!(deps, vec!["bytes".to_string()], "crates/quepaxa [dependencies] must contain only `bytes`");
-
-    let multi_lib_rs = fs::read_to_string(root.join("crates/quepaxa-multi/src/lib.rs")).unwrap();
-    assert!(multi_lib_rs.contains("#![no_std]"), "crates/quepaxa-multi/src/lib.rs must retain #![no_std]");
-    let mut multi_deps =
-        parse_deps_section(&fs::read_to_string(root.join("crates/quepaxa-multi/Cargo.toml")).unwrap());
-    multi_deps.sort();
-    assert_eq!(
-        multi_deps,
-        vec!["bytes".to_string(), "quepaxa".to_string()],
-        "crates/quepaxa-multi [dependencies] must contain only `bytes` and `quepaxa`"
-    );
-
-    let mut core_files = Vec::new();
-    collect_files(&root.join("crates/quepaxa/src"), "rs", &mut core_files);
-    collect_files(&root.join("crates/quepaxa-multi/src"), "rs", &mut core_files);
+    let core_files = collect_in_dirs(&root, &["crates/quepaxa/src", "crates/quepaxa-multi/src"], "rs");
     for path in core_files {
         if is_test_only_file(&path) {
             continue;
@@ -416,10 +423,7 @@ fn public_api_avoids_confusing_raft_glossary_terms() {
         let src = fs::read_to_string(&path).unwrap();
         for (idx, line) in src.lines().enumerate() {
             let trimmed = line.trim();
-            if !(trimmed.starts_with("pub fn ")
-                || trimmed.starts_with("pub struct ")
-                || trimmed.starts_with("pub enum "))
-            {
+            if !["pub fn ", "pub struct ", "pub enum "].iter().any(|p| trimmed.starts_with(p)) {
                 continue;
             }
             let decl = trimmed.to_ascii_lowercase();
@@ -444,12 +448,7 @@ fn markdown_local_links_resolve() {
             md_files.push(p);
         }
     }
-    for rel in ["docs", "crates", "examples", "scripts", "verification"] {
-        let dir = root.join(rel);
-        if dir.exists() {
-            collect_files(&dir, "md", &mut md_files);
-        }
-    }
+    md_files.extend(collect_in_dirs(&root, &["docs", "crates", "examples", "scripts", "verification"], "md"));
     md_files.sort();
 
     for path in md_files {
@@ -474,10 +473,7 @@ fn markdown_local_links_resolve() {
                 let target = rest[..close].trim();
                 scan = &rest[close + 1..];
                 if target.is_empty()
-                    || target.starts_with("http://")
-                    || target.starts_with("https://")
-                    || target.starts_with("mailto:")
-                    || target.starts_with('#')
+                    || ["http://", "https://", "mailto:", "#"].iter().any(|p| target.starts_with(p))
                     || (target.contains("::") && !target.contains('/'))
                 {
                     continue;

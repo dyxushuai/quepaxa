@@ -22,22 +22,30 @@ lint() {
     cargo clippy -p kv-tokio --all-targets --features io-uring -- -D warnings
   fi
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude quepaxa-sim --no-deps
-  # Keep canary patches synchronized and applicable cleanly on every PR.
+  # Keep canary patches applicable cleanly on every PR (`canaries.tsv` sync is in verification_invariants.rs).
   for patch in verification/canaries/*.patch; do
-    name=$(basename "$patch" .patch)
-    cut -f1 verification/canaries.tsv | grep -qx "$name" || {
-      echo "unlisted canary: $name (add it to verification/canaries.tsv)"
-      return 1
-    }
     git apply --check "$patch"
   done
-  while IFS=$'\t' read -r name _; do
-    [[ -z "$name" || "$name" == \#* ]] && continue
-    [ -f "verification/canaries/$name.patch" ] || {
-      echo "missing canary patch: verification/canaries/$name.patch (listed in verification/canaries.tsv)"
-      return 1
-    }
-  done < verification/canaries.tsv
+  # Fail if Verus-verified upstream files changed since audited_commit without updating sources.tsv.
+  local verus_drift=0 verus_header=1
+  while IFS=$'\t' read -r verus_file audited_commit upstream_paths _ || [ -n "${verus_file:-}" ]; do
+    if [ "$verus_header" -eq 1 ]; then
+      verus_header=0
+      continue
+    fi
+    [[ -z "${verus_file:-}" || "$verus_file" == \#* ]] && continue
+    local -a upstream=()
+    IFS=',' read -r -a upstream <<< "$upstream_paths"
+    if git cat-file -e "${audited_commit}^{commit}" 2>/dev/null; then
+      local drift
+      drift=$(git rev-list --count "${audited_commit}..HEAD" -- "${upstream[@]}")
+      if [ "$drift" -gt 0 ]; then
+        echo "verus drift: $verus_file ($drift commit(s) changed $upstream_paths since ${audited_commit:0:12}; update verification/verus/sources.tsv)" >&2
+        verus_drift=1
+      fi
+    fi
+  done < verification/verus/sources.tsv
+  [ "$verus_drift" -eq 0 ] || return 1
 }
 
 tests() {
