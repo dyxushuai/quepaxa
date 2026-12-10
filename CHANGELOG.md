@@ -3,30 +3,18 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## Unreleased (1.0 Audit Readiness & Hardening)
+## 1.0.0-rc.2 (2026-12-10)
 
-- `quepaxa` (breaking pre-1.0 format & API hardening):
+1.0 release candidate 2 adds multi-group pre-adaptation in `quepaxa`, the `quepaxa-multi 0.1.0`
+multi-group coordinator crate, multi-shard `kv-tokio` with a segmented `io_uring` group-commit
+WAL, multi-group redlines and comparable LAN/WAN benchmarks, EGM directory contracts, and
+1.0 audit-readiness hardening across core, multi, FFI, `kv-tokio`, verification, and CI.
+
+- `quepaxa` (#324, #325, #326, #327, #335, #337, #338, #339):
   - Upgrade to **Wire v5** (`HEADER_LEN = 50` with `[4..8]` per-packet Castagnoli CRC-32C and `[40..48]` `from_incarnation`), **CoreState v7** (trailing 4-byte CRC-32C), `Schedule::decode` bounds (`history_len <= LAG + 1`, reject `epoch == 0 && epoch_from > 0`), and `epoch.saturating_sub(1)`.
   - Add anti-amnesia restart protection: require `Replica::bootstrap` for fresh cluster genesis (`Replica::new` rejects empty durable state), detect `peer_incarnations` regressions after authenticated packet checks, and mix sorted `members`, `leader_order`, and `max_batch_bytes` into `Config::wire_cluster_id()[8..16]` while keeping `[0..8]` intact for shard routing.
   - Harden fast-path leader checks (`f.key == self.p.key`), occupied-slot `ProposerRole::Follower` initialization, content mismatch eviction/re-fetch, and replica fencing on persistent decode failures.
   - Isolate model-checking instrumentation behind `--cfg=quepaxa_model` instead of a public `model` Cargo feature, mark `Outbound`, `Entry`, and `PacketHeader` `#[non_exhaustive]`, enforce global unpinned content cache byte caps, `DataId.origin` validation, `Config::max_outstanding_bytes` admission/forward caps, and `OutboundClass` coalescing order, and extract timing-free `reservation` and `rules` safety modules.
-- `quepaxa-multi`:
-  - Enforce **Scheme A** strict per-group FIFO persist acknowledgements (`next_persist_id`, `MultiError::OutOfOrderPersist`) and eliminate batch error early-return drops in `handle_persisted` / `handle_timeout`.
-  - Harden split/merge lifecycle barriers (`GroupMerging` freeze, `target` validation, `cancel_split` rejection in `Proposed`, cross-shard `SplitMarker`), emit `Dropped` on `remove_group`, cap `PersistBatch` bytes, deduplicate/bound `SnapshotBudget::waiters`, and count unknown replica actions.
-- `quepaxa-ffi` (ABI 1.2):
-  - Add `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_BOOTSTRAP`, `QPX_ACTION_UNKNOWN`, and `AtomicBool` concurrent-call `QPX_ERR_BUSY` protection plus C11 `_Static_assert` ABI freeze checks.
-- `examples/kv-tokio`:
-  - Replicate `Request::Split`, `Request::MergeFreeze` (merge drain), and `Request::Absorb` through the consensus log; persist `tombstones.bin` (`QTMB` v1) across WAL GC; reject retired group writes; add QWAL v1 non-zero payload trailer (`LAWQ`) and fix active-tail torn write recovery vs. sealed-segment corruption; add chunked `GroupSnapshotChunk` transfers and GC error isolation; bind mTLS peer SAN URI `urn:quepaxa:node:<id>`; feature-gate dev PKI behind `insecure-dev-tls` with no silent QUIC fallback; isolate admin commands (`--admin-listen`/`--admin-token`); require `--bootstrap` on empty data dirs; switch inbound routing to `try_send` and offloaded disk I/O; and add graceful `SIGTERM`/`SIGINT` shutdown, connection caps, and idle read timeouts.
-- `verification`, CI, and docs:
-  - Run `quepaxa-sim` under `--cargo-profile sim` with `--cfg=quepaxa_model`; add asymmetric partition/loss, simultaneous `blackout` crash-restart, and byte-level torn/corrupt disk simulations; enable `prove.sh --strict-drift` and `TLA_CROSS_CHECK=1` (`everystate` vs. `tlc`); pin all GitHub Actions to 40-char commit SHAs; gate `release.yml` on `ci.yml` + `nightly.yml` without build caching, emitting `SHA256SUMS` and build provenance attestations; and align `docs/{formats,transport,durability,operations}.md` and `SECURITY.md`.
-
-## 1.0.0-rc.2 (2026-12-07)
-
-1.0 release candidate 2 adds multi-group pre-adaptation in `quepaxa`, the `quepaxa-multi 0.1.0`
-multi-group coordinator crate, multi-shard `kv-tokio` with a segmented `io_uring` group-commit
-WAL, multi-group redlines and comparable LAN/WAN benchmarks, and EGM directory contracts.
-
-- `quepaxa` (#324, #325, #326, #327):
   - Add `Replica::is_idle` (quiescence check guaranteeing `Replica::next_deadline() == None`
     when idle), `Replica::note_peer_rtt`, and `Config::probe_peer_rtt` (`true` by default)
     so multi-group hosts can probe physical peer RTT once per node and seed cold
@@ -37,34 +25,41 @@ WAL, multi-group redlines and comparable LAN/WAN benchmarks, and EGM directory c
     `Action::Retired`.
   - Add `Hash` and `#[must_use]` on `Error` plus recovery predicates (`Error::is_retryable`,
     `Error::requires_restart`, `Error::is_driver_bug`); deduplicate batch, gate, recovery,
-    and `peer_io` helpers; and expand unit and property tests covering Wire v4, Durable v4,
-    and CoreState v6 mutant gaps.
-- `quepaxa-multi` 0.1.0 (#328):
+    and `peer_io` helpers; and expand unit and property tests covering Wire v5, Durable v4,
+    and CoreState v7 mutant gaps.
+- `quepaxa-multi` 0.1.0 (#328, #338, #339):
   - Add the `#![no_std]` (`alloc`) multi-group coordinator crate (`crates/quepaxa-multi`) with
     zero-copy `peek_header` and `Router` routing, single-owner lock-free `MultiShard`
     scheduling, active-only timer management with zero-wakeup quiescence, cross-group
     `PersistBatch` coalescing, priority-ordered `OutboundBatch` aggregation, `SnapshotBudget`
     throttling, `WindowCoordinator` and `RttCache`, two-tier backpressure, and apply-site
     Split and Merge lifecycle state machines (`SplitState`, `MergeState`).
+  - Enforce **Scheme A** strict per-group FIFO persist acknowledgements (`next_persist_id`, `MultiError::OutOfOrderPersist`) and eliminate batch error early-return drops in `handle_persisted` / `handle_timeout`.
+  - Harden split/merge lifecycle barriers (`GroupMerging` freeze, `target` validation, `cancel_split` rejection in `Proposed`, cross-shard `SplitMarker`), emit `Dropped` on `remove_group`, cap `PersistBatch` bytes, deduplicate/bound `SnapshotBudget::waiters`, and count unknown replica actions.
   - Add `quepaxa-sim` multi-group DST suites (`multi_group`, `multi_recovery`,
     `multi_edge_cases`, `split_oracle_regression`) and extend `crates/quepaxa/tests/architecture.rs`
     to enforce `quepaxa-multi` `#![no_std]` and timing-free safety invariants.
-- `examples/kv-tokio` (#329, #330):
+- `quepaxa-ffi` (ABI 1.2, #338, #339):
+  - Add `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_BOOTSTRAP`, `QPX_ACTION_UNKNOWN`, and `AtomicBool` concurrent-call `QPX_ERR_BUSY` protection plus C11 `_Static_assert` ABI freeze checks.
+- `examples/kv-tokio` (#329, #330, #338, #339):
   - Add multi-shard `ShardWorker` pool (`multi_node`), QoS stream routing (`peer_io::router`),
     segmented `QWAL` v1 group-commit WAL (`wal::WalEngine`, `wal::format`), and Linux
     `io_uring` WAL backend (`wal::uring::IoUringBackend` and `AutoWalBackend` with automatic
     fallback to `VectoredSyncBackend` on `EPERM` or `ENOSYS`), backed by Shuttle concurrency
     and Turmoil multi-group fault-injection tests.
+  - Replicate `Request::Split`, `Request::MergeFreeze` (merge drain), and `Request::Absorb` through the consensus log; persist `tombstones.bin` (`QTMB` v1) across WAL GC; reject retired group writes; add QWAL v1 non-zero payload trailer (`LAWQ`) and fix active-tail torn write recovery vs. sealed-segment corruption; add chunked `GroupSnapshotChunk` transfers and GC error isolation; bind mTLS peer SAN URI `urn:quepaxa:node:<id>`; feature-gate dev PKI behind `insecure-dev-tls` with no silent QUIC fallback; isolate admin commands (`--admin-listen`/`--admin-token`); require `--bootstrap` on empty data dirs; switch inbound routing to `try_send` and offloaded disk I/O; and add graceful `SIGTERM`/`SIGINT` shutdown, connection caps, and idle read timeouts.
   - Add `multi-bench`, `examples/kv-tokio/bench/multi-redlines.sh`, and
     `examples/kv-tokio/bench/compare-lan-wan.sh`, recording multi-group redlines (1,024 idle
     groups at 0 timer wakeups and `0.0011%` CPU, `148.56x` to `228.40x` commits per `fsync`,
     and `1.01x` foreground p99 ratio under concurrent neighbor snapshots) and comparable 3-node
     LAN and 50 ms RTT with 1% loss WAN benchmarks against `openraft` and `etcd` in
     [docs/benchmarks.md](docs/benchmarks.md).
-- `docs` and `deps` (#331): add 47 Elephant-Goldfish Model (EGM) directory `README.md`
-  contracts across `crates/`, `examples/`, `scripts/`, and `verification/`, update root
-  `README.md` with the system overview and boundary table, and bump `serde_json`
-  (`1.0.154` to `1.0.157`) in `Cargo.lock` for `cargo deny`.
+- `verification`, CI, and docs (#331, #333, #334, #336, #338, #339):
+  - Run `quepaxa-sim` under `--cargo-profile sim` with `--cfg=quepaxa_model`; add asymmetric partition/loss, simultaneous `blackout` crash-restart, and byte-level torn/corrupt disk simulations; enable `prove.sh --strict-drift` and `TLA_CROSS_CHECK=1` (`everystate` vs. `tlc`); pin all GitHub Actions to 40-char commit SHAs; gate `release.yml` on `ci.yml` + `nightly.yml` without build caching, emitting `SHA256SUMS` and build provenance attestations; and align `docs/{formats,transport,durability,operations}.md` and `SECURITY.md`.
+  - Add 47 Elephant-Goldfish Model (EGM) directory `README.md`
+    contracts across `crates/`, `examples/`, `scripts/`, and `verification/`, update root
+    `README.md` with the system overview and boundary table, and bump `serde_json`
+    (`1.0.154` to `1.0.157`) in `Cargo.lock` for `cargo deny`.
 
 ## 1.0.0-rc.1 — 2026-12-06
 

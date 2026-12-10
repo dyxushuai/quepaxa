@@ -224,6 +224,40 @@ impl MultiGroupOracle {
         Ok(())
     }
 
+    /// Seeds `child`'s applied KV state on every node from `parent`'s agreed state at `split_slot`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `parent` is missing or if `trigger_node` is at `split_slot` and its
+    /// applied parent state diverges from `parent`'s agreed state.
+    pub fn seed_split_child_all(
+        &mut self,
+        parent: GroupId,
+        child: GroupId,
+        trigger_node: usize,
+        split_slot: Slot,
+    ) -> Result<(), String> {
+        let expected = self.deterministic_state_through(parent, split_slot);
+        let Some(p) = self.groups.get(&parent) else {
+            return Err(format!("parent group {} missing when seeding split child {}", parent.0, child.0));
+        };
+        if p.next_slot_per_node.get(&trigger_node).copied() == Some(split_slot.0 + 1)
+            && self.node_state(parent, trigger_node).as_ref() != Some(&expected)
+        {
+            return Err(format!(
+                "parent group {} node {trigger_node} state diverges from agreed state at slot {}",
+                parent.0, split_slot.0
+            ));
+        }
+        let nodes = self.nodes;
+        let c = self.group_mut(child);
+        c.baseline_state.get_or_insert_with(|| expected.clone());
+        for node in 0..nodes {
+            c.kv.seed_baseline(node, expected.clone());
+        }
+        Ok(())
+    }
+
     /// Total committed slots recorded in `agreed_log` across all groups.
     #[must_use]
     pub fn total_committed_slots(&self) -> u64 {

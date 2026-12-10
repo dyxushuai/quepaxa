@@ -49,10 +49,12 @@ impl MultiSim {
         let order = balanced_leader_order(child, &members);
         self.group_members.insert(child, members.clone());
         self.oracle.ensure_group(child);
+        self.oracle
+            .seed_split_child_all(parent, child, node_idx, split_slot)
+            .expect("split child baseline must match agreed parent state");
         let c_shard = shard_for_group(child, self.cfg.shards_per_node);
 
         for nidx in 0..self.nodes.len() {
-            let _ = self.oracle.seed_split_child(parent, child, nidx, split_slot);
             let mut seed = [0u8; 32];
             for chunk in seed.as_chunks_mut::<8>().0 {
                 chunk.copy_from_slice(&self.rng.next_u64().to_le_bytes());

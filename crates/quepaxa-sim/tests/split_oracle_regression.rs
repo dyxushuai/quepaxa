@@ -37,3 +37,31 @@ fn hostile_multi_sim_seed_48_split_merge_converges_without_oracle_panic() {
     let report = MultiSim::new(cfg).run().unwrap();
     assert!(report.commits_total > 0);
 }
+
+#[test]
+fn hostile_multi_sim_seed_68_split_merge_stays_linearizable() {
+    let mut cfg = MultiSimConfig::hostile(68);
+    cfg.nodes = 3;
+    cfg.shards_per_node = 2;
+    cfg.groups = 6;
+    cfg.observer_nodes = 1;
+    cfg.enable_split_merge = true;
+    let report = MultiSim::new(cfg).run().unwrap();
+    assert!(report.commits_total > 0);
+}
+
+#[test]
+fn calm_multi_sim_seed_92_absent_node_split_merge_stays_linearizable() {
+    let mut cfg = MultiSimConfig::calm(92);
+    cfg.nodes = 3;
+    cfg.shards_per_node = 2;
+    cfg.groups = 4;
+    cfg.straggler_retained_slots = 4;
+    cfg.hot_group = Some(GroupId(2));
+    cfg.enable_split_merge = true;
+    cfg.absent_node = Some(2);
+    cfg.fault_phase_ms = 2_000;
+    cfg.settle_phase_ms = 3_000;
+    let report = MultiSim::new(cfg).run().unwrap();
+    assert!(report.commits_total > 0);
+}
