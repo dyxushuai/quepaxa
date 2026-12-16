@@ -14,13 +14,12 @@ use super::inbox::{CtrlMailbox, RecvStatus, SHARD_BATCH_CAP, ShardInbox, WalMail
 use super::io_offload::{IoJob, IoOffloader};
 use super::lifecycle::PendingSplit;
 use super::merge::PendingAbsorbStream;
-use super::peer_handlers::IncomingSnapshot;
 use super::snapshot_coord::SnapshotCoordinator;
 use crate::client::{Failure, Reply};
 use crate::multi_apply::{KeyRange, MultiApplier};
 use crate::ops::{RangeReq, Request};
 use crate::peer_io::router::send_outbound_batch;
-use crate::peer_io::{PeerFrame, Peers};
+use crate::peer_io::{PeerFrame, Peers, SnapshotReassembler};
 use crate::sync::{Arc, Mutex};
 use crate::wal::WalEngine;
 
@@ -49,7 +48,7 @@ pub struct ShardWorker {
     pub(super) start: Instant,
     pub(super) own_snapshots: BTreeMap<GroupId, (u64, Bytes)>,
     pub(super) snap_fetches: BTreeMap<GroupId, (u32, Instant)>,
-    pub(super) incoming_snap_chunks: BTreeMap<(GroupId, u64), IncomingSnapshot>,
+    pub(super) incoming_snap_chunks: BTreeMap<GroupId, SnapshotReassembler>,
     pub(super) pending_reads: BTreeMap<(GroupId, ProposalId), (RangeReq, oneshot::Sender<Reply>)>,
     pub(super) pending_splits: BTreeMap<GroupId, PendingSplit>,
     pub(super) pending_merge_freezes: PendingMergeFreezes,
@@ -166,6 +165,14 @@ impl ShardWorker {
         self.run_with_ctrl(rx, CtrlMailbox::default());
     }
 
+    fn release_permits(&self, events: impl IntoIterator<Item = ShardEv>) {
+        for ev in events {
+            if let ShardEv::SnapshotPermitReady { permit } = ev {
+                self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
+            }
+        }
+    }
+
     /// Runs the exclusive shard loop with a reliable [`CtrlMailbox`], releasing any queued
     /// snapshot permits before exiting.
     pub fn run_with_ctrl(mut self, rx: tmpsc::Receiver<ShardEv>, ctrl: CtrlMailbox) {
@@ -191,20 +198,14 @@ impl ShardWorker {
                                 continue;
                             }
                             if stopping {
-                                if let ShardEv::SnapshotPermitReady { permit } = ev {
-                                    self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
-                                }
+                                self.release_permits(std::iter::once(ev));
                                 continue;
                             }
                             self.on_event(ev);
                         }
                         if stopping {
                             inbox.drain_remaining(&mut batch);
-                            for rem in batch.drain(..) {
-                                if let ShardEv::SnapshotPermitReady { permit } = rem {
-                                    self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
-                                }
-                            }
+                            self.release_permits(batch.drain(..));
                             return;
                         }
                     }
@@ -218,11 +219,7 @@ impl ShardWorker {
                 }
                 RecvStatus::Shutdown | RecvStatus::Closed => {
                     inbox.drain_remaining(&mut batch);
-                    for ev in batch.drain(..) {
-                        if let ShardEv::SnapshotPermitReady { permit } = ev {
-                            self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
-                        }
-                    }
+                    self.release_permits(batch.drain(..));
                     return;
                 }
             }
@@ -241,18 +238,18 @@ impl ShardWorker {
         match ev {
             ShardEv::Peer { from, frame } => self.on_peer(now, from, frame),
             ShardEv::Client { group, cmd, reply } => self.on_client(now, group, cmd, reply),
-            ShardEv::CreateGroup { spec, initial_kv, reply } => {
+            ShardEv::CreateGroup { spec, reply } => {
                 let (gid, me) = (spec.id, spec.config.id);
                 let res = self.shard.create_group(now, spec);
                 if res.is_ok() {
                     self.known_groups.insert(gid);
-                    self.applier.register_group(gid, me, initial_kv);
+                    self.applier.register_group(gid, me, None);
                     self.update_group_range(gid, Some(KeyRange::default()));
                 }
                 let _ = reply.send(res);
             }
-            ShardEv::SplitSeedSaved { now: ts, spec, kv, meta, marker, parent, parent_group, ok, reply } => {
-                self.handle_split_seed_saved(ts, *spec, kv, meta, marker, parent, parent_group, ok, reply);
+            ShardEv::SplitSeedSaved { now: ts, spec, kv, meta, marker, parent_group, ok, reply } => {
+                self.handle_split_seed_saved(ts, *spec, kv, meta, marker, parent_group, ok, reply);
             }
             ShardEv::ChildSplitSeedSaved { parent, child, succeeded } => {
                 self.in_flight_child_splits.remove(&(parent, child));

@@ -277,6 +277,31 @@ impl ShardWorker {
         }
     }
 
+    fn propose_next_absorb_chunk(
+        &mut self,
+        now: Timestamp,
+        target: GroupId,
+        stream: PendingAbsorbStream,
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+    ) {
+        let is_last = stream.remaining.is_empty();
+        let payload = Bytes::from(
+            Request::AbsorbChunk {
+                source: stream.source.0,
+                part: stream.next_part,
+                is_last,
+                source_start: stream.source_start.clone(),
+                source_end: stream.source_end.clone(),
+                entries,
+            }
+            .encode(),
+        );
+        match self.shard.propose(now, target, payload) {
+            Ok(id) => drop(self.pending_absorbs.insert((target, id), stream)),
+            Err(err) => self.notify_merge_abort(now, stream.ack_shard, stream.source, err),
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "absorbs source range bounds alongside entries")]
     pub(super) fn handle_propose_absorb(
         &mut self,
@@ -299,32 +324,15 @@ impl ShardWorker {
             self.base_cfg.max_batch_bytes,
         );
         let first = chunks.pop_front().unwrap_or_default();
-        let is_last = chunks.is_empty();
-        let payload = Bytes::from(
-            Request::AbsorbChunk {
-                source: source.0,
-                part: 0,
-                is_last,
-                source_start: source_start.clone(),
-                source_end: source_end.clone(),
-                entries: first,
-            }
-            .encode(),
-        );
-        match self.shard.propose(now, target, payload) {
-            Ok(id) => drop(self.pending_absorbs.insert(
-                (target, id),
-                PendingAbsorbStream {
-                    ack_shard,
-                    source,
-                    source_start,
-                    source_end,
-                    next_part: 0,
-                    remaining: chunks,
-                },
-            )),
-            Err(err) => self.notify_merge_abort(now, ack_shard, source, err),
-        }
+        let stream = PendingAbsorbStream {
+            ack_shard,
+            source,
+            source_start,
+            source_end,
+            next_part: 0,
+            remaining: chunks,
+        };
+        self.propose_next_absorb_chunk(now, target, stream, first);
     }
 
     pub(super) fn handle_absorb_committed(&mut self, now: Timestamp, group: GroupId, id: ProposalId) {
@@ -339,22 +347,7 @@ impl ShardWorker {
         }
         if let Some(next_entries) = stream.remaining.pop_front() {
             stream.next_part += 1;
-            let is_last = stream.remaining.is_empty();
-            let payload = Bytes::from(
-                Request::AbsorbChunk {
-                    source: stream.source.0,
-                    part: stream.next_part,
-                    is_last,
-                    source_start: stream.source_start.clone(),
-                    source_end: stream.source_end.clone(),
-                    entries: next_entries,
-                }
-                .encode(),
-            );
-            match self.shard.propose(now, group, payload) {
-                Ok(next_id) => drop(self.pending_absorbs.insert((group, next_id), stream)),
-                Err(err) => self.notify_merge_abort(now, stream.ack_shard, stream.source, err),
-            }
+            self.propose_next_absorb_chunk(now, group, stream, next_entries);
             return;
         }
         if !self.applier.has_absorbed_source(group, stream.source) {

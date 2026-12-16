@@ -55,11 +55,7 @@ pub enum ShardEv {
     /// Client write, read, stats, or membership command targeting `group`.
     Client { group: GroupId, cmd: Cmd, reply: oneshot::Sender<Reply> },
     /// Dynamically creates `spec` on its owning shard.
-    CreateGroup {
-        spec: GroupSpec,
-        initial_kv: Option<(u64, Kv)>,
-        reply: oneshot::Sender<Result<(), MultiError>>,
-    },
+    CreateGroup { spec: GroupSpec, reply: oneshot::Sender<Result<(), MultiError>> },
     /// Completes split child creation once its seed/meta have been durably written off-thread.
     SplitSeedSaved {
         now: Timestamp,
@@ -67,7 +63,6 @@ pub enum ShardEv {
         kv: Kv,
         meta: GroupMeta,
         marker: Option<quepaxa_multi::SplitMarker>,
-        parent: Option<GroupId>,
         parent_group: GroupId,
         ok: bool,
         reply: Option<oneshot::Sender<Result<(), MultiError>>>,

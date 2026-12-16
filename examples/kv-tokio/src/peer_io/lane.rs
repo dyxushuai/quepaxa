@@ -244,3 +244,26 @@ pub(super) async fn run_bulk_lane<L: Lane>(mut lane: L, mut rx: tmpsc::Receiver<
         backoff.sleep_and_step().await;
     }
 }
+
+/// Spawns the 4 prioritized outbound lanes (`Control`, `Consensus`, `Bulk`, `Snapshot`) for one peer.
+pub(super) fn spawn_peer_link<FF, BF>(
+    make_frame: impl Fn(super::StreamRole, PriorityRx) -> FF,
+    make_bulk: impl FnOnce(tmpsc::Receiver<BulkItem>) -> BF,
+) -> super::PeerLink
+where
+    FF: Future<Output = ()> + Send + 'static,
+    BF: Future<Output = ()> + Send + 'static,
+{
+    let (hi_ctrl, hi_ctrl_rx) = tmpsc::channel(super::HI_QUEUE);
+    let (ctrl, ctrl_rx) = tmpsc::channel(super::MSG_QUEUE);
+    tokio::spawn(make_frame(super::StreamRole::QuicControl, PriorityRx::new(Some(hi_ctrl_rx), ctrl_rx)));
+    let (hi_msgs, hi_msgs_rx) = tmpsc::channel(super::HI_QUEUE);
+    let (msgs, msgs_rx) = tmpsc::channel(super::MSG_QUEUE);
+    tokio::spawn(make_frame(super::StreamRole::QuicConsensus, PriorityRx::new(Some(hi_msgs_rx), msgs_rx)));
+    let (hi_data, hi_data_rx) = tmpsc::channel(super::HI_DATA_QUEUE);
+    let (data, data_rx) = tmpsc::channel(super::DATA_QUEUE);
+    tokio::spawn(make_frame(super::StreamRole::QuicBulk, PriorityRx::new(Some(hi_data_rx), data_rx)));
+    let (bulk, bulk_rx) = tmpsc::channel(super::BULK_QUEUE);
+    tokio::spawn(make_bulk(bulk_rx));
+    super::PeerLink::new_prioritized(hi_ctrl, ctrl, hi_msgs, msgs, hi_data, data, bulk)
+}

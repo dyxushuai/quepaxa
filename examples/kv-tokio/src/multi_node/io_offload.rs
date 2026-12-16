@@ -28,7 +28,6 @@ pub(super) struct SplitSeedJob {
     pub(super) kv: Kv,
     pub(super) meta: GroupMeta,
     pub(super) marker: Option<SplitMarker>,
-    pub(super) parent: Option<GroupId>,
     pub(super) parent_group: GroupId,
     pub(super) reply: Option<oneshot::Sender<Result<(), MultiError>>>,
 }
@@ -155,7 +154,12 @@ impl Drop for IoOffloader {
     }
 }
 
-fn deliver_shard_ev(ctrls: &[CtrlMailbox], txs: &[tmpsc::Sender<ShardEv>], shard_id: usize, ev: ShardEv) {
+pub(super) fn deliver_shard_ev(
+    ctrls: &[CtrlMailbox],
+    txs: &[tmpsc::Sender<ShardEv>],
+    shard_id: usize,
+    ev: ShardEv,
+) {
     if let Some(ctrl) = ctrls.get(shard_id) {
         ctrl.push(ev);
     } else if let Some(tx) = txs.get(shard_id) {
@@ -215,8 +219,7 @@ fn run_worker(
                 );
             }
             IoJob::SaveSplitSeed(job) => {
-                let SplitSeedJob { target_shard, now, spec, kv, meta, marker, parent, parent_group, reply } =
-                    *job;
+                let SplitSeedJob { target_shard, now, spec, kv, meta, marker, parent_group, reply } = *job;
                 let ok = save_fresh_seed(&data_dir, spec.id, &kv, &meta).is_ok();
                 if !ok {
                     remove_fresh_seed(&data_dir, spec.id);
@@ -231,7 +234,6 @@ fn run_worker(
                         kv,
                         meta,
                         marker,
-                        parent,
                         parent_group,
                         ok,
                         reply,

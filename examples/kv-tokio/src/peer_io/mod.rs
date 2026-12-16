@@ -355,6 +355,22 @@ impl FrameSlab {
         }
         Ok(frame)
     }
+
+    pub(super) async fn read_frames_into(
+        &mut self,
+        reader: &mut (impl AsyncRead + Unpin),
+        from: u32,
+        sink: &impl router::InboundSink,
+        idle_timeout: Duration,
+    ) {
+        while let Ok(Ok(frame)) = tokio::time::timeout(idle_timeout, self.read_frame(reader)).await {
+            if let Some(frame) = PeerFrame::decode(frame)
+                && !sink.deliver(from, frame).await
+            {
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(feature = "shuttle")))]
@@ -377,6 +393,52 @@ impl Backoff {
     pub(super) async fn sleep_and_step(&mut self) {
         tokio::time::sleep(self.0).await;
         self.0 = (self.0 * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// Maximum total bytes accepted when reassembling chunked peer snapshots (512 MiB).
+pub const MAX_SNAPSHOT_REASSEMBLY_BYTES: usize = 512 << 20;
+
+/// Stateful sequential chunk reassembler for `GroupSnapshotChunk` frames.
+#[derive(Debug, Default)]
+pub struct SnapshotReassembler {
+    through: u64,
+    total_len: usize,
+    buf: Vec<u8>,
+}
+
+impl SnapshotReassembler {
+    /// Feeds one chunk and returns the complete snapshot bytes once `total_len` bytes arrive.
+    pub fn accept_chunk(
+        slot: &mut Option<Self>,
+        through: u64,
+        offset: u64,
+        total_len: u64,
+        data: &[u8],
+    ) -> Option<Bytes> {
+        let total = usize::try_from(total_len).ok()?;
+        if total == 0 || total > MAX_SNAPSHOT_REASSEMBLY_BYTES || offset > total_len {
+            *slot = None;
+            return None;
+        }
+        if offset == 0 {
+            *slot = Some(Self { through, total_len: total, buf: Vec::with_capacity(total.min(4 << 20)) });
+        }
+        let inc = slot.as_mut()?;
+        if inc.through != through
+            || inc.total_len != total
+            || inc.buf.len() as u64 != offset
+            || inc.buf.len().saturating_add(data.len()) > total
+        {
+            *slot = None;
+            return None;
+        }
+        inc.buf.extend_from_slice(data);
+        if inc.buf.len() == inc.total_len {
+            let full = slot.take()?;
+            return Some(Bytes::from(full.buf));
+        }
+        None
     }
 }
 

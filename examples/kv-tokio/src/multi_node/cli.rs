@@ -148,6 +148,27 @@ pub(super) fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> Result<Gr
     })
 }
 
+fn spawn_admin_op(
+    sem: &Arc<tokio::sync::Semaphore>,
+    reply: oneshot::Sender<Reply>,
+    op: impl FnOnce() -> oneshot::Receiver<Result<(), quepaxa_multi::MultiError>>,
+) {
+    let Ok(permit) = sem.clone().try_acquire_owned() else {
+        let _ = reply.send(Reply::Text("ERR busy".to_owned()));
+        return;
+    };
+    let rx = op();
+    tokio::spawn(async move {
+        let _permit = permit;
+        let res = rx.await.map_err(|_| quepaxa_multi::MultiError::Fenced).and_then(|r| r);
+        let msg = match res {
+            Ok(()) => "OK".to_owned(),
+            Err(e) => format!("ERR {e:?}"),
+        };
+        let _ = reply.send(Reply::Text(msg));
+    });
+}
+
 /// Runs the `kv-tokio` CLI in multi-shard / multi-group mode (`--shards` / `--groups`).
 pub async fn run_cli(cli: MultiCliArgs) {
     let me = cli.cfg.id.0;
@@ -234,44 +255,12 @@ pub async fn run_cli(cli: MultiCliArgs) {
             };
             match inner_cmd {
                 Cmd::Split { parent, child, key, members } => {
-                    let Ok(permit) = admin_sem.clone().try_acquire_owned() else {
-                        let _ = reply.send(Reply::Text("ERR busy".to_owned()));
-                        continue;
-                    };
-                    let h_req = h2.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let res = h_req
-                            .split_group(GroupId(parent), GroupId(child), key, members)
-                            .await
-                            .map_err(|_| quepaxa_multi::MultiError::Fenced)
-                            .and_then(|r| r);
-                        let msg = match res {
-                            Ok(()) => "OK".to_owned(),
-                            Err(e) => format!("ERR {e:?}"),
-                        };
-                        let _ = reply.send(Reply::Text(msg));
+                    spawn_admin_op(&admin_sem, reply, || {
+                        h2.split_group(GroupId(parent), GroupId(child), key, members)
                     });
                 }
                 Cmd::Merge { source, target } => {
-                    let Ok(permit) = admin_sem.clone().try_acquire_owned() else {
-                        let _ = reply.send(Reply::Text("ERR busy".to_owned()));
-                        continue;
-                    };
-                    let h_req = h2.clone();
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let res = h_req
-                            .merge_group(GroupId(source), GroupId(target))
-                            .await
-                            .map_err(|_| quepaxa_multi::MultiError::Fenced)
-                            .and_then(|r| r);
-                        let msg = match res {
-                            Ok(()) => "OK".to_owned(),
-                            Err(e) => format!("ERR {e:?}"),
-                        };
-                        let _ = reply.send(Reply::Text(msg));
-                    });
+                    spawn_admin_op(&admin_sem, reply, || h2.merge_group(GroupId(source), GroupId(target)));
                 }
                 other => match scoped_group.map_or_else(|| route_client_cmd(&h2, &other), Ok) {
                     Ok(gid) => h2.dispatch_client(gid, other, reply),
