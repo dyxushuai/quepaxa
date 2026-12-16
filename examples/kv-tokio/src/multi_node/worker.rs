@@ -428,7 +428,6 @@ impl ShardWorker {
                 if !self.compact_in_flight.contains(&group)
                     && !self.pending_splits.contains_key(&group)
                     && !self.in_flight_child_splits.iter().any(|&(p, _)| p == group)
-                    && !self.applier.has_staged_absorbs(group)
                     && let Some((expected_through, core)) = self.shard.group_core_state(group)
                     && expected_through == through
                     && let Some((kv, meta)) = self.applier.snapshot_kv_and_meta(group)

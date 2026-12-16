@@ -77,6 +77,7 @@ proptest! {
             absorbed_sources: absorbs,
             frozen_for_merge: frozen,
             members: members.into_iter().map(NodeId).collect(),
+            staged_absorbs: BTreeMap::new(),
         };
         let enc = encode_group_meta(&meta);
         prop_assert_eq!(decode_group_meta(&enc), Some(meta.clone()));

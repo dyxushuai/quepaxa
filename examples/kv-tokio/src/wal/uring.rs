@@ -131,7 +131,7 @@ mod linux_uring {
     use std::io::{self, IoSlice};
     use std::os::unix::io::AsRawFd;
 
-    use io_uring::{IoUring, Probe, opcode, types};
+    use io_uring::{IoUring, Probe, opcode, squeue, types};
 
     use super::{BackendStats, WalBackend};
 
@@ -221,7 +221,7 @@ mod linux_uring {
                 return Err(io::Error::other("io_uring submission queue full"));
             }
             for (idx, &len) in filled.iter().enumerate() {
-                let entry = opcode::WriteFixed::new(
+                let mut entry = opcode::WriteFixed::new(
                     types::Fixed(0),
                     self.buffers[idx].as_ptr(),
                     u32::try_from(len).map_err(|_| {
@@ -232,6 +232,9 @@ mod linux_uring {
                 .offset(cur_off)
                 .build()
                 .user_data(idx as u64 + 1);
+                if idx + 1 < sqe_count {
+                    entry = entry.flags(squeue::Flags::IO_LINK);
+                }
                 // SAFETY: `self.buffers[idx]` is a registered fixed buffer whose slice remains
                 // immutable and live until all `sqe_count` CQEs are reaped below (or `self.poisoned`
                 // prevents further reuse of `self.buffers` if reaping ever fails).
@@ -262,7 +265,9 @@ mod linux_uring {
                     reaped += 1;
                     let res = cqe.result();
                     if res < 0 {
-                        if first_err.is_none() {
+                        if first_err.as_ref().is_none_or(|e| {
+                            e.raw_os_error() == Some(libc::ECANCELED) && -res != libc::ECANCELED
+                        }) {
                             first_err = Some(io::Error::from_raw_os_error(-res));
                         }
                     } else {

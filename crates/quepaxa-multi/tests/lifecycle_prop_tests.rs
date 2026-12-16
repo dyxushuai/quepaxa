@@ -273,3 +273,33 @@ fn propose_batch_coalesces_per_group_and_enforces_backpressure() {
     assert_eq!(shard.group_stats(GroupId(1)).unwrap().outstanding_proposals, 0);
     assert_eq!(shard.group_stats(GroupId(2)).unwrap().outstanding_proposals, 0);
 }
+
+#[test]
+fn propose_batch_does_not_charge_replica_rejections_against_quota() {
+    let mut scfg = MultiShardConfig::new(ShardId(0), 1);
+    scfg.max_group_outstanding_proposals = 1;
+    let mut shard = MultiShard::new(scfg).unwrap();
+    let g = GroupId(1);
+    let mut cfg = Config::new(g.to_cluster_id(), NodeId(0), vec![NodeId(0)], [9; 32]);
+    cfg.max_batch_bytes = 64;
+    shard.create_group(Timestamp(0), GroupSpec::new(g, cfg)).unwrap();
+
+    let mut out = Vec::new();
+    shard.poll_actions(&mut out);
+    for a in out.drain(..) {
+        if let MultiAction::Persist(b) = a {
+            shard.handle_persisted(Timestamp(1), b.id).unwrap();
+        }
+    }
+    shard.poll_actions(&mut out);
+    out.clear();
+
+    // Oversized first payload is rejected by Replica (PayloadTooLarge) and must not consume the
+    // single group proposal slot needed by the valid second payload.
+    let res = shard
+        .propose_batch(Timestamp(2), [(g, Bytes::from(vec![b'x'; 128])), (g, Bytes::from_static(b"ok"))]);
+    assert_eq!(res[0], Err(MultiError::Replica(quepaxa::Error::PayloadTooLarge)));
+    assert!(res[1].is_ok(), "valid payload after replica rejection must be admitted: {res:?}");
+    assert_eq!(shard.metrics().group_busy_rejects, 0);
+    assert_eq!(shard.group_stats(g).unwrap().outstanding_proposals, 1);
+}

@@ -17,7 +17,7 @@ use crate::kv::Kv;
 use crate::ops::{self, RangeReq, Request};
 
 mod meta;
-pub use meta::{GroupMeta, KeyRange, decode_group_snapshot, encode_group_snapshot_from_kv};
+pub use meta::{GroupMeta, KeyRange, StagedAbsorb, decode_group_snapshot, encode_group_snapshot_from_kv};
 #[cfg(all(test, not(feature = "shuttle")))]
 pub use meta::{decode_group_meta, encode_group_meta};
 use meta::{split_kv_state, widen_range_for_absorb};
@@ -38,13 +38,6 @@ pub struct ReadySplitSeed {
     pub meta: GroupMeta,
 }
 
-struct StagedAbsorb {
-    source_start: Vec<u8>,
-    source_end: Option<Vec<u8>>,
-    next_part: u32,
-    entries: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
 struct GroupApply {
     kv: Kv,
     pending: Pending,
@@ -52,7 +45,6 @@ struct GroupApply {
     me: NodeId,
     min_live_incarnation: u64,
     meta: GroupMeta,
-    staged_absorbs: BTreeMap<u64, StagedAbsorb>,
 }
 
 /// Exclusive per-shard applier mapping every hosted [`GroupId`] to its local [`Kv`] state.
@@ -94,15 +86,7 @@ impl MultiApplier {
         };
         self.groups.insert(
             group,
-            GroupApply {
-                kv,
-                pending: Pending::default(),
-                applied,
-                me,
-                min_live_incarnation: 1,
-                meta,
-                staged_absorbs: BTreeMap::new(),
-            },
+            GroupApply { kv, pending: Pending::default(), applied, me, min_live_incarnation: 1, meta },
         );
     }
 
@@ -110,15 +94,7 @@ impl MultiApplier {
     pub fn register_fresh_group_with_meta(&mut self, group: GroupId, me: NodeId, kv: Kv, meta: GroupMeta) {
         self.groups.insert(
             group,
-            GroupApply {
-                kv,
-                pending: Pending::default(),
-                applied: 0,
-                me,
-                min_live_incarnation: 1,
-                meta,
-                staged_absorbs: BTreeMap::new(),
-            },
+            GroupApply { kv, pending: Pending::default(), applied: 0, me, min_live_incarnation: 1, meta },
         );
     }
 
@@ -162,9 +138,10 @@ impl MultiApplier {
     }
 
     /// Returns whether `group` has staged (uncommitted-tail) multi-chunk absorb entries.
+    #[cfg(all(test, not(feature = "shuttle")))]
     #[must_use]
     pub fn has_staged_absorbs(&self, group: GroupId) -> bool {
-        self.groups.get(&group).is_some_and(|g| !g.staged_absorbs.is_empty())
+        self.groups.get(&group).is_some_and(|g| !g.meta.staged_absorbs.is_empty())
     }
 
     /// Returns `group`'s current [`KeyRange`], if hosted.
@@ -267,7 +244,7 @@ impl MultiApplier {
                     }
                     let child_id = GroupId(*child);
                     if !g.meta.completed_splits.contains_key(child) {
-                        g.staged_absorbs.clear();
+                        g.meta.staged_absorbs.clear();
                         let child_kv = split_kv_state(&mut g.kv, key);
                         let (child_start, child_end) = if key.is_empty() {
                             (g.meta.range.start.clone(), g.meta.range.end.clone())
@@ -310,11 +287,11 @@ impl MultiApplier {
                         continue;
                     }
                     let final_entries = if *part == 0 {
-                        g.staged_absorbs.remove(source);
+                        g.meta.staged_absorbs.remove(source);
                         if *is_last {
                             None
                         } else {
-                            g.staged_absorbs.insert(
+                            g.meta.staged_absorbs.insert(
                                 *source,
                                 StagedAbsorb {
                                     source_start: source_start.clone(),
@@ -327,7 +304,7 @@ impl MultiApplier {
                             continue;
                         }
                     } else {
-                        let valid_cont = g.staged_absorbs.get(source).is_some_and(|st| {
+                        let valid_cont = g.meta.staged_absorbs.get(source).is_some_and(|st| {
                             st.next_part == *part
                                 && st.source_start == *source_start
                                 && st.source_end == *source_end
@@ -339,13 +316,13 @@ impl MultiApplier {
                             continue;
                         }
                         if !*is_last {
-                            let st = g.staged_absorbs.get_mut(source).expect("checked present");
+                            let st = g.meta.staged_absorbs.get_mut(source).expect("checked present");
                             st.next_part += 1;
                             st.entries.extend(entries.iter().cloned());
                             record_lifecycle_applied(g, slot, e, ops::Response::Absorb);
                             continue;
                         }
-                        let mut st = g.staged_absorbs.remove(source).expect("checked present");
+                        let mut st = g.meta.staged_absorbs.remove(source).expect("checked present");
                         st.entries.extend(entries.iter().cloned());
                         Some(st.entries)
                     };
@@ -424,7 +401,6 @@ impl MultiApplier {
             g.kv = kv;
             g.applied = through + 1;
             g.meta = meta;
-            g.staged_absorbs.clear();
         }
     }
 

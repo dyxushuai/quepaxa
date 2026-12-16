@@ -245,6 +245,10 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
     shared: &SharedQueue,
     mut on_complete: F,
 ) {
+    // Groups tainted by a rejected batch stay rejected across all future waves of this
+    // `WalEngine` (the failed callback permanently fences them on the shard), preventing any
+    // subsequent wave from persisting a `PersistId` hole before the shard processes the failure.
+    let mut tainted_groups: BTreeSet<GroupId> = BTreeSet::new();
     loop {
         let mut drained = Vec::new();
         {
@@ -279,7 +283,6 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
 
             let mut valid_batches = Vec::with_capacity(batches.len());
             let mut slots = Vec::with_capacity(batches.len());
-            let mut tainted_groups = BTreeSet::new();
             for (s, b) in batches {
                 let tainted = writer.batch_has_tombstone(&b)
                     || b.groups.iter().any(|g| tainted_groups.contains(&g.group));

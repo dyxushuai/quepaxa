@@ -216,3 +216,54 @@ fn peer_snapshot_saved_syncs_frozen_groups() {
     assert!(!frozen.lock().unwrap().contains(&GroupId(1)));
     wal.shutdown();
 }
+
+#[test]
+fn staged_absorb_survives_snapshot_compaction_and_follower_install() {
+    let mut leader = MultiApplier::new();
+    let mut follower = MultiApplier::new();
+    let range =
+        GroupMeta { range: KeyRange { start: Vec::new(), end: Some(b"m".to_vec()) }, ..Default::default() };
+    leader.register_group_with_meta(GroupId(1), NodeId(0), None, range.clone());
+    follower.register_group_with_meta(GroupId(1), NodeId(1), None, range);
+
+    let chunk0 = Request::AbsorbChunk {
+        source: 2,
+        part: 0,
+        is_last: false,
+        source_start: b"m".to_vec(),
+        source_end: None,
+        entries: vec![(b"n1".to_vec(), b"v1".to_vec())],
+    };
+    let e0 = Entry::new(NodeId(0), 1, ProposalId(1), Bytes::from(chunk0.encode()));
+    assert!(leader.on_commit(GroupId(1), 0, &[e0]).is_empty());
+    assert!(leader.has_staged_absorbs(GroupId(1)));
+
+    // Snapshot while part 0 is staged: compaction is safe and follower recovers exact staged state.
+    let (snap_kv, snap_meta) = leader.snapshot_kv_and_meta(GroupId(1)).unwrap();
+    let encoded = crate::multi_apply::encode_group_snapshot_from_kv(0, b"core", &snap_kv, &snap_meta);
+    let (decoded_snap, decoded_meta) =
+        crate::multi_apply::decode_group_snapshot(&Bytes::from(encoded)).unwrap();
+    assert_eq!(decoded_meta, snap_meta);
+    follower.install_snapshot(GroupId(1), decoded_snap.through, decoded_snap.kv, decoded_meta);
+    assert!(follower.has_staged_absorbs(GroupId(1)));
+
+    let chunk1 = Request::AbsorbChunk {
+        source: 2,
+        part: 1,
+        is_last: true,
+        source_start: b"m".to_vec(),
+        source_end: None,
+        entries: vec![(b"z1".to_vec(), b"v2".to_vec())],
+    };
+    let e1 = Entry::new(NodeId(0), 1, ProposalId(2), Bytes::from(chunk1.encode()));
+    assert_eq!(leader.on_commit(GroupId(1), 1, std::slice::from_ref(&e1)).len(), 1);
+    assert_eq!(follower.on_commit(GroupId(1), 1, &[e1]).len(), 1);
+    assert!(!leader.has_staged_absorbs(GroupId(1)));
+    assert!(!follower.has_staged_absorbs(GroupId(1)));
+    let mut leader_kv = leader.export_kv_pairs(GroupId(1));
+    let mut follower_kv = follower.export_kv_pairs(GroupId(1));
+    leader_kv.sort();
+    follower_kv.sort();
+    assert_eq!(leader_kv, follower_kv);
+    assert_eq!(follower_kv, vec![(b"n1".to_vec(), b"v1".to_vec()), (b"z1".to_vec(), b"v2".to_vec())]);
+}
