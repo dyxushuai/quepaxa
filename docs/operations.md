@@ -8,18 +8,18 @@ This runbook connects single-group cluster operations, multi-group shard coordin
 
 ## Multi-group host topology (`quepaxa-multi` and `kv-tokio`)
 
-- **Exclusive shard ownership:** `shard_for` hashes `cluster_id[0..8]` (`GroupId` little-endian), keeping every group pinned to one single-owner `MultiShard` worker thread even as `Config::wire_cluster_id()` mixes sorted `members`, `max_batch_bytes`, and custom `leader_order` into `cluster_id[8..16]`.
-- **Inbound isolation and QoS:** `ShardRouter::dispatch` uses non-blocking `try_send` per shard, and `PeerLink` separates `Control`, `Consensus`, `Bulk`, and `Snapshot` traffic with reserved high-priority queues (`HI_QUEUE`, `HI_DATA_QUEUE`) for `GroupPriority::High` groups.
-- **Snapshot throttling:** `SnapshotBudget` bounds concurrent transfers and inflight bytes (`max_waiters` deduplicated by `(group, peer)`), and `kv-tokio` streams multi-group snapshots in `4 MiB` `GroupSnapshotChunk` frames decoupled from `MAX_FRAME` (`64 MiB`).
-- **Online split and merge:** `kv-tokio` replicates `Request::Split`, `Request::MergeFreeze`, `Request::MergeUnfreeze`, and chunked `Request::AbsorbChunk` through the consensus log; merge drains wait for a `read_barrier` and durable `AbsorbChunk` apply before retiring and tombstoning the source group, and aborted merges propose `MergeUnfreeze` to restore writability.
+- **Exclusive shard ownership.** `shard_for` hashes `cluster_id[0..8]` (`GroupId` little-endian), keeping each group pinned to one single-owner `MultiShard` worker thread even as `Config::wire_cluster_id()` mixes sorted `members`, `max_batch_bytes`, and custom `leader_order` into `cluster_id[8..16]`.
+- **Inbound isolation and QoS.** `ShardRouter::dispatch` uses non-blocking `try_send` per shard, and `PeerLink` separates `Control`, `Consensus`, `Bulk`, and `Snapshot` traffic with reserved high-priority queues (`HI_QUEUE`, `HI_DATA_QUEUE`) for `GroupPriority::High` groups.
+- **Snapshot throttling.** `SnapshotBudget` bounds concurrent transfers and inflight bytes (`max_waiters` deduplicated by `(group, peer)`), and `kv-tokio` streams multi-group snapshots in `4 MiB` `GroupSnapshotChunk` frames decoupled from `MAX_FRAME` (`64 MiB`).
+- **Online split and merge.** `kv-tokio` replicates `Request::Split`, `Request::MergeFreeze`, `Request::MergeUnfreeze`, and chunked `Request::AbsorbChunk` through the consensus log. Merge drains wait for a `read_barrier` and durable `AbsorbChunk` apply before retiring and tombstoning the source group, and aborted merges propose `MergeUnfreeze` to restore writability. Staged absorb state persists inside `GroupMeta` snapshots (`META_FLAG_STAGED_ABSORBS`) so compaction stays safe during in-flight merges.
 
 ## Production runtime checklist (`examples/kv-tokio`)
 
-1. **Bootstrap vs. restart:** Pass `--bootstrap` only when creating a fresh cluster on an empty `--data` directory; omit `--bootstrap` on every subsequent restart.
-2. **Transport security:** Configure mTLS credentials (`--tls-ca`, `--tls-cert`, `--tls-key`) where each peer leaf certificate carries SAN URI `urn:quepaxa:node:<id>`. Use `--transport quic` for stream-isolated WAN links; never ship `insecure-dev-tls` / `--tls-self-signed` to production.
-3. **Admin boundary:** Bind cluster control commands (`RECONFIGURE`, `LEADERS`, `SPLIT`, `MERGE`) to a separate private/loopback `--admin-listen` address AND require `--admin-token` (non-loopback `--admin-listen` without `--admin-token` is refused unless `--allow-unauthenticated-admin` is explicitly passed).
-4. **Fresh CSPRNG seed:** Ensure every `Replica::bootstrap`, `Replica::new`, and `qpx_config_new` call supplies 32 fresh bytes from an OS CSPRNG.
-5. **Graceful shutdown:** Send `SIGTERM` or `SIGINT` so `kv-tokio` drains in-flight work and flushes WAL state cleanly before exit.
+1. **Bootstrap vs. restart.** Pass `--bootstrap` only when creating a fresh cluster on an empty `--data` directory. Omit `--bootstrap` on every subsequent restart.
+2. **Transport security.** Configure mTLS credentials (`--tls-ca`, `--tls-cert`, `--tls-key`) where each peer leaf certificate carries SAN URI `urn:quepaxa:node:<id>`. Use `--transport quic` for stream-isolated WAN links. Never ship `insecure-dev-tls` or `--tls-self-signed` to production.
+3. **Admin boundary.** Bind cluster control commands (`RECONFIGURE`, `LEADERS`, `SPLIT`, `MERGE`) to a separate private or loopback `--admin-listen` address and require `--admin-token` (non-loopback `--admin-listen` without `--admin-token` is refused unless `--allow-unauthenticated-admin` is passed).
+4. **Fresh CSPRNG seed.** Supply 32 fresh bytes from an OS CSPRNG to every `Replica::bootstrap`, `Replica::new`, and `qpx_config_new` call.
+5. **Graceful shutdown.** Send `SIGTERM` or `SIGINT` so `kv-tokio` drains in-flight work and flushes WAL state before exiting.
 
 ## Seeds and verification profiles
 

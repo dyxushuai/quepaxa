@@ -1,4 +1,4 @@
-//! Linux `io_uring` WAL backend (`WriteFixed` + `IOSQE_IO_LINK` -> `Fsync(DATASYNC)`) with
+//! Linux `io_uring` WAL backend (`IOSQE_IO_LINK`-chained `WriteFixed` chunks + direct `sync_data`) with
 //! automatic fallback to [`VectoredSyncBackend`] on `EPERM` / `ENOSYS`.
 
 use std::fs::File;
@@ -140,7 +140,7 @@ mod linux_uring {
     const BUF_SIZE: usize = 64 * 1024;
 
     /// Linux `io_uring` backend using registered fixed file descriptor, registered fixed buffer
-    /// pool, and `IOSQE_IO_LINK`-chained `WriteFixed` -> `Fsync(DATASYNC)` submissions.
+    /// pool, `IOSQE_IO_LINK`-chained `WriteFixed` submissions, and direct `sync_data` durability.
     pub struct IoUringBackend {
         // Declared before `buffers` so the ring drops before fixed buffers if Drop fails.
         ring: IoUring,
