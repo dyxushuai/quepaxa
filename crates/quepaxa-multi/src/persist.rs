@@ -62,8 +62,7 @@ pub(crate) struct PendingEntry {
 #[cfg_attr(quepaxa_model, derive(Hash))]
 pub(crate) struct BatchTable {
     next_id: u64,
-    pending_groups: VecDeque<GroupPersist>,
-    pending_entries: VecDeque<PendingEntry>,
+    pending: VecDeque<(GroupPersist, PendingEntry)>,
     in_flight: BTreeMap<BatchPersistId, Vec<PendingEntry>>,
 }
 
@@ -76,22 +75,23 @@ impl BatchTable {
         then: Vec<Outbound>,
         mode: PersistMode,
     ) {
-        self.pending_groups.push_back(GroupPersist { group, persist_id, records, mode });
-        self.pending_entries.push_back(PendingEntry { group, persist_id, then });
+        self.pending.push_back((
+            GroupPersist { group, persist_id, records, mode },
+            PendingEntry { group, persist_id, then },
+        ));
     }
 
     pub(crate) fn remove_pending_for(&mut self, group: GroupId) {
-        self.pending_groups.retain(|g| g.group != group);
-        self.pending_entries.retain(|e| e.group != group);
+        self.pending.retain(|(g, _)| g.group != group);
     }
 
     pub(crate) fn take_batch(&mut self, max_bytes: u64) -> Option<PersistBatch> {
-        if self.pending_groups.is_empty() {
+        if self.pending.is_empty() {
             return None;
         }
         let mut take = 0usize;
         let mut total_bytes = 0u64;
-        for gp in &self.pending_groups {
+        for (gp, _) in &self.pending {
             let entry_bytes = gp.records.iter().fold(0u64, |acc, f| acc.saturating_add(f.len() as u64));
             if take > 0 && total_bytes.saturating_add(entry_bytes) > max_bytes {
                 break;
@@ -101,8 +101,7 @@ impl BatchTable {
         }
         let id = BatchPersistId(self.next_id);
         self.next_id += 1;
-        let groups: Vec<GroupPersist> = self.pending_groups.drain(..take).collect();
-        let entries: Vec<PendingEntry> = self.pending_entries.drain(..take).collect();
+        let (groups, entries): (Vec<_>, Vec<_>) = self.pending.drain(..take).unzip();
         self.in_flight.insert(id, entries);
         Some(PersistBatch { id, groups })
     }
@@ -118,6 +117,6 @@ impl BatchTable {
 
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.pending_groups.is_empty() && self.pending_entries.is_empty() && self.in_flight.is_empty()
+        self.pending.is_empty() && self.in_flight.is_empty()
     }
 }

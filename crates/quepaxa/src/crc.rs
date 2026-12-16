@@ -56,10 +56,6 @@ mod sw {
         tail.iter().fold(c, |c, &b| TABLES[0][((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8))
     }
 
-    pub(super) fn crc32c_sw_append(crc: u32, data: &[u8]) -> u32 {
-        !crc32c_sw_fold(!crc, data)
-    }
-
     pub(super) fn crc32c_sw_append2(crc: u32, a: &[u8], b: &[u8]) -> u32 {
         let c = crc32c_sw_fold(!crc, a);
         !(if b.is_empty() { c } else { crc32c_sw_fold(c, b) })
@@ -67,7 +63,7 @@ mod sw {
 
     #[cfg(test)]
     pub(super) fn crc32c_sw(data: &[u8]) -> u32 {
-        crc32c_sw_append(0, data)
+        crc32c_sw_append2(0, data, &[])
     }
 }
 
@@ -107,15 +103,6 @@ unsafe fn fold_sse42(mut c: u64, data: &[u8]) -> u64 {
         c32 = _mm_crc32_u8(c32, byte);
     }
     u64::from(c32)
-}
-
-/// # Safety
-/// Caller must ensure SSE4.2 instructions are supported on the current CPU.
-#[cfg(all(not(miri), target_arch = "x86_64"))]
-#[target_feature(enable = "sse4.2")]
-unsafe fn crc32c_sse42_append(crc: u32, data: &[u8]) -> u32 {
-    // SAFETY: caller ensures SSE4.2 support.
-    !(unsafe { fold_sse42(u64::from(!crc), data) } as u32)
 }
 
 /// # Safety
@@ -167,15 +154,6 @@ unsafe fn fold_aarch64(mut c: u32, data: &[u8]) -> u32 {
 /// Caller must ensure ARMv8 CRC instructions are supported on the current CPU.
 #[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
 #[target_feature(enable = "crc")]
-unsafe fn crc32c_aarch64_append(crc: u32, data: &[u8]) -> u32 {
-    // SAFETY: caller ensures ARMv8 CRC instructions are enabled.
-    !unsafe { fold_aarch64(!crc, data) }
-}
-
-/// # Safety
-/// Caller must ensure ARMv8 CRC instructions are supported on the current CPU.
-#[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
-#[target_feature(enable = "crc")]
 unsafe fn crc32c_aarch64_append2(crc: u32, a: &[u8], b: &[u8]) -> u32 {
     // SAFETY: caller ensures ARMv8 CRC instructions are enabled.
     let mut c = unsafe { fold_aarch64(!crc, a) };
@@ -215,34 +193,12 @@ pub(crate) fn crc32c_append2(crc: u32, a: &[u8], b: &[u8]) -> u32 {
 
 #[inline]
 pub(crate) fn crc32c_append(crc: u32, data: &[u8]) -> u32 {
-    #[cfg(all(not(miri), target_arch = "x86_64", target_feature = "sse4.2"))]
-    {
-        // SAFETY: target_feature sse4.2 is statically enabled.
-        unsafe { crc32c_sse42_append(crc, data) }
-    }
-    #[cfg(all(not(miri), target_arch = "x86_64", not(target_feature = "sse4.2")))]
-    {
-        if has_sse42() {
-            // SAFETY: has_sse42 confirmed CPUID leaf 1 ECX bit 20 (SSE4.2).
-            unsafe { crc32c_sse42_append(crc, data) }
-        } else {
-            sw::crc32c_sw_append(crc, data)
-        }
-    }
-    #[cfg(all(not(miri), target_arch = "aarch64", target_feature = "crc"))]
-    {
-        // SAFETY: target_feature crc is statically enabled.
-        unsafe { crc32c_aarch64_append(crc, data) }
-    }
-    #[cfg(any(miri, not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "crc")))))]
-    {
-        sw::crc32c_sw_append(crc, data)
-    }
+    crc32c_append2(crc, data, &[])
 }
 
 #[inline]
 pub(crate) fn crc32c(data: &[u8]) -> u32 {
-    crc32c_append(0, data)
+    crc32c_append2(0, data, &[])
 }
 
 #[cfg(test)]
@@ -294,7 +250,7 @@ mod tests {
             let prefix = super::crc32c(&data[..split]);
             let combined = super::crc32c_append(prefix, &data[split..]);
             assert_eq!(combined, full, "split={split}");
-            assert_eq!(sw::crc32c_sw_append(sw::crc32c_sw(&data[..split]), &data[split..]), full);
+            assert_eq!(sw::crc32c_sw_append2(sw::crc32c_sw(&data[..split]), &data[split..], &[]), full);
             if split <= 24 {
                 assert_eq!(super::crc32c_append2(prefix, &data[split..24], &data[24..]), full);
             }

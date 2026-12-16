@@ -62,53 +62,17 @@ impl CoreState {
         members: &[NodeId],
         expected_cluster_id: [u8; 16],
     ) -> Result<Self, DecodeError> {
-        let payload = verify_and_strip_crc(buf)?;
-        let mut r = Reader::new(&payload);
-        let version = r.u8()?;
-        if version != VERSION {
-            return Err(DecodeError::BadVersion);
-        }
-        let flags = r.u8()?;
-        if flags & CRITICAL_MASK != 0 {
-            return Err(DecodeError::BadTag);
-        }
-        let mut cluster_id = [0u8; 16];
-        cluster_id.copy_from_slice(r.take(16)?);
-        if cluster_id != expected_cluster_id {
-            return Err(DecodeError::WrongCluster);
-        }
-        let next = r.u64()?;
-        let mut by_id = members.to_vec();
-        by_id.sort_unstable();
-        let n = r.u32()? as usize;
-        if n != members.len() {
-            return Err(DecodeError::BadTag);
-        }
-        r.checked_count(n, 4)?;
-        let leaders: Vec<NodeId> = (0..n).map(|_| r.u32().map(NodeId)).collect::<Result<_, _>>()?;
-        let mut sorted = leaders.clone();
-        sorted.sort_unstable();
-        if sorted != by_id {
-            return Err(DecodeError::BadTag);
-        }
-        let schedule = Schedule::decode(&mut r, members)?;
-        if !schedule.fits(next) {
-            return Err(DecodeError::BadTag);
-        }
-        let dedup = Dedup::decode(&mut r)?;
-        if flags & FLAG_HAS_EXT != 0 {
-            let ext_len = r.u16()? as usize;
-            r.take(ext_len)?;
-        }
-        r.finish()?;
-        Ok(Self { cluster_id, next, leaders, schedule, dedup })
+        Self::decode_inner(buf, Some((members, expected_cluster_id)))
     }
 
     pub fn decode_for_recovery(buf: &Bytes) -> Result<Self, DecodeError> {
+        Self::decode_inner(buf, None)
+    }
+
+    fn decode_inner(buf: &Bytes, expected: Option<(&[NodeId], [u8; 16])>) -> Result<Self, DecodeError> {
         let payload = verify_and_strip_crc(buf)?;
         let mut r = Reader::new(&payload);
-        let version = r.u8()?;
-        if version != VERSION {
+        if r.u8()? != VERSION {
             return Err(DecodeError::BadVersion);
         }
         let flags = r.u8()?;
@@ -117,21 +81,47 @@ impl CoreState {
         }
         let mut cluster_id = [0u8; 16];
         cluster_id.copy_from_slice(r.take(16)?);
+        if let Some((_, expected_cid)) = expected
+            && cluster_id != expected_cid
+        {
+            return Err(DecodeError::WrongCluster);
+        }
         let next = r.u64()?;
         let n = r.u32()? as usize;
-        if n == 0 || n > MAX_MEMBERS {
-            return Err(DecodeError::BadTag);
-        }
-        r.checked_count(n, 4)?;
-        let mut leaders = Vec::with_capacity(n);
-        for _ in 0..n {
-            let id = NodeId(r.u32()?);
-            if leaders.contains(&id) {
-                return Err(DecodeError::BadTag);
+        let leaders = match expected {
+            Some((members, _)) => {
+                if n != members.len() {
+                    return Err(DecodeError::BadTag);
+                }
+                r.checked_count(n, 4)?;
+                let leaders: Vec<NodeId> = (0..n).map(|_| r.u32().map(NodeId)).collect::<Result<_, _>>()?;
+                let mut by_id = members.to_vec();
+                by_id.sort_unstable();
+                let mut sorted = leaders.clone();
+                sorted.sort_unstable();
+                if sorted != by_id {
+                    return Err(DecodeError::BadTag);
+                }
+                leaders
             }
-            leaders.push(id);
-        }
-        let schedule = Schedule::decode(&mut r, &leaders)?;
+            None => {
+                if n == 0 || n > MAX_MEMBERS {
+                    return Err(DecodeError::BadTag);
+                }
+                r.checked_count(n, 4)?;
+                let mut leaders = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let id = NodeId(r.u32()?);
+                    if leaders.contains(&id) {
+                        return Err(DecodeError::BadTag);
+                    }
+                    leaders.push(id);
+                }
+                leaders
+            }
+        };
+        let schedule_members = expected.map_or(leaders.as_slice(), |(m, _)| m);
+        let schedule = Schedule::decode(&mut r, schedule_members)?;
         if !schedule.fits(next) {
             return Err(DecodeError::BadTag);
         }

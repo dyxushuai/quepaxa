@@ -54,6 +54,17 @@ pub(crate) enum MergeState {
     },
 }
 
+impl MergeState {
+    #[must_use]
+    pub(crate) const fn target(self) -> GroupId {
+        match self {
+            Self::DrainingProposals { target }
+            | Self::DrainingBarrier { target, .. }
+            | Self::DrainReady { target, .. } => target,
+        }
+    }
+}
+
 /// Unified per-group split/merge lifecycle state machine (`FR-M11`, `FR-M12`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(quepaxa_model, derive(Hash))]

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use quepaxa::Replica;
-use quepaxa::inspect::{Inspection, Observation, ProposalView, RegisterView};
+use quepaxa::inspect::{Observation, ProposalView, RegisterView};
 
 use super::Epochs;
 
@@ -214,13 +214,7 @@ impl History {
         self.ev.fast_locked.retain(|slot, (_, seen)| epochs.majority_mask(*slot, *seen));
     }
 
-    fn plan_observations(
-        &self,
-        epochs: &Epochs,
-        replica: usize,
-        visit: impl FnOnce(&mut dyn FnMut(Observation) -> Result<(), String>) -> Result<(), String>,
-        tip: Option<u64>,
-    ) -> Result<Option<Delta>, String> {
+    fn plan(&self, epochs: &Epochs, replica: usize, target: &Replica) -> Result<Option<Delta>, String> {
         let b = bit(replica);
         let prev_seen = self.node_log_seen.get(&replica).copied().unwrap_or(0);
         let mut new_decided = BTreeMap::new();
@@ -228,7 +222,7 @@ impl History {
         let mut new_leader_values = BTreeMap::new();
         let mut next_step4 = BTreeMap::new();
 
-        visit(&mut |obs| match obs {
+        target.observe_state_from(prev_seen, |obs| match obs {
             Observation::Decided(slot, v) => {
                 check_and_plan_decision(&self.ev, &mut new_decided, &mut new_lock_step, slot, &v, None)
             }
@@ -294,18 +288,8 @@ impl History {
             next_step4,
             step4_changed,
             new_fast_locked,
-            new_log_seen: tip.filter(|&t| t > prev_seen),
+            new_log_seen: Some(target.commit_index()).filter(|&t| t > prev_seen),
         }))
-    }
-
-    fn plan(&self, epochs: &Epochs, replica: usize, target: &Replica) -> Result<Option<Delta>, String> {
-        let prev_seen = self.node_log_seen.get(&replica).copied().unwrap_or(0);
-        self.plan_observations(
-            epochs,
-            replica,
-            |cb| target.observe_state_from(prev_seen, cb),
-            Some(target.commit_index()),
-        )
     }
 
     fn apply_delta<'a>(
@@ -405,48 +389,6 @@ impl History {
         let prev_seen = self.node_log_seen.get(&replica).copied().unwrap_or(0);
         if tip > prev_seen {
             self.node_log_seen.insert(replica, tip);
-        }
-        Ok(())
-    }
-
-    /// Folds the live replicas' state into the history and checks G1, G3, G4 and G5.
-    ///
-    /// # Errors
-    ///
-    /// Returns an invariant violation string if G1, G3, G4, or G5 is broken.
-    pub fn observe(&mut self, epochs: &Epochs, replicas: &[(usize, Inspection)]) -> Result<(), String> {
-        for (i, ins) in replicas {
-            if let Some(delta) = self.plan_observations(
-                epochs,
-                *i,
-                |cb| {
-                    for (s, v) in &ins.decided {
-                        cb(Observation::Decided(*s, *v))?;
-                    }
-                    for (s, v, step) in &ins.decided_here {
-                        cb(Observation::DecidedHere(*s, *v, *step))?;
-                    }
-                    Ok(())
-                },
-                None,
-            )? {
-                self.apply_delta(delta, Vec::new)?;
-            }
-        }
-        for (i, ins) in replicas {
-            if let Some(delta) = self.plan_observations(
-                epochs,
-                *i,
-                |cb| {
-                    for (slot, reg) in &ins.registers {
-                        cb(Observation::Register(*slot, *reg))?;
-                    }
-                    Ok(())
-                },
-                None,
-            )? {
-                self.apply_delta(delta, Vec::new)?;
-            }
         }
         Ok(())
     }

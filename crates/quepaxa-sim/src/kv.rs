@@ -161,47 +161,41 @@ impl Kv {
     /// Checks every completed read; returns a description of the first violation.
     pub fn check(&self) -> Result<(), String> {
         type Pos = Option<(u64, usize)>;
-        type WriteMap<'a> = HashMap<u8, Vec<(u64, Pos, &'a Bytes)>>;
-        type ReadMap<'a> = HashMap<u8, Vec<(u64, Pos, &'a Option<Bytes>)>>;
-        let mut writes_by_key: WriteMap<'_> = HashMap::new();
+        type KeyMap<T> = HashMap<u8, Vec<(u64, Pos, T)>>;
+        fn prefix_max_by_key<T: Copy>(by_key: KeyMap<T>) -> KeyMap<T> {
+            by_key
+                .into_iter()
+                .map(|(k, mut list)| {
+                    list.sort_unstable_by_key(|x| x.0);
+                    let mut best: Option<(Pos, T)> = None;
+                    let prefix = list
+                        .into_iter()
+                        .map(|(c, pos, v)| {
+                            if best.as_ref().is_none_or(|(bp, _)| pos > *bp) {
+                                best = Some((pos, v));
+                            }
+                            let (mp, mv) = best.expect("just set");
+                            (c, mp, mv)
+                        })
+                        .collect();
+                    (k, prefix)
+                })
+                .collect()
+        }
+
+        let mut writes_by_key: KeyMap<&Bytes> = HashMap::new();
         for (p, w) in &self.writes {
             if let Some(c) = w.completed {
                 writes_by_key.entry(key_of(p)).or_default().push((c, self.positions.get(p).copied(), p));
             }
         }
-        let mut write_max: WriteMap<'_> = HashMap::new();
-        for (k, mut list) in writes_by_key {
-            list.sort_unstable_by_key(|w| w.0);
-            let mut best: Option<(Pos, &Bytes)> = None;
-            let mut prefix = Vec::with_capacity(list.len());
-            for (c, pos, p) in list {
-                if best.as_ref().is_none_or(|(bp, _)| pos > *bp) {
-                    best = Some((pos, p));
-                }
-                let (mp, mp_p) = best.expect("just set");
-                prefix.push((c, mp, mp_p));
-            }
-            write_max.insert(k, prefix);
-        }
+        let write_max = prefix_max_by_key(writes_by_key);
 
-        let mut reads_by_key: ReadMap<'_> = HashMap::new();
+        let mut reads_by_key: KeyMap<&Option<Bytes>> = HashMap::new();
         for r in &self.reads {
             reads_by_key.entry(r.key).or_default().push((r.completed, self.pos(&r.value), &r.value));
         }
-        let mut read_max: ReadMap<'_> = HashMap::new();
-        for (k, mut list) in reads_by_key {
-            list.sort_unstable_by_key(|r| r.0);
-            let mut best: Option<(Pos, &Option<Bytes>)> = None;
-            let mut prefix = Vec::with_capacity(list.len());
-            for (c, pos, v) in list {
-                if best.as_ref().is_none_or(|(bp, _)| pos > *bp) {
-                    best = Some((pos, v));
-                }
-                let (mp, mv) = best.expect("just set");
-                prefix.push((c, mp, mv));
-            }
-            read_max.insert(k, prefix);
-        }
+        let read_max = prefix_max_by_key(reads_by_key);
 
         for r in &self.reads {
             let seen = self.pos(&r.value);
