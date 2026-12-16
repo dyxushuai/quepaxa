@@ -119,7 +119,7 @@ pub struct Replica {
 
     gate: Gate<Effect>,
     actions: Vec<Action>,
-    inbox: VecDeque<(NodeId, Body)>,
+    inbox: VecDeque<(NodeId, Body, Option<u32>)>,
 
     // Recorder, decided log, schedules, dedup, and watermarks (`log_state.rs`).
     log_state: log_state::LogState,
@@ -255,7 +255,7 @@ impl Replica {
             Effect::DecidedDurable(slot) => {
                 self.log_state.retire_register(slot);
             }
-            Effect::LocalReply(body) => self.inbox.push_back((self.me, body)),
+            Effect::LocalReply(body) => self.inbox.push_back((self.me, body, None)),
         }
     }
 
@@ -365,15 +365,6 @@ impl Replica {
             local_batches: self.entries.batch_count(),
             entries: self.entry_probes(),
         }
-    }
-
-    /// Visits protocol-internal state without heap allocations for invariant checking in tests.
-    #[doc(hidden)]
-    pub fn observe_state<E>(
-        &self,
-        visit: impl FnMut(crate::inspect::Observation) -> Result<(), E>,
-    ) -> Result<(), E> {
-        self.observe_state_from(0, visit)
     }
 
     /// Visits protocol-internal state starting from `min_slot` for `log` and `decided_steps`,

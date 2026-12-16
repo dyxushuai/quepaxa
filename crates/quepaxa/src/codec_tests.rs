@@ -149,6 +149,7 @@ fn peek_header_and_two_segment_broadcast_frames_work() {
         1,
         9,
         &Body::Data { id: did, bytes: payload.clone() },
+        None,
     );
     assert_eq!(frame.head().len(), HEADER_LEN + 6 + 24);
     assert_eq!(frame.tail().as_ptr(), payload.as_ptr());
@@ -336,7 +337,7 @@ fn outbound_class_and_coalesce_outbound_preserve_order_and_limits() {
     };
     let bcast = |to: u32, body: &Body| Outbound {
         to: NodeId(to),
-        frame: Message::encode_broadcast_frame([0xAB; 16], NodeId(1), 1, 9, body),
+        frame: Message::encode_broadcast_frame([0xAB; 16], NodeId(1), 1, 9, body, None),
     };
     let did = DataId { origin: NodeId(3), incarnation: 4, seq: 5 };
     let big_data = Body::Data { id: did, bytes: Bytes::from(alloc::vec![7u8; 2048]) };

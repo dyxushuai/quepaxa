@@ -159,3 +159,65 @@ fn large_uncompacted_group_avoids_quadratic_gc_relocation_churn() {
         w2.metrics()
     );
 }
+
+#[test]
+fn tainted_wave_prevents_durable_persist_id_hole() {
+    use std::sync::{Arc, Mutex, mpsc};
+
+    let dir = TempDir::new("wal-tainted-wave");
+    let mut cfg = WalConfig::new(dir.path());
+    cfg.prefer_io_uring = false;
+
+    let done = Arc::new(Mutex::new(Vec::new()));
+    let done_cb = done.clone();
+    let (tx, rx) = mpsc::channel();
+    let (wal, _) = super::WalEngine::open(cfg.clone(), move |_shard, bid, ok| {
+        done_cb.lock().unwrap().push((bid, ok));
+        let _ = tx.send((bid, ok));
+    })
+    .unwrap();
+
+    // Permanently tombstone GroupId(2).
+    wal.mark_group_removed(GroupId(2)).unwrap();
+
+    // Wave 1: Batch(1) contains live G1(pid=0) + tombstoned G2 -> rejected, tainting G1.
+    let b1 = PersistBatch {
+        id: BatchPersistId(1),
+        groups: vec![
+            GroupPersist {
+                group: GroupId(1),
+                persist_id: PersistId(0),
+                mode: quepaxa::PersistMode::Append,
+                records: vec![Frame::from_bytes(Bytes::from_static(b"g1-pid0"))],
+            },
+            GroupPersist {
+                group: GroupId(2),
+                persist_id: PersistId(0),
+                mode: quepaxa::PersistMode::Append,
+                records: vec![Frame::from_bytes(Bytes::from_static(b"g2-tomb"))],
+            },
+        ],
+    };
+    wal.submit_batch(ShardId(0), b1).unwrap();
+    // Force a second distinct drain wave by waiting for Batch(1)'s failure callback first.
+    assert_eq!(rx.recv().unwrap(), (BatchPersistId(1), false));
+
+    // Wave 2: Batch(2) appends G1(pid=1) before the shard processes the fence -> must also be rejected.
+    let b2 = PersistBatch {
+        id: BatchPersistId(2),
+        groups: vec![GroupPersist {
+            group: GroupId(1),
+            persist_id: PersistId(1),
+            mode: quepaxa::PersistMode::Append,
+            records: vec![Frame::from_bytes(Bytes::from_static(b"g1-pid1"))],
+        }],
+    };
+    wal.submit_batch(ShardId(0), b2).unwrap();
+    assert_eq!(rx.recv().unwrap(), (BatchPersistId(2), false));
+    wal.shutdown();
+
+    let outcomes = done.lock().unwrap().clone();
+    assert_eq!(outcomes, vec![(BatchPersistId(1), false), (BatchPersistId(2), false)]);
+    let rec = recover_dir(dir.path()).unwrap();
+    assert!(!rec.groups.contains_key(&GroupId(1)), "G1 must not have a pid=1 hole without pid=0");
+}

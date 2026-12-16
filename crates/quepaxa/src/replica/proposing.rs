@@ -128,16 +128,29 @@ impl Replica {
         });
         if same && let Some((_, first_p)) = first {
             let proposal = first_p.clone();
-            let mut peers: Vec<NodeId> =
-                a.prop.requests().filter(|(j, _)| !(resend && *j == me)).map(|(j, _)| j).collect();
+            let mut stack_peers = [NodeId(0); 8];
+            let mut stack_len = 0usize;
+            let mut heap_peers = Vec::new();
+            for (j, _) in a.prop.requests().filter(|(j, _)| !(resend && *j == me)) {
+                if stack_len < stack_peers.len() && heap_peers.is_empty() {
+                    stack_peers[stack_len] = j;
+                    stack_len += 1;
+                } else {
+                    if heap_peers.is_empty() {
+                        heap_peers.extend_from_slice(&stack_peers[..stack_len]);
+                    }
+                    heap_peers.push(j);
+                }
+            }
+            let peers: &[NodeId] =
+                if heap_peers.is_empty() { &stack_peers[..stack_len] } else { &heap_peers };
             let gate = step == 4 && proposal.priority == LEADER_PRIORITY && !h_ready;
             let body = Body::RecordRequest { slot, step, proposal };
             if !gate {
-                return self.broadcast(peers, body);
+                return self.broadcast(peers.iter().copied(), body);
             }
             let has_me = peers.contains(&me);
-            peers.retain(|&j| j != me);
-            self.hold_broadcast(peers, &body);
+            self.hold_broadcast(peers.iter().copied().filter(|&j| j != me), &body);
             if has_me {
                 self.send(me, body);
             }

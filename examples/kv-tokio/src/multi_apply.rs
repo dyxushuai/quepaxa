@@ -17,9 +17,10 @@ use crate::kv::Kv;
 use crate::ops::{self, RangeReq, Request};
 
 mod meta;
-pub use meta::{GroupMeta, KeyRange, decode_group_snapshot, encode_group_snapshot_from_kv};
+pub use meta::{GroupMeta, KeyRange, StagedAbsorb, decode_group_snapshot, encode_group_snapshot_from_kv};
 #[cfg(all(test, not(feature = "shuttle")))]
 pub use meta::{decode_group_meta, encode_group_meta};
+use meta::{split_kv_state, widen_range_for_absorb};
 
 /// Deterministic lifecycle transition emitted when a replicated `Split`, `MergeFreeze`, `MergeUnfreeze`, or `Absorb` commits.
 #[derive(Clone, Debug)]
@@ -131,9 +132,16 @@ impl MultiApplier {
     /// Validates whether `parent` can split at `split_key`.
     #[must_use]
     pub fn can_split(&self, parent: GroupId, split_key: &[u8]) -> Option<bool> {
-        self.groups.get(&parent).map(|g| {
-            g.meta.frozen_for_merge.is_none() && (split_key.is_empty() || g.meta.range.contains(split_key))
-        })
+        self.groups
+            .get(&parent)
+            .map(|g| g.meta.frozen_for_merge.is_none() && g.meta.range.can_split_at(split_key))
+    }
+
+    /// Returns whether `group` has staged (uncommitted-tail) multi-chunk absorb entries.
+    #[cfg(all(test, not(feature = "shuttle")))]
+    #[must_use]
+    pub fn has_staged_absorbs(&self, group: GroupId) -> bool {
+        self.groups.get(&group).is_some_and(|g| !g.meta.staged_absorbs.is_empty())
     }
 
     /// Returns `group`'s current [`KeyRange`], if hosted.
@@ -226,8 +234,7 @@ impl MultiApplier {
                 },
                 Request::Split { key, child, members } => {
                     let bad = g.meta.frozen_for_merge.map(|_| "group frozen for merge").or_else(|| {
-                        (!key.is_empty() && !g.meta.range.contains(key))
-                            .then_some("split key outside parent range")
+                        (!g.meta.range.can_split_at(key)).then_some("split key outside parent range")
                     });
                     if let Some(reason) = bad {
                         if g.pending.has_writes() {
@@ -237,6 +244,7 @@ impl MultiApplier {
                     }
                     let child_id = GroupId(*child);
                     if !g.meta.completed_splits.contains_key(child) {
+                        g.meta.staged_absorbs.clear();
                         let child_kv = split_kv_state(&mut g.kv, key);
                         let (child_start, child_end) = if key.is_empty() {
                             (g.meta.range.start.clone(), g.meta.range.end.clone())
@@ -260,7 +268,7 @@ impl MultiApplier {
                     }
                     record_lifecycle_applied(g, slot, e, ops::Response::Split);
                 }
-                Request::AbsorbChunk { source, part: _, is_last, source_start, source_end, .. } => {
+                Request::AbsorbChunk { source, part, is_last, source_start, source_end, entries } => {
                     if g.meta.frozen_for_merge.is_some() {
                         if g.pending.has_writes() {
                             resolve_local_write(g, slot, e, Err("group frozen for merge"));
@@ -278,8 +286,61 @@ impl MultiApplier {
                         }
                         continue;
                     }
-                    let applied = ops::apply(&mut g.kv, &req);
-                    if *is_last && widen_range_for_absorb(&mut g.meta, source_start, source_end.as_deref()) {
+                    let final_entries = if *part == 0 {
+                        g.meta.staged_absorbs.remove(source);
+                        if *is_last {
+                            None
+                        } else {
+                            g.meta.staged_absorbs.insert(
+                                *source,
+                                StagedAbsorb {
+                                    source_start: source_start.clone(),
+                                    source_end: source_end.clone(),
+                                    next_part: 1,
+                                    entries: entries.clone(),
+                                },
+                            );
+                            record_lifecycle_applied(g, slot, e, ops::Response::Absorb);
+                            continue;
+                        }
+                    } else {
+                        let valid_cont = g.meta.staged_absorbs.get(source).is_some_and(|st| {
+                            st.next_part == *part
+                                && st.source_start == *source_start
+                                && st.source_end == *source_end
+                        });
+                        if !valid_cont {
+                            if g.pending.has_writes() {
+                                resolve_local_write(g, slot, e, Err("out-of-order absorb chunk"));
+                            }
+                            continue;
+                        }
+                        if !*is_last {
+                            let st = g.meta.staged_absorbs.get_mut(source).expect("checked present");
+                            st.next_part += 1;
+                            st.entries.extend(entries.iter().cloned());
+                            record_lifecycle_applied(g, slot, e, ops::Response::Absorb);
+                            continue;
+                        }
+                        let mut st = g.meta.staged_absorbs.remove(source).expect("checked present");
+                        st.entries.extend(entries.iter().cloned());
+                        Some(st.entries)
+                    };
+                    let applied = match final_entries {
+                        None => ops::apply(&mut g.kv, &req),
+                        Some(all_entries) => {
+                            let merged = Request::AbsorbChunk {
+                                source: *source,
+                                part: 0,
+                                is_last: true,
+                                source_start: source_start.clone(),
+                                source_end: source_end.clone(),
+                                entries: all_entries,
+                            };
+                            ops::apply(&mut g.kv, &merged)
+                        }
+                    };
+                    if widen_range_for_absorb(&mut g.meta, source_start, source_end.as_deref()) {
                         g.meta.absorbed_sources.insert(*source, slot);
                         events.push(CommitLifecycleEvent::Absorb {
                             target: group,
@@ -411,31 +472,4 @@ fn resolve_local_write(
     } else if !g.pending.has_writes() {
         g.min_live_incarnation = g.min_live_incarnation.max(e.incarnation.saturating_add(1));
     }
-}
-
-fn split_kv_state(parent_kv: &mut Kv, split_key: &[u8]) -> Kv {
-    let rev = parent_kv.revision();
-    if split_key.is_empty() {
-        return Kv::restore(rev, parent_kv.iter().map(|(k, e)| (k.to_vec(), e.clone())));
-    }
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    for (k, e) in parent_kv.iter() {
-        let dst = if k >= split_key { &mut right } else { &mut left };
-        dst.push((k.to_vec(), e.clone()));
-    }
-    *parent_kv = Kv::restore(rev, left);
-    Kv::restore(rev, right)
-}
-
-fn widen_range_for_absorb(meta: &mut GroupMeta, source_start: &[u8], source_end: Option<&[u8]>) -> bool {
-    let src = KeyRange { start: source_start.to_vec(), end: source_end.map(<[u8]>::to_vec) };
-    if !meta.range.is_adjacent_to(&src) {
-        return false;
-    }
-    if meta.range.end.as_deref() == Some(source_start) {
-        meta.range.end = src.end;
-    } else {
-        meta.range.start = src.start;
-    }
-    true
 }

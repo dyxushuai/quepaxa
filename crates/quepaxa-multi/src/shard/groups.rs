@@ -7,7 +7,7 @@ use quepaxa::{DropReason, Replica, Slot, Timestamp};
 
 use super::ops::Gate;
 use super::{GroupSlot, MultiAction, MultiShard};
-use crate::lifecycle::GroupLifecycle;
+use crate::lifecycle::{GroupLifecycle, SplitState};
 use crate::routing::shard_for_group;
 use crate::types::{GroupId, GroupSpec, MultiError};
 
@@ -183,6 +183,22 @@ impl MultiShard {
         for &id in &slot.pending_reads {
             self.detached_actions.push_back(MultiAction::Dropped { group, id, reason: DropReason::Fenced });
         }
+        match slot.lifecycle {
+            GroupLifecycle::Split(SplitState::Proposed { child, .. }) => {
+                self.metrics.splits_aborted += 1;
+                self.detached_actions.push_back(MultiAction::SplitAborted {
+                    parent: group,
+                    child,
+                    reason: DropReason::Fenced,
+                });
+            }
+            GroupLifecycle::Merge(state) => {
+                self.metrics.merges_aborted += 1;
+                self.detached_actions
+                    .push_back(MultiAction::MergeAborted { source: group, target: state.target() });
+            }
+            GroupLifecycle::Idle | GroupLifecycle::Split(SplitState::Ready { .. }) => {}
+        }
         self.metrics.groups_removed += 1;
         self.metrics.total_groups = self.slots.len() as u64;
         Ok(())
@@ -292,5 +308,46 @@ impl MultiShard {
         }
         self.outbound.clear();
         self.unknown_actions.clear();
+    }
+
+    /// Injects one node-level physical RTT measurement to `peer` across all live non-fenced groups
+    /// (`FR-M14`).
+    pub fn note_peer_rtt(&mut self, now: Timestamp, peer: quepaxa::NodeId, rtt_ns: u64) {
+        self.now = self.now.max(now);
+        self.rtt_cache.note(now, peer, rtt_ns);
+        for slot in self.slots.values_mut() {
+            if !slot.replica.is_fenced() {
+                slot.replica.note_peer_rtt(now, peer, rtt_ns);
+            }
+        }
+    }
+
+    /// Rebalances `in_flight_slots` across active non-fenced groups within `total_budget` (`FR-M14`).
+    ///
+    /// Idle non-fenced groups are reset to `1`; fenced groups are ignored. When `total_budget == 0`
+    /// or `active_groups >= total_budget`, all active groups are clamped to `1` and
+    /// `metrics.window_budget_saturated` is incremented.
+    pub fn rebalance_in_flight_slots(&mut self, total_budget: u32) {
+        let mut active: Vec<(GroupId, u64, u32)> = Vec::new();
+        for (&gid, slot) in &mut self.slots {
+            if slot.replica.is_fenced() {
+                continue;
+            }
+            if slot.replica.is_idle() {
+                let _ = slot.replica.set_in_flight_slots(1);
+            } else {
+                let backlog = (slot.in_flight_props.len() as u64).max(1);
+                active.push((gid, backlog, slot.max_in_flight_slots));
+            }
+        }
+        let (allocs, saturated) = crate::window::WindowCoordinator::allocate(&active, total_budget);
+        if saturated {
+            self.metrics.window_budget_saturated += 1;
+        }
+        for (gid, w) in allocs {
+            if let Some(slot) = self.slots.get_mut(&gid) {
+                let _ = slot.replica.set_in_flight_slots(w);
+            }
+        }
     }
 }

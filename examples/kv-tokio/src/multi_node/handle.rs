@@ -124,14 +124,22 @@ impl MultiNodeHandle {
         rx
     }
 
-    /// Dynamically creates `spec` on its owning shard.
-    pub fn create_group(&self, spec: GroupSpec) -> oneshot::Receiver<Result<(), MultiError>> {
+    fn send_ctrl_req(
+        &self,
+        group: GroupId,
+        make: impl FnOnce(oneshot::Sender<Result<(), MultiError>>) -> ShardEv,
+    ) -> oneshot::Receiver<Result<(), MultiError>> {
         let (reply, rx) = oneshot::channel();
-        let idx = shard_for_group(spec.id, self.ctrl_mailboxes.len());
+        let idx = shard_for_group(group, self.ctrl_mailboxes.len());
         if let Some(ctrl) = self.ctrl_mailboxes.get(idx) {
-            ctrl.push(ShardEv::CreateGroup { spec, initial_kv: None, reply });
+            ctrl.push(make(reply));
         }
         rx
+    }
+
+    /// Dynamically creates `spec` on its owning shard.
+    pub fn create_group(&self, spec: GroupSpec) -> oneshot::Receiver<Result<(), MultiError>> {
+        self.send_ctrl_req(spec.id, |reply| ShardEv::CreateGroup { spec, reply })
     }
 
     /// Initiates an online apply-site split of `parent` into `child` at `split_key`.
@@ -142,22 +150,12 @@ impl MultiNodeHandle {
         split_key: Vec<u8>,
         members: Vec<NodeId>,
     ) -> oneshot::Receiver<Result<(), MultiError>> {
-        let (reply, rx) = oneshot::channel();
-        let idx = shard_for_group(parent, self.ctrl_mailboxes.len());
-        if let Some(ctrl) = self.ctrl_mailboxes.get(idx) {
-            ctrl.push(ShardEv::SplitGroup { parent, child, split_key, members, reply });
-        }
-        rx
+        self.send_ctrl_req(parent, |reply| ShardEv::SplitGroup { parent, child, split_key, members, reply })
     }
 
     /// Initiates a three-phase merge drain from `source` into `target`.
     pub fn merge_group(&self, source: GroupId, target: GroupId) -> oneshot::Receiver<Result<(), MultiError>> {
-        let (reply, rx) = oneshot::channel();
-        let idx = shard_for_group(source, self.ctrl_mailboxes.len());
-        if let Some(ctrl) = self.ctrl_mailboxes.get(idx) {
-            ctrl.push(ShardEv::MergeGroup { source, target, reply });
-        }
-        rx
+        self.send_ctrl_req(source, |reply| ShardEv::MergeGroup { source, target, reply })
     }
 
     /// Fans out a shared physical peer RTT sample (`rtt_ns`) to all shards.

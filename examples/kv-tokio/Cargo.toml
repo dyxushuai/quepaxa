@@ -39,6 +39,8 @@ shuttle = ["dep:shuttle"]
 libc = "0.2"
 
 [dev-dependencies]
+# Property-based regression tests for WAL, multi_apply, ops, and peer_io codecs.
+proptest = "1.12"
 # Simulated network and clock for the peer link and client pipeline tests (src/turmoil_tests.rs).
 turmoil = "=0.7.2"
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }

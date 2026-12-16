@@ -3,6 +3,7 @@
 use std::ptr;
 
 use crate::actions::outbound_class;
+use crate::handle::write_out;
 use crate::{
     QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_OK, byte_slice, ffi_guard, invalid, qpx_replica, set_last_error,
     valid_mut, with,
@@ -64,14 +65,8 @@ pub struct qpx_member_view {
 /// `h` must be a live handle; `out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_incarnation(h: *mut qpx_replica, out: *mut u64) -> i32 {
-    if !valid_mut(out) {
-        return invalid();
-    }
-    with(h, |h| {
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out.write(h.replica.incarnation()) };
-        QPX_OK
-    })
+    // SAFETY: caller guarantees `out` is writable.
+    unsafe { write_out(h, out, |h| Ok(h.replica.incarnation())) }
 }
 
 /// Number of slots already emitted as `QPX_ACTION_COMMIT` or covered by an installed snapshot
@@ -81,14 +76,8 @@ pub unsafe extern "C" fn qpx_incarnation(h: *mut qpx_replica, out: *mut u64) -> 
 /// `h` must be a live handle; `out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_emitted_index(h: *mut qpx_replica, out: *mut u64) -> i32 {
-    if !valid_mut(out) {
-        return invalid();
-    }
-    with(h, |h| {
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out.write(h.replica.emitted_index()) };
-        QPX_OK
-    })
+    // SAFETY: caller guarantees `out` is writable.
+    unsafe { write_out(h, out, |h| Ok(h.replica.emitted_index())) }
 }
 
 /// Copies this replica's 16-byte wire `cluster_id` (including any custom `leader_order`) into
@@ -154,14 +143,8 @@ pub unsafe extern "C" fn qpx_peek_header(bytes: *const u8, len: usize, out: *mut
 /// `h` must be a live handle; `out_count` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_members_count(h: *mut qpx_replica, out_count: *mut usize) -> i32 {
-    if !valid_mut(out_count) {
-        return invalid();
-    }
-    with(h, |h| {
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out_count.write(h.replica.members().len()) };
-        QPX_OK
-    })
+    // SAFETY: caller guarantees `out_count` is writable.
+    unsafe { write_out(h, out_count, |h| Ok(h.replica.members().len())) }
 }
 
 /// Reads member `index` of the epoch in force at the committed prefix (in leader order) into
@@ -171,29 +154,26 @@ pub unsafe extern "C" fn qpx_members_count(h: *mut qpx_replica, out_count: *mut 
 /// `h` must be a live handle; `out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_member(h: *mut qpx_replica, index: usize, out: *mut qpx_member_view) -> i32 {
-    if !valid_mut(out) {
-        return invalid();
+    // SAFETY: caller guarantees `out` is writable.
+    unsafe {
+        write_out(h, out, |h| {
+            let members = h.replica.members();
+            let Some(m) = members.get(index) else {
+                set_last_error(&format!("member index {index} out of bounds (count {})", members.len()));
+                return Err(QPX_ERR_INVALID_ARGUMENT);
+            };
+            Ok(qpx_member_view {
+                id: m.id.0,
+                has_round_trip: u8::from(m.round_trip.is_some()),
+                has_committed: u8::from(m.committed.is_some()),
+                has_last_heard: u8::from(m.last_heard.is_some()),
+                reserved: 0,
+                round_trip_ns: m.round_trip.unwrap_or(0),
+                committed: m.committed.unwrap_or(0),
+                last_heard_ns: m.last_heard.map_or(0, |t| t.0),
+            })
+        })
     }
-    with(h, |h| {
-        let members = h.replica.members();
-        let Some(m) = members.get(index) else {
-            set_last_error(&format!("member index {index} out of bounds (count {})", members.len()));
-            return QPX_ERR_INVALID_ARGUMENT;
-        };
-        let view = qpx_member_view {
-            id: m.id.0,
-            has_round_trip: u8::from(m.round_trip.is_some()),
-            has_committed: u8::from(m.committed.is_some()),
-            has_last_heard: u8::from(m.last_heard.is_some()),
-            reserved: 0,
-            round_trip_ns: m.round_trip.unwrap_or(0),
-            committed: m.committed.unwrap_or(0),
-            last_heard_ns: m.last_heard.map_or(0, |t| t.0),
-        };
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out.write(view) };
-        QPX_OK
-    })
 }
 
 /// Whether this replica has no pending work, undrained actions, in-flight durability writes,
@@ -207,15 +187,8 @@ pub unsafe extern "C" fn qpx_member(h: *mut qpx_replica, index: usize, out: *mut
 /// `h` must be a live handle; `out_idle` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_is_idle(h: *mut qpx_replica, out_idle: *mut u8) -> i32 {
-    if !valid_mut(out_idle) {
-        return invalid();
-    }
-    with(h, |h| {
-        let idle = u8::from(h.drained && h.replica.is_idle());
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out_idle.write(idle) };
-        QPX_OK
-    })
+    // SAFETY: caller guarantees `out_idle` is writable.
+    unsafe { write_out(h, out_idle, |h| Ok(u8::from(h.drained && h.replica.is_idle()))) }
 }
 
 /// Whether this replica is a voting member of the epoch in force at the committed prefix
@@ -225,12 +198,6 @@ pub unsafe extern "C" fn qpx_is_idle(h: *mut qpx_replica, out_idle: *mut u8) -> 
 /// `h` must be a live handle; `out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_is_member(h: *mut qpx_replica, out: *mut bool) -> i32 {
-    if !valid_mut(out) {
-        return invalid();
-    }
-    with(h, |h| {
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out.write(h.replica.is_member()) };
-        QPX_OK
-    })
+    // SAFETY: caller guarantees `out` is writable.
+    unsafe { write_out(h, out, |h| Ok(h.replica.is_member())) }
 }

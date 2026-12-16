@@ -8,11 +8,11 @@ use tokio::sync::oneshot;
 
 use super::ShardEv;
 use super::group_config_for;
-use super::io_offload::{IoJob, SplitSeedJob};
+use super::io_offload::{IoJob, SplitSeedJob, deliver_shard_ev};
 use super::worker::ShardWorker;
 use crate::client::{Failure, Reply};
 use crate::kv::Kv;
-use crate::multi_apply::{CommitLifecycleEvent, GroupMeta};
+use crate::multi_apply::{CommitLifecycleEvent, GroupMeta, ReadySplitSeed};
 
 pub(super) struct PendingSplit {
     pub(super) child: GroupId,
@@ -59,6 +59,31 @@ impl ShardWorker {
         GroupSpec::new(child, child_cfg)
     }
 
+    fn submit_split_seed(
+        &mut self,
+        now: Timestamp,
+        parent: GroupId,
+        child: GroupId,
+        seed: ReadySplitSeed,
+        marker: Option<SplitMarker>,
+        reply: Option<oneshot::Sender<Result<(), MultiError>>>,
+    ) {
+        let child_spec = self.build_child_spec(child, &seed.meta.members);
+        let child_shard = shard_for_group(child, self.num_shards);
+        self.known_groups.insert(child);
+        self.in_flight_child_splits.insert((parent, child));
+        self.io_offload.submit(IoJob::SaveSplitSeed(Box::new(SplitSeedJob {
+            target_shard: child_shard,
+            now,
+            spec: child_spec,
+            kv: seed.kv,
+            meta: seed.meta,
+            marker,
+            parent_group: parent,
+            reply,
+        })));
+    }
+
     pub(super) fn finish_split(&mut self, now: Timestamp, parent: GroupId, ps: PendingSplit) {
         let Some(mut seed) = self.applier.take_ready_split(parent, ps.child) else {
             let _ = self.shard.cancel_split(parent);
@@ -68,8 +93,6 @@ impl ShardWorker {
         if !ps.members.is_empty() {
             seed.meta.members = ps.members;
         }
-        let child_spec = self.build_child_spec(ps.child, &seed.meta.members);
-        let child_shard = shard_for_group(ps.child, self.num_shards);
         let marker = match self.shard.take_split_marker(parent, ps.child) {
             Ok(m) => Some(m),
             Err(e) => {
@@ -77,19 +100,7 @@ impl ShardWorker {
                 return;
             }
         };
-        self.known_groups.insert(ps.child);
-        self.in_flight_child_splits.insert((parent, ps.child));
-        self.io_offload.submit(IoJob::SaveSplitSeed(Box::new(SplitSeedJob {
-            target_shard: child_shard,
-            now,
-            spec: child_spec,
-            kv: seed.kv,
-            meta: seed.meta,
-            marker,
-            parent: None,
-            parent_group: parent,
-            reply: Some(ps.reply),
-        })));
+        self.submit_split_seed(now, parent, ps.child, seed, marker, Some(ps.reply));
     }
 
     fn finish_follower_split(&mut self, now: Timestamp, parent: GroupId, child: GroupId) {
@@ -100,22 +111,7 @@ impl ShardWorker {
         let Some(seed) = self.applier.take_ready_split(parent, child) else {
             return;
         };
-        self.known_groups.insert(child);
-        self.in_flight_child_splits.insert((parent, child));
-        let child_spec = self.build_child_spec(child, &seed.meta.members);
-        let child_shard = shard_for_group(child, self.num_shards);
-        let parent_opt = (child_shard == self.shard_id.0 as usize).then_some(parent);
-        self.io_offload.submit(IoJob::SaveSplitSeed(Box::new(SplitSeedJob {
-            target_shard: child_shard,
-            now,
-            spec: child_spec,
-            kv: seed.kv,
-            meta: seed.meta,
-            marker: None,
-            parent: parent_opt,
-            parent_group: parent,
-            reply: None,
-        })));
+        self.submit_split_seed(now, parent, child, seed, None, None);
     }
 
     fn clear_parent_in_flight_split(&mut self, parent: GroupId, child: GroupId, succeeded: bool) {
@@ -138,7 +134,6 @@ impl ShardWorker {
         kv: Kv,
         meta: GroupMeta,
         marker: Option<SplitMarker>,
-        _parent: Option<GroupId>,
         parent_group: GroupId,
         ok: bool,
         reply: Option<oneshot::Sender<Result<(), MultiError>>>,
@@ -178,11 +173,7 @@ impl ShardWorker {
     }
 
     pub(super) fn send_ctrl_or_tx(&self, shard_idx: usize, ev: ShardEv) {
-        if let Some(ctrl) = self.ctrl_mailboxes.get(shard_idx) {
-            ctrl.push(ev);
-        } else if let Some(tx) = self.shard_txs.get(shard_idx) {
-            let _ = tx.try_send(ev);
-        }
+        deliver_shard_ev(&self.ctrl_mailboxes, &self.shard_txs, shard_idx, ev);
     }
 
     pub(super) fn retire_local_group(&mut self, now: Timestamp, group: GroupId) -> bool {
@@ -215,7 +206,7 @@ impl ShardWorker {
         self.set_group_frozen(group, false);
         self.own_snapshots.remove(&group);
         self.snap_fetches.remove(&group);
-        self.incoming_snap_chunks.retain(|&(g, _), _| g != group);
+        self.incoming_snap_chunks.remove(&group);
         if self.wal.mark_group_removed(group).is_err() {
             self.shard.fence_all(now);
             return false;

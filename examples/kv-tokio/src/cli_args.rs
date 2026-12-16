@@ -96,6 +96,21 @@ pub(crate) enum ParseOutcome {
     Help,
 }
 
+fn parse_val<T: std::str::FromStr>(flag: &str, v: &str) -> Result<T, String>
+where
+    T::Err: std::fmt::Display,
+{
+    v.parse().map_err(|e| format!("{flag}: {e}"))
+}
+
+fn parse_on_off(flag: &str, v: &str) -> Result<bool, String> {
+    match v {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{flag}: expected on or off")),
+    }
+}
+
 pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
     let (mut id, mut members, mut client, mut data, mut every) = (None, Vec::new(), None, None, 10_000);
     let (mut admin_listen, mut admin_token): (Option<SocketAddr>, Option<String>) = (None, None);
@@ -140,13 +155,11 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOu
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
         match flag.as_str() {
-            "--id" => id = Some(value.parse().map_err(|e| format!("--id: {e}"))?),
+            "--id" => id = Some(parse_val("--id", &value)?),
             "--members" => members = addrs("--members", &value)?,
             "--peers" => peers = addrs("--peers", &value)?,
-            "--client" => client = Some(value.parse().map_err(|e| format!("--client: {e}"))?),
-            "--admin-listen" => {
-                admin_listen = Some(value.parse().map_err(|e| format!("--admin-listen: {e}"))?)
-            }
+            "--client" => client = Some(parse_val("--client", &value)?),
+            "--admin-listen" => admin_listen = Some(parse_val("--admin-listen", &value)?),
             "--admin-token" => {
                 if value.is_empty() {
                     return Err("--admin-token must be non-empty".to_owned());
@@ -154,53 +167,35 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOu
                 admin_token = Some(value);
             }
             "--data" => data = Some(PathBuf::from(value)),
-            "--etcd" => etcd = Some(value.parse().map_err(|e| format!("--etcd: {e}"))?),
-            "--snapshot-every" => every = value.parse().map_err(|e| format!("--snapshot-every: {e}"))?,
+            "--etcd" => etcd = Some(parse_val("--etcd", &value)?),
+            "--snapshot-every" => every = parse_val("--snapshot-every", &value)?,
             "--leader-order" => {
                 leader_order = value
                     .split(',')
-                    .map(|i| i.parse().map(NodeId).map_err(|e| format!("--leader-order: {e}")))
+                    .map(|i| parse_val("--leader-order", i).map(NodeId))
                     .collect::<Result<Vec<_>, _>>()?;
             }
-            "--retransmit-ms" => {
-                retransmit_ms = Some(value.parse().map_err(|e| format!("--retransmit-ms: {e}"))?)
-            }
-            "--hedge-min-ms" => {
-                hedge_min_ms = Some(value.parse().map_err(|e| format!("--hedge-min-ms: {e}"))?)
-            }
-            "--hedge-max-ms" => {
-                hedge_max_ms = Some(value.parse().map_err(|e| format!("--hedge-max-ms: {e}"))?)
-            }
-            "--placement" => {
-                placement = match value.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err("--placement: expected on or off".to_owned()),
-                }
-            }
+            "--retransmit-ms" => retransmit_ms = Some(parse_val("--retransmit-ms", &value)?),
+            "--hedge-min-ms" => hedge_min_ms = Some(parse_val("--hedge-min-ms", &value)?),
+            "--hedge-max-ms" => hedge_max_ms = Some(parse_val("--hedge-max-ms", &value)?),
+            "--placement" => placement = parse_on_off("--placement", &value)?,
             "--placement-periods" => {
-                let ms = |v: &str| v.parse::<u64>().map_err(|e| format!("--placement-periods: {e}"));
                 let (sustain, hold) =
                     value.split_once(',').ok_or("--placement-periods: expected SUSTAIN_MS,HOLD_MS")?;
-                placement_periods = Some((ms(sustain)?, ms(hold)?));
+                placement_periods = Some((
+                    parse_val("--placement-periods", sustain)?,
+                    parse_val("--placement-periods", hold)?,
+                ));
             }
             "--max-in-flight-slots" => {
-                max_in_flight_slots = Some(value.parse().map_err(|e| format!("--max-in-flight-slots: {e}"))?)
+                max_in_flight_slots = Some(parse_val("--max-in-flight-slots", &value)?)
             }
             "--tune-in-flight-slots" => {
-                tune_in_flight_slots = match value.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err("--tune-in-flight-slots: expected on or off".to_owned()),
-                }
+                tune_in_flight_slots = parse_on_off("--tune-in-flight-slots", &value)?
             }
-            "--inline-batch-bytes" => {
-                inline_batch_bytes = Some(value.parse().map_err(|e| format!("--inline-batch-bytes: {e}"))?)
-            }
-            "--admission-bytes" => {
-                admission_bytes = Some(value.parse().map_err(|e| format!("--admission-bytes: {e}"))?)
-            }
-            "--follow-ms" => follow_ms = Some(value.parse().map_err(|e| format!("--follow-ms: {e}"))?),
+            "--inline-batch-bytes" => inline_batch_bytes = Some(parse_val("--inline-batch-bytes", &value)?),
+            "--admission-bytes" => admission_bytes = Some(parse_val("--admission-bytes", &value)?),
+            "--follow-ms" => follow_ms = Some(parse_val("--follow-ms", &value)?),
             "--transport" => {
                 transport = match value.as_str() {
                     "tcp" => peer_io::TransportKind::Tcp,
@@ -212,26 +207,20 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOu
             "--tls-cert" => tls_cert = Some(PathBuf::from(value)),
             "--tls-key" => tls_key = Some(PathBuf::from(value)),
             "--shards" => {
-                let n: usize = value.parse().map_err(|e| format!("--shards: {e}"))?;
+                let n: usize = parse_val("--shards", &value)?;
                 if n == 0 {
                     return Err("--shards must be >= 1".to_owned());
                 }
                 shards = n;
             }
             "--groups" => {
-                let n: u64 = value.parse().map_err(|e| format!("--groups: {e}"))?;
+                let n: u64 = parse_val("--groups", &value)?;
                 if n == 0 {
                     return Err("--groups must be >= 1".to_owned());
                 }
                 groups = Some(n);
             }
-            "--io-uring" => {
-                io_uring = match value.as_str() {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Err("--io-uring: expected on or off".to_owned()),
-                }
-            }
+            "--io-uring" => io_uring = parse_on_off("--io-uring", &value)?,
             other => return Err(format!("unknown flag {other}")),
         }
     }

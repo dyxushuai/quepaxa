@@ -1,4 +1,4 @@
-//! Linux `io_uring` WAL backend (`WriteFixed` + `IOSQE_IO_LINK` -> `Fsync(DATASYNC)`) with
+//! Linux `io_uring` WAL backend (`IOSQE_IO_LINK`-chained `WriteFixed` chunks + direct `sync_data`) with
 //! automatic fallback to [`VectoredSyncBackend`] on `EPERM` / `ENOSYS`.
 
 use std::fs::File;
@@ -140,7 +140,7 @@ mod linux_uring {
     const BUF_SIZE: usize = 64 * 1024;
 
     /// Linux `io_uring` backend using registered fixed file descriptor, registered fixed buffer
-    /// pool, and `IOSQE_IO_LINK`-chained `WriteFixed` -> `Fsync(DATASYNC)` submissions.
+    /// pool, `IOSQE_IO_LINK`-chained `WriteFixed` submissions, and direct `sync_data` durability.
     pub struct IoUringBackend {
         // Declared before `buffers` so the ring drops before fixed buffers if Drop fails.
         ring: IoUring,
@@ -183,7 +183,10 @@ mod linux_uring {
             if let Some(errno) = injected_errno {
                 return Err(io::Error::from_raw_os_error(errno));
             }
-            let ring = IoUring::new(SQ_DEPTH)?;
+            let ring = IoUring::builder()
+                .setup_coop_taskrun()
+                .build(SQ_DEPTH)
+                .or_else(|_| IoUring::new(SQ_DEPTH))?;
             let mut probe = Probe::new();
             ring.submitter().register_probe(&mut probe)?;
             if !probe.is_supported(opcode::WriteFixed::CODE) || !probe.is_supported(opcode::Fsync::CODE) {
@@ -210,15 +213,14 @@ mod linux_uring {
             })
         }
 
-        fn submit_chunk(&mut self, offset: u64, filled: &[usize], with_fsync: bool) -> io::Result<()> {
-            let sqe_count = filled.len() + usize::from(with_fsync);
+        fn submit_writes(&mut self, offset: u64, filled: &[usize]) -> io::Result<()> {
+            let sqe_count = filled.len();
             let mut cur_off = offset;
             let mut sq = self.ring.submission();
             if sq.capacity().saturating_sub(sq.len()) < sqe_count {
                 return Err(io::Error::other("io_uring submission queue full"));
             }
             for (idx, &len) in filled.iter().enumerate() {
-                let is_last_write = idx + 1 == filled.len();
                 let mut entry = opcode::WriteFixed::new(
                     types::Fixed(0),
                     self.buffers[idx].as_ptr(),
@@ -230,7 +232,7 @@ mod linux_uring {
                 .offset(cur_off)
                 .build()
                 .user_data(idx as u64 + 1);
-                if !is_last_write || with_fsync {
+                if idx + 1 < sqe_count {
                     entry = entry.flags(squeue::Flags::IO_LINK);
                 }
                 // SAFETY: `self.buffers[idx]` is a registered fixed buffer whose slice remains
@@ -240,17 +242,6 @@ mod linux_uring {
                     sq.push(&entry).map_err(|_| io::Error::other("io_uring submission queue full"))?;
                 }
                 cur_off += len as u64;
-            }
-            if with_fsync {
-                let fsync = opcode::Fsync::new(types::Fixed(0))
-                    .flags(types::FsyncFlags::DATASYNC)
-                    .build()
-                    .user_data(u64::MAX);
-                // SAFETY: `Fsync` references registered `Fixed(0)` whose `File` is borrowed for
-                // the duration of `write_batch_and_sync` and waited on before returning.
-                unsafe {
-                    sq.push(&fsync).map_err(|_| io::Error::other("io_uring submission queue full"))?;
-                }
             }
             drop(sq);
 
@@ -279,7 +270,7 @@ mod linux_uring {
                         }) {
                             first_err = Some(io::Error::from_raw_os_error(-res));
                         }
-                    } else if cqe.user_data() != u64::MAX {
+                    } else {
                         let idx = (cqe.user_data() - 1) as usize;
                         if let Some(&expected) = filled.get(idx)
                             && (res as usize) != expected
@@ -339,7 +330,8 @@ mod linux_uring {
             let mut remaining = total;
 
             while remaining > 0 {
-                let mut filled = Vec::with_capacity(POOL_SLOTS);
+                let mut filled = [0usize; POOL_SLOTS];
+                let mut filled_len = 0usize;
                 for buf in &mut self.buffers {
                     if remaining == 0 {
                         break;
@@ -363,14 +355,17 @@ mod linux_uring {
                         }
                     }
                     if buf_pos > 0 {
-                        filled.push(buf_pos);
+                        filled[filled_len] = buf_pos;
+                        filled_len += 1;
                     }
                 }
-                let is_final = remaining == 0;
-                let chunk_bytes: usize = filled.iter().sum();
-                self.submit_chunk(cur_off, &filled, is_final)?;
+                let chunk_bytes: usize = filled[..filled_len].iter().sum();
+                self.submit_writes(cur_off, &filled[..filled_len])?;
                 cur_off += chunk_bytes as u64;
             }
+            // Issue `fdatasync` directly on the WAL thread so Linux `io_uring` does not punt
+            // `IORING_OP_FSYNC` to remote `io-wq` kernel threads on buffered filesystems.
+            file.sync_data()?;
 
             self.stats.batches_written += 1;
             self.stats.bytes_written += total as u64;

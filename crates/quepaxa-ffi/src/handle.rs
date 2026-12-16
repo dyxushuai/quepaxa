@@ -81,6 +81,49 @@ fn with_inner(h: *mut qpx_replica, f: impl FnOnce(&mut ReplicaInner) -> i32) -> 
     }
 }
 
+/// Checks `out`, runs `f` under [`with`], and writes the returned value to `*out`.
+///
+/// # Safety
+/// `out` must be writable when non-null and aligned.
+pub(crate) unsafe fn write_out<T>(
+    h: *mut qpx_replica,
+    out: *mut T,
+    f: impl FnOnce(&mut ReplicaInner) -> Result<T, i32>,
+) -> i32 {
+    if !valid_mut(out) {
+        return invalid();
+    }
+    with(h, |inner| match f(inner) {
+        Ok(v) => {
+            // SAFETY: checked non-null and aligned; caller guarantees `out` is writable.
+            unsafe { out.write(v) };
+            QPX_OK
+        }
+        Err(rc) => rc,
+    })
+}
+
+/// Checks `out`, runs [`mutate_with`], and writes the returned value to `*out` on success.
+///
+/// # Safety
+/// `out` must be writable when non-null and aligned.
+pub(crate) unsafe fn mutate_out<T, U>(
+    h: *mut qpx_replica,
+    out: *mut U,
+    parse: impl FnOnce() -> Option<T>,
+    f: impl FnOnce(&mut Replica, T) -> Result<U, Error>,
+) -> i32 {
+    if !valid_mut(out) {
+        return invalid();
+    }
+    mutate_with(h, parse, |r, input| {
+        let v = f(r, input)?;
+        // SAFETY: checked non-null and aligned; caller guarantees `out` is writable.
+        unsafe { out.write(v) };
+        Ok(())
+    })
+}
+
 /// A mutating call: refuses while actions are undrained, then queues new actions.
 pub(crate) fn mutate(h: *mut qpx_replica, f: impl FnOnce(&mut Replica) -> Result<(), Error>) -> i32 {
     mutate_with(h, || Some(()), |r, ()| f(r))

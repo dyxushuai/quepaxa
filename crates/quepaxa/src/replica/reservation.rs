@@ -93,6 +93,53 @@ impl Reservation {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn prove_reservation_monotonicity_and_no_reuse() {
+        let recovered: Option<u64> = kani::any();
+        let Some(mut r) = Reservation::recovered(recovered) else {
+            assert_eq!(recovered, Some(u64::MAX));
+            return;
+        };
+        if let Some(prev) = recovered {
+            assert!(!r.may_lead(Slot(prev)), "never reuse recovered slot");
+            assert_eq!(r.checkpoint(), Some(prev));
+        }
+
+        let span: u64 = kani::any();
+        kani::assume(span <= 1024);
+        let mut prev_ckpt = r.checkpoint();
+        let mut prev_dur: Option<u64> = None;
+
+        for _ in 0..3 {
+            let slot: u64 = kani::any();
+            kani::assume(slot >= r.floor && slot <= u64::MAX - span);
+            if let Some(new_through) = r.extend(Slot(slot), span) {
+                assert!(new_through >= slot);
+                if let Some(p) = prev_ckpt {
+                    assert!(new_through > p, "reservation extension strictly advances checkpoint");
+                }
+            }
+            if kani::any() {
+                let d: u64 = kani::any();
+                r.made_durable(d);
+                prev_dur = Some(prev_dur.map_or(d, |p| p.max(d)));
+            }
+            if let Some(d) = prev_dur {
+                assert!(r.covers(Slot(d)), "made_durable never lowers coverage");
+            }
+            let ckpt = r.checkpoint();
+            if let Some(p) = prev_ckpt {
+                assert!(ckpt.is_some_and(|c| c >= p), "checkpoint is monotonic");
+            }
+            prev_ckpt = ckpt;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Reservation;

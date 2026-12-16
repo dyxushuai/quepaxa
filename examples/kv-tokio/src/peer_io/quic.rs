@@ -12,16 +12,18 @@ use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
 use rustls::pki_types::CertificateDer;
+#[cfg(all(test, not(feature = "shuttle")))]
 use tokio::sync::mpsc as tmpsc;
 use tokio::sync::{Mutex, Semaphore};
 
-use super::lane::{Lane, LaneStream, run_bulk_lane, run_frame_lane, within_stall};
+#[cfg(all(test, not(feature = "shuttle")))]
+use super::PriorityRx;
+use super::lane::{Lane, LaneStream, run_bulk_lane, run_frame_lane, spawn_peer_link};
 use super::router::InboundSink;
 use super::tls::{TlsConfig, peer_certs_match_node_id, tls_server_name};
 use super::{
-    BULK_QUEUE, DATA_QUEUE, DialMode, FramePacing, FrameSlab, HI_DATA_QUEUE, HI_QUEUE,
-    MAX_INBOUND_PEER_CONNS, MSG_QUEUE, PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT, PeerFrame, PeerLink,
-    Peers, Prefaced, PriorityRx, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_preface,
+    DialMode, FramePacing, FrameSlab, MAX_INBOUND_PEER_CONNS, PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT,
+    PeerFrame, Peers, Prefaced, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_preface,
 };
 
 fn transport_config(is_client: bool) -> TransportConfig {
@@ -253,7 +255,7 @@ impl LaneStream for QuicLaneStream {
     }
 
     async fn flush(&mut self) -> bool {
-        within_stall(async { Ok(()) }).await
+        true
     }
 
     fn finish(self) {
@@ -263,36 +265,6 @@ impl LaneStream for QuicLaneStream {
     async fn abandon(self) {
         self.writer.abandon(&self.peer, self.gen_id).await;
     }
-}
-
-fn spawn_peer_link(me: u32, peer: Arc<PeerConn>) -> PeerLink {
-    let (hi_ctrl, hi_ctrl_rx) = tmpsc::channel(HI_QUEUE);
-    let (ctrl, ctrl_rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(run_frame_lane(
-        QuicLane { me, role: StreamRole::QuicControl, peer: peer.clone() },
-        PriorityRx::new(Some(hi_ctrl_rx), ctrl_rx),
-        FramePacing::Unpaced,
-        DialMode::Lazy,
-    ));
-    let (hi_msgs, hi_msgs_rx) = tmpsc::channel(HI_QUEUE);
-    let (msgs, msgs_rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(run_frame_lane(
-        QuicLane { me, role: StreamRole::QuicConsensus, peer: peer.clone() },
-        PriorityRx::new(Some(hi_msgs_rx), msgs_rx),
-        FramePacing::Unpaced,
-        DialMode::Lazy,
-    ));
-    let (hi_data, hi_data_rx) = tmpsc::channel(HI_DATA_QUEUE);
-    let (data, data_rx) = tmpsc::channel(DATA_QUEUE);
-    tokio::spawn(run_frame_lane(
-        QuicLane { me, role: StreamRole::QuicBulk, peer: peer.clone() },
-        PriorityRx::new(Some(hi_data_rx), data_rx),
-        FramePacing::Unpaced,
-        DialMode::Lazy,
-    ));
-    let (bulk, bulk_rx) = tmpsc::channel(BULK_QUEUE);
-    tokio::spawn(run_bulk_lane(QuicLane { me, role: StreamRole::QuicSnapshot, peer }, bulk_rx));
-    PeerLink::new_prioritized(hi_ctrl, ctrl, hi_msgs, msgs, hi_data, data, bulk)
 }
 
 /// Builds QUIC peer links (1 `quinn::Connection` + 4 uni streams per peer) for `addrs`.
@@ -309,7 +281,20 @@ pub fn quic_peers(
             continue;
         }
         let conn = new_peer_conn(endpoint, client_cfg, tls, id, addr);
-        peers.insert(id, spawn_peer_link(me, conn));
+        peers.insert(
+            id,
+            spawn_peer_link(
+                |role, rx| {
+                    run_frame_lane(
+                        QuicLane { me, role, peer: conn.clone() },
+                        rx,
+                        FramePacing::Unpaced,
+                        DialMode::Lazy,
+                    )
+                },
+                |rx| run_bulk_lane(QuicLane { me, role: StreamRole::QuicSnapshot, peer: conn.clone() }, rx),
+            ),
+        );
     }
     peers
 }
@@ -334,14 +319,7 @@ async fn handle_uni_stream<S: InboundSink>(conn: Connection, mut recv: RecvStrea
         conn.close(0u32.into(), b"peer cert SAN URI mismatch");
         return;
     }
-    let mut slab = FrameSlab::new();
-    while let Ok(Ok(frame)) = tokio::time::timeout(PEER_IDLE_READ_TIMEOUT, slab.read_frame(&mut recv)).await {
-        if let Some(frame) = PeerFrame::decode(frame)
-            && !sink.deliver(from, frame).await
-        {
-            return;
-        }
-    }
+    FrameSlab::new().read_frames_into(&mut recv, from, &*sink, PEER_IDLE_READ_TIMEOUT).await;
 }
 
 /// Accepts incoming QUIC peer connections and unidirectional streams into `sink` (K7, K15).

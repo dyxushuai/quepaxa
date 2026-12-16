@@ -1,8 +1,28 @@
 //! Shared durable directory creation and directory-sync helpers.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+/// Atomically writes `dir/tmp` via `write_fn`, fsyncs it, renames over `dir/dst`, and fsyncs `dir`.
+pub(crate) fn write_file_atomic_with(
+    dir: &Path,
+    tmp: &str,
+    dst: &str,
+    write_fn: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let tmp_path = dir.join(tmp);
+    let mut f = File::create(&tmp_path)?;
+    write_fn(&mut f)?;
+    f.sync_all()?;
+    fs::rename(&tmp_path, dir.join(dst))?;
+    sync_dir(dir)
+}
+
+/// Atomically writes `bytes` to `dir/dst` via `dir/tmp`, fsyncing both file and parent directory.
+pub(crate) fn write_file_atomic(dir: &Path, tmp: &str, dst: &str, bytes: &[u8]) -> io::Result<()> {
+    write_file_atomic_with(dir, tmp, dst, |f| f.write_all(bytes))
+}
 
 /// Creates `dir` and all missing ancestors, flushing newly created parent directories.
 ///

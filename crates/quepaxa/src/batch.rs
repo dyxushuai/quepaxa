@@ -145,25 +145,41 @@ pub(crate) fn fits_alone(item: &Item, max: usize) -> bool {
     HEADER + encoded_len(item) <= max
 }
 
-/// Collects inline items into a batch of at most `max` encoded bytes; the first item is
-/// always taken (items too large on their own are rejected when proposed).
-pub(crate) struct Builder {
-    items: Vec<Item>,
+pub(crate) trait Weighted {
+    fn weight(&self) -> usize;
+}
+
+impl Weighted for Item {
+    fn weight(&self) -> usize {
+        encoded_len(self)
+    }
+}
+
+impl Weighted for Piece {
+    fn weight(&self) -> usize {
+        piece_weight(self)
+    }
+}
+
+/// Collects weighted items into a batch of at most `max` bytes; the first item is always taken
+/// (items too large on their own are rejected when proposed).
+pub(crate) struct BoundedBuilder<T> {
+    items: Vec<T>,
     size: usize,
     max: usize,
 }
 
-impl Builder {
+impl<T: Weighted> BoundedBuilder<T> {
     pub fn new(max: usize) -> Self {
         Self { items: Vec::new(), size: HEADER, max }
     }
 
-    pub fn fits(&self, item: &Item) -> bool {
-        self.items.is_empty() || self.size + encoded_len(item) <= self.max
+    pub fn fits(&self, item: &T) -> bool {
+        self.items.is_empty() || self.size.saturating_add(item.weight()) <= self.max
     }
 
-    pub fn push(&mut self, item: Item) {
-        self.size += encoded_len(&item);
+    pub fn push(&mut self, item: T) {
+        self.size = self.size.saturating_add(item.weight());
         self.items.push(item);
     }
 
@@ -171,48 +187,22 @@ impl Builder {
         self.items.is_empty()
     }
 
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
     /// The items collected so far; the builder starts over empty.
-    pub fn take(&mut self) -> Vec<Item> {
+    pub fn take(&mut self) -> Vec<T> {
         self.size = HEADER;
         core::mem::take(&mut self.items)
     }
 }
 
-/// Collects slot/forward pieces (inline entries and references) within `max` bytes of
-/// expanded batch budget; the first piece is always taken.
-pub(crate) struct PieceBuilder {
-    pieces: Vec<Piece>,
-    size: usize,
-    max: usize,
-}
+/// Collects inline items into a batch of at most `max` encoded bytes.
+pub(crate) type Builder = BoundedBuilder<Item>;
 
-impl PieceBuilder {
-    pub fn new(max: usize) -> Self {
-        Self { pieces: Vec::new(), size: HEADER, max }
-    }
-
-    pub fn fits(&self, piece: &Piece) -> bool {
-        self.pieces.is_empty() || self.size.saturating_add(piece_weight(piece)) <= self.max
-    }
-
-    pub fn push(&mut self, piece: Piece) {
-        self.size = self.size.saturating_add(piece_weight(&piece));
-        self.pieces.push(piece);
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pieces.is_empty()
-    }
-
-    pub fn size(&self) -> usize {
-        self.size
-    }
-
-    pub fn take(&mut self) -> Vec<Piece> {
-        self.size = HEADER;
-        core::mem::take(&mut self.pieces)
-    }
-}
+/// Collects slot/forward pieces (inline entries and references) within `max` bytes.
+pub(crate) type PieceBuilder = BoundedBuilder<Piece>;
 
 #[cfg(test)]
 mod tests;

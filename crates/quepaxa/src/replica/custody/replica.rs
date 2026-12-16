@@ -89,11 +89,11 @@ impl Replica {
             self.cfg.as_config().inline_batch_bytes as usize,
         ) {
             Disseminated::Inline(pieces) => pieces,
-            Disseminated::Remote { piece, id, bytes } => {
+            Disseminated::Remote { piece, id, bytes, crc } => {
                 let peers: Vec<NodeId> =
                     self.log_state.schedule().everyone().iter().copied().filter(|&p| p != self.me).collect();
                 self.metrics.data_sent += peers.len() as u64;
-                self.broadcast(peers, Body::Data { id, bytes });
+                self.broadcast_data(peers, id, bytes, crc);
                 alloc::vec![piece]
             }
         }
@@ -105,8 +105,8 @@ impl Replica {
         slot: Slot,
     ) -> Result<Vec<Ref>, ()> {
         let outcome = self.custody.pin_and_take_unwritten(refs, slot)?;
-        for (id, bytes) in outcome.unwritten {
-            self.gate.write(Record::Data { id, bytes }.encode());
+        for (id, bytes, crc) in outcome.unwritten {
+            self.gate.write(Record::encode_data_with_crc(id, bytes, crc));
         }
         Ok(outcome.missing)
     }
@@ -180,16 +180,28 @@ impl Replica {
         }
     }
 
-    pub(in crate::replica) fn on_data(&mut self, from: NodeId, id: DataId, bytes: Bytes) {
-        let _ = self.deliver_data(from, id, bytes);
+    pub(in crate::replica) fn on_data(
+        &mut self,
+        from: NodeId,
+        id: DataId,
+        bytes: Bytes,
+        precomputed_crc: Option<u32>,
+    ) {
+        let _ = self.deliver_data(from, id, bytes, precomputed_crc);
     }
 
-    fn deliver_data(&mut self, _from: NodeId, id: DataId, bytes: Bytes) -> bool {
+    fn deliver_data(
+        &mut self,
+        _from: NodeId,
+        id: DataId,
+        bytes: Bytes,
+        precomputed_crc: Option<u32>,
+    ) -> bool {
         if !self.is_known_sender(id.origin) {
             self.metrics.messages_rejected += 1;
             return false;
         }
-        let Ok(wakeups) = self.custody.on_data(id, bytes, self.log_state.dedup()) else {
+        let Ok(wakeups) = self.custody.on_data(id, bytes, precomputed_crc, self.log_state.dedup()) else {
             self.metrics.messages_rejected += 1;
             return false;
         };
@@ -205,8 +217,8 @@ impl Replica {
                 self.took_forward(rf.from, rf.seq);
             }
         }
-        for (data_id, data_bytes) in wakeups.unwritten_data {
-            self.gate.write(Record::Data { id: data_id, bytes: data_bytes }.encode());
+        for (data_id, data_bytes, data_crc) in wakeups.unwritten_data {
+            self.gate.write(Record::encode_data_with_crc(data_id, data_bytes, data_crc));
         }
         if wakeups.log_woken {
             let before = self.log_state.held();
@@ -272,7 +284,7 @@ impl Replica {
         }
         let mut rejected = Vec::new();
         for (id, bytes) in map {
-            if !self.deliver_data(from, id, bytes) && staged.contains(&id) {
+            if !self.deliver_data(from, id, bytes, None) && staged.contains(&id) {
                 rejected.push(id);
             }
         }

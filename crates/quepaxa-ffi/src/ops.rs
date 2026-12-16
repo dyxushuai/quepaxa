@@ -5,6 +5,7 @@ use std::slice;
 
 use quepaxa::{NodeId, PersistId, Replica, Slot, Timestamp};
 
+use crate::handle::{mutate_out, write_out};
 use crate::{
     QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_IGNORED, QPX_OK, byte_slice, bytes_from, code, init_replica,
     invalid, max_slice_len, mutate, mutate_with, qpx_config, qpx_replica, valid_const, valid_mut, with,
@@ -22,20 +23,15 @@ pub unsafe extern "C" fn qpx_propose(
     len: usize,
     out_id: *mut u64,
 ) -> i32 {
-    if !valid_mut(out_id) {
-        return invalid();
+    // SAFETY: caller upholds `bytes_from` and `out_id` preconditions.
+    unsafe {
+        mutate_out(
+            h,
+            out_id,
+            || bytes_from(payload, len),
+            |r, payload| Ok(r.propose(Timestamp(now_ns), payload)?.0),
+        )
     }
-    mutate_with(
-        h,
-        // SAFETY: guaranteed by the caller.
-        || unsafe { bytes_from(payload, len) },
-        |r, payload| {
-            let id = r.propose(Timestamp(now_ns), payload)?;
-            // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-            unsafe { out_id.write(id.0) };
-            Ok(())
-        },
-    )
 }
 
 /// Proposes new membership: `members_len` ids at `members`, with `order_len` ids at
@@ -60,20 +56,15 @@ pub unsafe extern "C" fn qpx_propose_reconfiguration(
     order_len: usize,
     out_id: *mut u64,
 ) -> i32 {
-    if !valid_mut(out_id) {
-        return invalid();
+    // SAFETY: caller upholds `ids_from` and `out_id` preconditions.
+    unsafe {
+        mutate_out(
+            h,
+            out_id,
+            || Some((ids_from(members, members_len)?, ids_from(leader_order, order_len)?)),
+            |r, (members, order)| Ok(r.propose_reconfiguration(Timestamp(now_ns), members, order)?.0),
+        )
     }
-    mutate_with(
-        h,
-        // SAFETY: guaranteed by the caller.
-        || Some((unsafe { ids_from(members, members_len) }?, unsafe { ids_from(leader_order, order_len) }?)),
-        |r, (members, order)| {
-            let id = r.propose_reconfiguration(Timestamp(now_ns), members, order)?;
-            // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-            unsafe { out_id.write(id.0) };
-            Ok(())
-        },
-    )
 }
 
 /// Proposes a new leader order for the members in force: `leader_order` lists each of them
@@ -90,20 +81,15 @@ pub unsafe extern "C" fn qpx_propose_leader_order(
     order_len: usize,
     out_id: *mut u64,
 ) -> i32 {
-    if !valid_mut(out_id) {
-        return invalid();
+    // SAFETY: caller upholds `ids_from` and `out_id` preconditions.
+    unsafe {
+        mutate_out(
+            h,
+            out_id,
+            || ids_from(leader_order, order_len),
+            |r, order| Ok(r.propose_leader_order(Timestamp(now_ns), order)?.0),
+        )
     }
-    mutate_with(
-        h,
-        // SAFETY: guaranteed by the caller.
-        || unsafe { ids_from(leader_order, order_len) },
-        |r, order| {
-            let id = r.propose_leader_order(Timestamp(now_ns), order)?;
-            // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-            unsafe { out_id.write(id.0) };
-            Ok(())
-        },
-    )
 }
 
 /// # Safety
@@ -127,15 +113,8 @@ pub(crate) unsafe fn ids_from(ptr: *const u32, len: usize) -> Option<Vec<NodeId>
 /// `h` must be a live handle; `out_id` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_read_barrier(h: *mut qpx_replica, now_ns: u64, out_id: *mut u64) -> i32 {
-    if !valid_mut(out_id) {
-        return invalid();
-    }
-    mutate(h, |r| {
-        let id = r.read_barrier(Timestamp(now_ns))?;
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out_id.write(id.0) };
-        Ok(())
-    })
+    // SAFETY: caller guarantees `out_id` is writable.
+    unsafe { mutate_out(h, out_id, || Some(()), |r, ()| Ok(r.read_barrier(Timestamp(now_ns))?.0)) }
 }
 
 /// Feeds a network message exactly as received.
@@ -203,17 +182,8 @@ pub unsafe extern "C" fn qpx_handle_timeout(h: *mut qpx_replica, now_ns: u64) ->
 /// `h` must be a live handle; `out_ns` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_next_deadline(h: *mut qpx_replica, out_ns: *mut u64) -> i32 {
-    if !valid_mut(out_ns) {
-        return invalid();
-    }
-    with(h, |h| match h.replica.next_deadline() {
-        Some(Timestamp(t)) => {
-            // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-            unsafe { out_ns.write(t) };
-            QPX_OK
-        }
-        None => QPX_EMPTY,
-    })
+    // SAFETY: caller guarantees `out_ns` is writable.
+    unsafe { write_out(h, out_ns, |h| h.replica.next_deadline().map(|t| t.0).ok_or(QPX_EMPTY)) }
 }
 
 /// Number of contiguous decided slots.
@@ -222,14 +192,8 @@ pub unsafe extern "C" fn qpx_next_deadline(h: *mut qpx_replica, out_ns: *mut u64
 /// `h` must be a live handle; `out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_commit_index(h: *mut qpx_replica, out: *mut u64) -> i32 {
-    if !valid_mut(out) {
-        return invalid();
-    }
-    with(h, |h| {
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out.write(h.replica.commit_index()) };
-        QPX_OK
-    })
+    // SAFETY: caller guarantees `out` is writable.
+    unsafe { write_out(h, out, |h| Ok(h.replica.commit_index())) }
 }
 
 /// Copies the replica's core state into `buf`. Two-call pattern: with too small a `cap`
@@ -290,23 +254,13 @@ pub unsafe extern "C" fn qpx_can_install_snapshot(
     len: usize,
     out: *mut bool,
 ) -> i32 {
-    if !valid_mut(out) {
-        return invalid();
+    // SAFETY: caller upholds `byte_slice` and `out` preconditions.
+    unsafe {
+        write_out(h, out, |h| {
+            let state = byte_slice(state, len).ok_or_else(invalid)?;
+            h.replica.can_install_snapshot(Slot(through), state).map_err(code)
+        })
     }
-    with(h, |h| {
-        // SAFETY: `state` / `len` validity is checked by `byte_slice`.
-        let Some(state) = (unsafe { byte_slice(state, len) }) else {
-            return invalid();
-        };
-        match h.replica.can_install_snapshot(Slot(through), state) {
-            Ok(can) => {
-                // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-                unsafe { out.write(can) };
-                QPX_OK
-            }
-            Err(e) => code(e),
-        }
-    })
 }
 
 /// Adopts a snapshot covering slots up to `through`; `QPX_IGNORED` if the replica already

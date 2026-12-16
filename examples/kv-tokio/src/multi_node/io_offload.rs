@@ -4,8 +4,8 @@
 //! latency-sensitive consensus shard threads onto a dedicated background disk worker thread.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -19,7 +19,7 @@ use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, encode_group_snapshot_from_kv};
 use crate::storage::SnapshotWriter;
 use crate::sync::{Arc, Condvar, Mutex, thread};
-use crate::wal::fsutil::{create_dir_durably, sync_dir};
+use crate::wal::fsutil::{create_dir_durably, write_file_atomic};
 
 pub(super) struct SplitSeedJob {
     pub(super) target_shard: usize,
@@ -28,7 +28,6 @@ pub(super) struct SplitSeedJob {
     pub(super) kv: Kv,
     pub(super) meta: GroupMeta,
     pub(super) marker: Option<SplitMarker>,
-    pub(super) parent: Option<GroupId>,
     pub(super) parent_group: GroupId,
     pub(super) reply: Option<oneshot::Sender<Result<(), MultiError>>>,
 }
@@ -155,7 +154,12 @@ impl Drop for IoOffloader {
     }
 }
 
-fn deliver_shard_ev(ctrls: &[CtrlMailbox], txs: &[tmpsc::Sender<ShardEv>], shard_id: usize, ev: ShardEv) {
+pub(super) fn deliver_shard_ev(
+    ctrls: &[CtrlMailbox],
+    txs: &[tmpsc::Sender<ShardEv>],
+    shard_id: usize,
+    ev: ShardEv,
+) {
     if let Some(ctrl) = ctrls.get(shard_id) {
         ctrl.push(ev);
     } else if let Some(tx) = txs.get(shard_id) {
@@ -215,8 +219,7 @@ fn run_worker(
                 );
             }
             IoJob::SaveSplitSeed(job) => {
-                let SplitSeedJob { target_shard, now, spec, kv, meta, marker, parent, parent_group, reply } =
-                    *job;
+                let SplitSeedJob { target_shard, now, spec, kv, meta, marker, parent_group, reply } = *job;
                 let ok = save_fresh_seed(&data_dir, spec.id, &kv, &meta).is_ok();
                 if !ok {
                     remove_fresh_seed(&data_dir, spec.id);
@@ -231,7 +234,6 @@ fn run_worker(
                         kv,
                         meta,
                         marker,
-                        parent,
                         parent_group,
                         ok,
                         reply,
@@ -259,13 +261,8 @@ pub(super) fn seed_kv_path(data_dir: &Path, gid: GroupId) -> PathBuf {
 pub(super) fn save_fresh_seed(data_dir: &Path, gid: GroupId, kv: &Kv, meta: &GroupMeta) -> io::Result<()> {
     let dir = group_dir(data_dir, gid);
     create_dir_durably(&dir)?;
-    let tmp = dir.join("seed_kv.tmp");
     let bytes = encode_group_snapshot_from_kv(0, &[], kv, meta);
-    let mut f = File::create(&tmp)?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
-    fs::rename(&tmp, seed_kv_path(data_dir, gid))?;
-    sync_dir(&dir)
+    write_file_atomic(&dir, "seed_kv.tmp", "seed_kv.bin", &bytes)
 }
 
 pub(super) fn remove_fresh_seed(data_dir: &Path, gid: GroupId) {

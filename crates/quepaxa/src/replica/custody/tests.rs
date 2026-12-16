@@ -62,7 +62,7 @@ fn custody_leases_rule_p_parked_and_fetch_phase_transitions() {
     ));
 
     // Arrival of id_b wakes proposer at Slot(1), pinning clears waiting lease safely.
-    let wakeups = custody.on_data(id_b, bytes_b, &dedup).unwrap();
+    let wakeups = custody.on_data(id_b, bytes_b, None, &dedup).unwrap();
     assert_eq!(wakeups.ready_proposers, alloc::vec![Slot(1)]);
     assert_eq!(custody.pin_for_proposer(Slot(1), &[ref_a, ref_b], |_| false), Ok(Vec::new()));
     custody.reconcile_refs(wakeups.release_candidates, |_| false);
@@ -88,7 +88,7 @@ fn custody_leases_rule_p_parked_and_fetch_phase_transitions() {
     let _ = custody.fetch_refs_after(Slot(4), NodeId(1), &[ref_p2], 0, timing, ring_of);
     assert_eq!(custody.active_waiter_slot(id_p1), None);
     assert_eq!(custody.active_waiter_slot(id_p2), Some(Slot(4)));
-    let w2 = custody.on_data(id_p2, bytes_p2, &dedup).unwrap();
+    let w2 = custody.on_data(id_p2, bytes_p2, None, &dedup).unwrap();
     assert_eq!(w2.ready_parked.len(), 1);
     assert_eq!(w2.ready_parked[0].0, Slot(4));
 
@@ -420,20 +420,20 @@ fn custody_has_unready_log_park_step_boundary_and_partial_wake() {
     assert!(c.park_request(Slot(10), NodeId(1), 2, p_b.clone(), |_| false));
     assert_eq!(c.parked_value(Slot(10), p_b.key), Some(&p_b.value));
 
-    assert!(c.on_data(id4, bytes4, &Dedup::default()).unwrap().ready_parked.is_empty());
+    assert!(c.on_data(id4, bytes4, None, &Dedup::default()).unwrap().ready_parked.is_empty());
     let p_cached = prop_with(12, &[ref4]);
     assert!(c.park_request(Slot(11), NodeId(2), 1, p_cached, |_| false));
     assert_eq!(c.pin_for_proposer(Slot(12), &[ref1, ref2], |_| false).unwrap().len(), 2);
 
     // Partial ref id1 alone must not wake Slot(10)/Slot(12), and unrelated id3 must not wake Slot(11).
-    let w1 = c.on_data(id1, bytes1, &Dedup::default()).unwrap();
+    let w1 = c.on_data(id1, bytes1, None, &Dedup::default()).unwrap();
     assert!(w1.ready_parked.is_empty());
     assert!(w1.ready_proposers.is_empty());
-    let w3 = c.on_data(id3, bytes3, &Dedup::default()).unwrap();
+    let w3 = c.on_data(id3, bytes3, None, &Dedup::default()).unwrap();
     assert!(w3.ready_parked.is_empty());
     assert!(w3.ready_proposers.is_empty());
 
-    let w2 = c.on_data(id2, bytes2, &Dedup::default()).unwrap();
+    let w2 = c.on_data(id2, bytes2, None, &Dedup::default()).unwrap();
     assert_eq!(w2.ready_parked.len(), 1);
     assert_eq!(w2.ready_parked[0].0, Slot(10));
     assert_eq!(w2.ready_proposers, alloc::vec![Slot(12)]);

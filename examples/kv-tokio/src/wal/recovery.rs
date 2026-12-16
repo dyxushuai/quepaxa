@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use bytes::Bytes;
@@ -38,12 +38,7 @@ pub fn recover_dir(dir: &Path) -> io::Result<WalRecovery> {
     }
     segs.sort_unstable();
     let tombstones = load_tombstones(dir)?;
-    let mut rec = WalRecovery {
-        tombstones,
-        next_segment_seq: segs.last().map_or(0, |s| s + 1),
-        segment_seqs: segs.clone(),
-        ..WalRecovery::default()
-    };
+    let mut rec = WalRecovery { tombstones, segment_seqs: segs.clone(), ..WalRecovery::default() };
 
     let mut pending_reloc: BTreeMap<GroupId, (u64, Vec<Bytes>)> = BTreeMap::new();
     for (idx, &seq) in segs.iter().enumerate() {
@@ -62,8 +57,6 @@ pub fn recover_dir(dir: &Path) -> io::Result<WalRecovery> {
                     .and_modify(|m| *m = (*m).max(batch.batch_id))
                     .or_insert(batch.batch_id);
             }
-            let is_reloc_partial = batch.flags & FLAG_RELOC_PARTIAL != 0;
-            let is_reloc = batch.flags & FLAG_RELOCATION != 0;
             for g in batch.groups {
                 if g.removed {
                     pending_reloc.remove(&g.group);
@@ -76,40 +69,71 @@ pub fn recover_dir(dir: &Path) -> io::Result<WalRecovery> {
                 if rec.tombstones.contains(&g.group) {
                     continue;
                 }
-                if is_reloc_partial {
-                    if g.replace {
-                        pending_reloc.insert(g.group, (seq, g.records));
-                    } else if let Some((_, staged)) = pending_reloc.get_mut(&g.group) {
-                        staged.extend(g.records);
-                    }
-                    continue;
-                }
-                if is_reloc {
-                    if g.replace {
-                        pending_reloc.remove(&g.group);
-                        rec.groups.insert(g.group, g.records);
-                        rec.group_pins.insert(g.group, seq);
-                        rec.group_max_seg.insert(g.group, seq);
-                    } else if let Some((first_seq, mut staged)) = pending_reloc.remove(&g.group) {
-                        staged.extend(g.records);
-                        rec.groups.insert(g.group, staged);
-                        rec.group_pins.insert(g.group, first_seq);
-                        rec.group_max_seg.insert(g.group, seq);
-                    }
-                    continue;
-                }
-                if g.replace {
-                    rec.groups.insert(g.group, g.records);
-                    rec.group_pins.insert(g.group, seq);
-                } else {
-                    rec.groups.entry(g.group).or_default().extend(g.records);
-                    rec.group_pins.entry(g.group).or_insert(seq);
-                }
-                rec.group_max_seg.insert(g.group, seq);
+                apply_scanned_group(
+                    batch.flags,
+                    seq,
+                    g,
+                    &mut rec.groups,
+                    &mut pending_reloc,
+                    Some((&mut rec.group_pins, &mut rec.group_max_seg)),
+                );
             }
         }
     }
     Ok(rec)
+}
+
+type PinMaps<'a> = (&'a mut BTreeMap<GroupId, u64>, &'a mut BTreeMap<GroupId, u64>);
+
+fn apply_scanned_group(
+    flags: u16,
+    seq: u64,
+    g: super::format::ScannedGroup,
+    groups: &mut BTreeMap<GroupId, Vec<Bytes>>,
+    pending_reloc: &mut BTreeMap<GroupId, (u64, Vec<Bytes>)>,
+    pins: Option<PinMaps<'_>>,
+) {
+    let (group, replace, records) = (g.group, g.replace, g.records);
+    if flags & FLAG_RELOC_PARTIAL != 0 {
+        if replace {
+            pending_reloc.insert(group, (seq, records));
+        } else if let Some((_, staged)) = pending_reloc.get_mut(&group) {
+            staged.extend(records);
+        }
+        return;
+    }
+    if flags & FLAG_RELOCATION != 0 {
+        let committed = if replace {
+            pending_reloc.remove(&group);
+            Some((seq, records))
+        } else {
+            pending_reloc.remove(&group).map(|(first_seq, mut staged)| {
+                staged.extend(records);
+                (first_seq, staged)
+            })
+        };
+        if let Some((pin_seq, recs)) = committed {
+            groups.insert(group, recs);
+            if let Some((group_pins, group_max_seg)) = pins {
+                group_pins.insert(group, pin_seq);
+                group_max_seg.insert(group, seq);
+            }
+        }
+        return;
+    }
+    if replace {
+        groups.insert(group, records);
+    } else {
+        groups.entry(group).or_default().extend(records);
+    }
+    if let Some((group_pins, group_max_seg)) = pins {
+        if replace {
+            group_pins.insert(group, seq);
+        } else {
+            group_pins.entry(group).or_insert(seq);
+        }
+        group_max_seg.insert(group, seq);
+    }
 }
 
 /// Scans a single segment file for live records belonging to any group in `targets`.
@@ -117,14 +141,12 @@ pub(crate) fn scan_segment_for_groups(
     path: &Path,
     targets: &BTreeSet<GroupId>,
     accum: &mut BTreeMap<GroupId, Vec<Bytes>>,
-    pending_reloc: &mut BTreeMap<GroupId, Vec<Bytes>>,
+    pending_reloc: &mut BTreeMap<GroupId, (u64, Vec<Bytes>)>,
     is_tail: bool,
 ) -> io::Result<()> {
     let bytes = fs::read(path)?;
     let (batches, _, _) = scan_segment_bytes_with_tail(&bytes, is_tail)?;
     for batch in batches {
-        let is_reloc_partial = batch.flags & FLAG_RELOC_PARTIAL != 0;
-        let is_reloc = batch.flags & FLAG_RELOCATION != 0;
         for g in batch.groups {
             if !targets.contains(&g.group) {
                 continue;
@@ -132,26 +154,34 @@ pub(crate) fn scan_segment_for_groups(
             if g.removed {
                 pending_reloc.remove(&g.group);
                 accum.remove(&g.group);
-            } else if is_reloc_partial {
-                if g.replace {
-                    pending_reloc.insert(g.group, g.records);
-                } else if let Some(staged) = pending_reloc.get_mut(&g.group) {
-                    staged.extend(g.records);
-                }
-            } else if is_reloc {
-                if g.replace {
-                    pending_reloc.remove(&g.group);
-                    accum.insert(g.group, g.records);
-                } else if let Some(mut staged) = pending_reloc.remove(&g.group) {
-                    staged.extend(g.records);
-                    accum.insert(g.group, staged);
-                }
-            } else if g.replace {
-                accum.insert(g.group, g.records);
             } else {
-                accum.entry(g.group).or_default().extend(g.records);
+                apply_scanned_group(batch.flags, 0, g, accum, pending_reloc, None);
             }
         }
+    }
+    Ok(())
+}
+
+/// Materializes physical zeroed blocks up to `min(target_size, 64 MiB)` so `fdatasync` on
+/// filesystems like `ext4` performs in-place overwrites without per-write extent allocation
+/// journal commits; any remainder beyond 64 MiB uses `set_len`.
+pub(super) fn preallocate_zeros(file: &File, start_off: u64, target_size: u64) -> io::Result<()> {
+    const MAX_PREZERO_BYTES: u64 = 64 * 1024 * 1024;
+    static ZERO_CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
+
+    let zero_end = target_size.min(MAX_PREZERO_BYTES);
+    if start_off < zero_end {
+        let mut f = file;
+        f.seek(SeekFrom::Start(start_off))?;
+        let mut pos = start_off;
+        while pos < zero_end {
+            let chunk = ((zero_end - pos) as usize).min(ZERO_CHUNK.len());
+            f.write_all(&ZERO_CHUNK[..chunk])?;
+            pos += chunk as u64;
+        }
+    }
+    if target_size > zero_end {
+        file.set_len(target_size)?;
     }
     Ok(())
 }
@@ -169,7 +199,7 @@ pub(super) fn create_preallocated_segment(dir: &Path, seq: u64, size: u64) -> io
     let mut renamed = false;
     let res = (|| -> io::Result<File> {
         let file = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp_path)?;
-        file.set_len(size)?;
+        preallocate_zeros(&file, 0, size)?;
         file.sync_all()?;
         fs::rename(&tmp_path, &final_path)?;
         renamed = true;
@@ -205,11 +235,6 @@ pub(super) fn cleanup_stale_tmp_files(dir: &Path) -> io::Result<()> {
         sync_dir(dir)?;
     }
     Ok(())
-}
-
-/// Zero-fills and `fdatasync`s a failed WAL write region before reusing the tail offset.
-pub(crate) fn scrub_failed_write(file: &File, offset: u64, len: usize) -> io::Result<()> {
-    super::vectored::write_zeros_at(file, offset, len)
 }
 
 /// Splits pinned group frames into size-bounded relocation batch slices.

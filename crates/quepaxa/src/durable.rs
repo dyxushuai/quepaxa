@@ -9,7 +9,7 @@ use bytes::{BufMut, Bytes};
 
 use crate::batch::DataId;
 use crate::codec::{put_data_id, put_head, put_opt_proposal, put_value};
-use crate::crc::{crc32c, crc32c_append, crc32c_append2};
+use crate::crc::{crc32c, crc32c_append, crc32c_append2, crc32c_combine};
 use crate::frame::Frame;
 use crate::proposal::Proposal;
 use crate::recorder::Register;
@@ -63,29 +63,47 @@ impl Record {
         match self {
             Record::Recorder { slot, reg } => Self::encode_recorder(*slot, reg),
             Record::Decided { slot, proposal } => Self::encode_decided(*slot, proposal),
-            Record::Incarnation(n) => Self::finish_single(KIND_INCARNATION, 8, |out| {
+            Record::Incarnation(n) => Self::finish(KIND_INCARNATION, 8, None, |out| {
                 out.put_u64_le(*n);
             }),
-            Record::Reservation { through } => Self::finish_single(KIND_RESERVATION, 8, |out| {
+            Record::Reservation { through } => Self::finish(KIND_RESERVATION, 8, None, |out| {
                 out.put_u64_le(through.0);
             }),
             Record::Compacted { through, core_state } => {
-                Self::finish_two_segment(KIND_COMPACTED, 12, core_state.clone(), |out| {
+                Self::finish(KIND_COMPACTED, 12, Some(core_state.clone()), |out| {
                     out.put_u64_le(through.0);
                     out.put_u32_le(core_state.len() as u32);
                 })
             }
-            Record::Data { id, bytes } => Self::finish_two_segment(KIND_DATA, 24, bytes.clone(), |out| {
+            Record::Data { id, bytes } => Self::finish(KIND_DATA, 24, Some(bytes.clone()), |out| {
                 put_data_id(out, *id);
                 out.put_u32_le(bytes.len() as u32);
             }),
         }
     }
 
+    pub fn encode_data_with_crc(id: DataId, bytes: Bytes, bytes_crc: u32) -> Frame {
+        let mut out = Vec::with_capacity(HEADER_LEN + 24);
+        out.put_slice(&MAGIC);
+        out.put_u8(FORMAT_VERSION);
+        out.put_u8(0);
+        out.put_u32_le(0);
+        out.put_u8(KIND_DATA);
+        out.put_u32_le((24 + bytes.len()) as u32);
+        put_data_id(&mut out, id);
+        out.put_u32_le(bytes.len() as u32);
+        debug_assert_eq!(out.len(), out.capacity());
+        let head_crc = crc32c_append(HEADER_PREFIX_CRC_V4, &out[8..]);
+        let crc = crc32c_combine(head_crc, bytes_crc, bytes.len());
+        debug_assert_eq!(crc, crc32c_append2(HEADER_PREFIX_CRC_V4, &out[8..], &bytes));
+        out[4..8].copy_from_slice(&crc.to_le_bytes());
+        Frame::from_parts(Bytes::from(out), bytes)
+    }
+
     pub fn encode_recorder(slot: Slot, reg: &Register) -> Frame {
         let (first, agg, prev_agg) = (reg.first.as_ref(), reg.agg.as_ref(), reg.prev_agg.as_ref());
         let body_cap = 12 + opt_len(first) + shared_len(agg, &[first]) + shared_len(prev_agg, &[first, agg]);
-        Self::finish_single(KIND_RECORDER, body_cap, |out| {
+        Self::finish(KIND_RECORDER, body_cap, None, |out| {
             out.put_u64_le(slot.0);
             out.put_u32_le(reg.step);
             put_opt_proposal(out, first);
@@ -96,55 +114,47 @@ impl Record {
 
     pub fn encode_decided(slot: Slot, proposal: &Proposal) -> Frame {
         if proposal.value.len() <= INLINE_RECORD_MAX_BYTES {
-            return Self::finish_single(KIND_DECIDED, 40 + proposal.value.len(), |out| {
+            return Self::finish(KIND_DECIDED, 40 + proposal.value.len(), None, |out| {
                 out.put_u64_le(slot.0);
                 put_head(out, proposal.priority, proposal.key);
                 put_value(out, &proposal.value);
             });
         }
-        Self::finish_two_segment(KIND_DECIDED, 40, proposal.value.clone(), |out| {
+        Self::finish(KIND_DECIDED, 40, Some(proposal.value.clone()), |out| {
             out.put_u64_le(slot.0);
             put_head(out, proposal.priority, proposal.key);
             out.put_u32_le(proposal.value.len() as u32);
         })
     }
 
-    fn init_header(out: &mut Vec<u8>, kind: u8) {
+    #[inline]
+    fn finish(
+        kind: u8,
+        head_body_cap: usize,
+        tail: Option<Bytes>,
+        write_head_body: impl FnOnce(&mut Vec<u8>),
+    ) -> Frame {
+        let mut out = Vec::with_capacity(HEADER_LEN + head_body_cap);
         out.put_slice(&MAGIC);
         out.put_u8(FORMAT_VERSION);
         out.put_u8(0); // flags
         out.put_u32_le(0); // crc32c placeholder
         out.put_u8(kind);
         out.put_u32_le(0); // body_len placeholder
-    }
-
-    fn finish_single(kind: u8, body_cap: usize, write: impl FnOnce(&mut Vec<u8>)) -> Frame {
-        let mut out = Vec::with_capacity(HEADER_LEN + body_cap);
-        Self::init_header(&mut out, kind);
-        write(&mut out);
-        debug_assert_eq!(out.len(), out.capacity());
-        let body_len = (out.len() - HEADER_LEN) as u32;
-        out[9..13].copy_from_slice(&body_len.to_le_bytes());
-        let crc = crc32c_append(HEADER_PREFIX_CRC_V4, &out[8..]);
-        out[4..8].copy_from_slice(&crc.to_le_bytes());
-        Frame::from_bytes(Bytes::from(out))
-    }
-
-    fn finish_two_segment(
-        kind: u8,
-        head_body_cap: usize,
-        tail: Bytes,
-        write_head_body: impl FnOnce(&mut Vec<u8>),
-    ) -> Frame {
-        let mut out = Vec::with_capacity(HEADER_LEN + head_body_cap);
-        Self::init_header(&mut out, kind);
         write_head_body(&mut out);
         debug_assert_eq!(out.len(), out.capacity());
-        let body_len = ((out.len() - HEADER_LEN) + tail.len()) as u32;
+        let tail_len = tail.as_ref().map_or(0, Bytes::len);
+        let body_len = ((out.len() - HEADER_LEN) + tail_len) as u32;
         out[9..13].copy_from_slice(&body_len.to_le_bytes());
-        let crc = crc32c_append2(HEADER_PREFIX_CRC_V4, &out[8..], &tail);
+        let crc = match &tail {
+            Some(t) => crc32c_append2(HEADER_PREFIX_CRC_V4, &out[8..], t),
+            None => crc32c_append(HEADER_PREFIX_CRC_V4, &out[8..]),
+        };
         out[4..8].copy_from_slice(&crc.to_le_bytes());
-        Frame::from_parts(Bytes::from(out), tail)
+        match tail {
+            Some(t) => Frame::from_parts(Bytes::from(out), t),
+            None => Frame::from_bytes(Bytes::from(out)),
+        }
     }
 
     pub fn decode(buf: &Bytes) -> Result<Self, DecodeError> {
@@ -201,18 +211,20 @@ fn opt_len(p: Option<&Proposal>) -> usize {
     p.map_or(1, |p| 33 + p.value.len())
 }
 
+fn same_proposal(a: &Proposal, b: &Proposal) -> bool {
+    a.priority == b.priority && a.key == b.key && a.value == b.value
+}
+
 fn shared_len(p: Option<&Proposal>, earlier: &[Option<&Proposal>]) -> usize {
-    let same = |e: &Proposal, p: &Proposal| e.priority == p.priority && e.key == p.key && e.value == p.value;
     match p {
-        Some(p) if earlier.iter().flatten().any(|e| same(e, p)) => 1,
+        Some(p) if earlier.iter().flatten().any(|e| same_proposal(e, p)) => 1,
         other => opt_len(other),
     }
 }
 
 /// Writes `p` as a tag naming an identical earlier field, or in full.
 fn put_shared(out: &mut Vec<u8>, p: Option<&Proposal>, earlier: &[(u8, Option<&Proposal>)]) {
-    let same = |e: &Proposal, p: &Proposal| e.priority == p.priority && e.key == p.key && e.value == p.value;
-    match p.and_then(|p| earlier.iter().find(|(_, e)| e.is_some_and(|e| same(e, p)))) {
+    match p.and_then(|p| earlier.iter().find(|(_, e)| e.is_some_and(|e| same_proposal(e, p)))) {
         Some((tag, _)) => out.put_u8(*tag),
         None => put_opt_proposal(out, p),
     }

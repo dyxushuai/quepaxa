@@ -55,7 +55,7 @@ pub(in crate::replica) struct ReadyForward {
 pub(in crate::replica) struct DataWakeups {
     pub(in crate::replica) rejected: u64,
     pub(in crate::replica) ready_forwards: Vec<ReadyForward>,
-    pub(in crate::replica) unwritten_data: Vec<(DataId, Bytes)>,
+    pub(in crate::replica) unwritten_data: Vec<(DataId, Bytes, u32)>,
     pub(in crate::replica) log_woken: bool,
     pub(in crate::replica) ready_parked: Vec<(Slot, NodeId, u32, Proposal)>,
     pub(in crate::replica) ready_proposers: Vec<Slot>,
@@ -168,11 +168,18 @@ impl Custody {
         ForwardStage::New
     }
 
-    pub(super) fn on_data(&mut self, id: DataId, bytes: Bytes, dedup: &Dedup) -> Result<DataWakeups, ()> {
+    pub(super) fn on_data(
+        &mut self,
+        id: DataId,
+        bytes: Bytes,
+        precomputed_crc: Option<u32>,
+        dedup: &Dedup,
+    ) -> Result<DataWakeups, ()> {
         if id.seq == u64::MAX {
             return Err(());
         }
-        let crc = crc32c(&bytes);
+        let crc = precomputed_crc.unwrap_or_else(|| crc32c(&bytes));
+        debug_assert_eq!(crc, crc32c(&bytes));
         if let Some(f) = self.fetches.get(&id)
             && (bytes.len() != f.len as usize || crc != f.crc)
         {

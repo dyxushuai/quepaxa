@@ -9,6 +9,8 @@
 mod audit_tests;
 pub mod format;
 pub(crate) mod fsutil;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod prop_tests;
 pub(crate) mod recovery;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod regression_tests;
@@ -21,12 +23,12 @@ pub mod uring;
 pub mod vectored;
 pub mod writer;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 
 use quepaxa_multi::{BatchPersistId, GroupId, PersistBatch, ShardId};
 
-use crate::sync::{Arc, Condvar, Mutex, thread};
+use crate::sync::{Arc, Condvar, Mutex, mpsc, thread};
 pub use format::WalRecovery;
 pub use uring::AutoWalBackend;
 pub use vectored::WalBackend;
@@ -34,32 +36,8 @@ pub use writer::{WalConfig, WalMetrics, WalWriter};
 
 enum WalCmd {
     Batch { shard_id: ShardId, batch: PersistBatch, bytes: u64 },
-    RemoveGroup { group: GroupId, reply: Arc<RemoveReply> },
+    RemoveGroup { group: GroupId, reply: mpsc::SyncSender<io::Result<()>> },
     Shutdown,
-}
-
-struct RemoveReply {
-    done: Mutex<Option<io::Result<()>>>,
-    cv: Condvar,
-}
-
-impl RemoveReply {
-    fn new() -> Self {
-        Self { done: Mutex::new(None), cv: Condvar::new() }
-    }
-
-    fn complete(&self, res: io::Result<()>) {
-        *self.done.lock().expect("remove reply lock poisoned") = Some(res);
-        self.cv.notify_all();
-    }
-
-    fn wait(&self) -> io::Result<()> {
-        let mut g = self.done.lock().expect("remove reply lock poisoned");
-        while g.is_none() {
-            g = self.cv.wait(g).expect("remove reply lock poisoned");
-        }
-        g.take().unwrap_or(Ok(()))
-    }
 }
 
 struct SharedQueue {
@@ -235,7 +213,7 @@ impl WalEngine {
     ///
     /// Returns [`io::Error`] if writing the tombstone fails or the WAL writer is closed.
     pub fn mark_group_removed(&self, group: GroupId) -> io::Result<()> {
-        let reply = Arc::new(RemoveReply::new());
+        let (tx, rx) = mpsc::sync_channel(1);
         {
             let mut st = self.shared.state.lock().expect("WAL queue lock poisoned");
             if st.closed {
@@ -244,10 +222,10 @@ impl WalEngine {
             if st.failed {
                 return Err(io::Error::other("WAL writer fenced after storage error"));
             }
-            st.cmds.push_back(WalCmd::RemoveGroup { group, reply: reply.clone() });
+            st.cmds.push_back(WalCmd::RemoveGroup { group, reply: tx });
             self.shared.has_work.notify_one();
         }
-        reply.wait()
+        rx.recv().unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::BrokenPipe, "WAL engine shut down")))
     }
 
     /// Returns the latest WAL metrics snapshot.
@@ -267,6 +245,10 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
     shared: &SharedQueue,
     mut on_complete: F,
 ) {
+    // Groups tainted by a rejected batch stay rejected across all future waves of this
+    // `WalEngine` (the failed callback permanently fences them on the shard), preventing any
+    // subsequent wave from persisting a `PersistId` hole before the shard processes the failure.
+    let mut tainted_groups: BTreeSet<GroupId> = BTreeSet::new();
     loop {
         let mut drained = Vec::new();
         {
@@ -302,51 +284,48 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
             let mut valid_batches = Vec::with_capacity(batches.len());
             let mut slots = Vec::with_capacity(batches.len());
             for (s, b) in batches {
-                if writer.batch_has_tombstone(&b) {
+                let tainted = writer.batch_has_tombstone(&b)
+                    || b.groups.iter().any(|g| tainted_groups.contains(&g.group));
+                if tainted {
+                    for g in &b.groups {
+                        tainted_groups.insert(g.group);
+                    }
                     slots.push(WaveSlot::Rejected(s, b.id));
                 } else {
                     slots.push(WaveSlot::Valid(s, b.id));
                     valid_batches.push((s, b));
                 }
             }
-            if !valid_batches.is_empty() {
-                let ok = writer.write_coalesced_no_gc(&valid_batches).is_ok();
-                let metrics = writer.metrics();
-                {
-                    let mut st = shared.state.lock().expect("WAL queue lock poisoned");
-                    st.durable_bytes = st.durable_bytes.saturating_add(batch_bytes);
-                    st.metrics = metrics;
-                    if !ok {
-                        st.failed = true;
-                    }
-                    shared.drained.notify_all();
-                }
-                for slot in slots {
-                    match slot {
-                        WaveSlot::Valid(s, bid) => on_complete(s, bid, ok),
-                        WaveSlot::Rejected(s, bid) => on_complete(s, bid, false),
-                    }
+            let has_valid = !valid_batches.is_empty();
+            let ok = !has_valid || writer.write_coalesced_no_gc(&valid_batches).is_ok();
+            let metrics = has_valid.then(|| writer.metrics());
+            {
+                let mut st = shared.state.lock().expect("WAL queue lock poisoned");
+                st.durable_bytes = st.durable_bytes.saturating_add(batch_bytes);
+                if let Some(m) = metrics {
+                    st.metrics = m;
                 }
                 if !ok {
-                    fail_remaining(shared, removals, &mut on_complete);
-                    return;
+                    st.failed = true;
                 }
+                shared.drained.notify_all();
+            }
+            for slot in slots {
+                match slot {
+                    WaveSlot::Valid(s, bid) => on_complete(s, bid, ok),
+                    WaveSlot::Rejected(s, bid) => on_complete(s, bid, false),
+                }
+            }
+            if !ok {
+                fail_remaining(shared, removals, &mut on_complete);
+                return;
+            }
+            if has_valid && writer.needs_gc() {
                 if writer.maybe_gc().is_err() {
                     writer.note_gc_failure();
                 }
                 let metrics = writer.metrics();
                 shared.state.lock().expect("WAL queue lock poisoned").metrics = metrics;
-            } else {
-                {
-                    let mut st = shared.state.lock().expect("WAL queue lock poisoned");
-                    st.durable_bytes = st.durable_bytes.saturating_add(batch_bytes);
-                    shared.drained.notify_all();
-                }
-                for slot in slots {
-                    if let WaveSlot::Rejected(s, bid) = slot {
-                        on_complete(s, bid, false);
-                    }
-                }
             }
         }
 
@@ -362,7 +341,7 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
                 }
                 shared.drained.notify_all();
             }
-            reply.complete(res);
+            let _ = reply.send(res);
             if !ok {
                 fail_remaining(shared, rem_iter.collect(), &mut on_complete);
                 return;
@@ -380,11 +359,11 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
 
 fn fail_remaining<F: FnMut(ShardId, BatchPersistId, bool)>(
     shared: &SharedQueue,
-    removals: Vec<(GroupId, Arc<RemoveReply>)>,
+    removals: Vec<(GroupId, mpsc::SyncSender<io::Result<()>>)>,
     on_complete: &mut F,
 ) {
     for (_, reply) in removals {
-        reply.complete(Err(io::Error::other("WAL writer fenced")));
+        let _ = reply.send(Err(io::Error::other("WAL writer fenced")));
     }
     let leftover: Vec<WalCmd> = {
         let mut st = shared.state.lock().expect("WAL queue lock poisoned");
@@ -397,7 +376,7 @@ fn fail_remaining<F: FnMut(ShardId, BatchPersistId, bool)>(
         match cmd {
             WalCmd::Batch { shard_id, batch, .. } => on_complete(shard_id, batch.id, false),
             WalCmd::RemoveGroup { reply, .. } => {
-                reply.complete(Err(io::Error::other("WAL writer fenced")));
+                let _ = reply.send(Err(io::Error::other("WAL writer fenced")));
             }
             WalCmd::Shutdown => {}
         }

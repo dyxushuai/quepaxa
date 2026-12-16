@@ -99,6 +99,38 @@ pub(super) fn read_header(r: &mut Reader<'_>) -> Result<(usize, u32), DecodeErro
     Ok(((raw & !HEADER_FLAGS) as usize, raw & HEADER_FLAGS))
 }
 
+#[inline]
+fn visit_raw_entries(
+    buf: &Bytes,
+    content_only: bool,
+    mut on_entry: impl FnMut(RawEntry) -> Result<(), DecodeError>,
+) -> Result<(), DecodeError> {
+    let mut r = Reader::new(buf);
+    let (n, flags) = read_header(&mut r)?;
+    if content_only && flags != 0 {
+        return Err(DecodeError::BadTag);
+    }
+    let has_refs = (flags & HAS_REFS_FLAG) != 0;
+    let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
+    for _ in 0..n {
+        let raw = decode_raw_entry(&mut r)?;
+        if content_only {
+            if raw.tag != ENTRY_APP {
+                return Err(DecodeError::BadTag);
+            }
+        } else {
+            match raw.tag {
+                ENTRY_APP | ENTRY_BARRIER => {}
+                ENTRY_RECONFIGURE if has_changes => {}
+                ENTRY_REF if has_refs && raw.len == REF_PAYLOAD => {}
+                _ => return Err(DecodeError::BadTag),
+            }
+        }
+        on_entry(raw)?;
+    }
+    r.finish()
+}
+
 /// Whether an encoded slot value was proposed while hedging around a talking leader.
 /// Returns `false` for non-hedged and malformed batches.
 pub(crate) fn is_hedge(buf: &Bytes) -> bool {
@@ -106,121 +138,55 @@ pub(crate) fn is_hedge(buf: &Bytes) -> bool {
         return false;
     }
     let header = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    (header & HEDGE_FLAG) != 0 && validate_pieces(buf)
-}
-
-fn validate_pieces(buf: &Bytes) -> bool {
-    let mut r = Reader::new(buf);
-    let Ok((n, flags)) = read_header(&mut r) else { return false };
-    let has_refs = (flags & HAS_REFS_FLAG) != 0;
-    let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
-    for _ in 0..n {
-        let Ok(hdr) = r.take(25) else { return false };
-        let id = u64::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19]]);
-        if id == u64::MAX {
-            return false;
-        }
-        let tag = hdr[20];
-        let len = u32::from_le_bytes([hdr[21], hdr[22], hdr[23], hdr[24]]) as usize;
-        let Ok(payload) = r.take(len) else { return false };
-        match tag {
-            ENTRY_APP | ENTRY_BARRIER => {}
-            ENTRY_RECONFIGURE if has_changes => {}
-            ENTRY_REF if has_refs && payload.len() == REF_PAYLOAD => {}
-            _ => return false,
-        }
-    }
-    r.finish().is_ok()
+    (header & HEDGE_FLAG) != 0 && visit_raw_entries(buf, false, |_| Ok(())).is_ok()
 }
 
 /// The membership changes in an encoded batch, in order: `(key, payload)`. Allocates only
 /// when there is one, and skips scanning in O(1) when `HAS_CHANGES_FLAG` is unset.
+#[inline]
 pub(crate) fn changes(buf: &Bytes) -> Vec<((NodeId, u64, ProposalId), Bytes)> {
-    if buf.len() < HEADER {
+    if buf.len() < HEADER || (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & HAS_CHANGES_FLAG) == 0 {
         return Vec::new();
     }
-    let header = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    if (header & HAS_CHANGES_FLAG) == 0 {
-        return Vec::new();
-    }
-    let has_refs = (header & HAS_REFS_FLAG) != 0;
+    changes_slow(buf)
+}
+
+#[cold]
+#[inline(never)]
+fn changes_slow(buf: &Bytes) -> Vec<((NodeId, u64, ProposalId), Bytes)> {
     let mut found = Vec::new();
-    let mut r = Reader::new(buf);
-    let Ok((n, _)) = read_header(&mut r) else { return found };
-    for _ in 0..n {
-        let (Ok(origin), Ok(incarnation), Ok(id), Ok(kind), Ok(len)) =
-            (r.u32(), r.u64(), r.u64(), r.u8(), r.u32())
-        else {
-            return Vec::new();
-        };
-        let start = r.pos();
-        let Ok(payload) = r.take(len as usize) else {
-            return Vec::new();
-        };
-        if id == u64::MAX {
-            return Vec::new();
+    let ok = visit_raw_entries(buf, false, |raw| {
+        if raw.tag == ENTRY_RECONFIGURE {
+            found.push(((raw.origin, raw.incarnation, raw.id), buf.slice(raw.start..raw.start + raw.len)));
         }
-        match kind {
-            ENTRY_APP | ENTRY_BARRIER => {}
-            ENTRY_RECONFIGURE => {
-                found.push((
-                    (NodeId(origin), incarnation, ProposalId(id)),
-                    buf.slice(start..start + len as usize),
-                ));
-            }
-            ENTRY_REF => {
-                if !has_refs
-                    || parse_ref(DataId { origin: NodeId(origin), incarnation, seq: id }, payload).is_none()
-                {
-                    return Vec::new();
-                }
-            }
-            _ => return Vec::new(),
-        }
-    }
-    if r.finish().is_err() { Vec::new() } else { found }
+        Ok(())
+    });
+    if ok.is_ok() { found } else { Vec::new() }
 }
 
 /// The references in an encoded batch, in order. Allocates only when there is one, and skips
 /// scanning in O(1) when `HAS_REFS_FLAG` is unset.
+#[inline]
 pub(crate) fn refs(buf: &Bytes) -> Vec<Ref> {
-    if buf.len() < HEADER {
+    if buf.len() < HEADER || (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & HAS_REFS_FLAG) == 0 {
         return Vec::new();
     }
-    let header = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    if (header & HAS_REFS_FLAG) == 0 {
-        return Vec::new();
-    }
-    let has_changes = (header & HAS_CHANGES_FLAG) != 0;
+    refs_slow(buf)
+}
+
+#[cold]
+#[inline(never)]
+fn refs_slow(buf: &Bytes) -> Vec<Ref> {
     let mut found = Vec::new();
-    let mut r = Reader::new(buf);
-    let Ok((n, _)) = read_header(&mut r) else { return found };
-    for _ in 0..n {
-        let Ok(hdr) = r.take(25) else { return Vec::new() };
-        let origin = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-        let incarnation =
-            u64::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11]]);
-        let seq =
-            u64::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19]]);
-        let kind = hdr[20];
-        let len = u32::from_le_bytes([hdr[21], hdr[22], hdr[23], hdr[24]]);
-        let Ok(payload) = r.take(len as usize) else { return Vec::new() };
-        if seq == u64::MAX {
-            return Vec::new();
+    let ok = visit_raw_entries(buf, false, |raw| {
+        if raw.tag == ENTRY_REF {
+            let id = DataId { origin: raw.origin, incarnation: raw.incarnation, seq: raw.id.0 };
+            let r = parse_ref(id, &buf[raw.start..raw.start + raw.len]).ok_or(DecodeError::BadTag)?;
+            found.push(r);
         }
-        match kind {
-            ENTRY_APP | ENTRY_BARRIER => {}
-            ENTRY_RECONFIGURE if has_changes => {}
-            ENTRY_REF => {
-                let Some(r) = parse_ref(DataId { origin: NodeId(origin), incarnation, seq }, payload) else {
-                    return Vec::new();
-                };
-                found.push(r);
-            }
-            _ => return Vec::new(),
-        }
-    }
-    if r.finish().is_err() { Vec::new() } else { found }
+        Ok(())
+    });
+    if ok.is_ok() { found } else { Vec::new() }
 }
 
 pub(super) fn parse_ref(id: DataId, payload: &[u8]) -> Option<Ref> {
@@ -242,18 +208,30 @@ struct RawEntry {
 
 #[inline]
 fn decode_raw_entry(r: &mut Reader<'_>) -> Result<RawEntry, DecodeError> {
-    let origin = NodeId(r.u32()?);
-    let incarnation = r.u64()?;
+    let hdr = r.take(25)?;
+    let origin = NodeId(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
+    let incarnation = u64::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11]]);
     // Ids stop below u64::MAX, so a dedup window's watermark never overflows.
-    let id = match r.u64()? {
-        u64::MAX => return Err(DecodeError::BadTag),
-        id => ProposalId(id),
-    };
-    let tag = r.u8()?;
-    let len = r.u32()? as usize;
+    let id =
+        match u64::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19]]) {
+            u64::MAX => return Err(DecodeError::BadTag),
+            id => ProposalId(id),
+        };
+    let tag = hdr[20];
+    let len = u32::from_le_bytes([hdr[21], hdr[22], hdr[23], hdr[24]]) as usize;
     let start = r.pos();
     let _ = r.take(len)?;
     Ok(RawEntry { origin, incarnation, id, tag, start, len })
+}
+
+#[inline]
+fn raw_to_entry(buf: &Bytes, raw: &RawEntry) -> Entry {
+    Entry {
+        origin: raw.origin,
+        incarnation: raw.incarnation,
+        id: raw.id,
+        payload: buf.slice(raw.start..raw.start + raw.len),
+    }
 }
 
 #[inline]
@@ -261,43 +239,27 @@ fn collect_pieces<T>(
     buf: &Bytes,
     mut push: impl FnMut(&mut Vec<T>, Piece) -> Result<(), DecodeError>,
 ) -> Result<Vec<T>, DecodeError> {
-    let mut r = Reader::new(buf);
-    let (n, flags) = read_header(&mut r)?;
-    // Each entry takes at least 25 bytes, which bounds the allocation by the input size.
-    let mut out = Vec::with_capacity(n.min(buf.len() / 25));
-    let has_refs = (flags & HAS_REFS_FLAG) != 0;
-    let has_changes = (flags & HAS_CHANGES_FLAG) != 0;
-    for _ in 0..n {
-        let raw = decode_raw_entry(&mut r)?;
-        let make_entry = || Entry {
-            origin: raw.origin,
-            incarnation: raw.incarnation,
-            id: raw.id,
-            payload: buf.slice(raw.start..raw.start + raw.len),
-        };
+    let count_hint = if buf.len() >= HEADER {
+        ((u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & !HEADER_FLAGS) as usize).min(buf.len() / 25)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(count_hint);
+    visit_raw_entries(buf, false, |raw| {
         let piece = match raw.tag {
-            ENTRY_APP | ENTRY_BARRIER => {
-                let kind = if raw.tag == ENTRY_APP { Kind::App } else { Kind::Barrier };
-                Piece::Entry(Item { entry: make_entry(), kind })
-            }
+            ENTRY_APP => Piece::Entry(Item { entry: raw_to_entry(buf, &raw), kind: Kind::App }),
+            ENTRY_BARRIER => Piece::Entry(Item { entry: raw_to_entry(buf, &raw), kind: Kind::Barrier }),
             ENTRY_RECONFIGURE => {
-                if !has_changes {
-                    return Err(DecodeError::BadTag);
-                }
-                Piece::Entry(Item { entry: make_entry(), kind: Kind::Reconfigure })
+                Piece::Entry(Item { entry: raw_to_entry(buf, &raw), kind: Kind::Reconfigure })
             }
             ENTRY_REF => {
-                if !has_refs {
-                    return Err(DecodeError::BadTag);
-                }
                 let id = DataId { origin: raw.origin, incarnation: raw.incarnation, seq: raw.id.0 };
                 Piece::Ref(parse_ref(id, &buf[raw.start..raw.start + raw.len]).ok_or(DecodeError::BadTag)?)
             }
             _ => return Err(DecodeError::BadTag),
         };
-        push(&mut out, piece)?;
-    }
-    r.finish()?;
+        push(&mut out, piece)
+    })?;
     Ok(out)
 }
 
@@ -327,55 +289,26 @@ pub(crate) fn decode_expanded(
 /// Decodes a data batch's content: application entries only (no control entries and no
 /// nested references).
 pub(crate) fn decode_content(buf: &Bytes) -> Result<Vec<Item>, DecodeError> {
-    let mut r = Reader::new(buf);
-    let header = r.u32()?;
-    if (header & HEADER_FLAGS) != 0 {
-        return Err(DecodeError::BadTag);
-    }
-    let n = header as usize;
-    let mut items = Vec::with_capacity(n.min(buf.len() / 25));
-    for _ in 0..n {
-        let raw = decode_raw_entry(&mut r)?;
-        if raw.tag != ENTRY_APP {
-            return Err(DecodeError::BadTag);
-        }
-        let entry = Entry {
-            origin: raw.origin,
-            incarnation: raw.incarnation,
-            id: raw.id,
-            payload: buf.slice(raw.start..raw.start + raw.len),
-        };
-        items.push(Item { entry, kind: Kind::App });
-    }
-    r.finish()?;
+    let count_hint = if buf.len() >= HEADER {
+        (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize).min(buf.len() / 25)
+    } else {
+        0
+    };
+    let mut items = Vec::with_capacity(count_hint);
+    visit_raw_entries(buf, true, |raw| {
+        items.push(Item { entry: raw_to_entry(buf, &raw), kind: Kind::App });
+        Ok(())
+    })?;
     Ok(items)
 }
 
 /// Returns `true` iff `buf` is a well-formed data batch (same rules as [`decode_content`])
 /// and `pred` holds for every entry key inside it, without allocating.
 pub(crate) fn all_content_keys(buf: &Bytes, mut pred: impl FnMut(NodeId, u64, ProposalId) -> bool) -> bool {
-    let mut r = Reader::new(buf);
-    let Ok(header) = r.u32() else { return false };
-    if (header & HEADER_FLAGS) != 0 {
-        return false;
-    }
-    let n = header as usize;
-    for _ in 0..n {
-        let Ok(hdr) = r.take(25) else { return false };
-        let origin = NodeId(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]));
-        let incarnation =
-            u64::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9], hdr[10], hdr[11]]);
-        let seq =
-            u64::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19]]);
-        if seq == u64::MAX || hdr[20] != ENTRY_APP {
-            return false;
-        }
-        let len = u32::from_le_bytes([hdr[21], hdr[22], hdr[23], hdr[24]]) as usize;
-        if r.take(len).is_err() || !pred(origin, incarnation, ProposalId(seq)) {
-            return false;
-        }
-    }
-    r.finish().is_ok()
+    visit_raw_entries(buf, true, |raw| {
+        if pred(raw.origin, raw.incarnation, raw.id) { Ok(()) } else { Err(DecodeError::BadTag) }
+    })
+    .is_ok()
 }
 
 /// The inline items of an encoded batch (no references).

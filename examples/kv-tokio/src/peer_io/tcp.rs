@@ -8,23 +8,24 @@ use std::time::Duration;
 use bytes::Bytes;
 #[cfg(all(test, not(feature = "shuttle")))]
 use rustls::pki_types::CertificateDer;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(all(test, not(feature = "shuttle")))]
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-#[cfg(not(all(test, not(feature = "shuttle"))))]
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc as tmpsc;
 
 #[cfg(all(test, not(feature = "shuttle")))]
 use super::MAX_FRAME;
-use super::lane::{Lane, LaneStream, run_bulk_lane, run_frame_lane, within_stall, within_stall_val};
-use super::router::InboundSink;
-use super::{
-    BULK_QUEUE, BulkItem, DATA_QUEUE, DialMode, FramePacing, FrameSlab, HI_DATA_QUEUE, HI_QUEUE, MSG_QUEUE,
-    PeerFrame, PeerLink, Prefaced, PriorityRx, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface,
-    encode_group_snapshot_chunk_hdr, encode_group_snapshot_req, encode_preface,
+use super::lane::{
+    Lane, LaneStream, run_bulk_lane, run_frame_lane, spawn_peer_link, within_stall, within_stall_val,
 };
+use super::router::InboundSink;
 #[cfg(all(test, not(feature = "shuttle")))]
-use super::{PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT, tls::peer_certs_match_node_id};
+use super::{
+    BulkItem, PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT, PriorityRx, tls::peer_certs_match_node_id,
+};
+use super::{
+    DialMode, FramePacing, FrameSlab, PeerFrame, PeerLink, Prefaced, QXTP_LEN, STALL, StreamRole, Unprefaced,
+    decode_preface, encode_group_snapshot_chunk_hdr, encode_group_snapshot_req, encode_preface,
+};
 
 #[cfg(all(test, not(feature = "shuttle")))]
 pub use super::tcp_net::{dial_tcp, spawn_turmoil_inbound_sink};
@@ -182,15 +183,7 @@ impl<R: AsyncRead + Unpin> InboundStream<R, Prefaced> {
         sink: &impl InboundSink,
         idle_timeout: Duration,
     ) {
-        while let Ok(Ok(frame)) =
-            tokio::time::timeout(idle_timeout, self.slab.read_frame(&mut self.reader)).await
-        {
-            if let Some(frame) = PeerFrame::decode(frame)
-                && !sink.deliver(from, frame).await
-            {
-                return;
-            }
-        }
+        self.slab.read_frames_into(&mut self.reader, from, sink, idle_timeout).await;
     }
 }
 
@@ -259,6 +252,7 @@ pub async fn outbound_with<S, C>(
     run_frame_lane(TcpLane { me, connect }, PriorityRx::new(None, rx), pacing, dial).await;
 }
 
+#[cfg(all(test, not(feature = "shuttle")))]
 pub(super) async fn outbound_bulk_tracked<S, C>(
     me: u32,
     connect: impl Fn() -> C,
@@ -277,33 +271,12 @@ where
     S: AsyncWrite + Unpin + Send + 'static,
     C: Future<Output = io::Result<S>> + Send + 'static,
 {
-    let (hi_ctrl, hi_ctrl_rx) = tmpsc::channel(HI_QUEUE);
-    let (ctrl, ctrl_rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(run_frame_lane(
-        TcpLane { me, connect: connect.clone() },
-        PriorityRx::new(Some(hi_ctrl_rx), ctrl_rx),
-        FramePacing::Unpaced,
-        DialMode::Lazy,
-    ));
-    let (hi_msgs, hi_msgs_rx) = tmpsc::channel(HI_QUEUE);
-    let (msgs, msgs_rx) = tmpsc::channel(MSG_QUEUE);
-    tokio::spawn(run_frame_lane(
-        TcpLane { me, connect: connect.clone() },
-        PriorityRx::new(Some(hi_msgs_rx), msgs_rx),
-        FramePacing::Unpaced,
-        DialMode::Lazy,
-    ));
-    let (hi_data, hi_data_rx) = tmpsc::channel(HI_DATA_QUEUE);
-    let (data, data_rx) = tmpsc::channel(DATA_QUEUE);
-    tokio::spawn(run_frame_lane(
-        TcpLane { me, connect: connect.clone() },
-        PriorityRx::new(Some(hi_data_rx), data_rx),
-        FramePacing::Unpaced,
-        DialMode::Lazy,
-    ));
-    let (bulk, bulk_rx) = tmpsc::channel(BULK_QUEUE);
-    tokio::spawn(outbound_bulk_tracked(me, connect, bulk_rx));
-    PeerLink::new_prioritized(hi_ctrl, ctrl, hi_msgs, msgs, hi_data, data, bulk)
+    spawn_peer_link(
+        |_, rx| {
+            run_frame_lane(TcpLane { me, connect: connect.clone() }, rx, FramePacing::Unpaced, DialMode::Lazy)
+        },
+        |rx| run_bulk_lane(TcpLane { me, connect: connect.clone() }, rx),
+    )
 }
 
 /// Reads inbound frames from `s` and delivers them into `sink`.

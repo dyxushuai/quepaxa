@@ -1598,6 +1598,45 @@ Observations:
 - Under `50 ms` / `1%` WAN steady writes, `quepaxa` (`111.1 ms` p50, `202.0 ms` p99) and `openraft` (`107.5 ms` p50, `194.2 ms` p99) cut p99 tail latency by >2× compared with `etcd` (`152.0 ms` p50, `419.3 ms` p99).
 - On `mixed` (90% linearizable `GET`), `openraft` leads (`1.34 ms` LAN / `110.7 ms` WAN p50) because `kv-tokio` routes follower reads through leader quorum confirmation (`4.21 ms` LAN / `140.2 ms` WAN p50) and `etcd` serves serializable/quorum reads across members (`4.04 ms` LAN / `147.0 ms` WAN p50).
 
+## Against Openraft: 2026-12-16 Native LAN Check
+
+Measured 2026-12-16 at `0bac929` on the 16-vCPU VM (`Linux 7.0.14-30-pve`, host `ext4`, 5 alternating interleaved rounds). `kv-tokio` (`quepaxa-auto`, `--tune-in-flight-slots on --max-in-flight-slots 16`, `vectored-sync`) and `openraft-kv` (`openraft 0.10.1`, `50 / 150–300 ms`) ran as 3-node clusters pinned to CPUs `0-2`, `3-5`, `6-8`, driven by `kv-bench` on CPUs `9-12` (`16` conns, `SNAPSHOT_EVERY=1000000000000`). Numbers are medians with min–max ranges. Single-host shared-VM measurements; not multi-host production SLAs.
+
+### Steady-State LAN Matrix (6 s/case, host load `11.1–15.9`)
+
+| Workload | System | Completed/s (range) | p50 ms (range) | p90 ms (range) | p99 ms (range) | Errors / Unans / Missed |
+|---|---|---|---|---|---|---|
+| `put` 5,000/s (17 B) | `quepaxa-auto` | 5,017 (4,959–5,039) | 7.33 (5.18–9.66) | 13.06 (7.24–15.48) | 18.78 (13.01–32.35) | 0 / 0 / 0 |
+| `put` 5,000/s (17 B) | `openraft` | 5,017 (4,959–5,039) | **6.93** (5.03–7.74) | **10.87** (6.13–12.43) | **16.86** (14.71–21.59) | 0 / 0 / 0 |
+| `put` 30,000/s (17 B) | `quepaxa-auto` | 30,039 (29,807–30,140) | **10.11** (5.73–28.25) | **16.95** (7.96–577.92) | **24.71** (15.00–972.02) | 0 / 0 / 0 |
+| `put` 30,000/s (17 B) | `openraft` | 30,039 (29,807–30,140) | 11.83 (9.49–805.56) | 48.50 (15.26–1,328.19) | 102.87 (26.67–1,460.28) | 0 / 0 / 0 |
+| `mixed` 20,000/s (90% GET) | `quepaxa-auto` | 20,010 (19,922–20,080) | 6.80 (4.23–14.88) | 12.55 (5.84–155.28) | 18.18 (17.16–305.33) | 0 / 0 / 0 |
+| `mixed` 20,000/s (90% GET) | `openraft` | 20,010 (19,922–20,080) | **2.90** (1.44–3.48) | **7.49** (3.22–8.45) | **12.90** (6.10–14.68) | 0 / 0 / 0 |
+| `put` 5,000/s (4 KiB) | `quepaxa-auto` | 5,017 (4,959–5,039) | 8.90 (5.62–9.86) | 14.49 (7.37–23.71) | 21.07 (9.68–35.14) | 0 / 0 / 0 |
+| `put` 5,000/s (4 KiB) | `openraft` | 5,017 (4,959–5,039) | **7.09** (5.04–8.55) | **10.73** (6.04–14.46) | **14.81** (7.33–287.17) | 0 / 0 / 0 |
+
+Limiters: host `ext4` `fsync` at `5k/s`, single-leader replication queuing for `openraft` at `30k/s` (both systems had one VM-stall outlier round), and heartbeat-quorum `ensure_linearizable` vs peer quorum read round on `90%` GET.
+
+### Saturation, Leader Crash, and Gray-Pause Check (host load `3.78–19.13`)
+
+Fresh 3-node clusters per scenario. Fault cases target the two surviving followers (`5,000/s`, `12 s`) to isolate consensus failover from TCP reconnects.
+
+| Scenario | System | Completed/s | Errors (range) | Longest gap ms (range) | p50 ms (range) | p99 ms (range) |
+|---|---|---|---|---|---|---|
+| `put` 50,000/s (17 B, 6 s) | `quepaxa-auto` | **50,036** | **0** (0–0) | n/a | **6.28** (6.02–10.59) | **12.61** (9.68–24.94) |
+| `put` 50,000/s (17 B, 6 s) | `openraft` | 50,014 | 0 (0–21,671) | n/a | 1,813.36 (33.76–2,909.02) | 2,896.28 (302.93–4,442.51) |
+| Leader `SIGKILL` at 4 s (5k/s) | `quepaxa-auto` | **4,989** | **0** (0–0) | **53** (27–85) | 6.30 (5.26–8.83) | 27.25 (17.74–46.12) |
+| Leader `SIGKILL` at 4 s (5k/s) | `openraft` | 4,780 | 2,417 (2,344–2,749) | 519 (484–552) | 5.51 (5.46–7.44) | 14.18 (7.84–39.04)\* |
+| Leader `SIGSTOP` 200 ms × 4 (5k/s) | `quepaxa-auto` | 5,009 | 0 (0–0) | **50** (28–149) | 7.52 (5.22–8.71) | **22.72** (18.35–129.52) |
+| Leader `SIGSTOP` 200 ms × 4 (5k/s) | `openraft` | 5,009 | 0 (0–0) | 215 (208–344) | 6.56 (5.40–6.88) | 201.91 (194.67–264.53) |
+
+\* `openraft` `SIGKILL` `p99` covers successful requests only and excludes the `2,417` writes rejected during the `519 ms` (`500 ms` degraded) election gap. `quepaxa-auto` had `0` errors and `0 ms` degraded across all 5 rounds, and hedged around the `200 ms` `SIGSTOP` freezes in `50 ms` median. Ranges did not overlap across all 5 rounds in any of the three scenarios.
+
+### Core and Multi-Shard WAL Follow-Up (`0bac929`)
+
+- **Core 64 KiB hot path (pinned P-core 0, 5× interleaved vs `3287b66`):** `3m-64k` `140.1 -> 31.6 µs` (**`4.44×`**), `5m-64k` `153.0 -> 57.8 µs` (**`2.65×`**), `5m-4k` `22.0 -> 17.2 µs` (**`1.28×`**) via 3-way SSE4.2 CRC32C and GF(2) `crc32c_combine`/`uncombine`.
+- **Multi-shard `io_uring` WAL (`wal-scaling`, 32 groups, `ext4`):** `164.6k–168.6k commits/s` across `1–8` shards (up from `42.5k–57.2k`) via `propose_batch`, pre-zeroed segments, `IO_LINK` `WriteFixed`, and direct `sync_data`.
+
 ## Not measured
 
 - No comparison against the Go reference implementation: running the Go code was out of

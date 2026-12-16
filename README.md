@@ -3,54 +3,45 @@
 [![crates.io](https://img.shields.io/crates/v/quepaxa.svg)](https://crates.io/crates/quepaxa)
 [![docs.rs](https://img.shields.io/docsrs/quepaxa)](https://docs.rs/quepaxa)
 [![CI](https://github.com/dyxushuai/quepaxa/actions/workflows/ci.yml/badge.svg)](https://github.com/dyxushuai/quepaxa/actions/workflows/ci.yml)
-[![MSRV](https://img.shields.io/crates/msrv/quepaxa)](#platforms)
-[![no_std](https://img.shields.io/badge/no__std-alloc-blue)](#platforms)
+[![MSRV](https://img.shields.io/crates/msrv/quepaxa)](#status-and-platforms)
+[![no_std](https://img.shields.io/badge/no__std-alloc-blue)](#status-and-platforms)
 [![license](https://img.shields.io/crates/l/quepaxa.svg)](#license)
 
-An open-source Rust implementation of [QuePaxa](https://bford.info/pub/os/quepaxa/quepaxa.pdf)
-(SOSP'23), a consensus algorithm for state machine replication whose liveness never depends
-on timeouts. Any replica can drive any slot; a leader is only a fast path (one round trip),
-and hedged, randomized proposers keep the replicated log moving when the leader is slow,
-partitioned or gone. QuePaxa is the algorithm behind Cloudflare Research's
+A Rust implementation of [QuePaxa](https://bford.info/pub/os/quepaxa/quepaxa.pdf) (SOSP'23),
+a consensus algorithm for replicated state machines whose availability never depends on
+timeouts or leader elections. A leader is a one-round-trip fast path, and hedged
+proposers keep the log moving when the leader is slow, partitioned, or dead. QuePaxa is
+the protocol behind Cloudflare Research's
 [Meerkat](https://blog.cloudflare.com/meerkat-introduction/) global consensus service
 ([why they chose QuePaxa](https://blog.cloudflare.com/choosing-quepaxa/)).
 
-- **No timeout tuning for availability.** A slow or dead leader costs latency, never a
-  stall; there are no elections.
-- **Sans-IO and `no_std`.** The core never touches the network, a disk or a clock: you
-  feed it events and carry out the actions it returns, on any runtime (Tokio, threads,
-  an event loop, a simulator).
-- **Embeddable anywhere.** A stable C ABI with prebuilt libraries for Linux, macOS,
-  Windows, Android and iOS.
-- **Verified continuously.** A machine-checked (TLAPS) proof that the protocol never
-  decides two values, deterministic simulation, model checking, fuzzing, Miri and mutation
-  testing, all in CI ([details](#guarantees-and-verification)).
+- **No elections or leader leases.** A slow or crashed leader adds latency, never a stall.
+- **Sans-IO and `no_std`.** Core safety depends only on `bytes` and touches no network,
+  disk, or clock. Drive it from Tokio, OS threads, an event loop, or a simulator.
+- **Multi-group and C ABI ready.** Includes `quepaxa-multi` (0 idle wakeups across 1,024
+  groups) and a frozen C ABI (`1.2`) with prebuilt libraries for desktop and mobile.
+- **Continuously verified.** Backed by TLAPS, Verus, and Kani proofs, deterministic
+  simulation, delay-bounded model checking, fuzzing, Miri, and mutation baselines
+  ([details](#guarantees-and-verification)).
 
 ## Install
 
 ```sh
 cargo add quepaxa bytes
-```
-
-On `no_std` targets, use `cargo add bytes --no-default-features` for `bytes`.
-
-For multi-group coordination over `quepaxa::Replica`:
-
-```sh
+# For multi-group coordination:
 cargo add quepaxa-multi quepaxa bytes
 ```
 
-See [docs.rs/quepaxa-multi](https://docs.rs/quepaxa-multi) for the multi-group API reference.
-
-From C, C++, Go, Swift or another FFI language: download the prebuilt library for your
-platform from the [releases](https://github.com/dyxushuai/quepaxa/releases) and read
+On `no_std` targets, pass `--no-default-features` for `bytes`. For C, C++, Go, or Swift,
+download prebuilt libraries from
+[GitHub Releases](https://github.com/dyxushuai/quepaxa/releases) and see
 [docs.rs/quepaxa-ffi](https://docs.rs/quepaxa-ffi).
 
 ## Quick start
 
-A single-member cluster commits on its own. With more members, messages go to peers
-(`Action::Send`, and each `Action::Persist`'s `then` once its records are durable) and
-their replies come back through `Replica::handle`; the loop is the same.
+A single-member cluster commits locally. With multiple members, send `Action::Send` frames
+(and each `Action::Persist`'s `then` frames after records are durable) to peers and pass
+incoming frames back through `Replica::handle`.
 
 ```rust
 use std::collections::VecDeque;
@@ -59,9 +50,9 @@ use bytes::Bytes;
 use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Timestamp};
 
 fn main() -> Result<(), quepaxa::Error> {
-    // Cluster id, this replica's id, the members, and a fresh random seed per start.
+    // Cluster id, replica id, members, and a fresh OS CSPRNG seed per start.
     let cfg = Config::new([7; 16], NodeId(0), vec![NodeId(0)], [42; 32]);
-    // Bootstrap a brand-new cluster from empty durable storage (use Replica::new on restarts).
+    // Use Replica::bootstrap on empty storage and Replica::new on restarts.
     let mut replica = Replica::bootstrap(cfg, Timestamp(0))?;
     let mut disk = Vec::new();
     let mut queue = VecDeque::new();
@@ -76,17 +67,16 @@ fn main() -> Result<(), quepaxa::Error> {
     let mut committed = Vec::new();
     while let Some(action) = queue.pop_front() {
         match action {
-            // Make the records durable (append + fsync), then send `then`, then report.
+            // Append and fsync records, send `then`, then report Input::Persisted(id).
             Action::Persist { id, records, then, .. } => {
                 disk.extend(records.into_iter().map(Frame::into_bytes));
-                assert!(then.is_empty()); // no peers here
+                assert!(then.is_empty());
                 replica.handle(Timestamp(0), Input::Persisted(id))?;
                 replica.poll_actions(&mut buf);
                 queue.extend(buf.drain(..));
             }
             Action::Send(_out) => { /* deliver out.frame to out.to */ }
             Action::Commit { entries, .. } => {
-                // Apply to your state machine, in slot order.
                 committed.extend(entries.into_iter().map(|e| e.payload));
             }
             _ => {}
@@ -97,165 +87,149 @@ fn main() -> Result<(), quepaxa::Error> {
 }
 ```
 
-Next: three replicas exchanging messages in
-[`examples/cluster.rs`](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa/examples/cluster.rs), and the
-[guide](https://docs.rs/quepaxa/latest/quepaxa/guide/index.html) for everything a production embedding needs.
+Next, read the three-replica example in
+[`crates/quepaxa/examples/cluster.rs`](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa/examples/cluster.rs)
+and the [API guide](https://docs.rs/quepaxa/latest/quepaxa/guide/index.html).
 
-## QuePaxa compared to Raft and Multi-Paxos
+## Benchmarks and comparison
 
-All three replicate a log across `n` replicas and stay available while a majority is up
-(`2f + 1` replicas tolerate `f` crashes). In Raft and Multi-Paxos, progress depends on one
-leader: when it crashes, the cluster waits for an election timeout; when it is slow but
-still answers heartbeats, it stays leader and every write pays for it. Timeouts short
-enough to recover quickly cause spurious elections on a jittery wide-area network, so they
-are a tuning problem with no right answer.
+In Raft and Multi-Paxos, one leader drives progress. A crashed leader blocks writes for an
+election timeout, and a slow leader that still answers heartbeats degrades every write.
+QuePaxa keeps the leader's one-round-trip fast path and hedges across replicas when a slot
+stalls, trading extra messages on slow rounds for uninterrupted progress.
 
-QuePaxa keeps the leader's one-round-trip fast path in the common case, but never waits
-for it: if a slot is not decided in time, other replicas hedge and propose too, and the
-protocol still decides exactly one value. A timeout set too short costs extra messages,
-not availability; a slow leader costs latency, not a stall. The price is a more involved
-protocol (without the fast path, a round takes up to four phases, and a decision usually
-three) and slightly more state per slot.
+### QuePaxa vs OpenRaft (`0.10.1`)
 
-## Documentation
+Both `kv-tokio` (`quepaxa` / `quepaxa-auto`) and
+[`openraft-kv`](https://github.com/dyxushuai/quepaxa/tree/main/examples/kv-tokio/bench/openraft)
+(Pre-Vote, pipelined `StreamAppend`, binary framing) serve the same etcd v3 KV gRPC API
+with `fsync`ed WALs on host `ext4`. See
+[docs/benchmarks.md](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md)
+for full tables, multi-shard `io_uring` WAL scaling (`165k–169k commits/s`), and
+[etcd v3.7.2 comparisons](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md#against-etcd).
 
-The API reference on [docs.rs/quepaxa](https://docs.rs/quepaxa) comes with a guide (also
-readable in [`crates/quepaxa/docs`](https://github.com/dyxushuai/quepaxa/tree/main/crates/quepaxa/docs)):
+| Dimension | QuePaxa (`1.0.0-rc.2`) | OpenRaft (`0.10.1`) |
+|---|---|---|
+| Failover | No lease or elections; quorum hedging | Leader lease (`election_timeout_max`) + elections |
+| Write path | Adaptive slot pipeline; indirect `Data` above 1 KiB | Single-leader `StreamAppend`; inline log values |
+| Linearizable reads | Any replica, 1 quorum round, clock-free | Leader `ReadIndex` / `LeaseRead` |
+| Runtime and FFI | Sans-IO `#![no_std]` (`bytes` only), C ABI 1.2 | `std` async (`AsyncRuntime`, Tokio default) |
+| Multi-group | Built-in `quepaxa-multi` (0 idle wakeups, shared WAL) | Single group per `Raft` instance |
+| Verification | TLAPS, Verus, Kani, model checker, DST | Integration and sim tests, production ecosystem |
 
-| Chapter | What it covers |
-|---|---|
-| [Driving the replica](https://docs.rs/quepaxa/latest/quepaxa/guide/driving/index.html) | The event loop, every action, persist-before-send, timers, threads |
-| [Durability and restart](https://docs.rs/quepaxa/latest/quepaxa/guide/durability/index.html) | What storage must promise, recovery, what breaks safety |
-| [Snapshots](https://docs.rs/quepaxa/latest/quepaxa/guide/snapshots/index.html) | Compacting the log, installing a peer's snapshot |
-| [Linearizable reads](https://docs.rs/quepaxa/latest/quepaxa/guide/reads/index.html) | Quorum reads on any replica, without a log slot |
-| [Membership and leaders](https://docs.rs/quepaxa/latest/quepaxa/guide/membership/index.html) | Adding and removing members, choosing the leader order |
-| [Tuning](https://docs.rs/quepaxa/latest/quepaxa/guide/tuning/index.html) | Every `Config` field, WAN settings, metrics |
-| [Operating a cluster](https://docs.rs/quepaxa/latest/quepaxa/guide/operations/index.html) | Terms, LAN/WAN timers, membership, observers, metrics |
-| [How the protocol works](https://docs.rs/quepaxa/latest/quepaxa/guide/protocol/index.html) | QuePaxa in a few pages, and a glossary |
+| Scenario (interleaved medians) | QuePaxa | OpenRaft `0.10.1` | Cause |
+|---|---|---|---|
+| LAN `PUT` 50k/s, 17 B (5×) | **6.3 / 12.6 ms** p50/p99, **0 err** | 1,813 / 2,896 ms, 0–21.7k err | Adaptive pipeline vs leader queue |
+| LAN Leader `SIGKILL`, 5k/s (5×) | **0 err**, **53 ms** gap | 2,417 err, 519 ms gap | No election or leader lease |
+| LAN Leader `SIGSTOP` 200 ms × 4 (5×) | **22.7 ms** p99, **50 ms** gap | 201.9 ms p99, 215 ms gap | Hedging bypasses stalled leader |
+| LAN `Mixed` 20k/s, 90% GET (5×) | 6.8 / 18.2 ms p50/p99 | **2.9 / 12.9 ms** p50/p99 | OpenRaft leader heartbeat reads |
+| WAN 5-region `crash` / `partition` (3×) | **0 err**, **746–778 ms** gap | 2,731–3,336 err, 3.4–5.5 s gap | Deterministic rotation, no lease |
+| WAN 5-region 50k/s, 17 B (3×) | **49.9k/s**, **247 ms** p50, **0 err** | 49.9k/s, 3,169 ms p50, 1,967 err | Batch pipeline vs leader queue |
+| WAN 5-region 10k/s, 4 KiB (3×) | 9.4k/s, 16,386 err | **10.0k/s**, **386 ms** p50, **0 err** | Inline log vs indirect `Data` fetch |
+| WAN 5-region adversary, 30k/s (3×) | **30.0k/s**, **605 ms** p50, **0 err** | 22.5k/s, 3,636 ms p50, 453.4k err | Hedging bypasses moving delays |
 
-### Multi-group guide (`quepaxa-multi`)
+Measured on one 16-vCPU VM with emulated WAN links (host load `3.8–19.1` during native LAN
+runs; 5-round ranges did not overlap on `50k/s`, `SIGKILL`, or `SIGSTOP`). Full ranges and
+disk regimes live in
+[LAN and WAN matrix](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md#against-openraft-lan-and-wan-156)
+and [2026-12-16 LAN check](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md#against-openraft-2026-12-16-native-lan-check).
 
-Multi-group API reference on [docs.rs/quepaxa-multi](https://docs.rs/quepaxa-multi) and guide chapters in [`crates/quepaxa-multi/docs`](https://github.com/dyxushuai/quepaxa/tree/main/crates/quepaxa-multi/docs):
+## Architecture
 
-| Chapter | What it covers |
-|---|---|
-| [Driving MultiShard](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/driving.md) | Single-owner event loop, `cluster_id[0..8]` routing, `PersistBatch`, `UnknownGroupMessage` |
-| [Snapshots and compaction](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/snapshots.md) | `SnapshotBudget` throttling, straggler compaction, window rebalancing |
-| [Group lifecycle](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/lifecycle.md) | Online split and three-phase merge drains without zombie resurrection |
-
-### Specifications, architecture, and project references
-
-| Document | What it covers |
-|---|---|
-| [Paper tradeoffs](https://github.com/dyxushuai/quepaxa/blob/main/docs/paper-tradeoffs.md) | Design tradeoffs, deviations, and boundaries against the SOSP'23 paper |
-| [Binary formats](https://github.com/dyxushuai/quepaxa/blob/main/docs/formats.md) | Wire v5, Durable v4, CoreState v7, C ABI 1.2, and QWAL v1 specifications |
-| [Durability runbook](https://github.com/dyxushuai/quepaxa/blob/main/docs/durability.md) | Bootstrap vs. restart, Scheme A FIFO persist acks, QWAL GC, and format policy |
-| [Operations runbook](https://github.com/dyxushuai/quepaxa/blob/main/docs/operations.md) | Multi-group topology, runtime security checklist, and verification profiles |
-| [ADR 0002: Persist-before-send](https://github.com/dyxushuai/quepaxa/blob/main/docs/adr/0002-persist-before-send.md) | Structural durability gating contract (`Gate` and `Action::Persist`) |
-| [Transport and storage](https://github.com/dyxushuai/quepaxa/blob/main/docs/transport.md) | Reference `examples/kv-tokio` TCP/mTLS/QUIC wire and vectored WAL design |
-| [Benchmarks](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md) | LAN/WAN throughput, latency, degraded-leader, and etcd/OpenRaft comparisons |
-| [Unsafe & FFI audit](https://github.com/dyxushuai/quepaxa/blob/main/docs/reviews/ffi-unsafe-audit.md) | Workspace `unsafe` inventory and C ABI safety audit |
-| [Verification suite](https://github.com/dyxushuai/quepaxa/blob/main/verification/README.md) | TLA+/TLAPS specs, Verus proofs, bug canaries, and mutation ratchets |
-| [Glossary](https://github.com/dyxushuai/quepaxa/blob/main/GLOSSARY.md) | Canonical QuePaxa terminology and banned Raft-family API terms |
-| [Security](https://github.com/dyxushuai/quepaxa/blob/main/SECURITY.md) | Threat model, durability/crypto boundaries, and vulnerability reporting |
-| [Contributing](https://github.com/dyxushuai/quepaxa/blob/main/CONTRIBUTING.md) | Local setup, `./scripts/check.sh` lanes, and PR/canary workflow |
-| [Changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) | Release history and format/ABI compatibility notes |
-
-## Examples
-
-| Example | Shows |
-|---|---|
-| `cargo run -p quepaxa --example cluster` | Three replicas, writes and a linearizable read |
-| `cargo run -p quepaxa --example restart` | Crash recovery, compaction, catching up from a snapshot |
-| `cargo run -p quepaxa --example membership` | Replacing a member and the leader |
-| [`examples/kv-tokio`](https://github.com/dyxushuai/quepaxa/tree/main/examples/kv-tokio) | A networked key-value store: TCP/mTLS and QUIC ([transport reference](https://github.com/dyxushuai/quepaxa/blob/main/docs/transport.md)), vectored fsync'd storage, snapshots, membership changes, a load generator |
-| [`crates/quepaxa-ffi/examples/smoke.c`](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-ffi/examples/smoke.c) | The same loop in C |
-
-The first three share a small in-memory driver,
-[`crates/quepaxa/examples/common`](https://github.com/dyxushuai/quepaxa/tree/main/crates/quepaxa/examples/common), written to be read.
-
-## Guarantees and verification
-
-- **Agreement and validity:** every replica applies the same entries in the same order,
-  only entries that were proposed, each at most once.
-- **Crash recovery:** replies never leave before the state they report is durable; a
-  restarted replica never contradicts what it said before.
-- **Linearizable reads** on any replica: one round to a majority, no log slot and no write.
-- **Membership changes through the log** (`Replica::propose_reconfiguration`), effective
-  64 slots after they are decided, and a configurable leader order (`Config::leader_order`)
-  to put the leader where a majority is closest.
-
-Checked by unit and property tests; a deterministic simulator (loss, duplication,
-reordering, partitions, crash-restart with lost and torn writes, snapshots, membership
-changes) with agreement and linearizability oracles; delay-bounded model checking of the
-real replica; an independent TLA+ model, with a TLAPS proof that it never decides two
-values for any number of replicas and rounds, and trace validation of the Rust code against
-it; fuzzing; Miri; mutation testing with a ratchet; and seeded-bug canaries that must keep failing.
-
-## Performance
-
-`examples/kv-tokio`, three replicas on one VM over loopback, every write `fsync`ed to a
-virtual disk before it is acknowledged, half writes and half linearizable reads: 250,000
-operations/s with p50 7.2 ms and p99 14 ms; at 5,000 operations/s, p50 5.9 ms. Latency is a few `fsync`s and barely depends on load. Setup, in-memory numbers and
-simulated WAN placements: [docs/benchmarks.md](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md).
-Against etcd v3.7.2 through etcd's own API and tools, including leader crashes,
-partitions, slow disks and distant leaders: [docs/benchmarks.md#against-etcd](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md#against-etcd).
-
-## Platforms
-
-Tested natively on Linux, macOS and Windows (x86_64 and aarch64); the C ABI is tested on
-Android (emulator) and iOS (simulator); the core builds for `wasm32-unknown-unknown` and
-`thumbv7em-none-eabihf` (`no_std` with `alloc`). MSRV: Rust 1.89.
-
-## Status
-
-`1.0.0-rc.2` (1.0 release candidate). Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI 1.2 are frozen for 1.0; additive, backwards-compatible changes bump minor versions, and the
-[changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md) records every
-release. Not supported: Byzantine faults, witnesses (vote-only members).
-
-## System Overview
-
-QuePaxa separates timing-free consensus safety (`crates/quepaxa`, `crates/quepaxa-multi`) from caller-owned networking, timers, and durability (`crates/quepaxa-ffi`, `examples/kv-tokio`), verified continuously by deterministic simulation (`crates/quepaxa-sim`), formal specs/proofs (`verification`), and automated workspace checks (`scripts`).
+QuePaxa splits timing-free consensus safety (`crates/quepaxa`, `crates/quepaxa-multi`) from
+caller-owned networking, timers, and storage (`crates/quepaxa-ffi`, `examples/kv-tokio`).
+`Action::Persist` gates outgoing `then` frames until records are durable, and callers drain
+`poll_actions` before the next mutating call.
 
 ```mermaid
 flowchart LR
-  Host["Host Runtime (examples/kv-tokio or C FFI caller)"] -->|"propose / handle / handle_timeout"| Core["Sans-IO Consensus Core (crates/quepaxa, crates/quepaxa-multi)"]
-  Core -->|"poll_actions: Persist(id, records, then)"| WAL["Durable Storage (records.log / QWAL / snapshot.bin)"]
-  WAL -->|"Input::Persisted(id) then release then[]"| Net["Peer Transport (Wire v5 over TCP/mTLS or QUIC)"]
-  Core -->|"poll_actions: Send / Commit / ReadReady"| Host
-  Sim["Deterministic Sim & Model Checker (crates/quepaxa-sim)"] -.->|"faults & G1-G6/linearizability oracles"| Core
-  Formal["TLA+/TLAPS & Verus Proofs (verification)"] -.->|"machine-checked safety & traces"| Core
+  Host["Host runtime (kv-tokio or C FFI)"] -->|"propose / handle / handle_timeout"| Core["Sans-IO core (quepaxa, quepaxa-multi)"]
+  Core -->|"Persist(id, records, then)"| WAL["Durable WAL & snapshots"]
+  WAL -->|"Persisted(id), then release then[]"| Net["Peer transport (Wire v5 TCP/mTLS or QUIC)"]
+  Core -->|"Send / Commit / ReadReady"| Host
+  Sim["Deterministic sim & model checker"] -.->|"faults & G1-G6 oracles"| Core
+  Formal["TLA+/TLAPS, Verus & Kani"] -.->|"machine-checked safety"| Core
 ```
 
-## Subdirectories & System Boundaries
+| Directory | Role |
+|---|---|
+| [`crates`](https://github.com/dyxushuai/quepaxa/blob/main/crates/README.md) | Core `#![no_std]` consensus (`quepaxa`), multi-group scheduler (`quepaxa-multi`), C ABI 1.2 (`quepaxa-ffi`), and simulator (`quepaxa-sim`) |
+| [`examples`](https://github.com/dyxushuai/quepaxa/blob/main/examples/README.md) | Reference `kv-tokio` store with TCP/mTLS/QUIC transport, `fsync` / `io_uring` WAL, etcd v3 gRPC API, and LAN/WAN benchmarks |
+| [`verification`](https://github.com/dyxushuai/quepaxa/blob/main/verification/README.md) | TLA+/TLAPS specs and traces, Verus proofs, seeded-bug canaries, and `cargo-mutants` baselines |
+| [`scripts`](https://github.com/dyxushuai/quepaxa/blob/main/scripts/README.md) | Local fast-lane gate (`check.sh`), release automation, and exclusive lock wrapper (`heavy`) |
 
-| Directory | Contract | Boundary & Role |
-|---|---|---|
-| `crates` | [crates/README.md](https://github.com/dyxushuai/quepaxa/blob/main/crates/README.md) | Core `#![no_std]` consensus (`quepaxa`), multi-group coordinator (`quepaxa-multi`), C ABI 1.2 (`quepaxa-ffi`), and deterministic simulator/model checker (`quepaxa-sim`). |
-| `examples` | [examples/README.md](https://github.com/dyxushuai/quepaxa/blob/main/examples/README.md) | Reference `kv-tokio` Tokio KV runtime with TCP/mTLS/QUIC peer I/O, group-commit `fsync` / `io_uring` WAL, etcd v3 KV gRPC API, and LAN/WAN benchmarks. |
-| `scripts` | [scripts/README.md](https://github.com/dyxushuai/quepaxa/blob/main/scripts/README.md) | Fast-lane CI gate (`check.sh`), release/tag automation, and machine-wide lock wrapper (`heavy`). |
-| `verification` | [verification/README.md](https://github.com/dyxushuai/quepaxa/blob/main/verification/README.md) | Independent TLA+/TLAPS/TLC specs and traces, Verus deductive proofs, working-tree bug canaries, and `cargo-mutants` ratcheting. |
+## Guarantees and verification
 
-## Global Invariants
+- **Agreement and validity.** Every replica applies the same proposed entries in the same
+  order, each at most once.
+- **Crash recovery.** Replies never leave before their state is durable, so a restarted
+  replica never contradicts prior output.
+- **Linearizable reads.** Any replica serves linearizable reads in one quorum round with no
+  log slot or disk write.
+- **Reconfiguration.** Membership changes commit through the log (`Replica::propose_reconfiguration`)
+  and take effect 64 slots later. `Config::leader_order` places the leader near a majority.
 
-- **Sans-IO & timing-free safety (`[crates/quepaxa/src/recorder.rs:Register]`, `[crates/quepaxa-multi/src/types.rs]`)**: Core safety state (`FR1`-`FR4`) performs no disk, network, or wall-clock reads; clocks enter only as caller-supplied monotonic `Timestamp` values for liveness hedging, pipeline tuning, and placement.
-- **Persist-before-send durability gating (`[crates/quepaxa/src/replica/gate.rs:Gate]`, `[crates/quepaxa-multi/src/shard/drain.rs:MultiShard::poll_actions]`, `[crates/quepaxa-ffi/include/quepaxa.h:QPX_ACTION_PERSIST]`)**: Gated `then` peer frames and `Input::Persisted` acknowledgements must not be released until preceding `Action::Persist` / `MultiAction::Persist` records are durable.
-- **Action drain & single-owner serialization (`[crates/quepaxa/src/replica/api.rs:Replica::begin]`, `[crates/quepaxa-ffi/src/handle.rs:mutate_with]`, `[crates/quepaxa-multi/src/shard/mod.rs:MultiShard]`, `[examples/kv-tokio/src/multi_node/worker.rs:ShardWorker]`)**: Callers must drain `poll_actions` (`qpx_poll` to `QPX_EMPTY`) before the next mutating call, and `MultiShard` / `ShardWorker` partitions run lock-free with exclusive shard ownership (`shard_for_group`).
-- **Frozen protocol & ABI boundaries (`[crates/quepaxa/Cargo.toml]`, `[crates/quepaxa-ffi/include/quepaxa.h:QPX_ABI_VERSION_MAJOR]`, `[crates/quepaxa/src/durable.rs:Record::decode]`)**: Wire v5, Durable v4, `CoreState` v7, `QWAL` v1, and C ABI 1.2 freeze at 1.0 and evolve only via backwards-compatible additive minor changes.
-
-## Global Side Effects
-
-- **Consensus crates (`crates/quepaxa`, `crates/quepaxa-multi`, `crates/quepaxa-ffi`)**: In-memory consensus state mutations, caller-managed `Action` / `MultiAction` queues, x86_64 SSE4.2 CPUID detection cache (`AtomicU8`), and thread-local `LAST_ERROR` + heap handles across the C ABI.
-- **Runtime & tooling (`examples/kv-tokio`, `verification`, `scripts`)**: Disk WAL/snapshot persistence (`records.log`, `wal-*.seg`, `snapshot.bin`), TCP/mTLS/QUIC sockets, OS worker/writer threads, temporary `mktemp -d` worktrees/tool caches under `target/`, and `origin` git operations on explicit release/tag runs.
-
-## System Verification
+Verified by unit and property tests, deterministic simulation (packet loss, partitions,
+crash-restart with torn writes, snapshots, and reconfigurations), delay-bounded model
+checking of `Replica`, Kani and Verus proofs, a TLA+/TLAPS proof with Rust trace
+validation, fuzzing, Miri, mutation baselines, and seeded-bug canaries.
 
 ```sh
-cargo test --workspace --exclude quepaxa-sim
 ./scripts/check.sh
 ```
 
+## Examples
+
+| Example | What it shows |
+|---|---|
+| `cargo run -p quepaxa --example cluster` | Three replicas, writes, and a linearizable read |
+| `cargo run -p quepaxa --example restart` | Crash recovery, compaction, and snapshot catch-up |
+| `cargo run -p quepaxa --example membership` | Member replacement and leader rotation |
+| [`examples/kv-tokio`](https://github.com/dyxushuai/quepaxa/tree/main/examples/kv-tokio) | Networked KV store over TCP/mTLS or QUIC with group-commit WAL and load generator |
+| [`crates/quepaxa-ffi/examples/smoke.c`](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-ffi/examples/smoke.c) | Driving the consensus loop from C |
+
+## Documentation
+
+- **Core guide ([docs.rs/quepaxa](https://docs.rs/quepaxa)).**
+  [Driving](https://docs.rs/quepaxa/latest/quepaxa/guide/driving/index.html),
+  [durability](https://docs.rs/quepaxa/latest/quepaxa/guide/durability/index.html),
+  [snapshots](https://docs.rs/quepaxa/latest/quepaxa/guide/snapshots/index.html),
+  [reads](https://docs.rs/quepaxa/latest/quepaxa/guide/reads/index.html),
+  [membership](https://docs.rs/quepaxa/latest/quepaxa/guide/membership/index.html),
+  [tuning](https://docs.rs/quepaxa/latest/quepaxa/guide/tuning/index.html),
+  [operations](https://docs.rs/quepaxa/latest/quepaxa/guide/operations/index.html), and
+  [protocol](https://docs.rs/quepaxa/latest/quepaxa/guide/protocol/index.html).
+- **Multi-group guide ([docs.rs/quepaxa-multi](https://docs.rs/quepaxa-multi)).**
+  [Driving MultiShard](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/driving.md),
+  [snapshots and compaction](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/snapshots.md), and
+  [group lifecycle](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa-multi/docs/lifecycle.md).
+- **Specs and runbooks.**
+  [Binary formats](https://github.com/dyxushuai/quepaxa/blob/main/docs/formats.md),
+  [durability runbook](https://github.com/dyxushuai/quepaxa/blob/main/docs/durability.md),
+  [operations runbook](https://github.com/dyxushuai/quepaxa/blob/main/docs/operations.md),
+  [transport and storage](https://github.com/dyxushuai/quepaxa/blob/main/docs/transport.md),
+  [paper tradeoffs](https://github.com/dyxushuai/quepaxa/blob/main/docs/paper-tradeoffs.md),
+  [ADR 0002 persist-before-send](https://github.com/dyxushuai/quepaxa/blob/main/docs/adr/0002-persist-before-send.md),
+  [benchmarks](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md), and
+  [unsafe & FFI audit](https://github.com/dyxushuai/quepaxa/blob/main/docs/reviews/ffi-unsafe-audit.md).
+- **Project.**
+  [Glossary](https://github.com/dyxushuai/quepaxa/blob/main/GLOSSARY.md),
+  [security](https://github.com/dyxushuai/quepaxa/blob/main/SECURITY.md),
+  [contributing](https://github.com/dyxushuai/quepaxa/blob/main/CONTRIBUTING.md), and
+  [changelog](https://github.com/dyxushuai/quepaxa/blob/main/CHANGELOG.md).
+
+## Status and platforms
+
+`1.0.0-rc.2` (1.0 release candidate). Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI
+1.2 are frozen for 1.0, and backwards-compatible additions bump minor versions. Byzantine
+faults and vote-only witnesses are not supported.
+
+Tested on Linux, macOS, and Windows (`x86_64`, `aarch64`), with C ABI tests on Android and
+iOS. The core builds for `wasm32-unknown-unknown` and `thumbv7em-none-eabihf` (`no_std`
+with `alloc`). MSRV is Rust 1.89.
+
 ## License
 
-Licensed under either of [Apache License, Version 2.0](https://github.com/dyxushuai/quepaxa/blob/main/LICENSE-APACHE) or
-[MIT license](https://github.com/dyxushuai/quepaxa/blob/main/LICENSE-MIT) at your option.
+Licensed under either of
+[Apache License, Version 2.0](https://github.com/dyxushuai/quepaxa/blob/main/LICENSE-APACHE)
+or [MIT license](https://github.com/dyxushuai/quepaxa/blob/main/LICENSE-MIT) at your option.

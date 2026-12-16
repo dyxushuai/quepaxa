@@ -34,13 +34,13 @@ pub(super) enum ForwardTarget {
 /// Outcome of preparing a batch chunk for proposal.
 pub(super) enum Disseminated {
     Inline(Vec<Piece>),
-    Remote { piece: Piece, id: DataId, bytes: Bytes },
+    Remote { piece: Piece, id: DataId, bytes: Bytes, crc: u32 },
 }
 
 /// Result of pinning and collecting unwritten `Record::Data` payloads for a slot.
 pub(super) struct PinOutcome {
     pub(super) missing: Vec<Ref>,
-    pub(super) unwritten: Vec<(DataId, Bytes)>,
+    pub(super) unwritten: Vec<(DataId, Bytes, u32)>,
 }
 
 /// Result of serving an inbound `Body::Fetch`.
@@ -216,7 +216,7 @@ impl Custody {
         let crc = crc32c(&bytes);
         self.store.insert_kept_with_crc(id, bytes.clone(), crc);
         self.own_data.insert(id, items.iter().map(Item::key).collect());
-        Disseminated::Remote { piece: Piece::Ref(Ref { id, len, crc }), id, bytes }
+        Disseminated::Remote { piece: Piece::Ref(Ref { id, len, crc }), id, bytes, crc }
     }
 
     pub(super) fn stage_entry_batch(&mut self, id: DataId, bytes: Bytes, crc: u32) {
@@ -237,7 +237,7 @@ impl Custody {
             if self.store.pin(r, slot).is_ok()
                 && let Some(bytes) = self.store.take_unwritten(&r.id)
             {
-                unwritten.push((r.id, bytes));
+                unwritten.push((r.id, bytes, r.crc));
             }
         }
         Ok(PinOutcome { missing, unwritten })

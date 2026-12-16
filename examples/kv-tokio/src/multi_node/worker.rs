@@ -14,13 +14,12 @@ use super::inbox::{CtrlMailbox, RecvStatus, SHARD_BATCH_CAP, ShardInbox, WalMail
 use super::io_offload::{IoJob, IoOffloader};
 use super::lifecycle::PendingSplit;
 use super::merge::PendingAbsorbStream;
-use super::peer_handlers::IncomingSnapshot;
 use super::snapshot_coord::SnapshotCoordinator;
 use crate::client::{Failure, Reply};
 use crate::multi_apply::{KeyRange, MultiApplier};
 use crate::ops::{RangeReq, Request};
 use crate::peer_io::router::send_outbound_batch;
-use crate::peer_io::{PeerFrame, Peers};
+use crate::peer_io::{PeerFrame, Peers, SnapshotReassembler};
 use crate::sync::{Arc, Mutex};
 use crate::wal::WalEngine;
 
@@ -49,7 +48,7 @@ pub struct ShardWorker {
     pub(super) start: Instant,
     pub(super) own_snapshots: BTreeMap<GroupId, (u64, Bytes)>,
     pub(super) snap_fetches: BTreeMap<GroupId, (u32, Instant)>,
-    pub(super) incoming_snap_chunks: BTreeMap<(GroupId, u64), IncomingSnapshot>,
+    pub(super) incoming_snap_chunks: BTreeMap<GroupId, SnapshotReassembler>,
     pub(super) pending_reads: BTreeMap<(GroupId, ProposalId), (RangeReq, oneshot::Sender<Reply>)>,
     pub(super) pending_splits: BTreeMap<GroupId, PendingSplit>,
     pub(super) pending_merge_freezes: PendingMergeFreezes,
@@ -61,6 +60,7 @@ pub struct ShardWorker {
     pub(super) compact_in_flight: BTreeSet<GroupId>,
     pub(super) snap_save_in_flight: BTreeSet<GroupId>,
     actions: Vec<MultiAction>,
+    drain_buf: Vec<MultiAction>,
     wal_reports: Vec<(BatchPersistId, bool)>,
 }
 
@@ -114,6 +114,7 @@ impl ShardWorker {
             compact_in_flight: BTreeSet::new(),
             snap_save_in_flight: BTreeSet::new(),
             actions: Vec::with_capacity(128),
+            drain_buf: Vec::with_capacity(128),
             wal_reports: Vec::with_capacity(64),
         }
     }
@@ -156,7 +157,7 @@ impl ShardWorker {
         self.own_snapshots = snaps;
     }
 
-    fn now(&self) -> Timestamp {
+    pub(super) fn now(&self) -> Timestamp {
         Timestamp(self.start.elapsed().as_nanos() as u64)
     }
 
@@ -164,6 +165,14 @@ impl ShardWorker {
     #[cfg(test)]
     pub fn run(self, rx: tmpsc::Receiver<ShardEv>) {
         self.run_with_ctrl(rx, CtrlMailbox::default());
+    }
+
+    fn release_permits(&self, events: impl IntoIterator<Item = ShardEv>) {
+        for ev in events {
+            if let ShardEv::SnapshotPermitReady { permit } = ev {
+                self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
+            }
+        }
     }
 
     /// Runs the exclusive shard loop with a reliable [`CtrlMailbox`], releasing any queued
@@ -178,33 +187,26 @@ impl ShardWorker {
             batch.clear();
             match inbox.recv(deadline, &mut batch) {
                 RecvStatus::Events => {
+                    self.drain_wal_completions();
                     #[cfg(not(test))]
-                    for ev in std::mem::take(&mut batch) {
-                        self.on_event(ev);
-                    }
+                    self.dispatch_event_batch(&mut batch);
                     #[cfg(test)]
                     {
                         let mut stopping = false;
-                        for ev in std::mem::take(&mut batch) {
+                        for ev in batch.drain(..) {
                             if !stopping && matches!(ev, ShardEv::Shutdown) {
                                 stopping = true;
                                 continue;
                             }
                             if stopping {
-                                if let ShardEv::SnapshotPermitReady { permit } = ev {
-                                    self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
-                                }
+                                self.release_permits(std::iter::once(ev));
                                 continue;
                             }
                             self.on_event(ev);
                         }
                         if stopping {
                             inbox.drain_remaining(&mut batch);
-                            for rem in batch.drain(..) {
-                                if let ShardEv::SnapshotPermitReady { permit } = rem {
-                                    self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
-                                }
-                            }
+                            self.release_permits(batch.drain(..));
                             return;
                         }
                     }
@@ -218,11 +220,7 @@ impl ShardWorker {
                 }
                 RecvStatus::Shutdown | RecvStatus::Closed => {
                     inbox.drain_remaining(&mut batch);
-                    for ev in batch.drain(..) {
-                        if let ShardEv::SnapshotPermitReady { permit } = ev {
-                            self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
-                        }
-                    }
+                    self.release_permits(batch.drain(..));
                     return;
                 }
             }
@@ -236,23 +234,23 @@ impl ShardWorker {
         self.drain_wal_and_actions();
     }
 
-    fn on_event(&mut self, ev: ShardEv) {
+    pub(super) fn on_event(&mut self, ev: ShardEv) {
         let now = self.now();
         match ev {
             ShardEv::Peer { from, frame } => self.on_peer(now, from, frame),
             ShardEv::Client { group, cmd, reply } => self.on_client(now, group, cmd, reply),
-            ShardEv::CreateGroup { spec, initial_kv, reply } => {
+            ShardEv::CreateGroup { spec, reply } => {
                 let (gid, me) = (spec.id, spec.config.id);
                 let res = self.shard.create_group(now, spec);
                 if res.is_ok() {
                     self.known_groups.insert(gid);
-                    self.applier.register_group(gid, me, initial_kv);
+                    self.applier.register_group(gid, me, None);
                     self.update_group_range(gid, Some(KeyRange::default()));
                 }
                 let _ = reply.send(res);
             }
-            ShardEv::SplitSeedSaved { now: ts, spec, kv, meta, marker, parent, parent_group, ok, reply } => {
-                self.handle_split_seed_saved(ts, *spec, kv, meta, marker, parent, parent_group, ok, reply);
+            ShardEv::SplitSeedSaved { now: ts, spec, kv, meta, marker, parent_group, ok, reply } => {
+                self.handle_split_seed_saved(ts, *spec, kv, meta, marker, parent_group, ok, reply);
             }
             ShardEv::ChildSplitSeedSaved { parent, child, succeeded } => {
                 self.in_flight_child_splits.remove(&(parent, child));
@@ -337,6 +335,7 @@ impl ShardWorker {
                         if self.shard.install_snapshot(now, group, through, core) == Ok(true) {
                             self.applier.install_snapshot(group, through.0, kv, meta.clone());
                             self.update_group_range(group, Some(meta.range));
+                            self.set_group_frozen(group, meta.frozen_for_merge.is_some());
                             self.snap_fetches.remove(&group);
                             if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
                                 self.own_snapshots.insert(group, (through.0, bytes));
@@ -353,9 +352,12 @@ impl ShardWorker {
         }
     }
 
-    pub(super) fn drain_wal_and_actions(&mut self) {
+    fn drain_wal_completions(&mut self) {
         self.wal_reports.clear();
         self.wal_mailbox.drain_into(&mut self.wal_reports);
+        if self.wal_reports.is_empty() {
+            return;
+        }
         let now = self.now();
         for (bid, ok) in self.wal_reports.drain(..) {
             if ok {
@@ -367,6 +369,10 @@ impl ShardWorker {
                 let _ = self.shard.handle_storage_failed(now, bid);
             }
         }
+    }
+
+    pub(super) fn drain_wal_and_actions(&mut self) {
+        self.drain_wal_completions();
 
         loop {
             self.actions.clear();
@@ -374,10 +380,12 @@ impl ShardWorker {
             if self.actions.is_empty() {
                 break;
             }
-            let drained = std::mem::take(&mut self.actions);
-            for action in drained {
+            let mut buf = std::mem::take(&mut self.drain_buf);
+            std::mem::swap(&mut self.actions, &mut buf);
+            for action in buf.drain(..) {
                 self.handle_action(action);
             }
+            self.drain_buf = buf;
         }
     }
 

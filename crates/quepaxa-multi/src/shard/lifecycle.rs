@@ -95,15 +95,10 @@ impl MultiShard {
         child_spec: GroupSpec,
         init: SplitInit,
     ) -> Result<(), MultiError> {
-        if self.fenced {
-            return Err(MultiError::Fenced);
-        }
-        if marker.child() != child_spec.id {
+        if !self.fenced && marker.child() != child_spec.id {
             return Err(MultiError::InvalidLifecycleState(marker.parent()));
         }
-        self.register_split_child(now, child_spec, init)?;
-        self.metrics.splits_completed += 1;
-        Ok(())
+        self.complete_split_follower(now, child_spec, init)
     }
 
     /// Completes an online split on a non-initiating follower replica at apply time (`FR-M11`).
@@ -207,12 +202,13 @@ impl MultiShard {
     /// Returns [`MultiError::UnknownGroup`] or [`MultiError::InvalidLifecycleState`] if `source`
     /// has not reached merge drain-ready state.
     pub fn complete_merge_remove(&mut self, source: GroupId) -> Result<(), MultiError> {
-        let Some(slot) = self.slots.get(&source) else {
+        let Some(slot) = self.slots.get_mut(&source) else {
             return Err(MultiError::UnknownGroup(source));
         };
         if !matches!(slot.lifecycle, GroupLifecycle::Merge(MergeState::DrainReady { .. })) {
             return Err(MultiError::InvalidLifecycleState(source));
         }
+        slot.lifecycle = GroupLifecycle::Idle;
         self.remove_group(source)?;
         self.metrics.merges_completed += 1;
         Ok(())
@@ -266,31 +262,37 @@ impl MultiShard {
         }
     }
 
+    fn emit_split_aborted(&mut self, group: GroupId, child: GroupId, reason: DropReason) {
+        if let Some(slot) = self.slots.get_mut(&group) {
+            slot.lifecycle = GroupLifecycle::Idle;
+        }
+        self.metrics.splits_aborted += 1;
+        self.push_staged(group, MultiAction::SplitAborted { parent: group, child, reason });
+    }
+
+    fn emit_merge_aborted(&mut self, group: GroupId, target: GroupId) {
+        if let Some(slot) = self.slots.get_mut(&group) {
+            slot.lifecycle = GroupLifecycle::Idle;
+        }
+        self.metrics.merges_aborted += 1;
+        self.push_staged(group, MultiAction::MergeAborted { source: group, target });
+    }
+
     pub(crate) fn on_group_dropped(&mut self, group: GroupId, id: ProposalId, reason: DropReason) {
-        let Some(slot) = self.slots.get_mut(&group) else {
+        let Some(lifecycle) = self.slots.get(&group).map(|s| s.lifecycle.clone()) else {
             return;
         };
-        match slot.lifecycle {
+        match lifecycle {
             GroupLifecycle::Split(SplitState::Proposed { child, barrier_id })
                 if barrier_id == id || reason == DropReason::Fenced =>
             {
-                slot.lifecycle = GroupLifecycle::Idle;
-                self.metrics.splits_aborted += 1;
-                self.push_staged(group, MultiAction::SplitAborted { parent: group, child, reason });
+                self.emit_split_aborted(group, child, reason);
             }
             GroupLifecycle::Merge(merge_state) => {
-                let target = match merge_state {
-                    MergeState::DrainingProposals { target } | MergeState::DrainReady { target, .. } => {
-                        (reason == DropReason::Fenced).then_some(target)
-                    }
-                    MergeState::DrainingBarrier { target, barrier_id } => {
-                        (barrier_id == id || reason == DropReason::Fenced).then_some(target)
-                    }
-                };
-                if let Some(target) = target {
-                    slot.lifecycle = GroupLifecycle::Idle;
-                    self.metrics.merges_aborted += 1;
-                    self.push_staged(group, MultiAction::MergeAborted { source: group, target });
+                let abort = reason == DropReason::Fenced
+                    || matches!(merge_state, MergeState::DrainingBarrier { barrier_id, .. } if barrier_id == id);
+                if abort {
+                    self.emit_merge_aborted(group, merge_state.target());
                 }
             }
             GroupLifecycle::Idle | GroupLifecycle::Split(_) => {}
@@ -298,30 +300,7 @@ impl MultiShard {
     }
 
     pub(crate) fn abort_lifecycle_on_fence(&mut self, group: GroupId) {
-        let Some(slot) = self.slots.get_mut(&group) else {
-            return;
-        };
-        match slot.lifecycle {
-            GroupLifecycle::Split(SplitState::Proposed { child, .. }) => {
-                slot.lifecycle = GroupLifecycle::Idle;
-                self.metrics.splits_aborted += 1;
-                self.push_staged(
-                    group,
-                    MultiAction::SplitAborted { parent: group, child, reason: DropReason::Fenced },
-                );
-            }
-            GroupLifecycle::Merge(merge_state) => {
-                let target = match merge_state {
-                    MergeState::DrainingProposals { target }
-                    | MergeState::DrainingBarrier { target, .. }
-                    | MergeState::DrainReady { target, .. } => target,
-                };
-                slot.lifecycle = GroupLifecycle::Idle;
-                self.metrics.merges_aborted += 1;
-                self.push_staged(group, MultiAction::MergeAborted { source: group, target });
-            }
-            GroupLifecycle::Idle | GroupLifecycle::Split(SplitState::Ready { .. }) => {}
-        }
+        self.on_group_dropped(group, ProposalId(u64::MAX), DropReason::Fenced);
     }
 
     pub(crate) fn maybe_advance_merge_drain(&mut self, group: GroupId) {
@@ -335,9 +314,7 @@ impl MultiShard {
             return;
         }
         if slot.replica.is_fenced() {
-            slot.lifecycle = GroupLifecycle::Idle;
-            self.metrics.merges_aborted += 1;
-            self.push_staged(group, MultiAction::MergeAborted { source: group, target });
+            self.emit_merge_aborted(group, target);
             return;
         }
         match slot.replica.read_barrier(self.now) {
@@ -346,11 +323,7 @@ impl MultiShard {
                 slot.lifecycle = GroupLifecycle::Merge(MergeState::DrainingBarrier { target, barrier_id });
             }
             Err(quepaxa::Error::Busy) => {}
-            Err(_) => {
-                slot.lifecycle = GroupLifecycle::Idle;
-                self.metrics.merges_aborted += 1;
-                self.push_staged(group, MultiAction::MergeAborted { source: group, target });
-            }
+            Err(_) => self.emit_merge_aborted(group, target),
         }
     }
 }

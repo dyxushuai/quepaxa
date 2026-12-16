@@ -297,7 +297,9 @@ impl Replica {
         if advanced {
             self.pacing.note_committed(now);
             self.catch_up.advanced(committed, outside);
-            self.unresolved = self.unresolved.split_off(&Slot(committed));
+            while self.unresolved.first_key_value().is_some_and(|(s, _)| s.0 < committed) {
+                self.unresolved.pop_first();
+            }
             let entries = &self.entries;
             self.custody.prune_parked_below(committed, |id| entries.contains_ref(id));
             self.prune_peer_incarnations();
@@ -313,7 +315,9 @@ impl Replica {
         if direct && !self.proposes_directly() {
             self.hand_on_unstarted();
         }
-        self.seen = self.seen.split_off(&Slot(committed));
+        while self.seen.first_key_value().is_some_and(|(s, _)| s.0 < committed) {
+            self.seen.pop_first();
+        }
         if !outside {
             // Something past our prefix is decided (or a peer is ahead): keep the next slot
             // driven so a quiet cluster cannot strand us behind.
@@ -380,16 +384,23 @@ impl Replica {
             if let Some(p) = &mut self.placement {
                 p.record_writes(self.now, &emitted.items);
             }
-            let mine: Vec<ProposalId> = emitted
-                .items
-                .iter()
-                .filter(|i| i.entry.origin == self.me && i.entry.incarnation == self.incarnation)
-                .map(|i| i.entry.id)
-                .collect();
-            let entries =
-                emitted.items.into_iter().filter(|i| i.kind == Kind::App).map(|i| i.entry).collect();
+            let mut first_mine: Option<ProposalId> = None;
+            let mut extra_mine: Vec<ProposalId> = Vec::new();
+            let mut entries = Vec::with_capacity(emitted.items.len());
+            for item in emitted.items {
+                if item.entry.origin == self.me && item.entry.incarnation == self.incarnation {
+                    if first_mine.is_none() {
+                        first_mine = Some(item.entry.id);
+                    } else {
+                        extra_mine.push(item.entry.id);
+                    }
+                }
+                if item.kind == Kind::App {
+                    entries.push(item.entry);
+                }
+            }
             self.actions.push(Action::Commit { slot, entries });
-            for id in mine {
+            for id in first_mine.into_iter().chain(extra_mine) {
                 let own = self.entries.resolved(id).map(|l| l.own);
                 self.watch.forget_entry(id);
                 if self.retirement.committed(id) {

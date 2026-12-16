@@ -6,12 +6,16 @@ mod audit_tests;
 pub mod cli;
 pub mod handle;
 pub mod inbox;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod invariant_tests;
 pub mod io_offload;
 pub mod lifecycle;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod lifecycle_tests;
 mod merge;
 mod peer_handlers;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod prop_tests;
 mod recovery;
 pub mod router;
 #[cfg(all(test, feature = "shuttle"))]
@@ -55,11 +59,7 @@ pub enum ShardEv {
     /// Client write, read, stats, or membership command targeting `group`.
     Client { group: GroupId, cmd: Cmd, reply: oneshot::Sender<Reply> },
     /// Dynamically creates `spec` on its owning shard.
-    CreateGroup {
-        spec: GroupSpec,
-        initial_kv: Option<(u64, Kv)>,
-        reply: oneshot::Sender<Result<(), MultiError>>,
-    },
+    CreateGroup { spec: GroupSpec, reply: oneshot::Sender<Result<(), MultiError>> },
     /// Completes split child creation once its seed/meta have been durably written off-thread.
     SplitSeedSaved {
         now: Timestamp,
@@ -67,7 +67,6 @@ pub enum ShardEv {
         kv: Kv,
         meta: GroupMeta,
         marker: Option<quepaxa_multi::SplitMarker>,
-        parent: Option<GroupId>,
         parent_group: GroupId,
         ok: bool,
         reply: Option<oneshot::Sender<Result<(), MultiError>>>,

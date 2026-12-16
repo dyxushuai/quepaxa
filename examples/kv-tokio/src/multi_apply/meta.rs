@@ -14,6 +14,7 @@ const RANGE_MAGIC: [u8; 4] = *b"QRNG";
 const RANGE_VERSION: u16 = 2;
 const META_FLAG_FROZEN: u8 = 1 << 0;
 const META_FLAG_MEMBERS: u8 = 1 << 1;
+const META_FLAG_STAGED_ABSORBS: u8 = 1 << 3;
 
 /// Half-open `[start, end)` key range owned by one group (`end = None` means unbounded).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -36,6 +37,13 @@ impl KeyRange {
             || (other.end.is_some() && other.end.as_deref() == Some(self.start.as_slice()))
     }
 
+    /// Whether `key` is a valid split point (empty clone-split, or strictly inside `(start, end)`).
+    #[must_use]
+    pub fn can_split_at(&self, key: &[u8]) -> bool {
+        key.is_empty()
+            || (key > self.start.as_slice() && self.end.as_ref().is_none_or(|e| key < e.as_slice()))
+    }
+
     fn contains_span(&self, key: &[u8], end: &[u8]) -> bool {
         if end.is_empty() {
             return self.contains(key);
@@ -44,7 +52,7 @@ impl KeyRange {
             return key >= self.start.as_slice() && self.end.is_none();
         }
         if end <= key {
-            return true;
+            return self.contains(key);
         }
         key >= self.start.as_slice() && self.end.as_ref().is_none_or(|e| end <= e.as_slice())
     }
@@ -73,10 +81,20 @@ impl KeyRange {
                     && success.iter().all(|r| self.allows_request(r))
                     && failure.iter().all(|r| self.allows_request(r))
             }
-            Request::Split { key, .. } => key.is_empty() || self.contains(key),
+            Request::Split { key, .. } => self.can_split_at(key),
             Request::MergeFreeze { .. } | Request::MergeUnfreeze { .. } | Request::AbsorbChunk { .. } => true,
         }
     }
+}
+
+/// Partial multi-chunk merge absorption staged until `is_last == true` commits, persisted in
+/// `GroupMeta` so target snapshots remain compaction-safe even if a merge is abandoned.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StagedAbsorb {
+    pub source_start: Vec<u8>,
+    pub source_end: Option<Vec<u8>>,
+    pub next_part: u32,
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Persisted per-group key range and idempotency metadata (stored inside `QMSN` snapshots).
@@ -87,6 +105,7 @@ pub struct GroupMeta {
     pub absorbed_sources: BTreeMap<u64, u64>,
     pub frozen_for_merge: Option<u64>,
     pub members: Vec<NodeId>,
+    pub staged_absorbs: BTreeMap<u64, StagedAbsorb>,
 }
 
 /// Encodes `GroupMeta` into a CRC32C-checksummed byte vector for atomic storage inside `QMSN`.
@@ -97,7 +116,8 @@ pub fn encode_group_meta(meta: &GroupMeta) -> Vec<u8> {
     buf.extend_from_slice(&RANGE_VERSION.to_le_bytes());
     let has_end = u8::from(meta.range.end.is_some());
     let flags = (u8::from(meta.frozen_for_merge.is_some()) * META_FLAG_FROZEN)
-        | (u8::from(!meta.members.is_empty()) * META_FLAG_MEMBERS);
+        | (u8::from(!meta.members.is_empty()) * META_FLAG_MEMBERS)
+        | (u8::from(!meta.staged_absorbs.is_empty()) * META_FLAG_STAGED_ABSORBS);
     buf.push(has_end);
     buf.push(flags);
     buf.extend_from_slice(&(meta.range.start.len() as u32).to_le_bytes());
@@ -127,6 +147,29 @@ pub fn encode_group_meta(meta: &GroupMeta) -> Vec<u8> {
             buf.extend_from_slice(&m.0.to_le_bytes());
         }
     }
+    if !meta.staged_absorbs.is_empty() {
+        buf.extend_from_slice(&(meta.staged_absorbs.len() as u32).to_le_bytes());
+        for (&src, st) in &meta.staged_absorbs {
+            buf.extend_from_slice(&src.to_le_bytes());
+            buf.extend_from_slice(&st.next_part.to_le_bytes());
+            buf.push(u8::from(st.source_end.is_some()));
+            buf.extend_from_slice(&(st.source_start.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&st.source_start);
+            if let Some(end) = &st.source_end {
+                buf.extend_from_slice(&(end.len() as u32).to_le_bytes());
+                buf.extend_from_slice(end);
+            } else {
+                buf.extend_from_slice(&0u32.to_le_bytes());
+            }
+            buf.extend_from_slice(&(st.entries.len() as u32).to_le_bytes());
+            for (k, v) in &st.entries {
+                buf.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                buf.extend_from_slice(k);
+                buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                buf.extend_from_slice(v);
+            }
+        }
+    }
     let crc = crc32c::crc32c(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     buf
@@ -149,7 +192,7 @@ pub fn decode_group_meta(bytes: &[u8]) -> Option<GroupMeta> {
     }
     let has_end = *body.get(6)? != 0;
     let flags = *body.get(7)?;
-    if (flags & !(META_FLAG_FROZEN | META_FLAG_MEMBERS)) != 0 {
+    if (flags & !(META_FLAG_FROZEN | META_FLAG_MEMBERS | META_FLAG_STAGED_ABSORBS)) != 0 {
         return None;
     }
     let mut pos = 8usize;
@@ -205,6 +248,43 @@ pub fn decode_group_meta(bytes: &[u8]) -> Option<GroupMeta> {
     } else {
         Vec::new()
     };
+    let mut staged_absorbs = BTreeMap::new();
+    if (flags & META_FLAG_STAGED_ABSORBS) != 0 {
+        let scount = take_u32(&mut pos)? as usize;
+        if scount > body.len().saturating_sub(pos) / 25 {
+            return None;
+        }
+        for _ in 0..scount {
+            let src = take_u64(&mut pos)?;
+            let next_part = take_u32(&mut pos)?;
+            let has_send = *body.get(pos)? != 0;
+            pos += 1;
+            let slen = take_u32(&mut pos)? as usize;
+            let source_start = body.get(pos..pos.checked_add(slen)?)?.to_vec();
+            pos += slen;
+            let elen = take_u32(&mut pos)? as usize;
+            let end_b = body.get(pos..pos.checked_add(elen)?)?.to_vec();
+            pos += elen;
+            let ecount = take_u32(&mut pos)? as usize;
+            if ecount > body.len().saturating_sub(pos) / 8 {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(ecount);
+            for _ in 0..ecount {
+                let kl = take_u32(&mut pos)? as usize;
+                let k = body.get(pos..pos.checked_add(kl)?)?.to_vec();
+                pos += kl;
+                let vl = take_u32(&mut pos)? as usize;
+                let v = body.get(pos..pos.checked_add(vl)?)?.to_vec();
+                pos += vl;
+                entries.push((k, v));
+            }
+            staged_absorbs.insert(
+                src,
+                StagedAbsorb { source_start, source_end: has_send.then_some(end_b), next_part, entries },
+            );
+        }
+    }
     if pos != body.len() {
         return None;
     }
@@ -214,6 +294,7 @@ pub fn decode_group_meta(bytes: &[u8]) -> Option<GroupMeta> {
         absorbed_sources,
         frozen_for_merge,
         members,
+        staged_absorbs,
     })
 }
 
@@ -243,4 +324,35 @@ pub fn decode_group_snapshot(bytes: &Bytes) -> Option<(Snapshot, GroupMeta)> {
     } else {
         decode_snapshot(bytes).map(|snap| (snap, GroupMeta::default()))
     }
+}
+
+pub(super) fn split_kv_state(parent_kv: &mut Kv, split_key: &[u8]) -> Kv {
+    let rev = parent_kv.revision();
+    if split_key.is_empty() {
+        return Kv::restore(rev, parent_kv.iter().map(|(k, e)| (k.to_vec(), e.clone())));
+    }
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    for (k, e) in parent_kv.iter() {
+        let dst = if k >= split_key { &mut right } else { &mut left };
+        dst.push((k.to_vec(), e.clone()));
+    }
+    *parent_kv = Kv::restore(rev, left);
+    Kv::restore(rev, right)
+}
+
+pub(super) fn widen_range_for_absorb(
+    meta: &mut GroupMeta,
+    source_start: &[u8],
+    source_end: Option<&[u8]>,
+) -> bool {
+    let src = KeyRange { start: source_start.to_vec(), end: source_end.map(<[u8]>::to_vec) };
+    if !meta.range.is_adjacent_to(&src) {
+        return false;
+    }
+    if meta.range.end.as_deref() == Some(source_start) {
+        meta.range.end = src.end;
+    } else {
+        meta.range.start = src.start;
+    }
+    true
 }

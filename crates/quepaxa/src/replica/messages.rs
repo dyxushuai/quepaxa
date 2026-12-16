@@ -5,15 +5,26 @@ use bytes::Bytes;
 
 use super::Replica;
 use crate::api::Outbound;
-use crate::codec::{Body, Envelope, Message, decode_header, decode_multi, decode_one_sub};
+use crate::batch::DataId;
+use crate::codec::{
+    Body, Envelope, FLAG_HAS_EXT, HEADER_LEN, Message, decode_header, decode_multi, decode_one_sub,
+    prefix_crc_v5,
+};
+use crate::crc::{crc32c_append, crc32c_uncombine_prefix};
 use crate::frame::Frame;
 use crate::types::{NodeId, Slot};
 use crate::wire::Reader;
 
+/// Byte offset where a single-sub-message unextended `Body::Data` payload begins:
+/// 50-byte wire header + 6-byte sub-header + 20-byte `DataId` + 4-byte payload length.
+const SINGLE_DATA_PREFIX_LEN: usize = HEADER_LEN + 6 + 20 + 4;
+
 #[derive(Clone, Copy)]
 enum BroadcastDelivery {
     Immediate,
+    #[cfg(test)]
     Gated,
+    Hold,
 }
 
 fn is_request(body: &Body) -> bool {
@@ -42,19 +53,39 @@ impl Replica {
     }
 
     pub(super) fn encode_broadcast(&self, body: &Body) -> Frame {
+        self.encode_broadcast_opt_crc(body, None)
+    }
+
+    fn encode_broadcast_opt_crc(&self, body: &Body, tail_crc: Option<u32>) -> Frame {
         Message::encode_broadcast_frame(
             self.wire.cluster_id,
             self.me,
             self.incarnation,
             self.log_state.held(),
             body,
+            tail_crc,
         )
+    }
+
+    /// Broadcasts a `Data` batch using its precomputed CRC-32C so wire sealing skips re-reading the payload.
+    pub(super) fn broadcast_data(
+        &mut self,
+        peers: impl IntoIterator<Item = NodeId>,
+        id: DataId,
+        bytes: Bytes,
+        crc: u32,
+    ) {
+        let body = Body::Data { id, bytes };
+        let deliver_self = self.fanout_remote_opt_crc(peers, &body, BroadcastDelivery::Immediate, Some(crc));
+        if deliver_self {
+            self.inbox.push_back((self.me, body, Some(crc)));
+        }
     }
 
     /// A send that does not depend on durable state.
     pub(super) fn send(&mut self, to: NodeId, body: Body) {
         if to == self.me {
-            self.inbox.push_back((to, body));
+            self.inbox.push_back((to, body, None));
             return;
         }
         let out = self.encode(to, body);
@@ -75,7 +106,7 @@ impl Replica {
 
     /// Broadcasts `body` to `peers` gated on durability, encoding once with `FLAG_BROADCAST`
     /// for non-self targets and routing `self.me` through `after_durable(Effect::LocalReply(...))`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "gated broadcast API for multi-peer replies"))]
+    #[cfg(test)]
     pub(super) fn broadcast_gated(&mut self, peers: impl IntoIterator<Item = NodeId>, body: Body) {
         self.broadcast_with(peers, body, BroadcastDelivery::Gated);
     }
@@ -86,28 +117,46 @@ impl Replica {
         body: Body,
         mode: BroadcastDelivery,
     ) {
+        let deliver_self = self.fanout_remote_opt_crc(peers, &body, mode, None);
+        if deliver_self {
+            match mode {
+                BroadcastDelivery::Immediate => self.inbox.push_back((self.me, body, None)),
+                #[cfg(test)]
+                BroadcastDelivery::Gated => self.after_durable(super::Effect::LocalReply(body)),
+                BroadcastDelivery::Hold => unreachable!("hold_broadcast never targets self"),
+            }
+        }
+    }
+
+    fn fanout_remote_opt_crc(
+        &mut self,
+        peers: impl IntoIterator<Item = NodeId>,
+        body: &Body,
+        mode: BroadcastDelivery,
+        tail_crc: Option<u32>,
+    ) -> bool {
         let mut shared: Option<Frame> = None;
         let mut pending: Option<NodeId> = None;
         let mut deliver_self = false;
         for peer in peers {
             if peer == self.me {
+                debug_assert!(
+                    !matches!(mode, BroadcastDelivery::Hold),
+                    "hold_broadcast must not target self"
+                );
                 debug_assert!(!deliver_self, "duplicate self in broadcast peers");
                 deliver_self = true;
             } else if let Some(prev) = pending.replace(peer) {
-                let frame = shared.get_or_insert_with(|| self.encode_broadcast(&body)).clone();
+                let frame =
+                    shared.get_or_insert_with(|| self.encode_broadcast_opt_crc(body, tail_crc)).clone();
                 self.deliver_broadcast(prev, frame, mode);
             }
         }
         if let Some(last) = pending {
-            let frame = shared.unwrap_or_else(|| self.encode_broadcast(&body));
+            let frame = shared.unwrap_or_else(|| self.encode_broadcast_opt_crc(body, tail_crc));
             self.deliver_broadcast(last, frame, mode);
         }
-        if deliver_self {
-            match mode {
-                BroadcastDelivery::Immediate => self.inbox.push_back((self.me, body)),
-                BroadcastDelivery::Gated => self.after_durable(super::Effect::LocalReply(body)),
-            }
-        }
+        deliver_self
     }
 
     #[inline]
@@ -115,27 +164,15 @@ impl Replica {
         let out = Outbound { to, frame };
         match mode {
             BroadcastDelivery::Immediate => self.gate.send(out, &mut self.actions),
+            #[cfg(test)]
             BroadcastDelivery::Gated => self.gate.send_after_durable(out, &mut self.actions),
+            BroadcastDelivery::Hold => self.gate.hold(out),
         }
     }
 
     /// Holds a `FLAG_BROADCAST` send behind pending writes for all non-self targets.
     pub(super) fn hold_broadcast(&mut self, peers: impl IntoIterator<Item = NodeId>, body: &Body) {
-        let mut shared: Option<Frame> = None;
-        let mut pending: Option<NodeId> = None;
-        for peer in peers {
-            debug_assert_ne!(peer, self.me, "hold_broadcast must not target self");
-            if peer != self.me
-                && let Some(prev) = pending.replace(peer)
-            {
-                let frame = shared.get_or_insert_with(|| self.encode_broadcast(body)).clone();
-                self.gate.hold(Outbound { to: prev, frame });
-            }
-        }
-        if let Some(last) = pending {
-            let frame = shared.unwrap_or_else(|| self.encode_broadcast(body));
-            self.gate.hold(Outbound { to: last, frame });
-        }
+        self.fanout_remote_opt_crc(peers, body, BroadcastDelivery::Hold, None);
     }
 
     #[inline]
@@ -219,7 +256,15 @@ impl Replica {
     }
 
     #[inline]
-    fn dispatch_body(&mut self, from: NodeId, commit_index: u64, committed: u64, outside: bool, body: Body) {
+    fn dispatch_body(
+        &mut self,
+        from: NodeId,
+        commit_index: u64,
+        committed: u64,
+        outside: bool,
+        body: Body,
+        data_crc: Option<u32>,
+    ) {
         let (is_entries, non_empty_entries) = match &body {
             Body::Entries { proposals, .. } => (true, !proposals.is_empty()),
             _ => (false, false),
@@ -254,11 +299,48 @@ impl Replica {
             self.phase.answered(from);
             self.note_progress(from, commit_index);
         }
-        self.inbox.push_back((from, body));
+        self.inbox.push_back((from, body, data_crc));
+    }
+
+    #[inline]
+    fn deliver_packet(
+        &mut self,
+        env: Envelope,
+        tune: bool,
+        bodies: impl IntoIterator<Item = (Body, Option<u32>)>,
+    ) {
+        if !self.accept_envelope(env) {
+            return;
+        }
+        let from = env.from;
+        // A replica outside the latest epoch it knows (joining, removed, or added back) may
+        // have lost every replica it knows to later changes: only members of an epoch it has
+        // not learned yet can tell it the log, so it listens to anyone in the cluster.
+        if !self.is_known_sender(from) {
+            // Anyone may read, disseminate or fetch: a joining or removed replica exchanges
+            // these with members it may not know yet.
+            for (body, data_crc) in bodies {
+                if is_request(&body) {
+                    self.inbox.push_back((from, body, data_crc));
+                } else {
+                    self.metrics.messages_rejected += 1;
+                }
+            }
+            return;
+        }
+        if !self.check_peer_incarnation(from, env.from_incarnation) {
+            return;
+        }
+        let outside = self.outside();
+        let committed = self.log_state.committed();
+        self.note_packet_heard(from, env.commit_index, committed, tune);
+        for (body, data_crc) in bodies {
+            self.dispatch_body(from, env.commit_index, committed, outside, body, data_crc);
+        }
     }
 
     pub(super) fn on_message(&mut self, bytes: &Bytes) {
-        let Ok((env, msg_count, mut r)) = decode_header(bytes, &self.wire) else {
+        let Ok((env, msg_count, mut r, expected_crc)) = decode_header(bytes, &self.wire) else {
             self.metrics.messages_rejected += 1;
             return;
         };
@@ -277,30 +359,18 @@ impl Replica {
         let Some(body) = maybe_body else {
             return;
         };
-        if !self.accept_envelope(env) {
-            return;
-        }
-        let from = env.from;
-        // A replica outside the latest epoch it knows (joining, removed, or added back) may
-        // have lost every replica it knows to later changes: only members of an epoch it has
-        // not learned yet can tell it the log, so it listens to anyone in the cluster.
-        if !self.is_known_sender(from) {
-            // Anyone may read, disseminate or fetch: a joining or removed replica exchanges
-            // these with members it may not know yet.
-            if is_request(&body) {
-                self.inbox.push_back((from, body));
-            } else {
-                self.metrics.messages_rejected += 1;
+        let data_crc = match &body {
+            Body::Data { bytes: payload, .. }
+                if bytes[3] & FLAG_HAS_EXT == 0 && bytes.len() == SINGLE_DATA_PREFIX_LEN + payload.len() =>
+            {
+                let prefix_crc =
+                    crc32c_append(prefix_crc_v5(bytes[3], &bytes[0..4]), &bytes[8..SINGLE_DATA_PREFIX_LEN]);
+                Some(crc32c_uncombine_prefix(prefix_crc, expected_crc, payload.len()))
             }
-            return;
-        }
-        if !self.check_peer_incarnation(from, env.from_incarnation) {
-            return;
-        }
-        let outside = self.outside();
-        let committed = self.log_state.committed();
-        self.note_packet_heard(from, env.commit_index, committed, Self::should_tune_commit(&body));
-        self.dispatch_body(from, env.commit_index, committed, outside, body);
+            _ => None,
+        };
+        let tune = Self::should_tune_commit(&body);
+        self.deliver_packet(env, tune, core::iter::once((body, data_crc)));
     }
 
     #[cold]
@@ -310,30 +380,11 @@ impl Replica {
             self.metrics.messages_rejected += 1;
             return;
         };
-        if bodies.is_empty() || !self.accept_envelope(env) {
+        if bodies.is_empty() {
             return;
         }
-        let from = env.from;
-        if !self.is_known_sender(from) {
-            for body in bodies {
-                if is_request(&body) {
-                    self.inbox.push_back((from, body));
-                } else {
-                    self.metrics.messages_rejected += 1;
-                }
-            }
-            return;
-        }
-        if !self.check_peer_incarnation(from, env.from_incarnation) {
-            return;
-        }
-        let outside = self.outside();
-        let committed = self.log_state.committed();
         let tune = bodies.iter().any(Self::should_tune_commit);
-        self.note_packet_heard(from, env.commit_index, committed, tune);
-        for body in bodies {
-            self.dispatch_body(from, env.commit_index, committed, outside, body);
-        }
+        self.deliver_packet(env, tune, bodies.into_iter().map(|b| (b, None)));
     }
 
     pub(super) fn pump(&mut self) {
@@ -341,7 +392,7 @@ impl Replica {
             return;
         }
         loop {
-            while let Some((from, body)) = self.inbox.pop_front() {
+            while let Some((from, body, data_crc)) = self.inbox.pop_front() {
                 match body {
                     Body::RecordRequest { slot, step, proposal } => {
                         self.on_request(from, slot, step, proposal)
@@ -380,7 +431,7 @@ impl Replica {
                             p.on_rtt_reply(self.now, self.incarnation, from, incarnation, sent);
                         }
                     }
-                    Body::Data { id, bytes } => self.on_data(from, id, bytes),
+                    Body::Data { id, bytes } => self.on_data(from, id, bytes, data_crc),
                     Body::Fetch { slot, ids } => self.on_fetch(from, slot, ids),
                 }
             }

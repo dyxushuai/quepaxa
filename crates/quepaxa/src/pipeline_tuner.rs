@@ -380,18 +380,7 @@ impl PipelineTuner {
                     self.enter_exploit(score, peer_lag, bpr);
                     None
                 } else {
-                    let old = self.current;
-                    self.current = origin;
-                    if upward {
-                        self.up_backoff = self.up_backoff.saturating_mul(2).clamp(4, MAX_BACKOFF);
-                        self.up_wait = 0;
-                    } else {
-                        self.down_backoff = self.down_backoff.saturating_mul(2).clamp(4, MAX_BACKOFF);
-                        self.down_wait = 0;
-                    }
-                    self.drain_left = old;
-                    self.mode = Mode::Exploit;
-                    Some(origin)
+                    Some(self.revert_probe(origin, upward))
                 }
             }
         };
@@ -437,13 +426,23 @@ impl PipelineTuner {
         Some(candidate)
     }
 
-    fn abort_upward_probe(&mut self, origin: u32, now: Timestamp) -> u32 {
+    fn revert_probe(&mut self, origin: u32, upward: bool) -> u32 {
         let old = self.current;
         self.current = origin;
-        self.up_backoff = self.up_backoff.saturating_mul(2).clamp(4, MAX_BACKOFF);
-        self.up_wait = 0;
+        if upward {
+            self.up_backoff = self.up_backoff.saturating_mul(2).clamp(4, MAX_BACKOFF);
+            self.up_wait = 0;
+        } else {
+            self.down_backoff = self.down_backoff.saturating_mul(2).clamp(4, MAX_BACKOFF);
+            self.down_wait = 0;
+        }
         self.drain_left = old;
         self.mode = Mode::Exploit;
+        origin
+    }
+
+    fn abort_upward_probe(&mut self, origin: u32, now: Timestamp) -> u32 {
+        self.revert_probe(origin, true);
         self.reset_window(now);
         origin
     }

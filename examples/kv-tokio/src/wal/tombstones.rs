@@ -1,13 +1,13 @@
 //! Atomic fsynced tombstone store (`tombstones.bin`) preventing deleted group resurrection (K3).
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::Path;
 
 use quepaxa_multi::GroupId;
 
-use super::fsutil::sync_dir;
+use super::fsutil::write_file_atomic;
 
 const TOMBSTONE_MAGIC: [u8; 4] = *b"QTMB";
 const TOMBSTONE_VERSION: u16 = 1;
@@ -44,12 +44,7 @@ pub(crate) fn save_tombstones(dir: &Path, tombstones: &BTreeSet<GroupId>) -> io:
     let crc = crc32c::crc32c(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
 
-    let tmp = dir.join(TOMBSTONE_TMP);
-    let mut f = File::create(&tmp)?;
-    f.write_all(&buf)?;
-    f.sync_all()?;
-    fs::rename(&tmp, dir.join(TOMBSTONE_FILE))?;
-    sync_dir(dir)
+    write_file_atomic(dir, TOMBSTONE_TMP, TOMBSTONE_FILE, &buf)
 }
 
 fn decode_tombstones(bytes: &[u8]) -> Option<BTreeSet<GroupId>> {

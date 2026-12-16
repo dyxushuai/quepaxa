@@ -10,15 +10,10 @@ use super::snapshot_coord::PermitReleaseGuard;
 use super::worker::ShardWorker;
 use crate::client::{Cmd, Failure, Reply};
 use crate::multi_apply::decode_group_snapshot;
-use crate::peer_io::{MAX_FRAME, PeerFrame, SNAPSHOT_CHUNK_BYTES};
+#[cfg(not(test))]
+use crate::ops::Request;
+use crate::peer_io::{MAX_FRAME, PeerFrame, SNAPSHOT_CHUNK_BYTES, SnapshotReassembler};
 use crate::sync::Arc;
-
-const MAX_SNAPSHOT_REASSEMBLY_BYTES: usize = 512 << 20;
-
-pub(super) struct IncomingSnapshot {
-    total_len: usize,
-    buf: Vec<u8>,
-}
 
 impl ShardWorker {
     pub(super) fn on_peer(&mut self, now: Timestamp, from: u32, frame: PeerFrame) {
@@ -43,37 +38,19 @@ impl ShardWorker {
             }
             PeerFrame::GroupSnapshotChunk { cluster_id, through, offset, total_len, data } => {
                 let Some(group) = self.group_from_cluster_id(cluster_id) else { return };
-                if !self.snap_fetches.get(&group).is_some_and(|&(peer, _)| peer == from) {
+                if !self.snap_fetches.get(&group).is_some_and(|&(peer, _)| peer == from)
+                    || self.own_snapshots.get(&group).is_some_and(|&(t, _)| t >= through)
+                {
                     return;
                 }
-                if self.own_snapshots.get(&group).is_some_and(|&(t, _)| t >= through) {
-                    return;
+                let mut slot = self.incoming_snap_chunks.remove(&group);
+                let completed =
+                    SnapshotReassembler::accept_chunk(&mut slot, through, offset, total_len, &data);
+                if let Some(inc) = slot {
+                    self.incoming_snap_chunks.insert(group, inc);
                 }
-                let Ok(total) = usize::try_from(total_len) else { return };
-                if total == 0 || total > MAX_SNAPSHOT_REASSEMBLY_BYTES || offset > total_len {
-                    self.incoming_snap_chunks.remove(&(group, through));
-                    return;
-                }
-                if offset == 0 {
-                    self.incoming_snap_chunks.retain(|&(g, _), _| g != group);
-                    self.incoming_snap_chunks.insert(
-                        (group, through),
-                        IncomingSnapshot { total_len: total, buf: Vec::with_capacity(total.min(4 << 20)) },
-                    );
-                }
-                let Some(inc) = self.incoming_snap_chunks.get_mut(&(group, through)) else { return };
-                if inc.total_len != total || inc.buf.len() as u64 != offset {
-                    self.incoming_snap_chunks.remove(&(group, through));
-                    return;
-                }
-                if inc.buf.len().saturating_add(data.len()) > total {
-                    self.incoming_snap_chunks.remove(&(group, through));
-                    return;
-                }
-                inc.buf.extend_from_slice(&data);
-                if inc.buf.len() == inc.total_len {
-                    let full = self.incoming_snap_chunks.remove(&(group, through)).expect("checked present");
-                    self.accept_peer_snapshot_bytes(Some(group), from, Bytes::from(full.buf));
+                if let Some(full) = completed {
+                    self.accept_peer_snapshot_bytes(Some(group), from, full);
                 }
             }
             PeerFrame::SnapshotRequest | PeerFrame::Snapshot(_) => {}
@@ -142,6 +119,60 @@ impl ShardWorker {
                 id.copy_from_slice(&cluster_id[..8]);
                 let candidate = GroupId(u64::from_le_bytes(id));
                 self.applier.contains_group(candidate).then_some(candidate)
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn dispatch_event_batch(&mut self, batch: &mut Vec<super::ShardEv>) {
+        let now = self.now();
+        let mut pending_writes = Vec::new();
+        for ev in batch.drain(..) {
+            match ev {
+                super::ShardEv::Client { group, cmd: Cmd::Write(req), reply } => {
+                    pending_writes.push((group, req, reply));
+                }
+                super::ShardEv::WalReady => {}
+                other => {
+                    if !pending_writes.is_empty() {
+                        self.flush_client_writes(now, &mut pending_writes);
+                    }
+                    self.on_event(other);
+                }
+            }
+        }
+        if !pending_writes.is_empty() {
+            self.flush_client_writes(now, &mut pending_writes);
+        }
+    }
+
+    #[cfg(not(test))]
+    fn flush_client_writes(
+        &mut self,
+        now: Timestamp,
+        pending: &mut Vec<(GroupId, Request, oneshot::Sender<Reply>)>,
+    ) {
+        let mut valid_meta = Vec::with_capacity(pending.len());
+        let mut propose_items = Vec::with_capacity(pending.len());
+        for (group, req, reply) in pending.drain(..) {
+            if self.applier.validate_write_range(group, &req) == Some(false) {
+                let _ = reply.send(Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange(
+                    "key outside group range",
+                ))));
+                continue;
+            }
+            let payload = req.encode();
+            propose_items.push((group, Bytes::copy_from_slice(&payload)));
+            valid_meta.push((group, payload, reply));
+        }
+        if propose_items.is_empty() {
+            return;
+        }
+        let results = self.shard.propose_batch(now, propose_items);
+        for ((group, payload, reply), res) in valid_meta.into_iter().zip(results) {
+            match res {
+                Ok(id) => self.applier.on_proposed(group, id, payload, reply),
+                Err(e) => drop(reply.send(map_multi_err(e))),
             }
         }
     }

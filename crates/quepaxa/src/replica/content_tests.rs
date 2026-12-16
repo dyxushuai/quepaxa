@@ -528,7 +528,7 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
     // Delivering bytes that mismatch `bad_ref_b` (without matching fetch check by inserting directly)
     // triggers staged-forward mismatch path and must release `id_a`.
     r.custody.insert_test_batch(id_b, Bytes::from(alloc::vec![9u8; ref_b.len as usize]));
-    r.on_data(NodeId(1), data_id(2, 0), Bytes::from_static(b"wake"));
+    r.on_data(NodeId(1), data_id(2, 0), Bytes::from_static(b"wake"), None);
     assert_eq!(r.metrics().messages_rejected, rej_before + 1);
     flood(&mut r, 100);
     assert!(r.custody.get(&id_a).is_none(), "sibling ref released when staged forward dropped");
