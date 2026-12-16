@@ -1619,6 +1619,25 @@ Limiters and observations:
 - At `30,000/s` `17 B` writes, `openraft` begins queuing on single-leader replication and `fsync` batching (`102.87 ms` median p99, `48.50 ms` median p90), while `quepaxa-auto` keeps `24.71 ms` median p99 (`4.16×` lower) and `16.95 ms` median p90 (`2.86×` lower). Each system experienced one host-stall outlier round (`quepaxa-auto` round 4 p99 `972.02 ms`; `openraft` round 5 p99 `1,460.28 ms`).
 - On `20,000/s` `90%` linearizable `GET` / `10%` `PUT`, `openraft` clearly leads (`2.90 / 12.90 ms` vs `6.80 / 18.18 ms`) via lightweight heartbeat-quorum `ensure_linearizable`, whereas `kv-tokio` runs a peer quorum read round per follower read.
 
+### High-Contrast Saturation, Leader Crash, and Gray-Pause Check (`0bac929`)
+
+Fresh 3-node clusters per scenario, same binaries/CPUs/`ext4` disk (`5` alternating interleaved rounds; host load average `3.78` at start to `19.13` at end). Fault scenarios drive `5,000/s` open-loop `17 B` `PUT` strictly to the two surviving followers (`12 s`, `16` connections) so measurements isolate consensus failover rather than TCP reconnects; `p50`/`p99` cover successful requests only (requests rejected during OpenRaft elections appear under `Errors`).
+
+| Scenario | System | Completed/s | Errors (range) | Longest gap ms (range) | p50 ms (range) | p99 ms (range) |
+|---|---|---|---|---|---|---|
+| `put` 50,000/s (17 B, 6 s) | `quepaxa-auto` | **50,036** | **0** (0–0) | — | **6.28** (6.02–10.59) | **12.61** (9.68–24.94) |
+| `put` 50,000/s (17 B, 6 s) | `openraft` | 50,014 | 0 (0–21,671) | — | 1,813.36 (33.76–2,909.02) | 2,896.28 (302.93–4,442.51) |
+| Leader `SIGKILL` at 4 s (5k/s) | `quepaxa-auto` | **4,989** | **0** (0–0) | **53** (27–85) | 6.30 (5.26–8.83) | 27.25 (17.74–46.12) |
+| Leader `SIGKILL` at 4 s (5k/s) | `openraft` | 4,780 | 2,417 (2,344–2,749) | 519 (484–552) | 5.51 (5.46–7.44) | 14.18 (7.84–39.04)\* |
+| Leader `SIGSTOP` 200 ms × 4 (5k/s) | `quepaxa-auto` | 5,009 | 0 (0–0) | **50** (28–149) | 7.52 (5.22–8.71) | **22.72** (18.35–129.52) |
+| Leader `SIGSTOP` 200 ms × 4 (5k/s) | `openraft` | 5,009 | 0 (0–0) | 215 (208–344) | 6.56 (5.40–6.88) | 201.91 (194.67–264.53) |
+
+\* For `openraft` under `SIGKILL`, `p99` excludes the `2,417` writes rejected as errors during the `519 ms` (`500 ms` degraded) election gap; `quepaxa-auto` had `0` errors and `0 ms` degraded across all 5 rounds.
+
+- **`put` 50,000/s:** `quepaxa-auto` holds `6.28 / 12.61 ms` median p50/p99 (`0` errors across all 5 rounds), whereas `openraft` saturates single-leader replication and forwarding queues at `1,813 / 2,896 ms` (`289×` higher p50, `230×` higher p99, up to `21,671` errors), with zero overlap between the two ranges across all 5 rounds.
+- **Leader `SIGKILL`:** `quepaxa-auto` rotates past the dead leader in `53 ms` median (`27–85 ms`) with `0` failed requests (`max 82.0 ms`); `openraft` rejects `2,417` (`2,344–2,749`) writes across a `519 ms` (`484–552 ms`) leader-lease / election gap (`9.8×` longer outage).
+- **Leader gray failure (`SIGSTOP` 200 ms every 2 s × 4):** simulates hypervisor steal / GC / disk pauses shorter than full crash detection. `openraft` freezes cluster-wide for the full `215 ms` (`208–344 ms`, p99 `201.9 ms`, degraded `250 ms`), while `quepaxa-auto` hedges around the paused leader in `50 ms` (`28–149 ms`, p99 `22.7 ms`, `8.9×` lower p99) — shorter than the leader freeze itself.
+
 ### Core & Multi-Shard WAL Follow-Up (`0bac929`)
 
 - **Core sans-IO hot path (pinned P-core 0, 5× interleaved vs `3287b66`):** 3-way SSE4.2 CRC32C and GF(2) `crc32c_combine`/`uncombine` cut `replica/three_members_follower_propose_to_commit_64k` from `140.1 µs` to `31.6 µs` (**`4.44×`**), `broadcast/five_members_follower_64k` from `153.0 µs` to `57.8 µs` (**`2.65×`**), and `broadcast/five_members_follower_4k` from `22.0 µs` to `17.2 µs` (**`1.28×`**).
