@@ -148,16 +148,32 @@ rustup run "$toolchain" rustc --version >/dev/null 2>&1 ||
 
 verus() { "$verus_bin" --crate-type=lib "$@"; }
 
-verus "$here/gate.rs"
-verus "$here/dedup.rs"
-verus "$here/schedule.rs"
-verus "$here/disk_health.rs"
-verus "$here/placement.rs"
-verus "$here/retirement.rs"
-verus "$here/entries.rs"
-verus "$here/recovery.rs"
-verus "$here/follow.rs"
-verus "$here/content.rs"
+jobs=${VERUS_JOBS:-$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+(( jobs < 1 )) && jobs=1
+
+mkdir -p "$work"
+
+proof_files=(gate dedup schedule disk_health placement retirement entries recovery follow content)
+proof_pids=()
+for pf in "${proof_files[@]}"; do
+  while (( $(jobs -rp | wc -l) >= jobs )); do
+    wait -n || true
+  done
+  verus "$here/$pf.rs" > "$work/proof-$pf.log" 2>&1 &
+  proof_pids+=("$!:$pf")
+done
+proof_failed=0
+for entry in "${proof_pids[@]}"; do
+  pid=${entry%%:*} pf=${entry#*:}
+  if wait "$pid"; then
+    grep -E "verification results::" "$work/proof-$pf.log" | sed "s/^/PROOF   $pf: /"
+  else
+    echo "FAIL    proof $pf:" >&2
+    cat "$work/proof-$pf.log" >&2
+    proof_failed=1
+  fi
+done
+(( proof_failed == 0 )) || exit 1
 
 # Each bug: the file, a name, then a sed expression that plants it. The proof must fail on
 # every one.
@@ -247,19 +263,36 @@ bugs=(
   content  insert-kept-forgets-unloose           '/pub fn insert_kept/,/^    \}/ s/self\.loose = self\.loose - h\.len;//'
   content  evict-mismatched-forgets-unloose      '/pub fn evict_mismatched/,/^    \}/ s/self\.loose = self\.loose - h\.len;//'
 )
-mkdir -p "$work"
 status=0
+bug_pids=()
 for ((i = 0; i < ${#bugs[@]}; i += 3)); do
-  file=${bugs[i]} name=${bugs[i + 1]}
-  sed -E "${bugs[i + 2]}" "$here/$file.rs" > "$work/$name.rs"
-  if cmp -s "$here/$file.rs" "$work/$name.rs"; then
-    echo "STALE   $name (the bug no longer applies: refresh it against $file.rs)"; status=1
-  elif verus "$work/$name.rs" > "$work/$name.log" 2>&1; then
-    echo "MISSED  $name"; status=1
-  elif grep -q "verification results:: .* [1-9][0-9]* errors" "$work/$name.log"; then
-    echo "CAUGHT  $name"
-  else
-    echo "BROKEN  $name (did not reach verification: see $work/$name.log)"; status=1
+  file=${bugs[i]} name=${bugs[i + 1]} expr=${bugs[i + 2]}
+  while (( $(jobs -rp | wc -l) >= jobs )); do
+    wait -n || true
+  done
+  (
+    sed -E "$expr" "$here/$file.rs" > "$work/$name.rs"
+    if cmp -s "$here/$file.rs" "$work/$name.rs"; then
+      echo "STALE   $name (the bug no longer applies: refresh it against $file.rs)" > "$work/$name.out"
+      exit 1
+    elif verus "$work/$name.rs" > "$work/$name.log" 2>&1; then
+      echo "MISSED  $name" > "$work/$name.out"
+      exit 1
+    elif grep -q "verification results:: .* [1-9][0-9]* errors" "$work/$name.log"; then
+      echo "CAUGHT  $name" > "$work/$name.out"
+      exit 0
+    else
+      echo "BROKEN  $name (did not reach verification: see $work/$name.log)" > "$work/$name.out"
+      exit 1
+    fi
+  ) &
+  bug_pids+=("$!:$name")
+done
+for entry in "${bug_pids[@]}"; do
+  pid=${entry%%:*} name=${entry#*:}
+  if ! wait "$pid"; then
+    status=1
   fi
+  cat "$work/$name.out"
 done
 exit $status

@@ -2,8 +2,8 @@
 # and quepaxa-ffi. Exclude the example binary kv-tokio so core/multi mutants do not stall
 # on real-process or turmoil integration loops before unit and simulator tests run.
 test_package = ["quepaxa", "quepaxa-multi", "quepaxa-sim", "quepaxa-ffi"]
-# Test support (state fingerprints, inspection, invariant checkers, Kani proofs, CPUID feature dispatch), and capacity hints that only affect allocation sizes.
-exclude_re = ["fingerprint", "inspect", "observe_state", "has_sse42", "check_invariants", "peer_state", "forwarded_len", "check_fetch_slots", "check_entries", "check_fetch_and_tuner", "check_counters", "Hash for Proposal", "Message::payload_len", "kani_proofs::"]
+# Test support (state fingerprints, inspection, diagnostic probes, invariant checkers, Kani proofs, CPUID feature dispatch), capacity hints, and zero-progress eviction sentinel.
+exclude_re = ["fingerprint", "inspect", "observe_state", "has_sse42", "check_invariants", "peer_state", "forwarded_len", "check_fetch_slots", "check_entries", "check_fetch_and_tuner", "check_counters", "Hash for Proposal", "Message::payload_len", "kani_proofs::", "probe_", "probe\\.rs:", "replace Store::evict_one_unpinned -> Option<usize> with Some\\(0\\)"]
 # Optimized: unoptimized, the workspace tests take minutes.
 profile = "mutants"
 # The baseline runs only the mutated package's tests (about 1 s), so the auto-set timeout floor

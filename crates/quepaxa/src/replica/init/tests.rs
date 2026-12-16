@@ -215,3 +215,36 @@ fn recover_new_cluster_reused_node_id_advances_incarnation_past_old_dedup() {
     }
     assert_eq!(committed, alloc::vec![(pid, Slot(4))]);
 }
+
+#[test]
+fn from_parts_seeds_peer_incarnations_and_initial_in_flight_slots_metric() {
+    let mut dedup = Dedup::default();
+    dedup.first_time(NodeId(1), 5, ProposalId(0));
+    let members = alloc::vec![NodeId(0), NodeId(1), NodeId(2)];
+    let mut cfg = Config::new([7u8; 16], NodeId(0), members.clone(), [3; 32]);
+    cfg.max_in_flight_slots = 4;
+    let validated = cfg.clone().into_validated().unwrap();
+    let schedule = Schedule::with_order(members.clone());
+    let cs = CoreState {
+        cluster_id: cfg.cluster_id,
+        next: 1,
+        leaders: members,
+        schedule: schedule.clone(),
+        dedup: dedup.clone(),
+    }
+    .encode();
+    let log_state =
+        LogState::from_compacted(core::num::NonZeroU64::new(1).unwrap(), cs, schedule, dedup, true);
+    let r = Replica::from_parts(
+        validated,
+        log_state,
+        Store::new(cfg.content_cache_cap()),
+        1,
+        Reservation::recovered(None).unwrap(),
+        1,
+        StartupKind::Fresh,
+        Timestamp(0),
+    );
+    assert_eq!(r.metrics().in_flight_slots, 4);
+    assert_eq!(r.peer_incarnations.as_ref().and_then(|m| m.0.get(&NodeId(1))), Some(&5));
+}

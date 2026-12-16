@@ -148,7 +148,7 @@ fn sim(min_lat_ms: u64, max_lat_ms: u64) -> turmoil::Sim<'static> {
     let mut b = turmoil::Builder::new();
     b.min_message_latency(Duration::from_millis(min_lat_ms))
         .max_message_latency(Duration::from_millis(max_lat_ms))
-        .simulation_duration(Duration::from_secs(120))
+        .simulation_duration(Duration::from_secs(240))
         .tick_duration(Duration::from_millis(2))
         .build()
 }
@@ -160,6 +160,17 @@ fn base_cfg(id: u32, count: u32) -> Config {
     cfg.hedge_min = Duration::from_millis(10);
     cfg.hedge_max = Duration::from_millis(40);
     cfg.follow_interval = Some(Duration::from_millis(50));
+    cfg
+}
+
+/// Relaxed consensus timers for multi-MiB Turmoil tests so debug software CRC-32C
+/// on ARM runners without `+crc` does not trigger real-clock retransmit storms.
+fn large_payload_cfg(id: u32, count: u32) -> Config {
+    let mut cfg = base_cfg(id, count);
+    cfg.retransmit_interval = Duration::from_millis(250);
+    cfg.hedge_min = Duration::from_millis(100);
+    cfg.hedge_max = Duration::from_millis(400);
+    cfg.follow_interval = Some(Duration::from_millis(500));
     cfg
 }
 
@@ -175,7 +186,7 @@ fn turmoil_peers(me: u32, count: u32) -> Arc<Peers> {
 }
 
 async fn await_reply(mut rx: oneshot::Receiver<Reply>) -> Reply {
-    for _ in 0..4000 {
+    for _ in 0..6000 {
         if let Ok(r) = rx.try_recv() {
             return r;
         }
@@ -188,7 +199,7 @@ async fn await_reply(mut rx: oneshot::Receiver<Reply>) -> Reply {
 async fn await_lifecycle(
     mut rx: oneshot::Receiver<Result<(), quepaxa_multi::MultiError>>,
 ) -> Result<(), quepaxa_multi::MultiError> {
-    for _ in 0..4000 {
+    for _ in 0..6000 {
         if let Ok(r) = rx.try_recv() {
             return r;
         }

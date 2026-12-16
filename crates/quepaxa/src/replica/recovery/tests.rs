@@ -212,3 +212,27 @@ fn quiet_one_slot_behind_uses_quiet_timer_after_last_commit() {
     );
     assert_eq!(c.retry_with(99, false, 4, Some(quiet), Timestamp(30), 10, || None), Some(NodeId(1)));
 }
+
+#[test]
+fn advanced_clears_deferred_only_once_caught_up_and_catch_up_lag_uses_strict_window() {
+    let mut c = CatchUp::default();
+    c.heard(NodeId(1), 5);
+    c.defer(Timestamp(100));
+
+    // Still behind (5 > 2 + 1): advanced must keep Deferred timer at 150, not reset to now (105).
+    c.advanced(2, false);
+    assert_eq!(c.deadline_with(2, false, 1, None, Timestamp(105), 50), Some(Timestamp(150)));
+
+    // Caught up (5 <= 4 + 1): advanced clears Deferred to Idle, so a new lead fires at now (105).
+    c.advanced(4, false);
+    c.heard(NodeId(1), 10);
+    assert_eq!(c.deadline_with(4, false, 1, None, Timestamp(105), 50), Some(Timestamp(105)));
+
+    let mut r = crate::replica::tests::replica_as(0);
+    r.pacing.note_committed(Timestamp(100));
+    let interval = r.cfg.retransmit_interval_ns();
+    r.now = Timestamp(100).after(interval - 1);
+    assert_eq!(r.catch_up_lag(), r.catch_up_window());
+    r.now = Timestamp(100).after(interval);
+    assert_eq!(r.catch_up_lag(), 1);
+}

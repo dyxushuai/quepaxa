@@ -468,3 +468,10 @@ fn elided_value_resolves_only_against_the_same_key() {
     assert_eq!(elided.clone().resolve(&mine), Some(mine.clone()));
     assert_eq!(elided.resolve(&prop(9, 2, 0)), None);
 }
+
+#[test]
+fn decode_header_accepts_exact_header_len_for_magic_check() {
+    let exact = Bytes::from_static(&[0u8; HEADER_LEN]);
+    assert_eq!(decode_header(&exact, &CTX).err(), Some(DecodeError::BadMagic));
+    assert_eq!(decode_header(&exact.slice(..HEADER_LEN - 1), &CTX).err(), Some(DecodeError::Truncated));
+}

@@ -155,3 +155,63 @@ proptest! {
         store.raise_floor(100);
     }
 }
+
+#[test]
+fn error_source_exposes_wrapped_config_and_membership_errors() {
+    use crate::api::{ConfigError, Error};
+    use crate::schedule::MembershipError;
+    use core::error::Error as CoreError;
+
+    let cfg_err = Error::InvalidConfig(ConfigError::BatchTooSmall);
+    assert_eq!(
+        cfg_err.source().and_then(|s| s.downcast_ref::<ConfigError>()),
+        Some(&ConfigError::BatchTooSmall)
+    );
+    let mem_err = Error::InvalidMembership(MembershipError::EmptyMembers);
+    assert_eq!(
+        mem_err.source().and_then(|s| s.downcast_ref::<MembershipError>()),
+        Some(&MembershipError::EmptyMembers)
+    );
+    assert!(Error::Busy.source().is_none());
+}
+
+#[test]
+fn core_state_exact_crc_len_checks_checksum_not_truncation() {
+    let members = vec![NodeId(0), NodeId(1), NodeId(2)];
+    assert_eq!(
+        CoreState::decode(&Bytes::from_static(&[0xFF; 4]), &members, [0xAB; 16]),
+        Err(crate::wire::DecodeError::BadChecksum)
+    );
+}
+
+#[test]
+fn dedup_has_origin_tracks_recorded_origins() {
+    let mut d = Dedup::default();
+    assert!(!d.has_origin(NodeId(1)));
+    assert!(d.first_time(NodeId(1), 1, ProposalId(0)));
+    assert!(d.has_origin(NodeId(1)));
+    assert!(!d.has_origin(NodeId(2)));
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn crc32c_combine_handles_lengths_above_u32() {
+    use crate::crc::{crc32c_combine, crc32c_uncombine_prefix};
+
+    let c = crc32c(b"quepaxa-wide-combine");
+    let s31 = crc32c_combine(c, 0, 1usize << 31);
+    let expected_32 = crc32c_combine(s31, 0, 1usize << 31);
+    assert_eq!(crc32c_combine(c, 0, 1usize << 32), expected_32);
+
+    let expected_33 = crc32c_combine(expected_32, 0, 1usize << 32);
+    assert_eq!(crc32c_combine(c, 0, 1usize << 33), expected_33);
+
+    let expected_3_32 = crc32c_combine(expected_32, 0, 1usize << 33);
+    assert_eq!(crc32c_combine(c, 0, 3usize << 32), expected_3_32);
+
+    let tail = crc32c(b"tail");
+    let combined = crc32c_combine(c, tail, (5usize << 32) + 7);
+    let stepped = crc32c_combine(crc32c_combine(c, 0, 3usize << 32), tail, (2usize << 32) + 7);
+    assert_eq!(combined, stepped);
+    assert_eq!(crc32c_uncombine_prefix(c, combined, (5usize << 32) + 7), tail);
+}

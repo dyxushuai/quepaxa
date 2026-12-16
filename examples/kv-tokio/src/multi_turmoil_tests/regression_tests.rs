@@ -8,7 +8,8 @@ use quepaxa_multi::{GroupId, SnapshotBudgetConfig, SnapshotRequest};
 use tokio::sync::mpsc as tmpsc;
 
 use super::{
-    NodeSlots, TempDir, await_lifecycle, await_reply, base_cfg, get_eq, host_start_node, put_ok, sim,
+    NodeSlots, TempDir, await_lifecycle, await_reply, base_cfg, get_eq, host_start_node, large_payload_cfg,
+    put_ok, sim,
 };
 use crate::client::{Cmd, Reply};
 use crate::multi_node::{MultiNodeConfig, ShardEv, SnapshotCoordinator, start_multi_node};
@@ -231,7 +232,24 @@ fn h1_merge_source_over_1_5_mib_kv_data_chunks_cleanly() -> turmoil::Result {
     let slots = NodeSlots::new(3);
     let mut sim = sim(1, 5);
     for id in 0..3u32 {
-        host_start_node(&mut sim, id, 3, 2, 1, dir.path().join(format!("n{id}")), slots.clone());
+        let d = dir.path().join(format!("n{id}"));
+        let sl = slots.clone();
+        sim.host(format!("n{id}"), move || {
+            let d = d.clone();
+            let sl = sl.clone();
+            async move {
+                let listener = turmoil::net::TcpListener::bind(("0.0.0.0", super::PORT)).await?;
+                let peers = super::turmoil_peers(id, 3);
+                let mut mcfg = MultiNodeConfig::new(2, 1, d, large_payload_cfg(id, 3));
+                mcfg.bootstrap = true;
+                mcfg.wal.segment_size = 256 * 1024;
+                mcfg.wal.prefer_io_uring = false;
+                let handle = start_multi_node(mcfg, peers)?;
+                crate::peer_io::tcp::spawn_turmoil_inbound_sink(listener, handle.router());
+                sl.set(id as usize, handle);
+                std::future::pending::<turmoil::Result>().await
+            }
+        });
     }
 
     let c_slots = slots.clone();

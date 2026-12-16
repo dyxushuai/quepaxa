@@ -354,3 +354,17 @@ proptest::proptest! {
         proptest::prop_assert_eq!((flags & HAS_CHANGES_FLAG) != 0, has_changes);
     }
 }
+
+#[test]
+fn all_content_keys_checks_every_entry_in_data_batch() {
+    let encoded = encode(&[
+        Item { entry: Entry::new(NodeId(1), 1, ProposalId(0), Bytes::from_static(b"a")), kind: Kind::App },
+        Item { entry: Entry::new(NodeId(2), 1, ProposalId(1), Bytes::from_static(b"b")), kind: Kind::App },
+    ]);
+    assert!(all_content_keys(&encoded, |o, inc, id| {
+        (o == NodeId(1) && inc == 1 && id == ProposalId(0))
+            || (o == NodeId(2) && inc == 1 && id == ProposalId(1))
+    }));
+    assert!(!all_content_keys(&encoded, |o, _, _| o == NodeId(1)));
+    assert!(!all_content_keys(&Bytes::from_static(b"bad"), |_, _, _| true));
+}

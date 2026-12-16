@@ -9,11 +9,12 @@ use quepaxa_multi::{
 };
 
 fn group_on_shard(shard_id: ShardId, num_shards: usize, start: u64) -> GroupId {
-    let mut id = start;
-    while shard_for_group(GroupId(id), num_shards) != shard_id.0 as usize {
-        id += 1;
+    for id in start..start.saturating_add(10_000) {
+        if shard_for_group(GroupId(id), num_shards) == shard_id.0 as usize {
+            return GroupId(id);
+        }
     }
-    GroupId(id)
+    panic!("no group mapped to {shard_id:?} among {num_shards} shards");
 }
 
 fn spec(gid: GroupId, members: Vec<NodeId>, me: NodeId) -> GroupSpec {
@@ -24,11 +25,11 @@ fn spec(gid: GroupId, members: Vec<NodeId>, me: NodeId) -> GroupSpec {
 fn drain_all(shard: &mut MultiShard, now: Timestamp) -> Vec<MultiAction> {
     let mut all = Vec::new();
     let mut buf = Vec::new();
-    loop {
+    for _ in 0..10_000 {
         buf.clear();
         shard.poll_actions(&mut buf);
         if buf.is_empty() {
-            break;
+            return all;
         }
         let mut pids = Vec::new();
         for a in buf.drain(..) {
@@ -41,7 +42,7 @@ fn drain_all(shard: &mut MultiShard, now: Timestamp) -> Vec<MultiAction> {
             shard.handle_persisted(now, pid).unwrap();
         }
     }
-    all
+    panic!("drain_all did not settle within 10_000 iterations");
 }
 
 #[test]

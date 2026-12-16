@@ -34,7 +34,7 @@ source "$here/lib.sh"
 parts=("$@")
 [[ ${#parts[@]} -eq 0 ]] && parts=(quepaxa membership reads entries content bugs traces)
 for part in "${parts[@]}"; do
-  [[ $part =~ ^(quepaxa|membership|reads|entries|content|bugs|traces|cross-check)$ ]] || { echo "unknown part: $part"; exit 2; }
+  [[ $part =~ ^(quepaxa|membership|membership-core|membership-quorum|membership-order|reads|entries|content|bugs|traces|cross-check)$ ]] || { echo "unknown part: $part"; exit 2; }
 done
 runs() { [[ " ${parts[*]} " == *" $1 "* ]]; }
 
@@ -122,11 +122,17 @@ exhaustive_safety_check() {
   return 0
 }
 
-if runs membership; then
-  for cfg in Membership MembershipQuorum MembershipOrder; do
-    exhaustive_safety_check "Membership.tla ($cfg.cfg)" Membership "$cfg" \
-      "$here/Membership.tla" "$here/$cfg.cfg"
-  done
+if runs membership || runs membership-core; then
+  exhaustive_safety_check "Membership.tla (Membership.cfg)" Membership Membership \
+    "$here/Membership.tla" "$here/Membership.cfg"
+fi
+if runs membership || runs membership-quorum; then
+  exhaustive_safety_check "Membership.tla (MembershipQuorum.cfg)" Membership MembershipQuorum \
+    "$here/Membership.tla" "$here/MembershipQuorum.cfg"
+fi
+if runs membership || runs membership-order; then
+  exhaustive_safety_check "Membership.tla (MembershipOrder.cfg)" Membership MembershipOrder \
+    "$here/Membership.tla" "$here/MembershipOrder.cfg"
 fi
 
 if runs reads; then

@@ -367,3 +367,86 @@ fn on_fetch_validates_slot_bounds_nonempty_ids_and_metrics() {
     r.on_fetch(NodeId(1), Slot(MAX_SLOT + 1), alloc::vec![id]);
     assert_eq!((r.metrics().fetches_served, r.metrics().messages_rejected), (2, 3));
 }
+
+#[test]
+fn submit_exact_outstanding_bytes_cap_and_park_request_window_and_prune() {
+    let members = vec![NodeId(0), NodeId(1), NodeId(2)];
+    let mut cfg = Config::new([3; 16], NodeId(0), members, [9; 32]);
+    cfg.max_batch_bytes = 64;
+    cfg.max_outstanding_bytes = Some(64);
+    let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    let Action::Persist { id, .. } = out.pop().unwrap() else { panic!("expected Persist") };
+    r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
+    r.poll_actions(&mut out);
+
+    // Each 7-byte payload has weight 25 + 7 = 32; two hit exact cap 64, third is Busy.
+    assert!(r.propose(Timestamp(1), Bytes::from_static(b"1234567")).is_ok());
+    r.poll_actions(&mut out);
+    assert!(r.propose(Timestamp(1), Bytes::from_static(b"abcdefg")).is_ok());
+    r.poll_actions(&mut out);
+    assert_eq!(r.propose(Timestamp(1), Bytes::from_static(b"x")), Err(crate::api::Error::Busy));
+
+    // park_request rejects out-of-window slots (>= committed + 4 * window).
+    let mut r2 = super::tests::replica_as(1);
+    let (d1, b1) = dummy_data(10);
+    let (d2, b2) = dummy_data(11);
+    let mk_ref_prop = |id: DataId, bytes: &Bytes, seq: u64| {
+        let r_ref = crate::batch::Ref { id, len: bytes.len() as u32, crc: crate::crc::crc32c(bytes) };
+        let value = batch::encode_pieces(&[batch::Piece::Ref(r_ref)]);
+        (
+            crate::proposal::Proposal {
+                priority: 1,
+                key: crate::proposal::ValueKey { origin: NodeId(0), incarnation: 1, seq },
+                value,
+            },
+            r_ref,
+        )
+    };
+    let (p_far, ref_far) = mk_ref_prop(d1, &b1, 10);
+    r2.park_request(Slot(4 * r2.window()), NodeId(0), 4, p_far.clone(), &[ref_far]);
+    assert_eq!(r2.metrics().parked_requests, 0);
+
+    // prune_parked_below drops slots strictly below committed and retains slots >= committed.
+    let (p_keep, ref_keep) = mk_ref_prop(d2, &b2, 11);
+    r2.park_request(Slot(1), NodeId(0), 4, p_far.clone(), &[ref_far]);
+    r2.park_request(Slot(2), NodeId(0), 4, p_keep.clone(), &[ref_keep]);
+    assert!(r2.custody.parked_value(Slot(1), p_far.key).is_some());
+    assert!(r2.custody.parked_value(Slot(2), p_keep.key).is_some());
+    r2.custody.prune_parked_below(2, |_| false);
+    assert!(r2.custody.parked_value(Slot(1), p_far.key).is_none());
+    assert!(r2.custody.parked_value(Slot(2), p_keep.key).is_some());
+}
+
+#[test]
+fn pacing_seeding_clear_and_window_policy_tuner_reset() {
+    let mut p = super::pacing::Pacing::default();
+    assert!(p.can_seed_rtt());
+    p.seed(5_000);
+    assert!(p.can_seed_rtt());
+    assert!(p.is_rtt_seeded());
+    p.note_request_rtt(1_000, false, 10_000, 100_000);
+    assert!(!p.can_seed_rtt(), "observed RTT must block further seeding");
+    let observed = p.request_rtt();
+    assert_eq!(observed, Some(4_500));
+    p.seed(50_000);
+    assert_eq!(p.request_rtt(), observed);
+    assert!(!p.is_rtt_seeded());
+
+    p.note_slot_started(Timestamp(42));
+    assert_eq!(p.last_slot_started(), Some(Timestamp(42)));
+    p.clear_slot_started();
+    assert_eq!(p.last_slot_started(), None);
+
+    let fixed = super::window::WindowPolicy::new(8, 1024, false, Timestamp(0));
+    assert!(fixed.tuner().is_none());
+
+    let mut tuned = super::window::WindowPolicy::new(8, 1024, true, Timestamp(0));
+    assert!(tuned.tuner().is_some());
+    tuned.set_active(4, Timestamp(10));
+    assert_eq!(tuned.active(), 4);
+    tuned.reset_on_lost_lead(Timestamp(20));
+    assert_eq!(tuned.active(), 1);
+    assert_eq!(tuned.tuner().unwrap().current(), 1);
+}
