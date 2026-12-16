@@ -9,8 +9,10 @@ use core::num::NonZeroU64;
 use super::gate::Gate;
 use super::log_state::{LogState, RecoveredLog};
 use super::reservation::Reservation;
-use super::{Replica, custody, entries, follow, placement, reads, recovery, retire, watch};
-use crate::api::{Config, Error, Metrics, ValidatedConfig};
+use super::{
+    Replica, WindowPolicy, custody, entries, follow, pacing, placement, reads, recovery, retire, watch,
+};
+use crate::api::{Config, ConfigError, Error, Metrics, ValidatedConfig};
 use crate::batch;
 use crate::codec::WireCtx;
 use crate::content::Store;
@@ -104,7 +106,7 @@ impl Replica {
     pub fn new(cfg: Config, durable: impl IntoIterator<Item = Bytes>, now: Timestamp) -> Result<Self, Error> {
         let mut durable = durable.into_iter().peekable();
         if durable.peek().is_none() {
-            return Err(Error::InvalidConfig("durable state is empty; use Replica::bootstrap"));
+            return Err(Error::InvalidConfig(ConfigError::EmptyDurable));
         }
         Self::init_with_durable(cfg, durable, now)
     }
@@ -139,7 +141,7 @@ impl Replica {
             r.seen.entry(slot).or_insert(now);
         }
         r.emit_commits();
-        if r.cfg.placement {
+        if r.cfg.has_placement() {
             r.restart_placement_hold();
         }
         // After a restart, ask every known replica where the log is: one that was away, even
@@ -158,8 +160,8 @@ impl Replica {
     ///
     /// Preserves `next = through + 1` and commit deduplication state while resetting the
     /// leader schedule to `epoch = 0` under `new_cfg.leaders()`. Emits an atomic
-    /// [`Action::Persist`](crate::Action::Persist) with `replace: true` containing the new
-    /// incarnation and compacted core state.
+    /// [`Action::Persist`](crate::Action::Persist) with [`PersistMode::Replace`](crate::PersistMode::Replace)
+    /// containing the new incarnation and compacted core state.
     ///
     /// # Split Initialization Patterns
     ///
@@ -199,7 +201,7 @@ impl Replica {
             return Err(Error::InvalidCoreState);
         }
         if old_state.cluster_id == new_cfg.as_config().cluster_id {
-            return Err(Error::InvalidConfig("cluster_id must differ from the recovered core_state"));
+            return Err(Error::InvalidConfig(ConfigError::ClusterIdMismatch));
         }
 
         let incarnation =
@@ -229,14 +231,14 @@ impl Replica {
             StartupKind::Fresh,
             now,
         );
-        if r.cfg.placement {
+        if r.cfg.has_placement() {
             r.restart_placement_hold();
         }
         r.gate.checkpoint(alloc::vec![
             Record::Incarnation(incarnation).encode(),
             Record::Compacted { through, core_state: new_core_state }.encode(),
         ]);
-        if r.outside() && r.cfg.follow_interval > 0 {
+        if r.outside() && r.cfg.follow_interval_ns().is_some() {
             r.start_follow(false);
         }
         r.flush();
@@ -257,32 +259,31 @@ impl Replica {
         startup: StartupKind,
         now: Timestamp,
     ) -> Self {
-        let cfg = validated_cfg.into_inner();
+        let raw_cfg = validated_cfg.as_config();
         let wire = WireCtx {
-            cluster_id: cfg.wire_cluster_id(),
-            max_message_bytes: cfg.max_message_bytes,
-            max_value_bytes: cfg.max_batch_bytes,
+            cluster_id: raw_cfg.wire_cluster_id(),
+            max_message_bytes: raw_cfg.max_message_bytes,
+            max_value_bytes: raw_cfg.max_batch_bytes,
         };
         let leader = log_state.schedule().leader(Slot(log_state.floor()));
-        let entries = entries::Entries::new(cfg.id, incarnation);
-        let tuner = cfg.tune_in_flight_slots.then(|| {
-            Box::new(crate::pipeline_tuner::PipelineTuner::new(
-                cfg.max_in_flight_slots,
-                cfg.max_batch_bytes,
-                now,
-            ))
-        });
-        let placement = cfg.placement.then(|| Box::new(placement::Placement::new(now, leader)));
+        let entries = entries::Entries::new(raw_cfg.id, incarnation);
+        let window = WindowPolicy::new(
+            raw_cfg.max_in_flight_slots,
+            raw_cfg.max_batch_bytes,
+            raw_cfg.tune_in_flight_slots,
+            now,
+        );
+        let placement =
+            validated_cfg.has_placement().then(|| Box::new(placement::Placement::new(now, leader)));
         let seeded: BTreeMap<_, _> = log_state.dedup().max_incarnations().collect();
         let peer_incarnations = (!seeded.is_empty()).then(|| Box::new(super::PeerIncarnations(seeded)));
-        let in_flight_slots = tuner.as_ref().map_or(cfg.max_in_flight_slots, |t| t.current());
-        let metrics = Metrics { in_flight_slots: u64::from(in_flight_slots), ..Metrics::default() };
+        let metrics = Metrics { in_flight_slots: u64::from(window.active()), ..Metrics::default() };
 
         Self {
-            me: cfg.id,
+            me: raw_cfg.id,
             wire,
-            rng: ChaCha20::new(cfg.seed),
-            cfg,
+            rng: ChaCha20::new(raw_cfg.seed),
+            cfg: validated_cfg,
             incarnation,
             now,
             phase: recovery::Phase::start(matches!(startup, StartupKind::Restarted), now),
@@ -296,18 +297,13 @@ impl Replica {
             catch_up: recovery::CatchUp::default(),
             follow: follow::Follow::default(),
             custody: custody::Custody::new(content),
-            in_flight_slots,
-            tuner,
+            window,
             proposers: BTreeMap::new(),
             entries,
             watch: watch::Watch::default(),
             placement,
             reads: reads::Reads::default(),
-            commit_latency: None,
-            request_rtt: None,
-            request_rtt_seeded: false,
-            last_committed_at: None,
-            last_slot_started: None,
+            pacing: pacing::Pacing::default(),
             next_proposal: 0,
             next_alloc,
             reservation,

@@ -27,8 +27,8 @@ fn drive_cluster(rs: &mut [Replica], disks: &mut [Vec<Bytes>], now: Timestamp) -
         for (i, r) in rs.iter_mut().enumerate() {
             for a in drain(r) {
                 match a {
-                    Action::Persist { id, records, then, replace } => {
-                        if replace {
+                    Action::Persist { id, records, then, mode } => {
+                        if mode.is_replace() {
                             disks[i].clear();
                         }
                         disks[i].extend(records.into_iter().map(Frame::into_bytes));
@@ -64,8 +64,8 @@ fn settle_one(r: &mut Replica, disk: &mut Vec<Bytes>, now: Timestamp) -> Vec<Act
         let mut acks = Vec::new();
         for a in pending.drain(..) {
             match a {
-                Action::Persist { id, records, replace, .. } => {
-                    if replace {
+                Action::Persist { id, records, mode, .. } => {
+                    if mode.is_replace() {
                         disk.clear();
                     }
                     disk.extend(records.into_iter().map(Frame::into_bytes));
@@ -122,8 +122,8 @@ fn split_pattern_a_starts_fresh_child_at_slot_zero_despite_parent_emit_skew() {
     while !two_only.is_empty() || !q.is_empty() {
         for (i, a) in two_only.drain(..) {
             match a {
-                Action::Persist { id, records, then, replace } => {
-                    if replace {
+                Action::Persist { id, records, then, mode } => {
+                    if mode.is_replace() {
                         p_disks[i].clear();
                     }
                     p_disks[i].extend(records.into_iter().map(Frame::into_bytes));
@@ -260,7 +260,7 @@ fn merge_three_phase_drain_and_single_node_retirement() {
     // Empty `members` reconfiguration is always rejected; merge uses drain + read_barrier instead.
     assert!(matches!(
         src[0].propose_reconfiguration(T1, Vec::new(), Vec::new()),
-        Err(Error::InvalidConfig(_))
+        Err(Error::InvalidMembership(_))
     ));
 
     // Phase 1: source commits local & forwarded writes, then caller pauses new proposals and drains.
@@ -356,8 +356,8 @@ fn install_snapshot_resolves_covered_app_reconfigure_and_read_barrier() {
                         q: &mut std::collections::VecDeque<(usize, Input)>| {
         for a in actions {
             match a {
-                Action::Persist { id, records, then, replace } => {
-                    if replace {
+                Action::Persist { id, records, then, mode } => {
+                    if mode.is_replace() {
                         disk.clear();
                     }
                     disk.extend(records.into_iter().map(Frame::into_bytes));

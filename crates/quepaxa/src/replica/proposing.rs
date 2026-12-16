@@ -79,7 +79,6 @@ impl Replica {
                 {
                     self.note_request_rtt(self.now.0.saturating_sub(sent_at.0), resent);
                 }
-                #[cfg(quepaxa_model)]
                 self.log_state.record_decided_step(slot, &p, req_step);
                 self.learn(slot, p, true, Some(from), true);
             }
@@ -207,11 +206,12 @@ impl Replica {
     }
 
     pub(super) fn forward_cap(&self) -> usize {
-        (self.cfg.max_outstanding_proposals as usize).saturating_mul(self.log_state.committed_members().len())
+        (self.cfg.as_config().max_outstanding_proposals as usize)
+            .saturating_mul(self.log_state.committed_members().len())
     }
 
     pub(super) fn forward_bytes_cap(&self) -> usize {
-        self.cfg.outstanding_bytes_cap()
+        self.cfg.as_config().outstanding_bytes_cap()
     }
 
     /// Starts as many slots as the window allows, after handing entries to the target if
@@ -256,7 +256,7 @@ impl Replica {
             // A batch is cut only for a slot it can take: one cut and left waiting would be
             // proposed later in someone else's slots.
             let Some(slot) = self.free_slot() else { break };
-            let max = self.cfg.max_batch_bytes as usize;
+            let max = self.cfg.as_config().max_batch_bytes as usize;
             let (seq, saturated) = match self.entries.waiting() {
                 Some(seq) => (seq, false),
                 None => {
@@ -279,7 +279,7 @@ impl Replica {
                 && direct
                 && batch == crate::schedule::BatchKind::Normal
                 && (self.proposers.len() as u64) >= cap
-                && let Some(w) = self.tuner.as_mut().and_then(|t| t.on_saturated(self.now))
+                && let Some(w) = self.window.tuner_mut().and_then(|t| t.on_saturated(self.now))
             {
                 self.apply_tuned_w(w);
                 cap = self.driving_window(as_leader);
@@ -291,10 +291,9 @@ impl Replica {
     /// Application chunks larger than `inline_batch_bytes` go to every member as `Data`, and
     /// travel in `Forward` as compact `Ref` items; control entries stay inline.
     fn forward_pending(&mut self, direct: bool) {
-        if !direct
-            && self.forward_flush_at().is_some()
-            && !self.entries.pending_urgent(self.cfg.max_batch_bytes as usize)
-        {
+        let cfg = self.cfg.as_config();
+        let max = cfg.max_batch_bytes as usize;
+        if !direct && self.forward_flush_at().is_some() && !self.entries.pending_urgent(max) {
             return;
         }
         let pieces = self.entries.route(direct, self.now, self.log_state.dedup());
@@ -305,7 +304,7 @@ impl Replica {
             pieces.iter().filter_map(|p| if let Piece::Ref(r) = *p { Some(r.id) } else { None }).collect();
         let leader = self.target();
         self.watch.note_forwarded(leader, self.now);
-        let (me, inc, max) = (self.me, self.incarnation, self.cfg.max_batch_bytes as usize);
+        let (me, inc, inline_bytes) = (self.me, self.incarnation, cfg.inline_batch_bytes);
         let own_ids = |ps: &[Piece]| -> Vec<_> {
             ps.iter()
                 .filter_map(|p| match p {
@@ -322,7 +321,7 @@ impl Replica {
                 this.send_forward(leader, &ps, ids, Vec::new());
             }
         };
-        if self.cfg.inline_batch_bytes >= self.cfg.max_batch_bytes {
+        if inline_bytes as usize >= max {
             for p in pieces {
                 if !chunk.fits(&p) {
                     flush_inline(self, &mut chunk);
@@ -382,12 +381,8 @@ impl Replica {
     /// a slot go to the new leader, instead of being proposed later in its slots.
     pub(super) fn hand_on_unstarted(&mut self) {
         self.entries.lost_lead(self.log_state.dedup());
-        self.last_slot_started = None;
-        if let Some(t) = &mut self.tuner {
-            t.reset(1, self.now);
-            self.in_flight_slots = 1;
-            self.metrics.in_flight_slots = 1;
-        }
+        self.pacing.clear_slot_started();
+        self.window.reset_on_lost_lead(self.now);
     }
 
     /// A local batch lost its slot. The leader, or a follower that suspects it (`watch.rs`),
@@ -402,7 +397,7 @@ impl Replica {
     pub(super) fn lost_slot(&mut self, seq: u64, winner: NodeId, started: Timestamp) {
         if self.proposes_directly() {
             self.entries.lost_slot_kept(seq);
-            if let Some(w) = self.tuner.as_mut().and_then(|t| t.on_distress(self.now)) {
+            if let Some(w) = self.window.tuner_mut().and_then(|t| t.on_distress(self.now)) {
                 self.apply_tuned_w(w);
             }
             return;
@@ -469,7 +464,7 @@ impl Replica {
             },
         );
         if self.leads_now() && self.proposes_directly() {
-            self.last_slot_started = Some(self.now);
+            self.pacing.note_slot_started(self.now);
         }
         self.send_requests(slot, false);
     }

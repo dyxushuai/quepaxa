@@ -8,30 +8,31 @@ key-range metadata in the consensus log engine.
 
 1. **Propose split barrier.** Call [`MultiShard::begin_split`](crate::MultiShard::begin_split) on
    `parent` with a `child` [`GroupId`](crate::GroupId) and opaque `command` bytes. `parent` moves
-   to [`SplitState::Proposed`](crate::SplitState::Proposed) and rejects concurrent split or merge
-   operations with [`MultiError::LifecycleConflict`](crate::MultiError::LifecycleConflict).
-2. **Wait for apply-site readiness.** When `command` commits, `MultiShard` moves `parent` to
-   [`SplitState::Ready`](crate::SplitState::Ready) and emits
+   to proposed split state and rejects concurrent split or merge operations with
+   [`MultiError::LifecycleConflict`](crate::MultiError::LifecycleConflict).
+2. **Wait for apply-site readiness.** When `command` commits, `MultiShard` marks `parent` ready
+   for split completion and emits
    [`MultiAction::SplitReady`](crate::MultiAction::SplitReady) with `split_slot` and `core_state`
    (`Some` iff `parent.emitted_index() == split_slot + 1`). If the barrier drops or the group
    fences, `MultiShard` emits [`MultiAction::SplitAborted`](crate::MultiAction::SplitAborted).
-3. **Create child group.** After applying all slots through `split_slot`, call
-   [`MultiShard::complete_split`](crate::MultiShard::complete_split) with either:
+3. **Create child group.** After applying all slots through `split_slot`:
+   - On the initiating coordinator, extract a typed [`SplitMarker`](crate::SplitMarker) on
+     `parent`'s shard via [`MultiShard::take_split_marker`](crate::MultiShard::take_split_marker) and
+     pass it to
+     [`MultiShard::complete_split_with_marker`](crate::MultiShard::complete_split_with_marker) on
+     `child`'s shard (same-shard or cross-shard).
+   - On non-initiating followers applying the committed split entry from
+     [`MultiAction::Commit`](crate::MultiAction::Commit), call
+     [`MultiShard::complete_split_follower`](crate::MultiShard::complete_split_follower).
+
+   Both completion methods accept either:
    - [`SplitInit::Fresh`](crate::SplitInit::Fresh) (recommended): starts a child log at `Slot(0)`
      seeded from the application snapshot at `split_slot`.
    - [`SplitInit::FromCoreState`](crate::SplitInit::FromCoreState): initializes the child at
      `through + 1` from the parent `core_state` at `split_slot`.
 
-   Followers that did not call `begin_split` call `complete_split` with `parent: None` (or
-   `Some(parent)` when `parent` has `split == None`) when they apply the committed split entry in
-   [`MultiAction::Commit`](crate::MultiAction::Commit). For cross-shard splits where `child` hashes
-   to a different shard, extract a typed [`SplitMarker`](crate::SplitMarker) on the parent shard
-   via [`MultiShard::take_split_marker`](crate::MultiShard::take_split_marker) and pass it to
-   [`MultiShard::complete_split_with_marker`](crate::MultiShard::complete_split_with_marker) on
-   the child shard instead of calling `cancel_split`.
-   [`MultiShard::cancel_split`](crate::MultiShard::cancel_split) only clears `None` or
-   [`SplitState::Ready`](crate::SplitState::Ready) and rejects in-flight
-   [`SplitState::Proposed`](crate::SplitState::Proposed) splits with
+   [`MultiShard::cancel_split`](crate::MultiShard::cancel_split) only clears idle or ready split
+   states and rejects in-flight proposed splits or active merges with
    [`MultiError::InvalidLifecycleState`](crate::MultiError::InvalidLifecycleState).
 
 Call [`balanced_leader_order`](crate::balanced_leader_order) when building `child_spec.config` so
@@ -47,7 +48,7 @@ initial preferred leaders rotate across nodes by `group.0 % members.len()`.
    all new proposals with [`MultiError::GroupMerging`](crate::MultiError::GroupMerging).
 2. **Wait for read barrier (`DrainingBarrier`).** Once pre-existing in-flight proposals settle,
    `MultiShard` submits a linearizable `read_barrier` on `source`. When it resolves, `source`
-   enters [`MergeState::DrainReady`](crate::MergeState::DrainReady) and emits
+   enters merge drain-ready state and emits
    [`MultiAction::MergeDrainReady`](crate::MultiAction::MergeDrainReady). If the barrier drops or
    storage fails, `MultiShard` emits [`MultiAction::MergeAborted`](crate::MultiAction::MergeAborted).
    [`MultiShard::cancel_merge`](crate::MultiShard::cancel_merge) clears the drain and restores
@@ -122,9 +123,10 @@ let (split_slot, core_state) = split_actions
     .ok_or(MultiError::InvalidLifecycleState(parent))?;
 
 let child_cfg = Config::new(child.to_cluster_id(), NodeId(0), members.to_vec(), [11; 32]);
-shard.complete_split(
+let marker = shard.take_split_marker(parent, child)?;
+shard.complete_split_with_marker(
     Timestamp(4),
-    Some(parent),
+    &marker,
     GroupSpec::new(child, child_cfg.clone()),
     SplitInit::FromCoreState {
         through: split_slot,

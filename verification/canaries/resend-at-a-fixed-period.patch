@@ -1,13 +1,13 @@
-diff --git a/crates/quepaxa/src/replica/proposing_timers.rs b/crates/quepaxa/src/replica/proposing_timers.rs
---- a/crates/quepaxa/src/replica/proposing_timers.rs
-+++ b/crates/quepaxa/src/replica/proposing_timers.rs
-@@ -36,7 +36,8 @@
-     pub(in crate::replica) fn resend_wait(&self, resent: Option<u32>) -> u64 {
-         let retransmit = self.cfg.retransmit_interval;
-         let floor = self.request_rtt.map_or(retransmit, |rtt| rtt.saturating_mul(2).max(retransmit));
+diff --git a/crates/quepaxa/src/replica/pacing.rs b/crates/quepaxa/src/replica/pacing.rs
+--- a/crates/quepaxa/src/replica/pacing.rs
++++ b/crates/quepaxa/src/replica/pacing.rs
+@@ -127,7 +127,8 @@
+         let floor = self
+             .request_rtt
+             .get()
+             .map_or(retransmit_interval, |rtt| rtt.saturating_mul(2).max(retransmit_interval));
 -        let wait = resent.map_or(floor, |k| floor.saturating_mul(1 << (k.min(31) + 1)));
 +        let _ = resent;
 +        let wait = floor;
-         wait.min(self.cfg.hedge_max.max(floor))
+         wait.min(hedge_max.max(floor))
      }
- 

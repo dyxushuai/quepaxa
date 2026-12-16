@@ -53,7 +53,7 @@ fn group_persist(group: u64, persist_id: u64, replace: bool, payloads: &[&[u8]])
     GroupPersist {
         group: GroupId(group),
         persist_id: PersistId(persist_id),
-        replace,
+        mode: if replace { quepaxa::PersistMode::Replace } else { quepaxa::PersistMode::Append },
         records: payloads.iter().map(|p| frame(p)).collect(),
     }
 }
@@ -227,7 +227,7 @@ fn segment_gc_relocates_over_1000_idle_groups_and_recovers_cleanly() {
                 GroupPersist {
                     group: GroupId(g),
                     persist_id: PersistId(1),
-                    replace: false,
+                    mode: quepaxa::PersistMode::Append,
                     records: vec![frame(tag.as_bytes())],
                 }
             })

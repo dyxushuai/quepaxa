@@ -10,7 +10,7 @@ use crate::types::GroupId;
 /// Per-parent online split state machine (`FR-M11`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(quepaxa_model, derive(Hash))]
-pub enum SplitState {
+pub(crate) enum SplitState {
     /// Split barrier command has been proposed in the parent log; waiting to commit/apply.
     Proposed {
         /// Child group being split out.
@@ -18,7 +18,7 @@ pub enum SplitState {
         /// Proposal id of the parent split command.
         barrier_id: ProposalId,
     },
-    /// Split command committed and applied at `split_slot`; ready for `complete_split`.
+    /// Split command committed and applied at `split_slot`; ready for `take_split_marker`.
     Ready {
         /// Child group to initialize.
         child: GroupId,
@@ -32,7 +32,7 @@ pub enum SplitState {
 /// Three-phase per-source merge drain state machine (`FR-M12`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(quepaxa_model, derive(Hash))]
-pub enum MergeState {
+pub(crate) enum MergeState {
     /// Phase 1: new proposals rejected (`GroupMerging`); draining prior in-flight proposals.
     DrainingProposals {
         /// Target group absorbing the source range.
@@ -54,8 +54,35 @@ pub enum MergeState {
     },
 }
 
-/// Typed completion marker extracted from a parent group in [`SplitState::Ready`] via
-/// [`crate::MultiShard::take_split_marker`] for cross-shard child group creation.
+/// Unified per-group split/merge lifecycle state machine (`FR-M11`, `FR-M12`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(quepaxa_model, derive(Hash))]
+pub(crate) enum GroupLifecycle {
+    /// No active split or merge operation on this group.
+    #[default]
+    Idle,
+    /// Active online split barrier or ready marker on this parent group.
+    Split(SplitState),
+    /// Active three-phase merge drain on this source group.
+    Merge(MergeState),
+}
+
+impl GroupLifecycle {
+    /// Whether no split or merge operation is currently active.
+    #[must_use]
+    pub(crate) const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    /// Whether a merge drain is currently active on this group.
+    #[must_use]
+    pub(crate) const fn is_merging(&self) -> bool {
+        matches!(self, Self::Merge(_))
+    }
+}
+
+/// Typed completion marker extracted from a parent group once its split barrier commits via
+/// [`crate::MultiShard::take_split_marker`] for child group creation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(quepaxa_model, derive(Hash))]
 #[must_use]

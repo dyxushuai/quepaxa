@@ -35,7 +35,7 @@ On restart, omit `--bootstrap` so replicas recover durable records and refuse em
 ### Multi-group, admin isolation, and transport security
 
 - **Multi-group sharded mode:** Pass `--shards S --groups G` (without `--etcd`, which is single-group only). Clients can target keys directly or prefix commands with `@<gid>`, and admins can run `SPLIT <parent> <child> <key> <ids>` and `MERGE <source> <target>`.
-- **Admin isolation:** `RECONFIGURE`, `LEADERS`, `SPLIT`, and `MERGE` are disabled on `--client` by default. Bind a private `--admin-listen ADDR` or require `--admin-token SECRET` (`AUTH SECRET` on the line connection).
+- **Admin isolation:** `RECONFIGURE`, `LEADERS`, `SPLIT`, and `MERGE` are disabled on `--client` by default unless `--admin-token SECRET` is configured without `--admin-listen`. For production, bind `--admin-listen ADDR` to a private/loopback interface AND require `--admin-token SECRET` (`AUTH SECRET` on the line connection; non-loopback `--admin-listen` without `--admin-token` is refused unless `--allow-unauthenticated-admin` is explicitly passed).
 - **mTLS and QUIC:** Pass `--tls-ca`, `--tls-cert`, and `--tls-key` where each leaf certificate carries SAN URI `urn:quepaxa:node:<id>`. Add `--transport quic` for stream-isolated QUIC (QUIC requires mTLS). For local development only, build with `--features insecure-dev-tls` and pass `--tls-self-signed`.
 - **Optional Cargo features:** `io-uring` (Linux `io_uring` WAL backend with automatic vectored fallback), `shuttle` (deterministic concurrency testing), and `insecure-dev-tls` (dev-only shared CA).
 

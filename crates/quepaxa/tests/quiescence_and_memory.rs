@@ -7,8 +7,10 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use common::{T0, drain};
+use core::time::Duration;
 use quepaxa::{
-    Action, Config, DropReason, Frame, Input, NodeId, Outbound, OutboundClass, Replica, Slot, Timestamp,
+    Action, Config, DropReason, Frame, Input, NodeId, Outbound, OutboundClass, PlacementConfig, Replica,
+    RttSource, Slot, Timestamp,
 };
 
 const MS: u64 = 1_000_000;
@@ -30,8 +32,8 @@ fn drive_cluster(rs: &mut [Replica], disks: &mut [Vec<Bytes>], now: Timestamp) -
         for (i, r) in rs.iter_mut().enumerate() {
             for a in drain(r) {
                 match a {
-                    Action::Persist { id, records, then, replace } => {
-                        if replace {
+                    Action::Persist { id, records, then, mode } => {
+                        if mode.is_replace() {
                             disks[i].clear();
                         }
                         disks[i].extend(records.into_iter().map(Frame::into_bytes));
@@ -67,8 +69,8 @@ fn ack_all_persists(r: &mut Replica, disk: &mut Vec<Bytes>, now: Timestamp) -> V
         let mut acks = Vec::new();
         for a in pending.drain(..) {
             match a {
-                Action::Persist { id, records, replace, .. } => {
-                    if replace {
+                Action::Persist { id, records, mode, .. } => {
+                    if mode.is_replace() {
                         disk.clear();
                     }
                     disk.extend(records.into_iter().map(Frame::into_bytes));
@@ -197,7 +199,7 @@ fn is_idle_handles_placement_cooldown_observer_polling_and_storage_failure() {
         .iter()
         .map(|&id| {
             let mut cfg = mk_cfg(*b"idle-place-00004", id, &members);
-            cfg.placement = true;
+            cfg.placement = Some(PlacementConfig::default());
             Replica::bootstrap(cfg, T0).unwrap()
         })
         .collect();
@@ -235,7 +237,7 @@ fn is_idle_handles_placement_cooldown_observer_polling_and_storage_failure() {
 
     // Active non-voting observer polling keeps `is_idle() == false` and `next_deadline().is_some()`.
     let mut obs_cfg = mk_cfg(*b"idle-place-00004", 10, &members);
-    obs_cfg.follow_interval = 50 * MS;
+    obs_cfg.follow_interval = Some(Duration::from_millis(50));
     let mut obs = Replica::bootstrap(obs_cfg, T0).unwrap();
     let mut obs_disk = Vec::new();
     ack_all_persists(&mut obs, &mut obs_disk, T0);
@@ -249,14 +251,14 @@ fn is_idle_handles_placement_cooldown_observer_polling_and_storage_failure() {
     assert!(f.is_idle());
     f.propose(Timestamp(10 * MS), Bytes::from_static(b"in-flight")).unwrap();
     let actions = drain(&mut f);
-    let pid = actions
+    let _pid = actions
         .iter()
         .find_map(|a| match a {
             Action::Persist { id, .. } => Some(*id),
             _ => None,
         })
         .expect("propose must emit Persist");
-    f.handle(Timestamp(11 * MS), Input::StorageFailed(pid)).unwrap();
+    f.handle(Timestamp(11 * MS), Input::StorageFailed).unwrap();
     assert!(!f.is_idle());
     assert_eq!(f.next_deadline(), None);
     let dropped = drain(&mut f);
@@ -276,8 +278,9 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
             .iter()
             .map(|&id| {
                 let mut cfg = mk_cfg(*b"rtt-probe-000006", id, &members);
-                cfg.placement = true;
-                cfg.probe_peer_rtt = probe_peer_rtt;
+                let mut placement = PlacementConfig::default();
+                placement.rtt_source = if probe_peer_rtt { RttSource::Probe } else { RttSource::Injected };
+                cfg.placement = Some(placement);
                 Replica::bootstrap(cfg, T0).unwrap()
             })
             .collect();
@@ -307,8 +310,9 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
     // note_peer_rtt updates members() RTT, ignores stale timestamps/self/fenced, and does not
     // fail with Error::NotDrained while actions are pending.
     let mut cfg = mk_cfg(*b"rtt-inject-00007", 0, &members);
-    cfg.placement = true;
-    cfg.probe_peer_rtt = false;
+    let mut placement = PlacementConfig::default();
+    placement.rtt_source = RttSource::Injected;
+    cfg.placement = Some(placement);
     let mut r = Replica::bootstrap(cfg, T0).unwrap();
     let mut d = Vec::new();
     ack_all_persists(&mut r, &mut d, T0);
@@ -334,14 +338,14 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
 
     // Fenced replica ignores note_peer_rtt.
     r.propose(Timestamp(15 * SEC), Bytes::from_static(b"to-fence")).unwrap();
-    let pid = drain(&mut r)
+    let _pid = drain(&mut r)
         .into_iter()
         .find_map(|a| match a {
             Action::Persist { id, .. } => Some(id),
             _ => None,
         })
         .unwrap();
-    r.handle(Timestamp(15 * SEC), Input::StorageFailed(pid)).unwrap();
+    r.handle(Timestamp(15 * SEC), Input::StorageFailed).unwrap();
     drain(&mut r);
     r.note_peer_rtt(Timestamp(16 * SEC), NodeId(2), 12 * MS);
     assert_eq!(rtt_of(&r.members(), 2), None);
@@ -350,10 +354,11 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
     let five = [0u32, 1, 2, 3, 4];
     let make_five_node = |placement: bool| -> Replica {
         let mut c = mk_cfg(*b"rtt-quorum-00008", 0, &five);
-        c.placement = placement;
-        c.probe_peer_rtt = false;
-        c.retransmit_interval = 10 * MS;
-        c.hedge_max = SEC;
+        let mut p = PlacementConfig::default();
+        p.rtt_source = RttSource::Injected;
+        c.placement = placement.then_some(p);
+        c.retransmit_interval = Duration::from_millis(10);
+        c.hedge_max = Duration::from_secs(1);
         let mut rep = Replica::bootstrap(c, T0).unwrap();
         let mut disk = Vec::new();
         ack_all_persists(&mut rep, &mut disk, T0);
@@ -405,17 +410,17 @@ fn note_peer_rtt_and_probe_peer_rtt_disabled_behavior() {
 fn replica_and_public_api_type_sizes_stay_bounded() {
     #[cfg(not(quepaxa_model))]
     assert!(
-        core::mem::size_of::<Replica>() <= 2496,
-        "Replica size {} exceeded 2496-byte budget",
+        core::mem::size_of::<Replica>() <= 2560,
+        "Replica size {} exceeded 2560-byte budget",
         core::mem::size_of::<Replica>()
     );
     #[cfg(quepaxa_model)]
     assert!(
-        core::mem::size_of::<Replica>() <= 2624,
-        "Replica (model) size {} exceeded 2624-byte budget",
+        core::mem::size_of::<Replica>() <= 2688,
+        "Replica (model) size {} exceeded 2688-byte budget",
         core::mem::size_of::<Replica>()
     );
-    assert!(core::mem::size_of::<Config>() <= 192, "Config size: {}", core::mem::size_of::<Config>());
+    assert!(core::mem::size_of::<Config>() <= 256, "Config size: {}", core::mem::size_of::<Config>());
     assert!(core::mem::size_of::<Action>() <= 96, "Action size: {}", core::mem::size_of::<Action>());
     assert!(core::mem::size_of::<Input>() <= 48, "Input size: {}", core::mem::size_of::<Input>());
     assert!(core::mem::size_of::<Outbound>() <= 80, "Outbound size: {}", core::mem::size_of::<Outbound>());
@@ -424,9 +429,9 @@ fn replica_and_public_api_type_sizes_stay_bounded() {
 #[test]
 fn non_member_note_peer_rtt_does_not_seed_cold_request_rtt() {
     let mut cfg = Config::new([11; 16], NodeId(0), vec![NodeId(0), NodeId(1), NodeId(2)], [12; 32]);
-    cfg.placement = false;
-    cfg.retransmit_interval = 100 * MS;
-    cfg.hedge_max = SEC;
+    cfg.placement = None;
+    cfg.retransmit_interval = Duration::from_millis(100);
+    cfg.hedge_max = Duration::from_secs(1);
     let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut disk = Vec::new();
     ack_all_persists(&mut r, &mut disk, Timestamp(0));

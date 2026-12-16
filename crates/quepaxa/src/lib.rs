@@ -111,6 +111,7 @@ pub mod guide;
 #[doc(hidden)]
 pub mod inspect;
 mod pipeline_tuner;
+mod probe;
 mod proposal;
 mod proposer;
 mod recorder;
@@ -118,11 +119,14 @@ mod replica;
 mod rng;
 mod schedule;
 #[cfg(test)]
-mod slot_sim;
+mod slot_sim_tests;
 mod types;
 mod wire;
 
-pub use api::{Action, Config, DropReason, Error, Input, MemberView, Metrics, Outbound, OutboundClass};
+pub use api::{
+    Action, Config, ConfigError, DropReason, Error, Input, MemberView, MembershipError, Metrics, Outbound,
+    OutboundClass, PersistMode, PlacementConfig, RttSource,
+};
 pub use batch::Entry;
 pub use codec::{PacketHeader, peek_header};
 pub use frame::Frame;
@@ -133,16 +137,21 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Replica>();
     assert_send_sync::<Config>();
+    assert_send_sync::<PlacementConfig>();
+    assert_send_sync::<RttSource>();
     assert_send_sync::<Input>();
     assert_send_sync::<Outbound>();
     assert_send_sync::<OutboundClass>();
     assert_send_sync::<Frame>();
     assert_send_sync::<PacketHeader>();
     assert_send_sync::<Action>();
+    assert_send_sync::<PersistMode>();
     assert_send_sync::<DropReason>();
     assert_send_sync::<MemberView>();
     assert_send_sync::<Metrics>();
     assert_send_sync::<Error>();
+    assert_send_sync::<ConfigError>();
+    assert_send_sync::<MembershipError>();
     assert_send_sync::<Entry>();
     assert_send_sync::<NodeId>();
     assert_send_sync::<Slot>();

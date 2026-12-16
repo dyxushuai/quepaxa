@@ -46,8 +46,8 @@ fn settle(r: &mut Replica, disk: &mut Vec<Bytes>) -> Vec<Bytes> {
     while !actions.is_empty() {
         for action in std::mem::take(&mut actions) {
             match action {
-                Action::Persist { id, records, replace, .. } => {
-                    if replace { disk.clear(); }
+                Action::Persist { id, records, mode, .. } => {
+                    if mode.is_replace() { disk.clear(); }
                     disk.extend(records.into_iter().map(Frame::into_bytes));
                     r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
                 }

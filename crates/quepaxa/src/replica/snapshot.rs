@@ -25,14 +25,15 @@ impl Replica {
     /// the commits already returned by [`Replica::poll_actions`]; take it after applying them.
     #[must_use]
     pub fn core_state(&self) -> Bytes {
-        self.log_state.core_state(self.cfg.cluster_id, self.cfg.leaders())
+        let cfg = self.cfg.as_config();
+        self.log_state.core_state(cfg.cluster_id, cfg.leaders())
     }
 
     /// Discards log state up to and including `through`, which the application has
     /// durably snapshotted together with `core_state` (taken right after applying slot
     /// `through`).
     ///
-    /// The replica then emits a checkpoint: an [`Action::Persist`] with `replace: true`
+    /// The replica then emits a checkpoint: an [`Action::Persist`] with [`PersistMode::Replace`](crate::PersistMode::Replace)
     /// that rewrites its durable records without the covered slots. Older or repeated
     /// compactions are ignored. See [`guide::snapshots`](crate::guide::snapshots).
     ///
@@ -48,13 +49,10 @@ impl Replica {
         if self.phase.fenced() {
             return Err(Error::Fenced);
         }
-        if let Some(next) = self.log_state.compact(
-            through,
-            core_state,
-            &self.cfg.members,
-            &self.cfg.leaders(),
-            self.cfg.cluster_id,
-        )? {
+        let cfg = self.cfg.as_config();
+        if let Some(next) =
+            self.log_state.compact(through, core_state, &cfg.members, &cfg.leaders(), cfg.cluster_id)?
+        {
             self.raise_floor_side_effects(next);
         }
         self.flush();
@@ -77,13 +75,8 @@ impl Replica {
         if self.phase.fenced() {
             return Err(Error::Fenced);
         }
-        self.log_state.can_install_snapshot(
-            through,
-            core_state,
-            &self.cfg.members,
-            &self.cfg.leaders(),
-            self.cfg.cluster_id,
-        )
+        let cfg = self.cfg.as_config();
+        self.log_state.can_install_snapshot(through, core_state, &cfg.members, &cfg.leaders(), cfg.cluster_id)
     }
 
     /// Adopts a snapshot covering slots up to `through`: a peer's, after
@@ -117,12 +110,13 @@ impl Replica {
             return Err(Error::Fenced);
         }
         let direct = self.proposes_directly();
+        let cfg = self.cfg.as_config();
         let Some(installed) = self.log_state.install_snapshot(
             through,
             core_state,
-            &self.cfg.members,
-            &self.cfg.leaders(),
-            self.cfg.cluster_id,
+            &cfg.members,
+            &cfg.leaders(),
+            cfg.cluster_id,
             self.me,
         )?
         else {
@@ -130,11 +124,11 @@ impl Replica {
         };
         if !self.outside() {
             self.follow.stop();
-        } else if self.cfg.follow_interval > 0 {
-            self.follow.arm_if_idle(self.now, self.cfg.follow_interval);
+        } else if let Some(interval) = self.cfg.follow_interval_ns() {
+            self.follow.arm_if_idle(self.now, interval);
         }
         if installed.committed_advanced {
-            self.last_committed_at = Some(self.now);
+            self.pacing.note_committed(self.now);
         }
         if self.placement.is_some() {
             self.restart_placement_hold();
@@ -160,8 +154,7 @@ impl Replica {
             self.actions.push(Action::Committed { id, slot: through });
         }
         self.proposers = self.proposers.split_off(&Slot(installed.next));
-        #[cfg(quepaxa_model)]
-        self.probe_released();
+        self.entries.probe_released();
         self.retain_watch_peers();
         // The snapshot may carry this replica past its last led slot (`advance_committed`).
         if direct && !self.proposes_directly() {
@@ -212,7 +205,7 @@ impl Replica {
         if through.0 < self.log_state.emitted() {
             return;
         }
-        let quiet = self.snapshot_asked.is_none_or(|t| t.after(self.cfg.hedge_max) <= self.now);
+        let quiet = self.snapshot_asked.is_none_or(|t| t.after(self.cfg.hedge_max_ns()) <= self.now);
         if quiet {
             self.snapshot_asked = Some(self.now);
             self.actions.push(Action::SnapshotNeeded { peer: from, through });

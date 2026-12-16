@@ -1,5 +1,6 @@
 //! Local-batch packing, slot lifecycle, pruning, and batch queries for [`Entries`].
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use bytes::Bytes;
 
@@ -8,7 +9,7 @@ use crate::batch::{self, DataId, Piece, Ref};
 use crate::dedup::Dedup;
 use crate::proposal::ValueKey;
 use crate::schedule::BatchKind;
-use crate::types::{Slot, Timestamp};
+use crate::types::{ProposalId, Slot, Timestamp};
 
 impl Entries {
     fn insert_batch(&mut self, seq: u64, b: LocalBatch) {
@@ -258,5 +259,47 @@ impl Entries {
     /// Entries committed: a batch waiting for a slot may hold nothing else.
     pub(in crate::replica) fn dedup_grew(&mut self) {
         self.prune_due |= !self.unslotted.is_empty();
+    }
+
+    /// D1: counts own entries that newly sit both with the target (or on their way to it) and
+    /// in a slotted batch; at the end of every `pump`.
+    #[inline(always)]
+    pub(in crate::replica) fn probe_entries(&mut self) {
+        let (me, inc) = (self.me, self.incarnation);
+        let (batches, pending, forwarded) = (&self.batches, &self.pending, &self.forwarded);
+        self.probes.record_d1(|| {
+            let slotted: BTreeSet<ProposalId> = batches
+                .values()
+                .filter(|b| b.slot.is_some())
+                .flat_map(|b| {
+                    b.entries.iter().filter(|&&(o, n, _)| o == me && n == inc).map(|&(_, _, id)| id)
+                })
+                .collect();
+            let pending_ids = pending.iter().filter_map(|p| match p {
+                Piece::Entry(i) if i.entry.origin == me && i.entry.incarnation == inc => Some(i.entry.id),
+                _ => None,
+            });
+            pending_ids.chain(forwarded.keys().copied()).filter(|id| slotted.contains(id)).collect()
+        });
+    }
+
+    /// D4: entries of batches a snapshot released from their slot that another local batch
+    /// still proposes in a slot.
+    #[inline(always)]
+    pub(in crate::replica) fn probe_released(&mut self) {
+        let batches = &self.batches;
+        self.probes.record_d4(|| {
+            let slotted: BTreeSet<_> = batches
+                .values()
+                .filter(|b| b.slot.is_some())
+                .flat_map(|b| b.entries.iter().copied())
+                .collect();
+            batches
+                .values()
+                .filter(|b| b.slot.is_none())
+                .flat_map(|b| b.entries.iter())
+                .filter(|e| slotted.contains(e))
+                .count() as u64
+        });
     }
 }

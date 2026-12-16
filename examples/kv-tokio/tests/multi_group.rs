@@ -287,14 +287,26 @@ fn multi_group_admin_isolation_split_merge_and_restart() {
     assert_eq!(lines[3], "ERR unauthorized");
     assert!(lines[4].contains("unauthorized"), "{lines:?}");
 
-    // Replicated split on group 1 at key "m", followed by writes on both sides and merge.
+    // Replicated split on group 1 at key "m", followed by scoped writes on both sides and merge.
     assert_eq!(c.admin_retry(0, "SPLIT 1 3 m 0,1,2"), "OK");
     assert_eq!(c.client_retry(0, "@1 PUT a va"), "OK");
     assert_eq!(c.client_retry(1, "@3 PUT z vz"), "OK");
-    assert_eq!(c.client_retry(2, "PUT a2 va2"), "OK");
-    assert_eq!(c.client_retry(0, "PUT z2 vz2"), "OK");
-    assert_eq!(c.client_retry(1, "GET a2"), "VALUE va2");
-    assert_eq!(c.client_retry(2, "GET z2"), "VALUE vz2");
+    assert_eq!(c.client_retry(2, "@1 PUT a2 va2"), "OK");
+    assert_eq!(c.client_retry(0, "@3 PUT z2 vz2"), "OK");
+    assert_eq!(c.client_retry(1, "@1 GET a2"), "VALUE va2");
+    assert_eq!(c.client_retry(2, "@3 GET z2"), "VALUE vz2");
+
+    // H2: while unbounded group 2 overlaps split groups 1/3, unscoped PUT/GET must fail loudly.
+    let ambig_put = c.client_once(0, "PUT ambig v");
+    assert!(
+        ambig_put.starts_with("ERR ambiguous key route"),
+        "expected ambiguous route error on PUT, got: {ambig_put}"
+    );
+    let ambig_get = c.client_once(0, "GET a2");
+    assert!(
+        ambig_get.starts_with("ERR ambiguous key route"),
+        "expected ambiguous route error on GET, got: {ambig_get}"
+    );
 
     assert_eq!(c.admin_retry(0, "MERGE 3 1"), "OK");
     assert_eq!(c.client_retry(0, "@1 GET z"), "VALUE vz");
@@ -320,6 +332,14 @@ fn multi_group_multisplit_range_guards_and_follower_merge_retirement() {
     assert_eq!(c.admin_retry(0, "SPLIT 3 4 z 0,1,2"), "OK");
     assert_eq!(c.client_retry(2, "@4 PUT z vz"), "OK");
 
+    // H2: unscoped PUT/GET route unambiguously across split ranges.
+    assert_eq!(c.client_retry(0, "PUT b vb"), "OK");
+    assert_eq!(c.client_retry(1, "PUT o vo"), "OK");
+    assert_eq!(c.client_retry(2, "PUT zz vzz"), "OK");
+    assert_eq!(c.client_retry(2, "GET b"), "VALUE vb");
+    assert_eq!(c.client_retry(0, "GET o"), "VALUE vo");
+    assert_eq!(c.client_retry(1, "GET zz"), "VALUE vzz");
+
     // Opus H2: out-of-range read returns ERR instead of NONE.
     let bad_read = c.client_once(0, "@1 GET z");
     assert!(bad_read.starts_with("ERR "), "expected ERR for out-of-range read, got: {bad_read}");
@@ -329,6 +349,12 @@ fn multi_group_multisplit_range_guards_and_follower_merge_retirement() {
     assert_eq!(c.client_retry(0, "@1 GET n"), "VALUE vn");
     assert_eq!(c.client_retry(1, "@1 PUT n2 vn2"), "OK");
     assert_eq!(c.client_retry(2, "@4 GET z"), "VALUE vz");
+
+    // H2: unscoped PUT/GET remain unambiguous after MERGE.
+    assert_eq!(c.client_retry(2, "PUT o2 vo2"), "OK");
+    assert_eq!(c.client_retry(0, "GET o2"), "VALUE vo2");
+    assert_eq!(c.client_retry(1, "GET b"), "VALUE vb");
+    assert_eq!(c.client_retry(0, "GET zz"), "VALUE vzz");
 
     // H6: group 1 must still reject writes >= "z" (surviving sibling group 4 owns ["z", None)).
     let bad_write = c.client_once(0, "@1 PUT zz bad");

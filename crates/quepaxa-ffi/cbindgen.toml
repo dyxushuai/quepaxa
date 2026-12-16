@@ -5,7 +5,9 @@ after_includes = """
 // Contract:
 // - Functions return a QPX_* status: 0 ok, positive informational, negative error.
 // - A handle may move between threads, but calls on one handle must not overlap.
-// - Pointers from qpx_poll / qpx_action_* borrow from the handle until its next call.
+// - Pointers from qpx_poll / qpx_action_* borrow from the handle until the next
+//   qpx_poll, any mutating call, or qpx_replica_free (pure queries and repeated
+//   qpx_action_* calls such as qpx_action_record(k) do not invalidate them).
 // - After a mutating call, drain qpx_poll until QPX_EMPTY before the next mutating call.
 // - Execute actions in order. A QPX_ACTION_PERSIST must be durable (after all earlier
 //   ones) before its `then` messages are sent and qpx_persisted is called.

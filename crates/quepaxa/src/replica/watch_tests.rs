@@ -1,7 +1,15 @@
 //! A follower's watch on its leader: suspecting a silent one and proposing directly.
 
+pub(super) use alloc::vec::Vec;
+pub(super) use bytes::Bytes;
+
 use super::tests::{announce, from_peer, proposal, r_wire, replica_as};
 use super::*;
+pub(super) use crate::api::{Action, Input};
+pub(super) use crate::batch::{self};
+pub(super) use crate::codec::{Body, Envelope, Message};
+pub(super) use crate::proposal::Proposal;
+pub(super) use crate::types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
 
 mod forwards;
 mod hedging;
@@ -69,9 +77,9 @@ pub(super) fn forwards_to(out: &[Action], leader: u32) -> usize {
 fn suspecting() -> (Replica, ProposalId) {
     let mut r = replica_as(1);
     let mut out = Vec::new();
-    r.commit_latency = Some(20 * MS);
+    r.pacing.set_commit_latency_for_test(20 * MS);
     r.watch.seed_reply_delay(NodeId(0), 5 * MS);
-    r.cfg.hedge_max = 80 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(80 * MS);
     let id = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(forwards_to(&out, 0), 1);
@@ -87,9 +95,9 @@ fn suspecting() -> (Replica, ProposalId) {
 /// from a forward to the leader's next message.
 fn with_latency(reply_ms: Option<u64>) -> Replica {
     let mut r = replica_as(1);
-    r.cfg.retransmit_interval = 10 * MS;
-    r.cfg.hedge_max = 80 * MS;
-    r.commit_latency = Some(20 * MS);
+    r.cfg.as_config_mut().retransmit_interval = core::time::Duration::from_nanos(10 * MS);
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(80 * MS);
+    r.pacing.set_commit_latency_for_test(20 * MS);
     if let Some(ms) = reply_ms {
         r.watch.seed_reply_delay(NodeId(0), ms * MS);
     }
@@ -101,7 +109,7 @@ fn with_latency(reply_ms: Option<u64>) -> Replica {
 pub(super) fn leader_with_a_stuck_disk() -> (Replica, ProposalId) {
     let mut r = replica_as(0);
     let mut out = Vec::new();
-    r.commit_latency = Some(5 * MS);
+    r.pacing.set_commit_latency_for_test(5 * MS);
     r.watch.assume_usual_disk(MS);
     let id = r.propose(Timestamp(MS), Bytes::from_static(b"own")).unwrap();
     r.poll_actions(&mut out);

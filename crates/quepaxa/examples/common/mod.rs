@@ -230,11 +230,11 @@ impl Cluster {
         self.poll_into(i, &mut queue);
         while let Some(action) = queue.pop_front() {
             match action {
-                Action::Persist { id, records, then, replace } => {
+                Action::Persist { id, records, then, mode } => {
                     // 1. Make the records durable (a real disk: append + fsync, or for
-                    //    `replace`, write a new file and rename it over the old one).
+                    //    `Replace`, write a new file and rename it over the old one).
                     let disk = &mut self.nodes[i].disk;
-                    if replace {
+                    if mode.is_replace() {
                         disk.clear();
                     }
                     disk.extend(records.into_iter().map(Frame::into_bytes));

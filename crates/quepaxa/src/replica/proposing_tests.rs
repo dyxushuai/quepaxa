@@ -1,11 +1,18 @@
 //! Proposer side: reply counters, the leader's forward cap, split forwards, and a lost
 //! slot's entries.
 
+use alloc::vec::Vec;
+
+use bytes::Bytes;
+
 use super::tests::{announce, from_peer, proposal, replica_as};
 use super::watch_tests::forwards_to;
 use super::*;
-use crate::codec::reply_proposal;
-use crate::proposal::LEADER_PRIORITY;
+use crate::api::{Action, Config};
+use crate::batch::{self, Entry, Item, Kind, Piece};
+use crate::codec::{Body, reply_proposal};
+use crate::proposal::{LEADER_PRIORITY, Proposal};
+use crate::types::{NodeId, ProposalId, Slot, Timestamp};
 
 fn item(origin: u32, id: u64, payload: Bytes) -> Item {
     Item {
@@ -67,7 +74,7 @@ fn the_leader_takes_forwards_up_to_its_cap_and_no_more() {
     let accepted = |n: u64| {
         let mut r = replica_as(0);
         let mut out = Vec::new();
-        r.cfg.max_outstanding_proposals = 2;
+        r.cfg.as_config_mut().max_outstanding_proposals = 2;
         let entries: Vec<Item> = (1..=n).map(|id| item(1, id, Bytes::from_static(b"x"))).collect();
         r.handle(Timestamp(1), from_peer(1, 0, Body::Forward { seq: 0, batch: batch::encode(&entries) }))
             .unwrap();
@@ -82,7 +89,7 @@ fn the_leader_takes_forwards_up_to_its_cap_and_no_more() {
 fn a_forward_split_across_batches_counts_each_one() {
     let mut r = replica_as(1);
     let mut out = Vec::new();
-    r.cfg.max_batch_bytes = 128;
+    r.cfg.as_config_mut().max_batch_bytes = 128;
     for id in 1..=2 {
         r.entries.submit(Timestamp(0), item(1, id, Bytes::from(alloc::vec![0; 80])));
     }
@@ -138,7 +145,7 @@ const MS: u64 = 1_000_000;
 fn aside_with_slots_in_flight() -> (Replica, ProposalId, Timestamp) {
     let mut r = replica_as(0);
     let mut out = Vec::new();
-    r.commit_latency = Some(5 * MS);
+    r.pacing.set_commit_latency_for_test(5 * MS);
     r.watch.assume_usual_disk(MS);
     let theirs = [item(2, 7, Bytes::from_static(b"theirs"))];
     r.handle(Timestamp(MS), from_peer(2, 0, Body::Forward { seq: 0, batch: batch::encode(&theirs) }))
@@ -260,7 +267,7 @@ fn resends_wait_at_least_twice_the_first_step_round_trip() {
     // Decided at the first step 40 ms after it started, never resent.
     let at = Timestamp(1 + 40 * MS);
     decide_at_the_first_step(&mut r, at, slot, &own);
-    assert_eq!(r.request_rtt, Some(40 * MS));
+    assert_eq!(r.pacing.request_rtt(), Some(40 * MS));
     r.propose(at, Bytes::from_static(b"y")).unwrap();
     r.poll_actions(&mut Vec::new());
     let (&next, a) = r.proposers.iter().next().expect("the next slot is driven");
@@ -268,13 +275,13 @@ fn resends_wait_at_least_twice_the_first_step_round_trip() {
     assert_eq!(resend_gaps(&mut r, next, 2), [160, 320]);
     // A faster slot pulls the round trip down slowly; a slower one raises it at once.
     let (mut r, slot, own) = leading();
-    r.request_rtt = Some(80 * MS);
+    r.pacing.set_request_rtt_for_test(80 * MS);
     decide_at_the_first_step(&mut r, Timestamp(1 + 40 * MS), slot, &own);
-    assert_eq!(r.request_rtt, Some(80 * MS - 10 * MS + 5 * MS));
+    assert_eq!(r.pacing.request_rtt(), Some(80 * MS - 10 * MS + 5 * MS));
     let (mut r, slot, own) = leading();
-    r.request_rtt = Some(10 * MS);
+    r.pacing.set_request_rtt_for_test(10 * MS);
     decide_at_the_first_step(&mut r, Timestamp(1 + 40 * MS), slot, &own);
-    assert_eq!(r.request_rtt, Some(40 * MS));
+    assert_eq!(r.pacing.request_rtt(), Some(40 * MS));
 }
 
 #[test]
@@ -283,27 +290,27 @@ fn a_slot_resent_before_its_decision_teaches_no_round_trip() {
     assert_eq!(resend_gaps(&mut r, slot, 1), [100]);
     let at = r.now.after(MS);
     decide_at_the_first_step(&mut r, at, slot, &own);
-    assert_eq!(r.request_rtt, None, "the answer may be to either copy of the request");
+    assert_eq!(r.pacing.request_rtt(), None, "the answer may be to either copy of the request");
 }
 
 #[test]
 fn a_slow_resent_slot_still_raises_the_round_trip() {
     let (mut r, slot, own) = leading();
-    r.request_rtt = Some(10 * MS);
+    r.pacing.set_request_rtt_for_test(10 * MS);
     assert_eq!(resend_gaps(&mut r, slot, 1), [100]);
     // Decides 60 ms after the resend: whether it answered the first or second copy, the
     // true round trip is at least 60 ms, so the floor rises instead of resending every slot.
     let at = r.now.after(60 * MS);
     decide_at_the_first_step(&mut r, at, slot, &own);
-    assert_eq!(r.request_rtt, Some(60 * MS));
+    assert_eq!(r.pacing.request_rtt(), Some(60 * MS));
     assert_eq!(r.resend_wait(None), 120 * MS);
     // A fast answer right after a resend never pulls the round trip down.
     let (mut r, slot, own) = leading();
-    r.request_rtt = Some(60 * MS);
+    r.pacing.set_request_rtt_for_test(60 * MS);
     assert_eq!(resend_gaps(&mut r, slot, 1), [240]);
     let at = r.now.after(5 * MS);
     decide_at_the_first_step(&mut r, at, slot, &own);
-    assert_eq!(r.request_rtt, Some(60 * MS));
+    assert_eq!(r.pacing.request_rtt(), Some(60 * MS));
 }
 
 #[test]
@@ -431,7 +438,7 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
     rs[2].poll_actions(&mut out);
     assert!(out.iter().any(|a| matches!(a, Action::Send(o) if o.to == NodeId(0))));
     let late_at = rs[2].next_deadline().expect("resend or late deadline armed");
-    let t1 = Timestamp(late_at.0 + rs[2].cfg.hedge_max * 4 + 1);
+    let t1 = Timestamp(late_at.0 + rs[2].cfg.hedge_max_ns() * 4 + 1);
     rs[2].handle_timeout(t1).unwrap();
     assert!(rs[2].watch.is_suspected(NodeId(0)), "late non-member forward must suspect dead target");
     assert_eq!(rs[2].target(), NodeId(1), "non-member must rotate to next member");
@@ -442,7 +449,7 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
 
     // Even if every member of the new epoch was suspected, a non-member still targets a member
     // rather than trying to propose directly.
-    let after_coalesce = Timestamp(t1.0 + rs[2].cfg.hedge_max + 1);
+    let after_coalesce = Timestamp(t1.0 + rs[2].cfg.hedge_max_ns() + 1);
     rs[2].watch.seed_suspect(NodeId(0), after_coalesce);
     rs[2].watch.seed_suspect(NodeId(1), after_coalesce);
     assert!(!rs[2].proposes_directly());
@@ -453,7 +460,7 @@ fn removed_replica_reforwards_entries_instead_of_stranding_in_relayed() {
     rs[2].poll_actions(&mut out);
     assert!(out.iter().any(|a| matches!(a, Action::Send(_))));
     let late_at = rs[2].next_deadline().expect("resend or late deadline armed");
-    let t2 = Timestamp(late_at.0 + rs[2].cfg.hedge_max * 4 + 1);
+    let t2 = Timestamp(late_at.0 + rs[2].cfg.hedge_max_ns() * 4 + 1);
     rs[2].handle_timeout(t2).unwrap();
     assert!(!rs[2].entries.has_relayed(), "removed replica must not hold entries in relayed");
     assert!(rs[2].proposers.is_empty(), "removed replica must not propose in non-member slots");
@@ -525,7 +532,7 @@ fn outside_replica_with_own_entry_polls_catch_up_on_timeout() {
     use super::tla_traces::{next_seed, sim_config};
     use crate::api::Input;
     let mut cfg = sim_config(3, &[0, 1, 2], next_seed(920));
-    cfg.follow_interval = 0;
+    cfg.follow_interval = None;
     let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
@@ -539,7 +546,7 @@ fn outside_replica_with_own_entry_polls_catch_up_on_timeout() {
     let _id = r.propose(t, Bytes::from_static(b"wait")).unwrap();
     r.poll_actions(&mut out);
     out.clear();
-    t = Timestamp(t.0 + r.cfg.retransmit_interval + 1);
+    t = Timestamp(t.0 + r.cfg.retransmit_interval_ns() + 1);
     r.handle_timeout(t).unwrap();
     r.poll_actions(&mut out);
     let asked_catch_up = out.iter().any(|a| match a {
@@ -639,13 +646,13 @@ fn check_entries_rejects_unplaced_own_entry() {
 fn note_request_rtt_requires_strictly_more_than_half_retransmit_when_resent() {
     let run = |add_one: bool| {
         let (mut r, slot, own) = leading();
-        let half = r.cfg.retransmit_interval / 2;
-        assert_eq!(half * 2, r.cfg.retransmit_interval);
+        let half = r.cfg.retransmit_interval_ns() / 2;
+        assert_eq!(half * 2, r.cfg.retransmit_interval_ns());
         assert_eq!(resend_gaps(&mut r, slot, 1), [100]);
         let delay = if add_one { half + 1 } else { half };
         let at = r.now.after(delay);
         decide_at_the_first_step(&mut r, at, slot, &own);
-        r.request_rtt
+        r.pacing.request_rtt()
     };
     assert_eq!(run(false), None);
     assert_eq!(run(true), Some(25 * MS + 1));
@@ -662,7 +669,7 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
         let mut out = Vec::new();
         r.poll_actions(&mut out);
         r.set_in_flight_slots(4).unwrap();
-        r.request_rtt = Some(80_000_000);
+        r.pacing.set_request_rtt_for_test(80_000_000);
         r.propose(Timestamp(1_000_000), Bytes::from_static(b"first")).unwrap();
         r.poll_actions(&mut out);
         r.propose(Timestamp(1_000_000), Bytes::from_static(b"second")).unwrap();
@@ -670,17 +677,15 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
         assert!(r.slot_pace_at().is_some());
         r
     };
-
     // 1. !proposes_directly()
     let mut r = paced_replica();
     r.watch.assume_usual_disk(1_000);
     r.watch.disk_issued(99, Timestamp(0));
     r.watch.disk_decided_elsewhere(Timestamp(1_000_001));
-    r.now = Timestamp(1_000_000 + r.cfg.hedge_max + 10);
-    r.last_slot_started = Some(r.now);
+    r.now = Timestamp(1_000_000 + r.cfg.hedge_max_ns() + 10);
+    r.pacing.set_last_slot_started_for_test(r.now);
     assert!(r.leads_now() && !r.proposes_directly());
     assert_eq!(r.slot_pace_at(), None);
-
     // 2. members.len() <= 1
     let mut c1 = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0)], [1; 32]);
     c1.tune_in_flight_slots = true;
@@ -690,15 +695,14 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
     let mut out = Vec::new();
     r1.poll_actions(&mut out);
     r1.set_in_flight_slots(4).unwrap();
-    r1.request_rtt = Some(80_000_000);
+    r1.pacing.set_request_rtt_for_test(80_000_000);
     r1.propose(Timestamp(1_000_000), Bytes::from_static(b"first")).unwrap();
     r1.poll_actions(&mut out);
     r1.entries.submit(Timestamp(1_000_000), item(0, 99, Bytes::from_static(b"second")));
     assert_eq!(r1.proposers.len(), 1);
     assert!(r1.entries.proposable(true));
-    assert!(r1.last_slot_started.is_some());
+    assert!(r1.pacing.last_slot_started().is_some());
     assert_eq!(r1.slot_pace_at(), None);
-
     // 3. proposers.is_empty()
     let mut c3 = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]);
     c3.tune_in_flight_slots = true;
@@ -706,13 +710,12 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
     c3.max_batch_bytes = 256;
     let mut r3 = Replica::bootstrap(c3, Timestamp(0)).unwrap();
     r3.set_in_flight_slots(4).unwrap();
-    r3.request_rtt = Some(80_000_000);
+    r3.pacing.set_request_rtt_for_test(80_000_000);
     r3.now = Timestamp(1_000_000);
-    r3.last_slot_started = Some(Timestamp(1_000_000));
+    r3.pacing.set_last_slot_started_for_test(Timestamp(1_000_000));
     r3.entries.submit(Timestamp(1_000_000), item(0, 1, Bytes::from_static(b"a")));
     assert!(r3.proposers.is_empty());
     assert_eq!(r3.slot_pace_at(), None);
-
     // 4. proposers.len() >= cap with cap = 2 > 1
     let mut r4 = paced_replica();
     r4.set_in_flight_slots(2).unwrap();
@@ -720,24 +723,21 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
     out.clear();
     r4.poll_actions(&mut out);
     r4.entries.submit(r4.now, item(0, 99, Bytes::from_static(b"c")));
-    r4.last_slot_started = Some(r4.now);
+    r4.pacing.set_last_slot_started_for_test(r4.now);
     assert_eq!(r4.active_window(), 2);
     assert_eq!(r4.proposers.len(), 2);
     assert_eq!(r4.slot_pace_at(), None);
-
     // 5. waiting().is_some()
     let mut r5 = paced_replica();
     let _ = r5.entries.new_batch(&[Piece::Entry(item(0, 99, Bytes::from_static(b"w")))]);
     assert!(r5.entries.waiting().is_some());
     assert_eq!(r5.slot_pace_at(), None);
-
     // 6. has_relayed()
     let mut r6 = paced_replica();
     let relayed = alloc::vec![Piece::Entry(item(1, 77, Bytes::from_static(b"rel")))];
     assert!(r6.entries.received(relayed, false, 64, r6.now));
     assert!(!r6.entries.pending_exceeds(128));
     assert_eq!(r6.slot_pace_at(), None);
-
     // 7. pending_urgent(max)
     let mut r7 = paced_replica();
     let mut urgent = item(0, 99, Bytes::new());
@@ -745,7 +745,6 @@ fn slot_pace_at_bypasses_for_each_isolated_guard() {
     r7.entries.submit(r7.now, urgent);
     assert!(r7.entries.pending_urgent(256) && !r7.entries.pending_exceeds(128));
     assert_eq!(r7.slot_pace_at(), None);
-
     // 8. pending_exceeds(max / 2) & max / 2 -> max * 2
     let mut r8 = paced_replica();
     r8.entries.submit(r8.now, item(0, 99, Bytes::from(alloc::vec![b'a'; 140])));

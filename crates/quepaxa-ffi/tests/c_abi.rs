@@ -28,13 +28,14 @@ fn config(id: u32, members: &[u32]) -> *mut qpx_config {
     cfg
 }
 
-/// `qpx_replica_new` from `cfg` and `records` (bootstrapping when empty), then frees `cfg`.
+/// `qpx_replica_bootstrap` / `qpx_replica_new` from `cfg` and `records`, then frees `cfg`.
 fn replica_from(cfg: *mut qpx_config, records: &[qpx_bytes]) -> (i32, *mut qpx_replica) {
-    if records.is_empty() {
-        assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_BOOTSTRAP, 1) }, QPX_OK);
-    }
     let mut h = ptr::null_mut();
-    let rc = unsafe { qpx_replica_new(cfg, records.as_ptr(), records.len(), 0, &mut h) };
+    let rc = if records.is_empty() {
+        unsafe { qpx_replica_bootstrap(cfg, 0, &mut h) }
+    } else {
+        unsafe { qpx_replica_new(cfg, records.as_ptr(), records.len(), 0, &mut h) }
+    };
     unsafe { qpx_config_free(cfg) };
     (rc, h)
 }
@@ -302,6 +303,7 @@ fn options_take_effect_and_a_rejected_value_changes_nothing() {
         QPX_CONFIG_PLACEMENT_HOLD_NS,
         QPX_CONFIG_INLINE_BATCH_BYTES,
         QPX_CONFIG_CONTENT_CACHE_BYTES,
+        QPX_CONFIG_MAX_OUTSTANDING_BYTES,
     ] {
         assert_eq!(unsafe { qpx_config_set(cfg, option, u64::from(u32::MAX)) }, QPX_OK, "option {option}");
     }
@@ -317,9 +319,8 @@ fn options_take_effect_and_a_rejected_value_changes_nothing() {
 fn a_replica_keeps_its_own_copy_of_the_config() {
     let members = [0u32, 1, 2];
     let cfg = config(0, &members);
-    assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_BOOTSTRAP, 1) }, QPX_OK);
     let mut h = ptr::null_mut();
-    assert_eq!(unsafe { qpx_replica_new(cfg, ptr::null(), 0, 0, &mut h) }, QPX_OK);
+    assert_eq!(unsafe { qpx_replica_bootstrap(cfg, 0, &mut h) }, QPX_OK);
     unsafe { qpx_config_free(cfg) };
     let mut a = empty_action();
     while unsafe { qpx_poll(h, &mut a) } == QPX_OK {}
@@ -653,8 +654,7 @@ fn misaligned_pointers_and_overflowing_lengths_are_rejected_without_ub() {
     assert_eq!(unsafe { qpx_replica_new(cfg, &rec, 1, 0, &mut h) }, QPX_ERR_INVALID_ARGUMENT);
     assert_eq!(unsafe { qpx_replica_new(cfg, &rec, usize::MAX, 0, &mut h) }, QPX_ERR_INVALID_ARGUMENT);
 
-    assert_eq!(unsafe { qpx_config_set(cfg, QPX_CONFIG_BOOTSTRAP, 1) }, QPX_OK);
-    assert_eq!(unsafe { qpx_replica_new(cfg, ptr::null(), 0, 0, &mut h) }, QPX_OK);
+    assert_eq!(unsafe { qpx_replica_bootstrap(cfg, 0, &mut h) }, QPX_OK);
     unsafe { qpx_config_free(cfg) };
     let (mut net, mut commits) = (Vec::new(), Vec::new());
     unsafe { drain(&[h], 0, &mut net, &mut commits) };
@@ -876,11 +876,13 @@ fn abi_v0_14_parity_queries_headers_leader_order_and_recovery() {
         is_broadcast: 0,
         outbound_class: 0,
         reserved: [0; 2],
+        from_incarnation: 0,
     };
     assert_eq!(unsafe { qpx_peek_header(net[0].1.as_ptr(), net[0].1.len(), &mut hdr) }, QPX_OK);
     assert_eq!(hdr.version, 5);
     assert_eq!(hdr.cluster_id, wire_id);
     assert_eq!(hdr.from, 0);
+    assert_eq!(hdr.from_incarnation, 1);
     assert!(hdr.msg_count >= 1);
     assert!(
         [QPX_OUTBOUND_CONTROL, QPX_OUTBOUND_CONSENSUS, QPX_OUTBOUND_BULK]
@@ -1016,6 +1018,7 @@ fn two_segment_borrowed_frames_peek_classes_and_recovery_errors() {
                         is_broadcast: 0,
                         outbound_class: 0,
                         reserved: [0; 2],
+                        from_incarnation: 0,
                     };
                     assert_eq!(unsafe { qpx_peek_header(frame.as_ptr(), frame.len(), &mut hdr) }, QPX_OK);
                     assert_eq!(u32::from(hdr.outbound_class), act.flags);
@@ -1059,6 +1062,7 @@ fn two_segment_borrowed_frames_peek_classes_and_recovery_errors() {
                             is_broadcast: 0,
                             outbound_class: 0,
                             reserved: [0; 2],
+                            from_incarnation: 0,
                         };
                         assert_eq!(unsafe { qpx_peek_header(frame.as_ptr(), frame.len(), &mut hdr) }, QPX_OK);
                         assert_eq!(u32::from(hdr.outbound_class), cls);
@@ -1129,6 +1133,7 @@ fn two_segment_borrowed_frames_peek_classes_and_recovery_errors() {
         is_broadcast: 0,
         outbound_class: 0,
         reserved: [0; 2],
+        from_incarnation: 0,
     };
     let mut bad_ver = [0u8; 38];
     bad_ver[0..2].copy_from_slice(b"QP");
@@ -1277,7 +1282,8 @@ fn is_idle_tracks_quiescence_undrained_actions_timers_and_fencing() {
     assert_eq!(act.kind, QPX_ACTION_PERSIST);
     let fail_pid = act.id;
     assert_eq!(unsafe { qpx_poll(h, &mut act) }, QPX_EMPTY);
-    assert_eq!(unsafe { qpx_storage_failed(h, 21, fail_pid) }, QPX_OK);
+    let _ = fail_pid;
+    assert_eq!(unsafe { qpx_storage_failed(h, 21) }, QPX_OK);
     while unsafe { qpx_poll(h, &mut act) } == QPX_OK {}
     assert_eq!(unsafe { qpx_is_idle(h, &mut idle) }, QPX_OK);
     assert_eq!(idle, 0, "fenced replica must remain non-idle");
@@ -1366,7 +1372,8 @@ fn note_peer_rtt_updates_member_rtt_without_requiring_drain() {
             fail_pid = Some(act.id);
         }
     }
-    assert_eq!(unsafe { qpx_storage_failed(h, 10_000_000_001, fail_pid.unwrap()) }, QPX_OK);
+    assert!(fail_pid.is_some());
+    assert_eq!(unsafe { qpx_storage_failed(h, 10_000_000_001) }, QPX_OK);
     while unsafe { qpx_poll(h, &mut act) } == QPX_OK {}
     assert_eq!(unsafe { qpx_note_peer_rtt(h, 11_000_000_000, 2, 12_000_000) }, QPX_OK);
     assert_eq!(unsafe { qpx_member(h, 2, &mut mv) }, QPX_OK);

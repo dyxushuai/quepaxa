@@ -20,8 +20,7 @@ use turmoil::net::{TcpListener, TcpStream};
 use crate::client::{Cmd, Failure, Reply};
 use crate::multi_node::{MultiNodeConfig, MultiNodeHandle, start_multi_node};
 use crate::ops::{Applied, RangeReq, Request, Response};
-use crate::peer_io::router::InboundRouter;
-use crate::peer_io::tcp::spawn_turmoil_inbound_routed;
+use crate::peer_io::tcp::spawn_turmoil_inbound_sink;
 use crate::peer_io::{Peers, peer_link};
 use crate::wal::format::segment_file_name;
 
@@ -118,7 +117,7 @@ impl NodeSlots {
         guard[node].as_ref().expect("node offline").merge_group(source, target)
     }
 
-    fn route_key(&self, node: usize, key: &[u8]) -> GroupId {
+    fn route_key(&self, node: usize, key: &[u8]) -> Result<GroupId, &'static str> {
         let guard = self.0.lock().unwrap();
         guard[node].as_ref().expect("node offline").route_key(key)
     }
@@ -157,11 +156,10 @@ fn sim(min_lat_ms: u64, max_lat_ms: u64) -> turmoil::Sim<'static> {
 fn base_cfg(id: u32, count: u32) -> Config {
     let members: Vec<NodeId> = (0..count).map(NodeId).collect();
     let mut cfg = Config::new([1; 16], NodeId(id), members, [id as u8 + 11; 32]);
-    cfg.retransmit_interval = 25_000_000;
-    cfg.hedge_min = 10_000_000;
-    cfg.hedge_max = 40_000_000;
-    cfg.follow_interval = 50_000_000;
-    cfg.probe_peer_rtt = false;
+    cfg.retransmit_interval = Duration::from_millis(25);
+    cfg.hedge_min = Duration::from_millis(10);
+    cfg.hedge_max = Duration::from_millis(40);
+    cfg.follow_interval = Some(Duration::from_millis(50));
     cfg
 }
 
@@ -241,7 +239,7 @@ async fn get_out_of_range(slots: &NodeSlots, node: usize, group: GroupId, key: &
         let resp = await_reply(slots.submit(node, group, cmd)).await;
         if matches!(
             resp,
-            Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig("key outside group range")))
+            Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("key outside group range")))
         ) {
             return;
         }
@@ -287,7 +285,7 @@ fn host_start_node_with_bootstrap(
             mcfg.wal.segment_size = 64 * 1024;
             mcfg.wal.prefer_io_uring = false;
             let handle = start_multi_node(mcfg, peers)?;
-            spawn_turmoil_inbound_routed(listener, InboundRouter::Multi(handle.router()));
+            spawn_turmoil_inbound_sink(listener, handle.router());
             slots.set(id as usize, handle);
             std::future::pending::<turmoil::Result>().await
         }

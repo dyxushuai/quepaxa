@@ -4,8 +4,18 @@ mod exploration;
 mod membership;
 mod moves;
 
+pub(super) use alloc::vec::Vec;
+pub(super) use bytes::Bytes;
+
 use super::placement::{Exclusion, Led, PROBE_INTERVAL, Periods, Placement, Target, TickInput, WRITE_FLOOR};
 use super::*;
+pub(super) use crate::api::{Config, Input, MemberView};
+pub(super) use crate::batch::{self, Entry, Item, Kind, Piece};
+pub(super) use crate::codec::{Body, Envelope, Message};
+pub(super) use crate::core_state::CoreState;
+pub(super) use crate::proposal::Proposal;
+pub(super) use crate::schedule::Schedule;
+pub(super) use crate::types::{NodeId, PersistId, ProposalId, Slot, Timestamp};
 
 const MS: u64 = 1_000_000;
 const SUSTAIN: u64 = 180 * PROBE_INTERVAL;
@@ -117,7 +127,7 @@ fn leader(me: u32, order: &[u32]) -> Replica {
     let members: Vec<NodeId> = order.iter().copied().map(NodeId).collect();
     let mut cfg = Config::new([3; 16], NodeId(me), members.clone(), [9; 32]);
     cfg.leader_order = members;
-    cfg.placement = true;
+    cfg.placement = Some(crate::api::PlacementConfig::default());
     let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);

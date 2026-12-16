@@ -16,6 +16,7 @@ mod init;
 mod log;
 mod log_state;
 mod messages;
+mod pacing;
 mod placement;
 mod proposing;
 mod reads;
@@ -25,39 +26,19 @@ mod retire;
 mod rules;
 mod snapshot;
 mod watch;
+mod window;
 
 use self::gate::Gate;
+use self::window::WindowPolicy;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-#[cfg(test)]
-use bytes::Bytes;
 
-use crate::api::{Action, Config, DropReason, Error, Metrics};
-#[cfg(test)]
-use crate::api::{Input, MemberView, Outbound};
-#[cfg(test)]
-use crate::batch::{self, Entry, Item, Kind, Piece};
+use crate::api::{Action, DropReason, Error, Metrics, ValidatedConfig};
 use crate::codec::{Body, WireCtx};
-#[cfg(test)]
-use crate::codec::{Envelope, Message};
-#[cfg(test)]
-use crate::core_state::CoreState;
-#[cfg(test)]
-use crate::dedup::Dedup;
-#[cfg(test)]
-use crate::durable::Record;
-#[cfg(test)]
-use crate::proposal::Proposal;
 use crate::proposal::ValueKey;
 use crate::proposer::SlotProposer;
-#[cfg(test)]
-use crate::recorder::Register;
 use crate::rng::ChaCha20;
-#[cfg(test)]
-use crate::schedule::Schedule;
-#[cfg(test)]
-use crate::types::{MAX_SLOT, ProposalId};
 use crate::types::{NodeId, PersistId, Slot, Timestamp};
 
 /// Rule P phase of an [`Active`] proposer: waiting for referenced data batches or waiting
@@ -126,7 +107,7 @@ struct PeerIncarnations(BTreeMap<NodeId, u64>);
 /// `Replica` is `Send + Sync` and is driven from one place at a time.
 #[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 pub struct Replica {
-    cfg: Config,
+    cfg: ValidatedConfig,
     me: NodeId,
     wire: WireCtx,
     rng: ChaCha20,
@@ -155,11 +136,9 @@ pub struct Replica {
     custody: custody::Custody,
 
     // Proposer side.
-    /// Active in-flight slot limit (`1..=cfg.max_in_flight_slots`), movable at runtime
-    /// without shrinking the content store or peer-acceptance windows (#251).
-    in_flight_slots: u32,
-    /// Optional online tuner adjusting `in_flight_slots` while leading (#175).
-    tuner: Option<Box<crate::pipeline_tuner::PipelineTuner>>,
+    /// Active in-flight slot limit (`1..=cfg.max_in_flight_slots`), either fixed or online-tuned
+    /// while leading (#175, #251).
+    window: WindowPolicy,
     proposers: BTreeMap<Slot, Active>,
     /// Own entries awaiting commit and those handed here, queued, forwarded or batched
     /// (`entries.rs`).
@@ -170,21 +149,8 @@ pub struct Replica {
     placement: Option<Box<placement::Placement>>,
     /// Linearizable reads in progress (`reads.rs`).
     reads: reads::Reads,
-    /// Smoothed propose-to-commit latency of own proposals that were not hedged, in
-    /// nanoseconds.
-    commit_latency: Option<u64>,
-    /// Smoothed time from starting a slot to its decision at the first step, over slots
-    /// whose requests were never sent again, in nanoseconds (`send_requests`).
-    request_rtt: Option<u64>,
-    /// Whether `request_rtt` was seeded externally by `note_peer_rtt` rather than observed
-    /// from a real slot reply.
-    request_rtt_seeded: bool,
-    /// When `committed` last advanced, used to distinguish normal in-flight pipeline lag on
-    /// distant WAN members from a stalled replica needing bulk catch-up.
-    last_committed_at: Option<Timestamp>,
-    /// When the leader last started a slot, used to pace non-full batches across `W` slots
-    /// when online tuning is enabled so adjacent rungs do not convoy together (#175).
-    last_slot_started: Option<Timestamp>,
+    /// Adaptive request RTT, commit latency, and slot-pacing state (`pacing.rs`).
+    pacing: pacing::Pacing,
     next_proposal: u64,
     next_alloc: u64,
     /// The slots this incarnation may lead at the top priority (`reservation.rs`).
@@ -213,7 +179,7 @@ impl core::fmt::Debug for Replica {
             .field("committed", &self.log_state.committed())
             .field("held", &self.log_state.held())
             .field("emitted", &self.log_state.emitted())
-            .field("in_flight_slots", &self.in_flight_slots)
+            .field("in_flight_slots", &self.window.active())
             .field("proposers", &self.proposers.len())
             .field("registers", &self.log_state.register_count())
             .field("log", &self.log_state.log_count())
@@ -231,18 +197,16 @@ impl Replica {
     /// Configured maximum window (`cfg.max_in_flight_slots`): bounds peer acceptance,
     /// reservation horizons and catch-up.
     fn window(&self) -> u64 {
-        u64::from(self.cfg.max_in_flight_slots)
+        u64::from(self.cfg.as_config().max_in_flight_slots)
     }
 
     /// Active driving window (`in_flight_slots`): how many slots this replica drives at once.
     fn active_window(&self) -> u64 {
-        u64::from(self.in_flight_slots)
+        u64::from(self.window.active())
     }
 
     pub(super) fn apply_tuned_w(&mut self, w: u32) {
-        if w != self.in_flight_slots {
-            self.in_flight_slots = w;
-            self.metrics.in_flight_slots = u64::from(w);
+        if self.window.apply_tuned(w) {
             self.metrics.pipeline_adjustments += 1;
         }
     }
@@ -259,7 +223,8 @@ impl Replica {
         }
     }
 
-    fn flush(&mut self) {
+    pub(super) fn flush(&mut self) {
+        self.metrics.in_flight_slots = u64::from(self.window.active());
         self.metrics.retained_slots = self.log_state.log_count() as u64;
         self.metrics.live_registers = self.log_state.register_count() as u64;
         let (epoch, leader_position) = self.log_state.applied_epoch_and_position(self.me);
@@ -270,7 +235,7 @@ impl Replica {
         if self.gate.issued() > before {
             self.watch.disk_issued(before, self.now);
         }
-        coalesce_send_runs(&mut self.actions, self.cfg.max_message_bytes as usize);
+        coalesce_send_runs(&mut self.actions, self.cfg.as_config().max_message_bytes as usize);
     }
 
     fn on_persisted(&mut self, id: PersistId) -> Result<(), Error> {
@@ -301,7 +266,7 @@ impl Replica {
         }
     }
 
-    fn fence(&mut self) {
+    pub(super) fn fence_inner(&mut self) {
         self.phase.fence();
         let moving = self.placement.as_mut().and_then(|p| p.fence());
         let internal = [self.retirement.fence(), moving];

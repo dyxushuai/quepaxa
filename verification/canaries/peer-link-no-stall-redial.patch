@@ -1,13 +1,13 @@
-diff --git a/examples/kv-tokio/src/peer_io/tcp.rs b/examples/kv-tokio/src/peer_io/tcp.rs
+diff --git a/examples/kv-tokio/src/peer_io/lane.rs b/examples/kv-tokio/src/peer_io/lane.rs
 index 0000000..0000000 100644
---- a/examples/kv-tokio/src/peer_io/tcp.rs
-+++ b/examples/kv-tokio/src/peer_io/tcp.rs
-@@ -48,7 +48,7 @@
+--- a/examples/kv-tokio/src/peer_io/lane.rs
++++ b/examples/kv-tokio/src/peer_io/lane.rs
+@@ -52,7 +52,7 @@ pub(super) trait LaneStream {
  
- /// Returns `Some(v)` if `io` finished, successfully, within `STALL`.
- async fn within_stall_val<T>(io: impl Future<Output = io::Result<T>>) -> Option<T> {
+ /// Returns `Some(v)` if `io` finished, successfully, within [`STALL`].
+ pub(super) async fn within_stall_val<T>(io: impl Future<Output = io::Result<T>>) -> Option<T> {
 -    tokio::time::timeout(STALL, io).await.ok().and_then(Result::ok)
 +    io.await.ok()
  }
  
- /// Whether `io` finished, successfully, within `STALL`.
+ /// Whether `io` finished, successfully, within [`STALL`].

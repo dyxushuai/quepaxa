@@ -29,7 +29,7 @@
 //! check(qpx_config_set(cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 32)); /* optional settings */
 //!
 //! qpx_replica *r;
-//! check(qpx_replica_new(cfg, records, n_records, now_ns(), &r)); /* durable records, in order */
+//! check(qpx_replica_bootstrap(cfg, now_ns(), &r)); /* genesis; or qpx_replica_new to recover */
 //! qpx_config_free(cfg);                        /* the replica keeps its own copy */
 //!
 //! for (;;) {                                   /* after every call: drain */
@@ -67,8 +67,11 @@
 //! - **Persist before send:** never send a persist's `then` messages before its records
 //!   are durable.
 //! - **Borrowed memory:** `qpx_bytes` returned by [`qpx_poll`] and the `qpx_action_*`
-//!   accessors borrow from the handle and stay valid until the next call on that handle;
-//!   copy what you keep. Inputs are copied by the library; you keep ownership.
+//!   accessors borrow from the current action inside the handle and stay valid until the
+//!   next [`qpx_poll`], any mutating call, or [`qpx_replica_free`] (pure queries and
+//!   repeated `qpx_action_*` calls, such as `qpx_action_record(k)` across multiple
+//!   indices, do not invalidate prior borrowed pointers); copy what you keep beyond that.
+//!   Inputs are copied by the library; you keep ownership.
 //! - **Threads:** a handle may move between threads, but calls on one handle must not
 //!   overlap. Different handles are independent.
 //! - **Panics** never cross the boundary: a panic inside the library returns
@@ -103,14 +106,16 @@ mod handle;
 
 mod actions;
 mod config;
+mod metrics;
 mod ops;
 mod query;
 mod status;
 
 pub use actions::*;
 pub use config::*;
-pub(crate) use handle::{bytes_from, mutate, mutate_with, with};
-pub use handle::{qpx_last_error, qpx_replica_free, qpx_replica_new};
+pub(crate) use handle::{byte_slice, bytes_from, init_replica, mutate, mutate_with, with};
+pub use handle::{qpx_last_error, qpx_replica_bootstrap, qpx_replica_free, qpx_replica_new};
+pub use metrics::*;
 pub use ops::*;
 pub use query::*;
 pub(crate) use status::code;
@@ -147,8 +152,10 @@ pub const QPX_ABI_VERSION_MAJOR: u32 = 1;
 /// `qpx_recover_new_cluster`.
 /// 1.0: C ABI 1.0 freeze (freezes the 0.14 layout, constants, and exported symbols).
 /// 1.1: `qpx_is_idle`, `qpx_note_peer_rtt`.
-/// 1.2: `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_BOOTSTRAP`,
-/// `QPX_ACTION_UNKNOWN`, concurrent-use `QPX_ERR_BUSY` guard.
+/// 1.2: `qpx_replica_bootstrap`, `qpx_fence`, `qpx_can_install_snapshot`, `qpx_is_member`,
+/// `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_MAX_OUTSTANDING_BYTES`,
+/// `qpx_packet_header.from_incarnation`, `QPX_ACTION_UNKNOWN`, `QPX_ERR_CONCURRENT_CALL`;
+/// `qpx_storage_failed` drops dead `id` parameter.
 pub const QPX_ABI_VERSION_MINOR: u32 = 2;
 
 /// Success.
@@ -165,7 +172,7 @@ pub const QPX_ERR_INVALID_ARGUMENT: i32 = -1;
 pub const QPX_ERR_INVALID_CONFIG: i32 = -2;
 /// A durable record passed to `qpx_replica_new` is corrupt.
 pub const QPX_ERR_CORRUPT_RECORD: i32 = -3;
-/// Too many outstanding proposals, or handle already in use by a concurrent call.
+/// Too many outstanding proposals.
 pub const QPX_ERR_BUSY: i32 = -4;
 /// The payload does not fit in one batch.
 pub const QPX_ERR_PAYLOAD_TOO_LARGE: i32 = -5;
@@ -181,6 +188,8 @@ pub const QPX_ERR_INVALID_CORE_STATE: i32 = -9;
 pub const QPX_ERR_RECONFIGURATION_PENDING: i32 = -10;
 /// Request ids exhausted in this incarnation; restart from durable records (ABI 0.8).
 pub const QPX_ERR_REQUEST_ID_EXHAUSTED: i32 = -11;
+/// Handle is already in use by a concurrent call (ABI 1.2).
+pub const QPX_ERR_CONCURRENT_CALL: i32 = -12;
 /// The library panicked; the handle is now poisoned.
 pub const QPX_ERR_PANIC: i32 = -100;
 /// The handle panicked earlier and is unusable.

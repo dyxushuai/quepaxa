@@ -14,17 +14,12 @@ impl Replica {
     /// otherwise a link whose round trip crosses `retransmit_interval` resends every slot
     /// and never gets a clean sample to raise the floor (#231).
     pub(in crate::replica) fn note_request_rtt(&mut self, sample: u64, resent: bool) {
-        self.request_rtt_seeded = false;
-        let sample = sample.min(self.cfg.hedge_max);
-        match self.request_rtt {
-            Some(avg) if sample >= avg => self.request_rtt = Some(sample),
-            Some(avg) if !resent => self.request_rtt = Some(avg - avg / 8 + sample / 8),
-            Some(_) => {}
-            None if !resent || sample.saturating_mul(2) > self.cfg.retransmit_interval => {
-                self.request_rtt = Some(sample);
-            }
-            None => {}
-        }
+        self.pacing.note_request_rtt(
+            sample,
+            resent,
+            self.cfg.retransmit_interval_ns(),
+            self.cfg.hedge_max_ns(),
+        );
     }
 
     /// How long to wait for an answer before sending again, after `resent` earlier resends
@@ -36,16 +31,12 @@ impl Replica {
     /// the queue grew, decisions collapsed and the leader rotated. The floor follows the round
     /// trip, so nothing is resent while its answer can still be on the way.
     pub(in crate::replica) fn resend_wait(&self, resent: Option<u32>) -> u64 {
-        let retransmit = self.cfg.retransmit_interval;
-        let floor = self.request_rtt.map_or(retransmit, |rtt| rtt.saturating_mul(2).max(retransmit));
-        let wait = resent.map_or(floor, |k| floor.saturating_mul(1 << (k.min(31) + 1)));
-        wait.min(self.cfg.hedge_max.max(floor))
+        self.pacing.resend_wait(resent, self.cfg.retransmit_interval_ns(), self.cfg.hedge_max_ns())
     }
 
     /// The hedge delay δ.
     pub(in crate::replica) fn hedge_delay(&self) -> u64 {
-        let (lo, hi) = (self.cfg.hedge_min, self.cfg.hedge_max);
-        self.commit_latency.map_or(hi / 4, |l| l.saturating_mul(4)).clamp(lo, hi)
+        self.pacing.hedge_delay(self.cfg.hedge_min_ns(), self.cfg.hedge_max_ns())
     }
 
     /// Active driving window: the tuned `in_flight_slots` while leading (or whenever tuning is
@@ -53,7 +44,7 @@ impl Replica {
     /// silent, slow, or stepped-aside leader so rotation through `ROTATE_AFTER + LAG` slots is
     /// never throttled to `W = 1`.
     pub(super) fn driving_window(&self, as_leader: bool) -> u64 {
-        if as_leader || self.tuner.is_none() { self.active_window() } else { self.window().min(8) }
+        if as_leader || !self.window.is_tuned() { self.active_window() } else { self.window().min(8) }
     }
 
     /// When online tuning is active on a multi-member cluster and the leader already has slots
@@ -61,7 +52,7 @@ impl Replica {
     /// spread across the RTT instead of convoying back-to-back and hiding latency gains from
     /// the tuner.
     pub(in crate::replica) fn slot_pace_at(&self) -> Option<Timestamp> {
-        if self.tuner.is_none()
+        if !self.window.is_tuned()
             || !self.leads_now()
             || !self.proposes_directly()
             || self.log_state.committed_members().len() <= 1
@@ -72,7 +63,7 @@ impl Replica {
         if cap <= 1 || self.proposers.is_empty() || (self.proposers.len() as u64) >= cap {
             return None;
         }
-        let max = self.cfg.max_batch_bytes as usize;
+        let max = self.cfg.as_config().max_batch_bytes as usize;
         if !self.entries.proposable(true)
             || self.entries.waiting().is_some()
             || self.entries.has_relayed()
@@ -81,17 +72,12 @@ impl Replica {
         {
             return None;
         }
-        let pace = self.request_rtt? / cap;
-        if pace == 0 {
-            return None;
-        }
-        let due = self.last_slot_started?.after(pace);
-        (self.now < due).then_some(due)
+        self.pacing.slot_pace_at(self.now, cap)
     }
 
     /// Undecided slots in the window someone else drives, with when to take them over.
     fn stalled(&self) -> impl Iterator<Item = (Slot, Timestamp)> + '_ {
-        let limit = if self.tuner.is_some() { self.window() } else { self.active_window() };
+        let limit = if self.window.is_tuned() { self.window() } else { self.active_window() };
         let end = Slot(self.log_state.committed() + limit);
         self.seen
             .range(..end)
@@ -123,11 +109,13 @@ impl Replica {
             self.log_state.committed(),
             outside,
             self.catch_up_window(),
-            self.last_committed_at,
+            self.pacing.last_committed_at(),
             self.now,
-            self.cfg.retransmit_interval,
+            self.cfg.retransmit_interval_ns(),
         ));
-        consider(self.follow.deadline(outside, self.cfg.follow_interval));
+        if let Some(interval) = self.cfg.follow_interval_ns() {
+            consider(self.follow.deadline(outside, interval));
+        }
         consider(self.retirement.probe_at());
         consider(self.reads.resend_at());
         consider(self.phase.probe_at());
@@ -170,7 +158,7 @@ impl Replica {
         for slot in due {
             self.metrics.retransmits += 1;
             if self.leads_now()
-                && let Some(w) = self.tuner.as_mut().and_then(|t| t.on_distress(now))
+                && let Some(w) = self.window.tuner_mut().and_then(|t| t.on_distress(now))
             {
                 self.apply_tuned_w(w);
             }
@@ -206,7 +194,7 @@ impl Replica {
         // Outside the membership, the answers' commit indexes may predate the slots the read
         // marks wait for, and the round's resend timer brings this back here until the read
         // is ready.
-        let interval = self.cfg.retransmit_interval;
+        let interval = self.cfg.retransmit_interval_ns();
         let outside = self.outside();
         // A voting member's first timer-driven CatchUp after deferring within `catch_up_window()`
         // or on `Body::Data` is an initial request, not a retry; only timed-out in-flight
@@ -217,7 +205,7 @@ impl Replica {
             self.log_state.committed(),
             outside,
             self.catch_up_window(),
-            self.last_committed_at,
+            self.pacing.last_committed_at(),
             now,
             interval,
             || {
@@ -256,13 +244,13 @@ impl Replica {
             me: self.me,
             incarnation: self.incarnation,
             periods: placement::Periods {
-                sustain: self.cfg.placement_sustain,
-                hold: self.cfg.placement_hold,
+                sustain: self.cfg.placement_sustain_ns(),
+                hold: self.cfg.placement_hold_ns(),
             },
             applied_members: self.log_state.applied_members(),
             committed_order: self.log_state.committed_members(),
             may_move,
-            probe_peers: self.cfg.probe_peer_rtt,
+            probe_peers: self.cfg.probe_peer_rtt(),
         });
         for (to, body) in out.probes {
             self.send(to, body);

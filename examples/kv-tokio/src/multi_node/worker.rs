@@ -13,6 +13,7 @@ use super::ShardEv;
 use super::inbox::{CtrlMailbox, RecvStatus, SHARD_BATCH_CAP, ShardInbox, WalMailbox};
 use super::io_offload::{IoJob, IoOffloader};
 use super::lifecycle::PendingSplit;
+use super::merge::PendingAbsorbStream;
 use super::peer_handlers::IncomingSnapshot;
 use super::snapshot_coord::SnapshotCoordinator;
 use crate::client::{Failure, Reply};
@@ -26,6 +27,8 @@ use crate::wal::WalEngine;
 const SNAPSHOT_COOLDOWN: Duration = Duration::from_secs(2);
 
 type PendingMergeFreezes = BTreeMap<GroupId, (ProposalId, GroupId, oneshot::Sender<Result<(), MultiError>>)>;
+type PendingMergeUnfreezes =
+    BTreeMap<GroupId, (ProposalId, MultiError, Option<oneshot::Sender<Result<(), MultiError>>>)>;
 
 /// Exclusive single-threaded worker driving one [`MultiShard`] partition.
 pub struct ShardWorker {
@@ -38,6 +41,7 @@ pub struct ShardWorker {
     pub(super) ctrl_mailboxes: Arc<Vec<CtrlMailbox>>,
     pub(super) io_offload: Arc<IoOffloader>,
     pub(super) group_ranges: Option<Arc<Mutex<BTreeMap<GroupId, KeyRange>>>>,
+    pub(super) frozen_groups: Option<Arc<Mutex<BTreeSet<GroupId>>>>,
     pub(super) peers: Arc<Peers>,
     pub(super) snap_coord: Arc<SnapshotCoordinator>,
     pub(super) shard_txs: Arc<Vec<tmpsc::Sender<ShardEv>>>,
@@ -49,8 +53,9 @@ pub struct ShardWorker {
     pub(super) pending_reads: BTreeMap<(GroupId, ProposalId), (RangeReq, oneshot::Sender<Reply>)>,
     pub(super) pending_splits: BTreeMap<GroupId, PendingSplit>,
     pub(super) pending_merge_freezes: PendingMergeFreezes,
+    pub(super) pending_merge_unfreezes: PendingMergeUnfreezes,
     pub(super) pending_merges: BTreeMap<GroupId, oneshot::Sender<Result<(), MultiError>>>,
-    pub(super) pending_absorbs: BTreeMap<(GroupId, ProposalId), (ShardId, GroupId)>,
+    pub(super) pending_absorbs: BTreeMap<(GroupId, ProposalId), PendingAbsorbStream>,
     pub(super) known_groups: BTreeSet<GroupId>,
     pub(super) in_flight_child_splits: BTreeSet<(GroupId, GroupId)>,
     pub(super) compact_in_flight: BTreeSet<GroupId>,
@@ -89,6 +94,7 @@ impl ShardWorker {
             ctrl_mailboxes: Arc::new(Vec::new()),
             io_offload,
             group_ranges: None,
+            frozen_groups: None,
             peers,
             snap_coord,
             shard_txs,
@@ -100,6 +106,7 @@ impl ShardWorker {
             pending_reads: BTreeMap::new(),
             pending_splits: BTreeMap::new(),
             pending_merge_freezes: BTreeMap::new(),
+            pending_merge_unfreezes: BTreeMap::new(),
             pending_merges: BTreeMap::new(),
             pending_absorbs: BTreeMap::new(),
             known_groups: BTreeSet::new(),
@@ -125,6 +132,10 @@ impl ShardWorker {
 
     pub(super) fn set_group_ranges(&mut self, ranges: Arc<Mutex<BTreeMap<GroupId, KeyRange>>>) {
         self.group_ranges = Some(ranges);
+    }
+
+    pub(super) fn set_frozen_groups(&mut self, frozen: Arc<Mutex<BTreeSet<GroupId>>>) {
+        self.frozen_groups = Some(frozen);
     }
 
     pub(super) fn update_group_range(&self, group: GroupId, range: Option<KeyRange>) {
@@ -255,15 +266,25 @@ impl ShardWorker {
                     return;
                 }
                 if members.is_empty() {
-                    let _ = reply.send(Err(MultiError::InvalidConfig("split members must not be empty")));
+                    let _ = reply.send(Err(MultiError::Replica(quepaxa::Error::InvalidMembership(
+                        quepaxa::MembershipError::EmptyMembers,
+                    ))));
                     return;
                 }
                 if members.iter().enumerate().any(|(i, m)| members[i + 1..].contains(m)) {
-                    let _ = reply.send(Err(MultiError::InvalidConfig("duplicate split member")));
+                    let _ = reply.send(Err(MultiError::Replica(quepaxa::Error::InvalidMembership(
+                        quepaxa::MembershipError::DuplicateMember,
+                    ))));
+                    return;
+                }
+                if self.pending_absorbs.keys().any(|&(g, _)| g == parent) {
+                    let _ = reply.send(Err(MultiError::LifecycleConflict(parent)));
                     return;
                 }
                 if self.applier.can_split(parent, &split_key) == Some(false) {
-                    let _ = reply.send(Err(MultiError::InvalidConfig("split key outside parent range")));
+                    let _ = reply.send(Err(MultiError::Replica(quepaxa::Error::OutOfRange(
+                        "split key outside parent range",
+                    ))));
                     return;
                 }
                 let raw_members: Vec<u32> = members.iter().map(|m| m.0).collect();
@@ -289,7 +310,8 @@ impl ShardWorker {
                     self.complete_merge_remove(now, source);
                 }
             }
-            ShardEv::AbortMerge { source, err } => self.abort_merge(source, err),
+            ShardEv::AbortMerge { source, err } => self.abort_merge(now, source, err),
+            ShardEv::FenceGroup { group } => drop(self.shard.fence_group(now, group)),
             ShardEv::WalReady => {}
             #[cfg(test)]
             ShardEv::Shutdown => {}
@@ -376,19 +398,8 @@ impl ShardWorker {
             MultiAction::Committed { group, id, slot } => {
                 self.applier.on_committed(group, id, slot.0);
                 self.handle_merge_freeze_committed(now, group, id);
-                if let Some((ack_shard, source)) = self.pending_absorbs.remove(&(group, id)) {
-                    if self.applier.frozen_merge_target(group).is_some()
-                        && !self.applier.has_absorbed_source(group, source)
-                    {
-                        self.notify_merge_abort(ack_shard, source, MultiError::GroupMerging(group));
-                    } else if ack_shard == self.shard_id {
-                        if self.pending_merges.contains_key(&source) {
-                            self.complete_merge_remove(now, source);
-                        }
-                    } else {
-                        self.send_ctrl_or_tx(ack_shard.0 as usize, ShardEv::CompleteMergeRemove { source });
-                    }
-                }
+                self.handle_merge_unfreeze_committed(group, id);
+                self.handle_absorb_committed(now, group, id);
             }
             MultiAction::ReadReady { group, id, .. } => {
                 if let Some((range, reply)) = self.pending_reads.remove(&(group, id)) {
@@ -399,12 +410,11 @@ impl ShardWorker {
             MultiAction::Dropped { group, id, reason } => {
                 self.applier.on_dropped(group, id, reason);
                 self.handle_merge_freeze_dropped(group, id, reason);
+                self.handle_merge_unfreeze_dropped(group, id, reason);
                 if let Some((_, reply)) = self.pending_reads.remove(&(group, id)) {
                     let _ = reply.send(Reply::Failed(Failure::Fenced));
                 }
-                if let Some((ack_shard, source)) = self.pending_absorbs.remove(&(group, id)) {
-                    self.notify_merge_abort(ack_shard, source, MultiError::Fenced);
-                }
+                self.handle_absorb_dropped(now, group, id);
             }
             MultiAction::RecommendCompact { group, through, .. } => {
                 if !self.compact_in_flight.contains(&group)
@@ -457,9 +467,7 @@ impl ShardWorker {
                 self.handle_merge_drain_ready(now, source, target);
             }
             MultiAction::MergeAborted { source, .. } => {
-                if let Some(reply) = self.pending_merges.remove(&source) {
-                    let _ = reply.send(Err(MultiError::InvalidLifecycleState(source)));
-                }
+                self.abort_merge(now, source, MultiError::InvalidLifecycleState(source));
             }
             MultiAction::Reconfigured { .. } | MultiAction::UnknownGroupMessage { .. } => {}
             _ => {}

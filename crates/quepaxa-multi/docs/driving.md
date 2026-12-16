@@ -39,8 +39,9 @@ persistence and network batches, and re-arm one timer for
      [`RecommendCompact`](crate::MultiAction::RecommendCompact),
      [`SplitReady`](crate::MultiAction::SplitReady),
      [`SplitAborted`](crate::MultiAction::SplitAborted),
-     [`MergeDrainReady`](crate::MultiAction::MergeDrainReady), and
-     [`MergeAborted`](crate::MultiAction::MergeAborted)) drain round-robin, bounded by
+     [`MergeDrainReady`](crate::MultiAction::MergeDrainReady),
+     [`MergeAborted`](crate::MultiAction::MergeAborted), and
+     [`Replica`](crate::MultiAction::Replica)) drain round-robin, bounded by
      [`MultiShardConfig::max_ops_per_group_turn`](crate::MultiShardConfig::max_ops_per_group_turn).
 4. **Re-arm one timer.** [`MultiShard::next_deadline`](crate::MultiShard::next_deadline) returns the
    earliest deadline across active groups in `O(1)`. When
@@ -58,11 +59,9 @@ Every group has a [`GroupId`](crate::GroupId) whose canonical 16-byte cluster id
 When [`quepaxa::Config`](quepaxa::Config) sets a custom `leader_order`, `quepaxa` mixes a hash of
 `leader_order` only into `cluster_id[8..16]`. Bytes `[0..8]` stay unchanged. Because
 [`shard_for`](crate::shard_for) hashes only `cluster_id[0..8]`, every replica of a group maps to
-the same shard across `leader_order` rotations. Both
-[`MultiShard::create_group`](crate::MultiShard::create_group) and
-[`recover_group`](crate::MultiShard::recover_group) verify
-`spec.config.cluster_id[0..8] == spec.id.0.to_le_bytes()` and return
-[`MultiError::ClusterIdMismatch`](crate::MultiError::ClusterIdMismatch) on mismatch.
+the same shard across `leader_order` rotations. Both [`GroupSpec::new`](crate::GroupSpec::new) and
+group registration stamp `spec.id.0.to_le_bytes()` into `config.cluster_id[0..8]` while
+preserving `[8..16]`.
 
 ## `PersistBatch`, `handle_persisted`, and `handle_storage_failed`
 
@@ -70,7 +69,7 @@ the same shard across `leader_order` rotations. Both
 that coalesces pending writes across groups into one durability unit with a shard-unique
 [`BatchPersistId`](crate::BatchPersistId):
 
-1. Write every [`GroupPersist`](crate::GroupPersist) entry in `batch.groups` atomically (`replace`
+1. Write every [`GroupPersist`](crate::GroupPersist) entry in `batch.groups` atomically (`mode.is_replace()`
    clears prior durable records for that `group`, otherwise append `records`) and `fsync` once.
 2. Call [`MultiShard::handle_persisted`](crate::MultiShard::handle_persisted) with `batch.id` in
    strict per-group FIFO order (`PersistId(0), PersistId(1), ...`). `MultiShard` checks every
@@ -134,7 +133,7 @@ loop {
             MultiAction::Persist(batch) => {
                 for gp in batch.groups {
                     let log = disk.entry(gp.group).or_default();
-                    if gp.replace {
+                    if gp.mode.is_replace() {
                         log.clear();
                     }
                     log.extend(gp.records.into_iter().map(Frame::into_bytes));
@@ -172,7 +171,7 @@ let pkt = r_actions
         quepaxa::Action::Send(out) => Some(out.frame.into_bytes()),
         _ => None,
     })
-    .ok_or(MultiError::InvalidConfig("expected outbound packet"))?;
+    .ok_or(MultiError::UnknownGroup(g1))?;
 
 shard.handle_message(Timestamp(4), pkt)?;
 actions.clear();
@@ -188,7 +187,7 @@ actions.clear();
 shard.poll_actions(&mut actions);
 let batch_id = match actions.first() {
     Some(MultiAction::Persist(batch)) => batch.id,
-    _ => return Err(MultiError::InvalidConfig("expected persist batch")),
+    _ => return Err(MultiError::UnknownGroup(g2)),
 };
 shard.handle_storage_failed(Timestamp(6), batch_id)?;
 assert_eq!(shard.propose(Timestamp(7), g2, Bytes::from_static(b"x")), Err(MultiError::Fenced));

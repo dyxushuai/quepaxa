@@ -1,7 +1,7 @@
 --------------------------- MODULE QuePaxaTrace ---------------------------
 (***************************************************************************)
 (* Trace validation: does the Rust implementation only do what QuePaxa.tla *)
-(* allows? crates/quepaxa/src/slot_sim.rs drives the real Register and     *)
+(* allows? crates/quepaxa/src/slot_sim_tests.rs drives the real Register and *)
 (* SlotProposer over a faulty network and logs every message it delivers  *)
 (* with the abstract state after it (module TraceData: every register,    *)
 (* and every proposer's step, working value, requests and decision).      *)

@@ -156,7 +156,7 @@ impl ShardWorker {
         match cmd {
             Cmd::Write(req) => {
                 if self.applier.validate_write_range(group, &req) == Some(false) {
-                    let _ = reply.send(Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig(
+                    let _ = reply.send(Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange(
                         "key outside group range",
                     ))));
                     return;
@@ -168,14 +168,15 @@ impl ShardWorker {
                 }
             }
             Cmd::Read { range, linearizable: false } => {
-                let resp = self.applier.read(group, &range).unwrap_or(Reply::Failed(Failure::Refused(
-                    quepaxa::Error::InvalidConfig("unknown group"),
-                )));
+                let resp = self
+                    .applier
+                    .read(group, &range)
+                    .unwrap_or(Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("unknown group"))));
                 let _ = reply.send(resp);
             }
             Cmd::Read { range, linearizable: true } => {
                 if self.applier.validate_read_range(group, &range) == Some(false) {
-                    let _ = reply.send(Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig(
+                    let _ = reply.send(Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange(
                         "key outside group range",
                     ))));
                     return;
@@ -229,7 +230,7 @@ fn map_multi_err(err: MultiError) -> Reply {
         MultiError::Replica(e) => e,
         MultiError::GroupBusy(_) | MultiError::ShardBusy => quepaxa::Error::Busy,
         MultiError::Fenced => quepaxa::Error::Fenced,
-        _ => quepaxa::Error::InvalidConfig("multi-group error"),
+        _ => quepaxa::Error::OutOfRange("multi-group error"),
     };
     Reply::Failed(Failure::Refused(qerr))
 }

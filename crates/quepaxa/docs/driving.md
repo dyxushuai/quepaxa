@@ -115,8 +115,8 @@ queue.extend(actions.drain(..));
 let mut state = Vec::new();
 while let Some(action) = queue.pop_front() {
     match action {
-        Action::Persist { id, records, then, replace } => {
-            if replace { disk.clear(); }
+        Action::Persist { id, records, then, mode } => {
+            if mode.is_replace() { disk.clear(); }
             disk.extend(records.into_iter().map(Frame::into_bytes)); // 1. durable
             assert!(then.is_empty());          // 2. send `then` (nobody to send to here)
             replica.handle(Timestamp(2), Input::Persisted(id))?; // 3. report

@@ -63,7 +63,11 @@ fn writes(count: usize, max_unwritten: u64, log: MemLog) -> Outcome {
     let mut n = Node::with_detached_disk(replica, snapshots, Peers::default(), u64::MAX, events.clone());
     n.drain();
     let state = log.state.clone();
-    n.persist.start(log, events, max_unwritten);
+    n.persist.start(
+        log,
+        move || !matches!(events.try_send(Ev::Written), Err(tmpsc::error::TrySendError::Closed(_))),
+        max_unwritten,
+    );
     let ApplyState::Manual(applier, jobs) = std::mem::replace(&mut n.applier, ApplyState::Running) else {
         panic!("expected manual applier");
     };
@@ -165,7 +169,14 @@ fn the_apply_handoff_keeps_the_order_under_every_schedule() {
             )
         };
         let (events, _rx) = tmpsc::channel(1);
-        let applier = Applier::new(me, 1, SnapshotWriter::new(&std::env::temp_dir()), events);
+        let applier = Applier::new(me, 1, SnapshotWriter::new(&std::env::temp_dir()), move |s| {
+            let _ = events.blocking_send(Ev::SnapshotSaved {
+                through: s.through,
+                core: s.core,
+                bytes: s.bytes,
+                saved: s.saved,
+            });
+        });
         let (applies, jobs) = mpsc::sync_channel(1);
         let apply = thread::spawn(move || applier.run(&jobs));
         let (write, mut written) = oneshot::channel();

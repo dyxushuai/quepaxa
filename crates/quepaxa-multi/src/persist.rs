@@ -4,7 +4,7 @@
 
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
-use quepaxa::{Frame, Outbound, PersistId};
+use quepaxa::{Frame, Outbound, PersistId, PersistMode};
 
 use crate::types::{BatchPersistId, GroupId};
 
@@ -18,8 +18,8 @@ pub struct GroupPersist {
     pub persist_id: PersistId,
     /// Opaque durable records to write atomically.
     pub records: Vec<Frame>,
-    /// Whether this write replaces all earlier durable records for `group`.
-    pub replace: bool,
+    /// How `records` are applied to durable storage (`Append` vs atomic `Replace`).
+    pub mode: PersistMode,
 }
 
 /// Coalesced cross-group durability batch emitted by [`crate::MultiShard::poll_actions`].
@@ -74,9 +74,9 @@ impl BatchTable {
         persist_id: PersistId,
         records: Vec<Frame>,
         then: Vec<Outbound>,
-        replace: bool,
+        mode: PersistMode,
     ) {
-        self.pending_groups.push_back(GroupPersist { group, persist_id, records, replace });
+        self.pending_groups.push_back(GroupPersist { group, persist_id, records, mode });
         self.pending_entries.push_back(PendingEntry { group, persist_id, then });
     }
 

@@ -175,7 +175,9 @@ impl Replica {
 
     #[inline]
     pub(super) fn is_known_sender(&self, from: NodeId) -> bool {
-        self.outside() || self.cfg.members.contains(&from) || self.log_state.schedule().knows(from)
+        self.outside()
+            || self.cfg.as_config().members.contains(&from)
+            || self.log_state.schedule().knows(from)
     }
 
     #[inline]
@@ -195,18 +197,20 @@ impl Replica {
         self.heard_from(from);
         self.watch.note_committed(from, commit_index);
         if tune
-            && self.tuner.is_some()
+            && self.window.is_tuned()
             && self.leads_now()
             && self.log_state.committed_members().contains(&from)
         {
+            let retransmit = self.cfg.retransmit_interval_ns();
             let silence_limit = self
-                .request_rtt
-                .unwrap_or(self.cfg.retransmit_interval)
+                .pacing
+                .request_rtt()
+                .unwrap_or(retransmit)
                 .saturating_mul(4)
-                .max(self.cfg.retransmit_interval.saturating_mul(2));
+                .max(retransmit.saturating_mul(2));
             if let Some(w) = self
-                .tuner
-                .as_mut()
+                .window
+                .tuner_mut()
                 .and_then(|t| t.on_peer_commit(from, commit_index, committed, self.now, silence_limit))
             {
                 self.apply_tuned_w(w);
@@ -333,6 +337,9 @@ impl Replica {
     }
 
     pub(super) fn pump(&mut self) {
+        if self.phase.fenced() {
+            return;
+        }
         loop {
             while let Some((from, body)) = self.inbox.pop_front() {
                 match body {
@@ -385,7 +392,6 @@ impl Replica {
                 break;
             }
         }
-        #[cfg(quepaxa_model)]
-        self.probe_entries();
+        self.entries.probe_entries();
     }
 }

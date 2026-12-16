@@ -196,14 +196,14 @@ fn fencing_drops_pending_reads() {
     let mut actions = drain(&mut r);
     let read = r.read_barrier(Timestamp(0)).unwrap();
     actions.extend(drain(&mut r));
-    let persist = actions
+    let _persist = actions
         .into_iter()
         .find_map(|a| match a {
             Action::Persist { id, .. } => Some(id),
             _ => None,
         })
         .expect("the write is persisted");
-    r.handle(Timestamp(0), Input::StorageFailed(persist)).unwrap();
+    r.handle(Timestamp(0), Input::StorageFailed).unwrap();
     let dropped: Vec<_> = drain(&mut r)
         .into_iter()
         .filter_map(|a| match a {

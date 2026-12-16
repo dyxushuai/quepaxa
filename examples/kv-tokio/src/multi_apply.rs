@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(all(test, not(feature = "shuttle")))]
 use bytes::Bytes;
 use quepaxa::{DropReason, Entry, NodeId, ProposalId};
 use quepaxa_multi::GroupId;
@@ -13,84 +14,19 @@ use tokio::sync::oneshot;
 
 use crate::client::{Failure, Pending, Reply};
 use crate::kv::Kv;
-use crate::multi_node::io_offload::{decode_group_meta, encode_group_meta};
 use crate::ops::{self, RangeReq, Request};
-use crate::storage::{Snapshot, decode_snapshot, encode_snapshot};
 
-const MULTI_SNAP_MAGIC: [u8; 4] = *b"QMSN";
+mod meta;
+pub use meta::{GroupMeta, KeyRange, decode_group_snapshot, encode_group_snapshot_from_kv};
+#[cfg(all(test, not(feature = "shuttle")))]
+pub use meta::{decode_group_meta, encode_group_meta};
 
-/// Half-open `[start, end)` key range owned by one group (`end = None` means unbounded).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct KeyRange {
-    pub start: Vec<u8>,
-    pub end: Option<Vec<u8>>,
-}
-
-impl KeyRange {
-    /// Whether `key` falls within `[start, end)`.
-    #[must_use]
-    pub fn contains(&self, key: &[u8]) -> bool {
-        key >= self.start.as_slice() && self.end.as_ref().is_none_or(|e| key < e.as_slice())
-    }
-
-    fn contains_span(&self, key: &[u8], end: &[u8]) -> bool {
-        if end.is_empty() {
-            return self.contains(key);
-        }
-        if end == [0] {
-            return key >= self.start.as_slice() && self.end.is_none();
-        }
-        if end <= key {
-            return true;
-        }
-        key >= self.start.as_slice() && self.end.as_ref().is_none_or(|e| end <= e.as_slice())
-    }
-
-    /// Whether a `Delete` range `(key, end)` falls completely within `[start, end)`.
-    #[must_use]
-    pub fn contains_delete_range(&self, key: &[u8], end: &[u8]) -> bool {
-        self.contains_span(key, end)
-    }
-
-    /// Whether a `RangeReq` falls completely within `[start, end)`.
-    #[must_use]
-    pub fn contains_read_range(&self, range: &RangeReq) -> bool {
-        self.contains_span(&range.key, &range.end)
-    }
-
-    /// Whether write request `req` targets only keys within `[start, end)`.
-    #[must_use]
-    pub fn allows_request(&self, req: &Request) -> bool {
-        match req {
-            Request::Range(r) => self.contains_read_range(r),
-            Request::Put { key, .. } => self.contains(key),
-            Request::Delete { key, end, .. } => self.contains_delete_range(key, end),
-            Request::Txn { compares, success, failure } => {
-                compares.iter().all(|c| self.contains(&c.key))
-                    && success.iter().all(|r| self.allows_request(r))
-                    && failure.iter().all(|r| self.allows_request(r))
-            }
-            Request::Split { key, .. } => key.is_empty() || self.contains(key),
-            Request::MergeFreeze { .. } | Request::Absorb { .. } => true,
-        }
-    }
-}
-
-/// Persisted per-group key range and idempotency metadata (stored inside `QMSN` snapshots).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GroupMeta {
-    pub range: KeyRange,
-    pub completed_splits: BTreeMap<u64, u64>,
-    pub absorbed_sources: BTreeMap<u64, u64>,
-    pub frozen_for_merge: Option<u64>,
-    pub members: Vec<NodeId>,
-}
-
-/// Deterministic lifecycle transition emitted when a replicated `Split`, `MergeFreeze`, or `Absorb` commits.
+/// Deterministic lifecycle transition emitted when a replicated `Split`, `MergeFreeze`, `MergeUnfreeze`, or `Absorb` commits.
 #[derive(Clone, Debug)]
 pub enum CommitLifecycleEvent {
     Split { parent: GroupId, child: GroupId, parent_meta: GroupMeta },
     MergeFrozen { source: GroupId, target: GroupId },
+    MergeUnfrozen { source: GroupId },
     Absorb { target: GroupId, source: GroupId, target_meta: GroupMeta },
 }
 
@@ -249,16 +185,45 @@ impl MultiApplier {
         for e in entries {
             let Some(req) = Request::decode(&e.payload) else { continue };
             match &req {
-                Request::MergeFreeze { target } => {
-                    if g.meta.frozen_for_merge.is_none() {
-                        g.meta.frozen_for_merge = Some(*target);
-                        events.push(CommitLifecycleEvent::MergeFrozen {
-                            source: group,
-                            target: GroupId(*target),
-                        });
+                Request::MergeFreeze { target, source_start, source_end } => {
+                    if g.meta.range.start != *source_start || g.meta.range.end != *source_end {
+                        if g.pending.has_writes() {
+                            resolve_local_write(g, slot, e, Err("source range changed"));
+                        }
+                        continue;
                     }
-                    record_lifecycle_applied(g, slot, e, ops::Response::MergeFreeze);
+                    match g.meta.frozen_for_merge {
+                        None => {
+                            g.meta.frozen_for_merge = Some(*target);
+                            events.push(CommitLifecycleEvent::MergeFrozen {
+                                source: group,
+                                target: GroupId(*target),
+                            });
+                            record_lifecycle_applied(g, slot, e, ops::Response::MergeFreeze);
+                        }
+                        Some(prev) if prev == *target => {
+                            record_lifecycle_applied(g, slot, e, ops::Response::MergeFreeze);
+                        }
+                        Some(_) => {
+                            if g.pending.has_writes() {
+                                resolve_local_write(g, slot, e, Err("group frozen for merge"));
+                            }
+                        }
+                    }
                 }
+                Request::MergeUnfreeze { target } => match g.meta.frozen_for_merge {
+                    Some(prev) if prev == *target => {
+                        g.meta.frozen_for_merge = None;
+                        events.push(CommitLifecycleEvent::MergeUnfrozen { source: group });
+                        record_lifecycle_applied(g, slot, e, ops::Response::MergeUnfreeze);
+                    }
+                    None => record_lifecycle_applied(g, slot, e, ops::Response::MergeUnfreeze),
+                    Some(_) => {
+                        if g.pending.has_writes() {
+                            resolve_local_write(g, slot, e, Err("merge freeze target mismatch"));
+                        }
+                    }
+                },
                 Request::Split { key, child, members } => {
                     let bad = g.meta.frozen_for_merge.map(|_| "group frozen for merge").or_else(|| {
                         (!key.is_empty() && !g.meta.range.contains(key))
@@ -295,27 +260,35 @@ impl MultiApplier {
                     }
                     record_lifecycle_applied(g, slot, e, ops::Response::Split);
                 }
-                Request::Absorb { source, source_start, source_end, .. } => {
+                Request::AbsorbChunk { source, part: _, is_last, source_start, source_end, .. } => {
                     if g.meta.frozen_for_merge.is_some() {
                         if g.pending.has_writes() {
                             resolve_local_write(g, slot, e, Err("group frozen for merge"));
                         }
                         continue;
                     }
-                    if !g.meta.absorbed_sources.contains_key(source) {
-                        let applied = ops::apply(&mut g.kv, &req);
-                        widen_range_for_absorb(&mut g.meta, source_start, source_end.as_deref());
+                    if g.meta.absorbed_sources.contains_key(source) {
+                        record_lifecycle_applied(g, slot, e, ops::Response::Absorb);
+                        continue;
+                    }
+                    let src_range = KeyRange { start: source_start.clone(), end: source_end.clone() };
+                    if !g.meta.range.is_adjacent_to(&src_range) {
+                        if g.pending.has_writes() {
+                            resolve_local_write(g, slot, e, Err("non-adjacent merge range"));
+                        }
+                        continue;
+                    }
+                    let applied = ops::apply(&mut g.kv, &req);
+                    if *is_last && widen_range_for_absorb(&mut g.meta, source_start, source_end.as_deref()) {
                         g.meta.absorbed_sources.insert(*source, slot);
                         events.push(CommitLifecycleEvent::Absorb {
                             target: group,
                             source: GroupId(*source),
                             target_meta: g.meta.clone(),
                         });
-                        if g.pending.has_writes() {
-                            resolve_local_write(g, slot, e, Ok(applied));
-                        }
-                    } else {
-                        record_lifecycle_applied(g, slot, e, ops::Response::Absorb);
+                    }
+                    if g.pending.has_writes() {
+                        resolve_local_write(g, slot, e, Ok(applied));
                     }
                 }
                 _ => {
@@ -354,7 +327,7 @@ impl MultiApplier {
     pub fn read(&self, group: GroupId, range: &RangeReq) -> Option<Reply> {
         let g = self.groups.get(&group)?;
         if !g.meta.range.contains_read_range(range) {
-            return Some(Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig(
+            return Some(Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange(
                 "key outside group range",
             ))));
         }
@@ -406,6 +379,12 @@ impl MultiApplier {
     pub fn group_ranges(&self) -> Vec<(GroupId, KeyRange)> {
         self.groups.iter().map(|(&gid, g)| (gid, g.meta.range.clone())).collect()
     }
+
+    /// Returns hosted group ids currently frozen for merge.
+    #[must_use]
+    pub fn frozen_groups(&self) -> Vec<GroupId> {
+        self.groups.iter().filter_map(|(&gid, g)| g.meta.frozen_for_merge.map(|_| gid)).collect()
+    }
 }
 
 fn record_lifecycle_applied(g: &mut GroupApply, slot: u64, e: &Entry, response: ops::Response) {
@@ -448,46 +427,15 @@ fn split_kv_state(parent_kv: &mut Kv, split_key: &[u8]) -> Kv {
     Kv::restore(rev, right)
 }
 
-fn widen_range_for_absorb(meta: &mut GroupMeta, source_start: &[u8], source_end: Option<&[u8]>) {
+fn widen_range_for_absorb(meta: &mut GroupMeta, source_start: &[u8], source_end: Option<&[u8]>) -> bool {
+    let src = KeyRange { start: source_start.to_vec(), end: source_end.map(<[u8]>::to_vec) };
+    if !meta.range.is_adjacent_to(&src) {
+        return false;
+    }
     if meta.range.end.as_deref() == Some(source_start) {
-        meta.range.end = source_end.map(<[u8]>::to_vec);
-    } else if source_end == Some(meta.range.start.as_slice()) {
-        meta.range.start = source_start.to_vec();
+        meta.range.end = src.end;
     } else {
-        if source_start < meta.range.start.as_slice() {
-            meta.range.start = source_start.to_vec();
-        }
-        meta.range.end = match (&meta.range.end, source_end) {
-            (None, _) | (_, None) => None,
-            (Some(a), Some(b)) => Some(if a.as_slice() >= b { a.clone() } else { b.to_vec() }),
-        };
+        meta.range.start = src.start;
     }
-}
-
-/// Encodes a multi-group snapshot (or fresh seed) carrying atomic `GroupMeta` bounds (`QMSN`).
-#[must_use]
-pub fn encode_group_snapshot_from_kv(through: u64, core: &[u8], kv: &Kv, meta: &GroupMeta) -> Vec<u8> {
-    let meta_bytes = encode_group_meta(meta);
-    let snap_bytes = encode_snapshot(through, core, kv);
-    let mut out = Vec::with_capacity(8 + meta_bytes.len() + snap_bytes.len());
-    out.extend_from_slice(&MULTI_SNAP_MAGIC);
-    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(&meta_bytes);
-    out.extend_from_slice(&snap_bytes);
-    out
-}
-
-/// Decodes a multi-group `QMSN` snapshot (or plain `Snapshot` fallback with default metadata).
-#[must_use]
-pub fn decode_group_snapshot(bytes: &Bytes) -> Option<(Snapshot, GroupMeta)> {
-    if bytes.starts_with(&MULTI_SNAP_MAGIC) {
-        let len_bytes: [u8; 4] = bytes.get(4..8)?.try_into().ok()?;
-        let meta_len = u32::from_le_bytes(len_bytes) as usize;
-        let meta_end = 8usize.checked_add(meta_len)?;
-        let meta = decode_group_meta(bytes.get(8..meta_end)?)?;
-        let snap = decode_snapshot(&bytes.slice(meta_end..))?;
-        Some((snap, meta))
-    } else {
-        decode_snapshot(bytes).map(|snap| (snap, GroupMeta::default()))
-    }
+    true
 }

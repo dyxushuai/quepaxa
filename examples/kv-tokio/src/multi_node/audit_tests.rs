@@ -10,14 +10,14 @@ use quepaxa_multi::{GroupId, GroupSpec, MultiError, MultiShard, MultiShardConfig
 use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use super::inbox::{CtrlMailbox, RecvStatus, ShardInbox, WalMailbox};
-use super::io_offload::{decode_group_meta, encode_group_meta};
 use super::snapshot_coord::SnapshotCoordinator;
 use super::worker::ShardWorker;
 use super::{MultiNodeConfig, start_multi_node};
 use crate::client::{Cmd, Failure, Reply};
 use crate::kv::Kv;
 use crate::multi_apply::{
-    CommitLifecycleEvent, GroupMeta, KeyRange, MultiApplier, encode_group_snapshot_from_kv,
+    CommitLifecycleEvent, GroupMeta, KeyRange, MultiApplier, decode_group_meta, encode_group_meta,
+    encode_group_snapshot_from_kv,
 };
 use crate::ops::{Applied, Cmp, Compare, RangeReq, Request, Response, Target};
 use crate::peer_io::{PeerFrame, Peers};
@@ -26,9 +26,9 @@ use crate::wal::{WalConfig, WalEngine};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 impl TempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("qpx-mn-audit-{tag}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -50,10 +50,8 @@ fn k4_and_k14_retire_local_group_orders_removal_clears_reads_and_fences_on_wal_e
     let (wal, _) = WalEngine::open(wcfg, |_, _, _| {}).unwrap();
 
     let mut shard = MultiShard::new(MultiShardConfig::new(ShardId(0), 1)).unwrap();
-    let mut cfg1 = Config::new(GroupId(1).to_cluster_id(), NodeId(0), vec![NodeId(0)], [1; 32]);
-    cfg1.probe_peer_rtt = false;
-    let mut cfg2 = Config::new(GroupId(2).to_cluster_id(), NodeId(0), vec![NodeId(0)], [2; 32]);
-    cfg2.probe_peer_rtt = false;
+    let cfg1 = Config::new(GroupId(1).to_cluster_id(), NodeId(0), vec![NodeId(0)], [1; 32]);
+    let cfg2 = Config::new(GroupId(2).to_cluster_id(), NodeId(0), vec![NodeId(0)], [2; 32]);
     shard.create_group(Timestamp(0), GroupSpec::new(GroupId(1), cfg1.clone())).unwrap();
     shard.create_group(Timestamp(0), GroupSpec::new(GroupId(2), cfg2)).unwrap();
 
@@ -155,7 +153,7 @@ fn entry(id: u64, origin: u32, incarnation: u64, req: &Request) -> Entry {
     Entry::new(NodeId(origin), incarnation, ProposalId(id), Bytes::from(req.encode()))
 }
 
-fn make_worker(
+pub(super) fn make_worker(
     dir: &std::path::Path,
     groups: &[u64],
 ) -> (ShardWorker, WalEngine, tmpsc::Receiver<super::ShardEv>) {
@@ -164,12 +162,10 @@ fn make_worker(
     let (wal, _) = WalEngine::open(wcfg, |_, _, _| {}).unwrap();
     let mut shard = MultiShard::new(MultiShardConfig::new(ShardId(0), 1)).unwrap();
     let mut applier = MultiApplier::new();
-    let mut base_cfg = Config::new(GroupId(1).to_cluster_id(), NodeId(0), vec![NodeId(0)], [1; 32]);
-    base_cfg.probe_peer_rtt = false;
+    let base_cfg = Config::new(GroupId(1).to_cluster_id(), NodeId(0), vec![NodeId(0)], [1; 32]);
     for &raw in groups {
         let gid = GroupId(raw);
-        let mut cfg = Config::new(gid.to_cluster_id(), NodeId(0), vec![NodeId(0)], [raw as u8; 32]);
-        cfg.probe_peer_rtt = false;
+        let cfg = Config::new(gid.to_cluster_id(), NodeId(0), vec![NodeId(0)], [raw as u8; 32]);
         shard.create_group(Timestamp(0), GroupSpec::new(gid, cfg)).unwrap();
         applier.register_group(gid, NodeId(0), None);
     }
@@ -196,15 +192,21 @@ fn c4_merge_freeze_rejects_post_freeze_writes_and_absorb_retires_follower_source
     let (mut worker, wal, _rx) = make_worker(&dir.0, &[1, 2]);
     let (target, source) = (GroupId(1), GroupId(2));
 
-    let freeze_req = Request::MergeFreeze { target: target.0 };
+    let target_meta =
+        GroupMeta { range: KeyRange { start: Vec::new(), end: Some(b"m".to_vec()) }, ..Default::default() };
+    let source_meta = GroupMeta { range: KeyRange { start: b"m".to_vec(), end: None }, ..Default::default() };
+    worker.applier.register_group_with_meta(target, NodeId(0), None, target_meta);
+    worker.applier.register_group_with_meta(source, NodeId(0), None, source_meta);
+
+    let freeze_req = Request::MergeFreeze { target: target.0, source_start: b"m".to_vec(), source_end: None };
     let evs = worker.applier.on_commit(source, 0, &[entry(1, 0, 1, &freeze_req)]);
     assert!(matches!(
         evs.as_slice(),
         [CommitLifecycleEvent::MergeFrozen { source: GroupId(2), target: GroupId(1), .. }]
     ));
-    let put_req = Request::Put { key: b"k".to_vec(), value: b"v".to_vec(), prev_kv: false };
+    let put_req = Request::Put { key: b"n".to_vec(), value: b"v".to_vec(), prev_kv: false };
     assert_eq!(worker.applier.validate_write_range(source, &put_req), Some(false));
-    assert_eq!(worker.applier.can_split(source, b"m"), Some(false));
+    assert_eq!(worker.applier.can_split(source, b"z"), Some(false));
 
     let (tx, mut rx) = oneshot::channel();
     worker.applier.on_proposed(source, ProposalId(2), put_req.encode(), tx);
@@ -212,18 +214,20 @@ fn c4_merge_freeze_rejects_post_freeze_writes_and_absorb_retires_follower_source
     worker.applier.on_committed(source, ProposalId(2), 1);
     assert!(matches!(
         rx.try_recv().unwrap(),
-        Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig("group frozen for merge")))
+        Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("group frozen for merge")))
     ));
 
     let meta = GroupMeta { frozen_for_merge: Some(target.0), ..Default::default() };
     assert_eq!(decode_group_meta(&encode_group_meta(&meta)), Some(meta));
 
-    // Follower applies Request::Absorb on target without pending_merges -> retires & tombstones source.
-    let absorb = Request::Absorb {
+    // Follower applies Request::AbsorbChunk on target without pending_merges -> retires & tombstones source.
+    let absorb = Request::AbsorbChunk {
         source: source.0,
-        source_start: Vec::new(),
+        part: 0,
+        is_last: true,
+        source_start: b"m".to_vec(),
         source_end: None,
-        entries: vec![(b"k2".to_vec(), b"v2".to_vec())],
+        entries: vec![(b"n2".to_vec(), b"v2".to_vec())],
     };
     let evs = worker.applier.on_commit(target, 0, &[entry(3, 1, 1, &absorb)]);
     worker.handle_commit_events(Timestamp(1_000), evs);
@@ -264,14 +268,16 @@ fn h6_concurrent_out_of_range_split_rejected_and_multisplit_absorb_preserves_sib
     applier.on_committed(g1, ProposalId(3), 1);
     assert!(matches!(
         rx.try_recv().unwrap(),
-        Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig("split key outside parent range")))
+        Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("split key outside parent range")))
     ));
     assert!(applier.take_ready_split(g1, GroupId(4)).is_none());
     assert_eq!(applier.group_range(g1), Some(KeyRange { start: Vec::new(), end: Some(b"m".to_vec()) }));
 
     // g1 absorbs g2 (["m", "z")): must widen to ["", "z"), NOT None (g3 owns ["z", None))!
-    let absorb = Request::Absorb {
+    let absorb = Request::AbsorbChunk {
         source: g2.0,
+        part: 0,
+        is_last: true,
         source_start: b"m".to_vec(),
         source_end: Some(b"z".to_vec()),
         entries: vec![(b"n".to_vec(), b"vn".to_vec())],
@@ -293,7 +299,7 @@ fn h6_concurrent_out_of_range_split_rejected_and_multisplit_absorb_preserves_sib
         Some(true)
     );
 
-    // Non-adjacent finite absorb keeps finite upper bound instead of wiping end = None.
+    // M1: non-adjacent absorb is rejected at apply time without widening range or marking absorbed.
     let g_left = GroupId(5);
     applier.register_group_with_meta(
         g_left,
@@ -301,14 +307,24 @@ fn h6_concurrent_out_of_range_split_rejected_and_multisplit_absorb_preserves_sib
         None,
         GroupMeta { range: KeyRange { start: Vec::new(), end: Some(b"g".to_vec()) }, ..Default::default() },
     );
-    let absorb_non_adj = Request::Absorb {
+    let absorb_non_adj = Request::AbsorbChunk {
         source: 6,
+        part: 0,
+        is_last: true,
         source_start: b"m".to_vec(),
         source_end: Some(b"z".to_vec()),
-        entries: Vec::new(),
+        entries: vec![(b"n".to_vec(), b"v".to_vec())],
     };
+    let (tx_na, mut rx_na) = oneshot::channel();
+    applier.on_proposed(g_left, ProposalId(5), absorb_non_adj.encode(), tx_na);
     let _ = applier.on_commit(g_left, 0, &[entry(5, 0, 1, &absorb_non_adj)]);
-    assert_eq!(applier.group_range(g_left), Some(KeyRange { start: Vec::new(), end: Some(b"z".to_vec()) }));
+    applier.on_committed(g_left, ProposalId(5), 0);
+    assert!(matches!(
+        rx_na.try_recv().unwrap(),
+        Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("non-adjacent merge range")))
+    ));
+    assert_eq!(applier.group_range(g_left), Some(KeyRange { start: Vec::new(), end: Some(b"g".to_vec()) }));
+    assert!(!applier.has_absorbed_source(g_left, GroupId(6)));
 }
 
 #[test]
@@ -349,7 +365,7 @@ fn opus_h2_out_of_range_read_returns_invalid_config() {
     let bad_point = worker.applier.read(GroupId(1), &RangeReq::key(b"z"));
     assert_eq!(
         bad_point,
-        Some(Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig("key outside group range"))))
+        Some(Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("key outside group range"))))
     );
     let bad_span =
         RangeReq { key: b"a".to_vec(), end: b"z".to_vec(), limit: 0, count_only: false, keys_only: false };
@@ -365,7 +381,7 @@ fn opus_h2_out_of_range_read_returns_invalid_config() {
     });
     assert_eq!(
         rx.try_recv().unwrap(),
-        Reply::Failed(Failure::Refused(quepaxa::Error::InvalidConfig("key outside group range")))
+        Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("key outside group range")))
     );
     wal.shutdown();
 }
@@ -412,8 +428,7 @@ fn h3_peer_snapshot_rejects_invalid_core_state_without_mutating_disk() {
 #[test]
 fn opus_h1_hrw_route_key_preserves_surviving_groups_and_rejects_cross_group_txn() {
     let dir = TempDir::new("h1-hrw");
-    let mut bcfg = Config::new([1u8; 16], NodeId(0), vec![NodeId(0)], [7u8; 32]);
-    bcfg.probe_peer_rtt = false;
+    let bcfg = Config::new([1u8; 16], NodeId(0), vec![NodeId(0)], [7u8; 32]);
     let mut cfg = MultiNodeConfig::new(2, 3, dir.0.clone(), bcfg);
     cfg.bootstrap = true;
     cfg.wal.prefer_io_uring = false;
@@ -422,14 +437,14 @@ fn opus_h1_hrw_route_key_preserves_surviving_groups_and_rejects_cross_group_txn(
     let before: Vec<(Vec<u8>, GroupId)> = (0..200)
         .map(|i| {
             let k = format!("key-{i}").into_bytes();
-            let g = handle.route_key(&k);
+            let g = handle.route_key(&k).unwrap();
             (k, g)
         })
         .collect();
     handle.group_ranges.lock().unwrap().remove(&GroupId(2));
     for (k, g) in &before {
         if *g != GroupId(2) {
-            assert_eq!(handle.route_key(k), *g, "HRW reshuffled surviving group key");
+            assert_eq!(handle.route_key(k), Ok(*g), "HRW reshuffled surviving group key");
         }
     }
 
@@ -477,66 +492,19 @@ fn group_meta_encodes_members_with_frozen_flag_and_rejects_unknown_flags() {
 
     let seed_dir = TempDir::new("seed-core-check");
     super::io_offload::save_fresh_seed(&seed_dir.0, GroupId(9), &Kv::default(), &meta).unwrap();
-    match super::lifecycle::load_group_state(&seed_dir.0, GroupId(9)).unwrap() {
-        Some(super::lifecycle::RestoredGroupState::FreshSeed { meta: got, .. }) => {
+    match super::recovery::load_group_state(&seed_dir.0, GroupId(9)).unwrap() {
+        Some(super::recovery::RestoredGroupState::FreshSeed { meta: got, .. }) => {
             assert_eq!(got, meta);
         }
         _ => panic!("expected FreshSeed with GroupMeta"),
     }
     let bad_seed = encode_group_snapshot_from_kv(0, b"non-empty-core", &Kv::default(), &meta);
     std::fs::write(super::io_offload::seed_kv_path(&seed_dir.0, GroupId(9)), &bad_seed).unwrap();
-    let err = match super::lifecycle::load_group_state(&seed_dir.0, GroupId(9)) {
+    let err = match super::recovery::load_group_state(&seed_dir.0, GroupId(9)) {
         Err(e) => e,
         Ok(_) => panic!("non-empty seed_kv.bin core payload must fail"),
     };
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-}
-
-#[test]
-fn split_group_validates_known_child_and_members_before_begin_split() {
-    let dir = TempDir::new("split-validation");
-    let (mut worker, wal, _rx) = make_worker(&dir.0, &[1]);
-    worker.known_groups.insert(GroupId(99));
-
-    let mut send_split = |child: GroupId, members: Vec<NodeId>| {
-        let (tx, mut rx) = oneshot::channel();
-        worker.step(super::ShardEv::SplitGroup {
-            parent: GroupId(1),
-            child,
-            split_key: b"m".to_vec(),
-            members,
-            reply: tx,
-        });
-        rx.try_recv().expect("validation reply must be sent synchronously")
-    };
-
-    assert!(matches!(
-        send_split(GroupId(99), vec![NodeId(0)]),
-        Err(MultiError::GroupAlreadyExists(GroupId(99)))
-    ));
-    assert!(matches!(
-        send_split(GroupId(2), Vec::new()),
-        Err(MultiError::InvalidConfig("split members must not be empty"))
-    ));
-    assert!(matches!(
-        send_split(GroupId(2), vec![NodeId(0), NodeId(1), NodeId(0)]),
-        Err(MultiError::InvalidConfig("duplicate split member"))
-    ));
-    assert!(worker.pending_splits.is_empty());
-    assert_eq!(worker.applier.group_range(GroupId(1)), Some(KeyRange::default()));
-
-    // Valid split still succeeds cleanly (parent was not mutated or stuck in LifecycleConflict).
-    let (tx, mut rx) = oneshot::channel();
-    worker.step(super::ShardEv::SplitGroup {
-        parent: GroupId(1),
-        child: GroupId(2),
-        split_key: b"m".to_vec(),
-        members: vec![NodeId(0)],
-        reply: tx,
-    });
-    assert!(rx.try_recv().is_err(), "valid split should enter pending_splits awaiting commit");
-    assert_eq!(worker.pending_splits.len(), 1);
-    wal.shutdown();
 }
 
 #[test]
@@ -548,8 +516,7 @@ fn start_multi_node_rejects_empty_wal_with_snapshot_and_restores_custom_split_wi
         let snap_dir = super::io_offload::group_dir(&dir.0, GroupId(1));
         std::fs::create_dir_all(&snap_dir).unwrap();
         std::fs::write(snap_dir.join("snapshot.bin"), b"stale-snapshot").unwrap();
-        let mut bcfg = Config::new([1u8; 16], NodeId(0), vec![NodeId(0)], [7u8; 32]);
-        bcfg.probe_peer_rtt = false;
+        let bcfg = Config::new([1u8; 16], NodeId(0), vec![NodeId(0)], [7u8; 32]);
         let mut cfg = MultiNodeConfig::new(1, 1, dir.0.clone(), bcfg);
         cfg.wal.prefer_io_uring = false;
         let err = start_multi_node(cfg, Arc::new(Peers::default())).unwrap_err();
@@ -564,11 +531,10 @@ fn start_multi_node_rejects_empty_wal_with_snapshot_and_restores_custom_split_wi
 
     let node_base_cfg = |id: u32| {
         let mut cfg = Config::new([1; 16], NodeId(id), base_members.clone(), [id as u8 + 21; 32]);
-        cfg.retransmit_interval = 25_000_000;
-        cfg.hedge_min = 10_000_000;
-        cfg.hedge_max = 40_000_000;
-        cfg.follow_interval = 50_000_000;
-        cfg.probe_peer_rtt = false;
+        cfg.retransmit_interval = std::time::Duration::from_millis(25);
+        cfg.hedge_min = std::time::Duration::from_millis(10);
+        cfg.hedge_max = std::time::Duration::from_millis(40);
+        cfg.follow_interval = Some(std::time::Duration::from_millis(50));
         cfg
     };
 
@@ -619,10 +585,7 @@ fn start_multi_node_rejects_empty_wal_with_snapshot_and_restores_custom_split_wi
                 mcfg.straggler_durable_bytes = Some(8 * 1024);
                 mcfg.straggler_cooldown_ns = Some(0);
                 let handle = start_multi_node(mcfg, Arc::new(peers))?;
-                crate::peer_io::tcp::spawn_turmoil_inbound_routed(
-                    listener,
-                    crate::peer_io::router::InboundRouter::Multi(handle.router()),
-                );
+                crate::peer_io::tcp::spawn_turmoil_inbound_sink(listener, handle.router());
                 hs.lock().unwrap()[id as usize] = Some(handle);
                 std::future::pending::<turmoil::Result>().await
             }
@@ -673,8 +636,8 @@ fn start_multi_node_rejects_empty_wal_with_snapshot_and_restores_custom_split_wi
     }
 
     let n0_dir = dir.0.join("n0");
-    match super::lifecycle::load_group_state(&n0_dir, child).unwrap() {
-        Some(super::lifecycle::RestoredGroupState::Snapshot { meta, .. }) => {
+    match super::recovery::load_group_state(&n0_dir, child).unwrap() {
+        Some(super::recovery::RestoredGroupState::Snapshot { meta, .. }) => {
             assert_eq!(meta.members, custom_members);
         }
         _ => panic!("expected compacted Snapshot with custom members"),

@@ -1,8 +1,16 @@
 //! Replica unit tests that need crate-private wire and state types.
 
 use super::*;
-use crate::codec::reply_proposal;
-use crate::proposal::ValueKey;
+use crate::api::{Config, Input, PlacementConfig};
+use crate::batch::{self, Entry, Item, Kind, Piece};
+use crate::codec::{Envelope, Message, reply_proposal};
+use crate::core_state::CoreState;
+use crate::dedup::Dedup;
+use crate::durable::Record;
+use crate::proposal::{Proposal, ValueKey};
+use crate::schedule::Schedule;
+use crate::types::{MAX_SLOT, ProposalId};
+use bytes::Bytes;
 use proptest::prelude::*;
 
 fn replica() -> Replica {
@@ -271,7 +279,8 @@ fn decisions_are_applied_before_their_local_record_is_durable() {
     }
     assert_eq!(r.emitted_index(), 10);
     assert_eq!(out.iter().filter(|a| matches!(a, Action::Commit { .. })).count(), 10);
-    let state = CoreState::decode(&r.core_state(), &r.cfg.members, r.cfg.cluster_id).unwrap();
+    let state =
+        CoreState::decode(&r.core_state(), &r.cfg.as_config().members, r.cfg.as_config().cluster_id).unwrap();
     assert_eq!(state.schedule, *r.log_state.schedule());
     assert_ne!(*r.log_state.schedule(), Schedule::new(&[NodeId(0), NodeId(1), NodeId(2)]));
 }
@@ -282,7 +291,7 @@ proptest! {
     #[test]
     fn arbitrary_member_messages_are_handled(msgs in proptest::collection::vec((1u32..3, arb_body()), 1..40)) {
         let mut cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-        cfg.placement = true;
+        cfg.placement = Some(PlacementConfig::default());
         let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         let mut out = Vec::new();
         r.poll_actions(&mut out);
@@ -318,7 +327,7 @@ fn membership_changes_are_bounded_in_size() {
     let mut r = replica();
     let too_many =
         r.propose_reconfiguration(Timestamp(1), many(crate::schedule::MAX_MEMBERS + 1), Vec::new());
-    assert!(matches!(too_many, Err(Error::InvalidConfig(_))));
+    assert!(matches!(too_many, Err(Error::InvalidMembership(_))));
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     assert!(r.propose_reconfiguration(Timestamp(1), many(crate::schedule::MAX_MEMBERS), Vec::new()).is_ok());
@@ -327,7 +336,7 @@ fn membership_changes_are_bounded_in_size() {
 #[test]
 fn a_snapshot_is_asked_for_again_only_after_the_hedge_cap() {
     let mut r = replica();
-    let hedge_max = r.cfg.hedge_max;
+    let hedge_max = r.cfg.hedge_max_ns();
     let asks = |r: &mut Replica, at: u64| {
         r.handle(Timestamp(at), from_peer(1, 0, Body::Compacted { through: Slot(9) })).unwrap();
         let mut out = Vec::new();
@@ -396,7 +405,7 @@ fn an_empty_catch_up_page_is_retried_only_on_the_timer() {
     .unwrap();
     r.poll_actions(&mut out);
     let retry = r.next_deadline().expect("a retry is scheduled");
-    assert!(retry >= Timestamp(2).after(r.cfg.retransmit_interval), "{retry:?}");
+    assert!(retry >= Timestamp(2).after(r.cfg.retransmit_interval_ns()), "{retry:?}");
 }
 
 /// Replicas 0-2 are configured, 3 and 4 join, and the members change to `new`. The joiners
@@ -800,7 +809,7 @@ fn a_hedged_entry_does_not_stretch_the_hedge_delay() {
     const MS: u64 = 1_000_000;
     let mut r = replica_as(1);
     let mut out = Vec::new();
-    r.commit_latency = Some(4 * MS);
+    r.pacing.set_commit_latency_for_test(4 * MS);
     let delta = r.hedge_delay();
     let id = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
@@ -916,15 +925,15 @@ fn persist_all(r: &mut Replica, records: &mut Vec<Bytes>) {
         let persists: Vec<_> = out
             .drain(..)
             .filter_map(|a| match a {
-                Action::Persist { id, records: rs, replace, .. } => Some((id, rs, replace)),
+                Action::Persist { id, records: rs, mode, .. } => Some((id, rs, mode)),
                 _ => None,
             })
             .collect();
         if persists.is_empty() {
             return;
         }
-        for (id, rs, replace) in persists {
-            if replace {
+        for (id, rs, mode) in persists {
+            if mode.is_replace() {
                 records.clear();
             }
             records.extend(rs.into_iter().map(crate::frame::Frame::into_bytes));
@@ -1163,7 +1172,7 @@ fn tuner_paces_non_full_leader_slots_and_bypasses_on_full_batch() {
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     r.set_in_flight_slots(4).unwrap();
-    r.request_rtt = Some(80_000_000); // 80 ms RTT -> 20 ms pace at W=4
+    r.pacing.set_request_rtt_for_test(80_000_000); // 80 ms RTT -> 20 ms pace at W=4
 
     r.propose(Timestamp(1_000_000), Bytes::from_static(b"first")).unwrap();
     r.poll_actions(&mut out);
@@ -1208,7 +1217,7 @@ fn timed_out_catch_up_rotates_through_known_peers() {
     assert!(r.log_state.reconfigure_for_test(Slot(64), 1, alloc::vec![NodeId(6)]));
     r.log_state.seed_committed_for_test(128);
     let mut out = Vec::new();
-    let interval = r.cfg.retransmit_interval;
+    let interval = r.cfg.retransmit_interval_ns();
 
     // Seed initial catch-up target as retired/unresponsive NodeId(2).
     r.catch_up.heard(NodeId(2), 135);
@@ -1249,9 +1258,9 @@ fn stalled_outside_read_round_triggers_catch_up_fallback() {
     let t0 = Timestamp(1_000_000);
     r.read_barrier(t0).unwrap();
     r.poll_actions(&mut out);
-    assert!(!r.reads.is_stalled(t0, r.cfg.retransmit_interval));
+    assert!(!r.reads.is_stalled(t0, r.cfg.retransmit_interval_ns()));
 
-    let t1 = t0.after(r.cfg.retransmit_interval);
+    let t1 = t0.after(r.cfg.retransmit_interval_ns());
     r.handle_timeout(t1).unwrap();
     out.clear();
     r.poll_actions(&mut out);

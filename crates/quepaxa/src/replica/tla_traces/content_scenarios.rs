@@ -20,8 +20,8 @@ fn content_cfg(id: u32, seed: [u8; 32], cache_cap: Option<u32>) -> Config {
     cfg.max_message_bytes = 2048;
     cfg.inline_batch_bytes = 64;
     cfg.content_cache_bytes = cache_cap;
-    cfg.hedge_min = 200 * MS;
-    cfg.hedge_max = 600 * MS;
+    cfg.hedge_min = core::time::Duration::from_nanos(200 * MS);
+    cfg.hedge_max = core::time::Duration::from_nanos(600 * MS);
     cfg
 }
 

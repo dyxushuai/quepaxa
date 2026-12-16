@@ -216,12 +216,12 @@ impl Cluster {
         for a in &actions {
             match a {
                 Action::Send(out) => self.enqueue_send(i, out.clone()),
-                Action::Persist { id, records, then, replace } => {
+                Action::Persist { id, records, then, mode } => {
                     self.pending[i].push_back(PendingWrite {
                         id: *id,
                         records: records.clone(),
                         then: then.clone(),
-                        replace: *replace,
+                        replace: mode.is_replace(),
                     });
                 }
                 Action::Retired { .. } => self.retiring[i] = true,
@@ -478,9 +478,9 @@ impl Cluster {
 pub(super) fn sim_config(id: u32, members: &[u32], seed: [u8; 32]) -> Config {
     let m: Vec<NodeId> = members.iter().copied().map(NodeId).collect();
     let mut cfg = Config::new([7; 16], NodeId(id), m, seed);
-    cfg.retransmit_interval = 30 * MS;
-    cfg.hedge_min = 40 * MS;
-    cfg.hedge_max = 120 * MS;
+    cfg.retransmit_interval = core::time::Duration::from_nanos(30 * MS);
+    cfg.hedge_min = core::time::Duration::from_nanos(40 * MS);
+    cfg.hedge_max = core::time::Duration::from_nanos(120 * MS);
     cfg
 }
 

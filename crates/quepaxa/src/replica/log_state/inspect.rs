@@ -11,9 +11,7 @@ use alloc::vec::Vec;
 #[cfg(test)]
 use bytes::Bytes;
 
-#[cfg(any(test, quepaxa_model))]
 use super::LogState;
-#[cfg(quepaxa_model)]
 use crate::proposal::Proposal;
 #[cfg(test)]
 use crate::proposal::Proposal as TestProposal;
@@ -22,20 +20,24 @@ use crate::recorder::Register;
 #[cfg(test)]
 use crate::schedule::{BatchKind, Schedule};
 #[cfg(any(test, quepaxa_model))]
-use crate::types::{NodeId, Slot};
+use crate::types::NodeId;
+use crate::types::Slot;
+
+impl LogState {
+    #[inline(always)]
+    pub(in crate::replica) fn record_decided_step(&mut self, slot: Slot, proposal: &Proposal, step: u32) {
+        self.decided_steps.record(slot, proposal, step);
+    }
+}
 
 #[cfg(quepaxa_model)]
 impl LogState {
-    pub(in crate::replica) fn record_decided_step(&mut self, slot: Slot, proposal: &Proposal, step: u32) {
-        self.decided_steps.insert(slot, (proposal.clone(), step));
-    }
-
     pub(in crate::replica) fn register_views(&self) -> Vec<(u64, crate::inspect::RegisterView)> {
         self.registers.iter().map(|(s, r)| (s.0, r.into())).collect()
     }
 
     pub(in crate::replica) fn decided_here_views(&self) -> Vec<(u64, crate::inspect::ProposalView, u32)> {
-        self.decided_steps.iter().map(|(s, (p, step))| (s.0, p.into(), *step)).collect()
+        self.decided_steps.views()
     }
 
     pub(in crate::replica) fn decided_views(&self) -> Vec<(u64, crate::inspect::ProposalView)> {
@@ -50,7 +52,7 @@ impl LogState {
         for (s, d) in self.log.range(Slot(min_slot)..) {
             visit(crate::inspect::Observation::Decided(s.0, d.view()))?;
         }
-        for (s, (p, step)) in self.decided_steps.range(Slot(min_slot)..) {
+        for (s, (p, step)) in self.decided_steps.range_from(min_slot) {
             visit(crate::inspect::Observation::DecidedHere(s.0, p.into(), *step))?;
         }
         for (s, r) in &self.registers {

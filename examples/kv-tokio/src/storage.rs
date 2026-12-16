@@ -17,6 +17,7 @@ use quepaxa::Frame;
 
 use crate::kv::{Entry, Kv};
 use crate::sync::{Arc, Mutex};
+use crate::wal::fsutil::{create_dir_durably, sync_dir};
 
 /// The application state persisted with a snapshot.
 #[derive(Debug)]
@@ -71,37 +72,6 @@ impl SnapshotWriter {
         *newest = Some(through);
         Ok(true)
     }
-}
-
-/// Creates `dir` with any missing parents and makes the entries of `dir` and its ancestors
-/// durable. Done on every open, for the same reason as the log's own sync.
-pub(crate) fn create_dir_durably(dir: &Path) -> io::Result<()> {
-    let dir = std::path::absolute(dir)?;
-    let created: Vec<PathBuf> = dir.ancestors().take_while(|d| !d.exists()).map(Path::to_path_buf).collect();
-    fs::create_dir_all(&dir)?;
-    for parent in dir.ancestors().skip(1) {
-        match sync_dir(parent) {
-            // An older directory this process may not read holds no entry it just made.
-            Err(e)
-                if e.kind() == io::ErrorKind::PermissionDenied
-                    && !created.iter().any(|c| c.parent() == Some(parent)) => {}
-            r => r?,
-        }
-    }
-    Ok(())
-}
-
-/// Makes directory entries (created or renamed files) durable.
-#[cfg(unix)]
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-/// Windows cannot open a directory as a file to flush it; NTFS journals the rename and
-/// `MoveFileEx` semantics keep the old or the new file, so file-level syncs suffice there.
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
-    Ok(())
 }
 
 const HEADER: usize = 12;

@@ -1,12 +1,15 @@
 diff --git a/crates/quepaxa/src/replica/api.rs b/crates/quepaxa/src/replica/api.rs
 --- a/crates/quepaxa/src/replica/api.rs
 +++ b/crates/quepaxa/src/replica/api.rs
-@@ -195,6 +195,8 @@
-             return Err(Error::InvalidConfig("leader_order must list every member exactly once"));
-         }
+@@ -278,8 +278,9 @@
+             LeaderOrder::by_id(&members)?
+         };
          self.check_no_change_pending()?;
-+        let mut order = order;
+-        let change =
+-            crate::schedule::encode_change(self.log_state.schedule().generation(), validated.as_slice());
++        let mut order = validated.as_slice().to_vec();
 +        order.truncate(self.log_state.committed_members().len());
-         let change = crate::schedule::encode_change(self.log_state.schedule().generation(), &order);
++        let change = crate::schedule::encode_change(self.log_state.schedule().generation(), &order);
          self.enqueue(now, change, Kind::Reconfigure)
      }
+ 

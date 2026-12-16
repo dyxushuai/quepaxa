@@ -9,9 +9,9 @@ use bytes::Bytes;
 use quepaxa::{Error, Replica, Timestamp};
 
 use crate::{
-    QPX_ERR_BUSY, QPX_ERR_INVALID_ARGUMENT, QPX_ERR_NOT_DRAINED, QPX_ERR_PANIC, QPX_ERR_POISONED, QPX_OK,
-    ReplicaInner, code, copy_out_bytes, ffi_guard, invalid, max_slice_len, note, qpx_bytes, qpx_config,
-    qpx_replica, set_last_error, valid_const, valid_mut, with_last_error,
+    QPX_ERR_CONCURRENT_CALL, QPX_ERR_INVALID_ARGUMENT, QPX_ERR_NOT_DRAINED, QPX_ERR_PANIC, QPX_ERR_POISONED,
+    QPX_OK, ReplicaInner, code, copy_out_bytes, ffi_guard, invalid, max_slice_len, note, qpx_bytes,
+    qpx_config, qpx_replica, set_last_error, valid_const, valid_mut, with_last_error,
 };
 
 impl ReplicaInner {
@@ -45,8 +45,8 @@ impl Drop for BusyGuard<'_> {
     }
 }
 
-/// Runs `f` on a live handle, rejecting concurrent calls (`QPX_ERR_BUSY`) and converting
-/// panics and poisoning.
+/// Runs `f` on a live handle, rejecting concurrent calls (`QPX_ERR_CONCURRENT_CALL`) and
+/// converting panics and poisoning.
 pub(crate) fn with(h: *mut qpx_replica, f: impl FnOnce(&mut ReplicaInner) -> i32) -> i32 {
     set_last_error("");
     note(with_inner(h, f))
@@ -61,8 +61,8 @@ fn with_inner(h: *mut qpx_replica, f: impl FnOnce(&mut ReplicaInner) -> i32) -> 
     // `busy` is acquired, avoiding any `&mut` alias under Stacked Borrows.
     let handle = unsafe { &*h };
     if handle.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        set_last_error("handle is busy: concurrent call on the same qpx_replica");
-        return QPX_ERR_BUSY;
+        set_last_error("concurrent call on the same qpx_replica handle");
+        return QPX_ERR_CONCURRENT_CALL;
     }
     let _guard = BusyGuard(&handle.busy);
 
@@ -115,23 +115,68 @@ pub(crate) fn mutate_with<T>(
 
 /// # Safety
 /// `ptr` must point to `len` readable bytes (or `len` must be 0).
-pub(crate) unsafe fn bytes_from(ptr: *const u8, len: usize) -> Option<Bytes> {
+pub(crate) unsafe fn byte_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
     if len == 0 {
-        return Some(Bytes::new());
+        return Some(&[]);
     }
     if ptr.is_null() || len > max_slice_len::<u8>() {
         return None;
     }
     // SAFETY: `ptr` is non-null (and `u8` has alignment 1), `len <= isize::MAX`, and the
     // caller guarantees `len` readable bytes.
-    Some(Bytes::copy_from_slice(unsafe { slice::from_raw_parts(ptr, len) }))
+    Some(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
-/// Creates a replica with configuration `cfg` (copied; free it whenever) from
-/// `n_records` durable records (in persisted order).
+/// # Safety
+/// `ptr` must point to `len` readable bytes (or `len` must be 0).
+pub(crate) unsafe fn bytes_from(ptr: *const u8, len: usize) -> Option<Bytes> {
+    // SAFETY: caller upholds `byte_slice` preconditions.
+    unsafe { byte_slice(ptr, len) }.map(Bytes::copy_from_slice)
+}
+
+pub(crate) fn init_replica(
+    cfg: *const qpx_config,
+    out: *mut *mut qpx_replica,
+    build: impl FnOnce(quepaxa::Config) -> Option<Result<Replica, Error>>,
+) -> i32 {
+    ffi_guard(|| {
+        if !valid_mut(out) || !valid_const(cfg) {
+            return invalid();
+        }
+        // SAFETY: checked non-null and aligned; guaranteed live by the caller.
+        let Some(cfg) = (unsafe { cfg.as_ref() }) else { return invalid() };
+        match build(cfg.config.clone()) {
+            None => invalid(),
+            Some(Ok(replica)) => {
+                // SAFETY: checked non-null and aligned above; caller guarantees it is writable.
+                unsafe { out.write(qpx_replica::from_replica(replica)) };
+                QPX_OK
+            }
+            Some(Err(e)) => code(e),
+        }
+    })
+}
+
+/// Bootstraps a fresh replica from empty durable storage (cluster genesis) with
+/// configuration `cfg` (copied; free it whenever) (ABI 1.2).
 ///
-/// Restarting from empty storage (`n_records == 0`) requires `QPX_CONFIG_BOOTSTRAP = 1`, which
-/// calls `Replica::bootstrap` and rejects `n_records > 0` with `QPX_ERR_INVALID_ARGUMENT`.
+/// Use [`qpx_replica_new`] when recovering an existing replica from durable records.
+///
+/// # Safety
+/// `cfg` must come from `qpx_config_new`; `out` must be writable. On success `*out` owns a
+/// handle to release with `qpx_replica_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qpx_replica_bootstrap(
+    cfg: *const qpx_config,
+    now_ns: u64,
+    out: *mut *mut qpx_replica,
+) -> i32 {
+    init_replica(cfg, out, |config| Some(Replica::bootstrap(config, Timestamp(now_ns))))
+}
+
+/// Recovers a replica with configuration `cfg` (copied; free it whenever) from `n_records`
+/// durable records (in persisted order). Rejects empty storage (`n_records == 0`) with
+/// `QPX_ERR_INVALID_CONFIG`; use [`qpx_replica_bootstrap`] for fresh cluster genesis.
 ///
 /// # Safety
 /// `cfg` must come from `qpx_config_new`; `records` must point to `n_records` valid
@@ -144,46 +189,24 @@ pub unsafe extern "C" fn qpx_replica_new(
     now_ns: u64,
     out: *mut *mut qpx_replica,
 ) -> i32 {
-    ffi_guard(|| {
-        if !valid_mut(out) || !valid_const(cfg) {
-            return invalid();
-        }
-        // SAFETY: checked non-null and aligned; guaranteed live by the caller.
-        let Some(cfg) = (unsafe { cfg.as_ref() }) else { return invalid() };
-        if cfg.bootstrap && n_records > 0 {
-            set_last_error("QPX_CONFIG_BOOTSTRAP=1 requires n_records == 0");
-            return QPX_ERR_INVALID_ARGUMENT;
-        }
-        let config = cfg.config.clone();
-        let res = if cfg.bootstrap {
-            Replica::bootstrap(config, Timestamp(now_ns))
+    init_replica(cfg, out, |config| {
+        let raw: &[qpx_bytes] = if n_records == 0 {
+            &[]
+        } else if !valid_const(records) || n_records > max_slice_len::<Bytes>() {
+            return None;
         } else {
-            let raw: &[qpx_bytes] = if n_records == 0 {
-                &[]
-            } else if !valid_const(records) || n_records > max_slice_len::<Bytes>() {
-                return invalid();
-            } else {
-                // SAFETY: checked non-null, aligned, and within `isize::MAX` bytes for both
-                // `qpx_bytes` and `Vec<Bytes>` allocation; caller guarantees `n_records` valid
-                // `qpx_bytes` elements.
-                unsafe { slice::from_raw_parts(records, n_records) }
-            };
-            let mut durable = Vec::with_capacity(raw.len());
-            for r in raw {
-                // SAFETY: guaranteed by the caller.
-                let Some(b) = (unsafe { bytes_from(r.ptr, r.len) }) else { return invalid() };
-                durable.push(b);
-            }
-            Replica::new(config, durable, Timestamp(now_ns))
+            // SAFETY: checked non-null, aligned, and within `isize::MAX` bytes for both
+            // `qpx_bytes` and `Vec<Bytes>` allocation; caller guarantees `n_records` valid
+            // `qpx_bytes` elements.
+            unsafe { slice::from_raw_parts(records, n_records) }
         };
-        match res {
-            Ok(replica) => {
-                // SAFETY: checked non-null and aligned above; caller guarantees it is writable.
-                unsafe { out.write(qpx_replica::from_replica(replica)) };
-                QPX_OK
-            }
-            Err(e) => code(e),
+        let mut durable = Vec::with_capacity(raw.len());
+        for r in raw {
+            // SAFETY: guaranteed by the caller.
+            let b = unsafe { bytes_from(r.ptr, r.len) }?;
+            durable.push(b);
         }
+        Some(Replica::new(config, durable, Timestamp(now_ns)))
     })
 }
 
@@ -286,7 +309,7 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_call_returns_busy_and_releases_on_return() {
+    fn concurrent_call_returns_concurrent_call_and_releases_on_return() {
         use std::sync::mpsc;
 
         struct HandlePtr(*mut qpx_replica);
@@ -312,8 +335,8 @@ mod tests {
         entered_rx.recv().unwrap();
         let mut ci = 0u64;
         // SAFETY: `h` is live while `t` is parked inside `with`.
-        assert_eq!(unsafe { crate::qpx_commit_index(h, &mut ci) }, QPX_ERR_BUSY);
-        assert!(with_last_error(|s| s.contains("busy")));
+        assert_eq!(unsafe { crate::qpx_commit_index(h, &mut ci) }, QPX_ERR_CONCURRENT_CALL);
+        assert!(with_last_error(|s| s.contains("concurrent")));
         release_tx.send(()).unwrap();
         assert_eq!(t.join().unwrap(), QPX_OK);
 

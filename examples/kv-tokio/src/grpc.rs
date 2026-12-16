@@ -250,7 +250,11 @@ fn op_response(r: Response, op: &RequestOp, header: Option<ResponseHeader>) -> R
             })
         }
         // Branches hold no transaction (decode refuses one).
-        Response::Txn { .. } | Response::Split | Response::Absorb | Response::MergeFreeze => {
+        Response::Txn { .. }
+        | Response::Split
+        | Response::Absorb
+        | Response::MergeFreeze
+        | Response::MergeUnfreeze => {
             unreachable!("unexpected response inside transaction/gRPC op")
         }
     };

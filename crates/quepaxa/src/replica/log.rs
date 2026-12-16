@@ -91,7 +91,7 @@ impl Replica {
             }
             CatchUpSlots::Ready(iter) => iter,
         };
-        let budget = self.cfg.max_message_bytes as usize / 2;
+        let budget = self.cfg.as_config().max_message_bytes as usize / 2;
         let mut size = 0;
         let mut proposals = Vec::new();
         let mut content = Vec::new();
@@ -179,10 +179,11 @@ impl Replica {
         let log_state = &self.log_state;
         self.unresolved.retain(|s, _| !log_state.has_decided_or_emitted(*s));
         let now = self.now;
+        let interval = self.cfg.retransmit_interval_ns();
         let due: Vec<(Slot, NodeId)> = self
             .unresolved
             .iter()
-            .filter(|(_, (_, t))| t.after(self.cfg.retransmit_interval) <= now)
+            .filter(|(_, (_, t))| t.after(interval) <= now)
             .map(|(s, (peer, _))| (*s, *peer))
             .collect();
         let mut asks: BTreeMap<NodeId, Slot> = BTreeMap::new();
@@ -201,7 +202,8 @@ impl Replica {
     }
 
     pub(super) fn earliest_unresolved(&self) -> Option<Timestamp> {
-        self.unresolved.values().map(|(_, t)| t.after(self.cfg.retransmit_interval)).min()
+        let interval = self.cfg.retransmit_interval_ns();
+        self.unresolved.values().map(|(_, t)| t.after(interval)).min()
     }
 
     pub(super) fn learn(
@@ -286,14 +288,14 @@ impl Replica {
         let direct = self.proposes_directly();
         let (me, now) = (self.me, self.now);
         let advanced = self.log_state.advance_committed(me, |slot| {
-            if let Some(t) = &mut self.tuner {
+            if let Some(t) = self.window.tuner_mut() {
                 t.note_decided(slot, now);
             }
         });
         let committed = self.log_state.committed();
         let outside = self.outside();
         if advanced {
-            self.last_committed_at = Some(now);
+            self.pacing.note_committed(now);
             self.catch_up.advanced(committed, outside);
             self.unresolved = self.unresolved.split_off(&Slot(committed));
             let entries = &self.entries;
@@ -302,8 +304,8 @@ impl Replica {
         }
         if !outside {
             self.follow.stop();
-        } else if self.cfg.follow_interval > 0 {
-            self.follow.arm_if_idle(now, self.cfg.follow_interval);
+        } else if let Some(interval) = self.cfg.follow_interval_ns() {
+            self.follow.arm_if_idle(now, interval);
         }
         if !self.is_member() && (self.entries.has_relayed() || self.entries.waiting().is_some()) {
             self.entries.leave_epoch(self.log_state.dedup());
@@ -358,7 +360,7 @@ impl Replica {
                 None => break,
                 Some(Err(_)) => {
                     self.metrics.corrupt_batches += 1;
-                    self.fence();
+                    self.fence_inner();
                     break;
                 }
                 Some(Ok(ok)) => ok,
@@ -415,7 +417,7 @@ impl Replica {
                     // than time passes.
                     let disk_stalled = self.watch.is_disk_stalled(self.now, self.hedge_delay());
                     if !hedged && !disk_stalled {
-                        self.observe_latency(self.now.0.saturating_sub(since.0));
+                        self.pacing.observe_commit_latency(self.now.0.saturating_sub(since.0));
                     }
                     self.actions.push(Action::Committed { id, slot });
                 }
@@ -433,10 +435,10 @@ impl Replica {
                     && self.proposes_directly()
                 {
                     let residence = self.now.0.saturating_sub(enqueued_at.0);
-                    let slot_rtt = self.request_rtt.unwrap_or(0);
+                    let slot_rtt = self.pacing.request_rtt().unwrap_or(0);
                     if let Some(w) = self
-                        .tuner
-                        .as_mut()
+                        .window
+                        .tuner_mut()
                         .and_then(|t| t.on_slot_committed(weight, residence, slot_rtt, self.now))
                     {
                         self.apply_tuned_w(w);
@@ -457,7 +459,7 @@ impl Replica {
         let Some((old, new, decided)) = self.log_state.applied_order_change(applied) else {
             return;
         };
-        p.on_order_applied(self.now, self.cfg.placement_hold, old, new, decided);
+        p.on_order_applied(self.now, self.cfg.placement_hold_ns(), old, new, decided);
     }
 
     fn expand_batch(custody: &super::custody::Custody, value: &Bytes) -> Result<Vec<batch::Item>, ()> {
@@ -475,13 +477,6 @@ impl Replica {
             log_state.committed_members().contains(&id)
                 || log_state.applied_members().contains(&id)
                 || latest.contains(&id)
-        });
-    }
-
-    fn observe_latency(&mut self, sample: u64) {
-        self.commit_latency = Some(match self.commit_latency {
-            None => sample,
-            Some(avg) => avg - avg / 8 + sample / 8,
         });
     }
 }

@@ -21,8 +21,7 @@ use crate::multi_node::worker::ShardWorker;
 use crate::multi_node::{ShardEv, SnapshotCoordinator, group_config_for, start_multi_node};
 use crate::ops::{Applied, RangeReq, Request, Response};
 use crate::peer_io::PeerFrame;
-use crate::peer_io::router::{InboundRouter, ShardRouter};
-use crate::peer_io::tcp::spawn_turmoil_inbound_routed;
+use crate::peer_io::tcp::spawn_turmoil_inbound_sink;
 use crate::wal::{WalConfig, WalEngine};
 
 type CompactSlot = Arc<
@@ -105,9 +104,9 @@ fn spawn_compact_node(
                 );
                 workers.push(crate::sync::thread::spawn(move || w.run(rx)));
             }
-            spawn_turmoil_inbound_routed(
+            spawn_turmoil_inbound_sink(
                 listener,
-                InboundRouter::Multi(ShardRouter::new(shard_txs.as_ref().clone())),
+                crate::multi_node::ShardRouter::new(shard_txs.as_ref().clone()),
             );
             *out.lock().unwrap() = Some((coord, shard_txs.as_ref().clone(), wal, workers));
             std::future::pending::<turmoil::Result>().await

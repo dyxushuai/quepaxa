@@ -3,14 +3,95 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use bytes::Bytes;
-use quepaxa::{Input, PersistId, ProposalId, Timestamp, peek_header};
+use quepaxa::{Input, PersistId, ProposalId, Replica, Timestamp, peek_header};
 
-use super::{MultiAction, MultiShard};
+use super::{GroupSlot, MultiAction, MultiShard};
 use crate::routing::RouteTarget;
 use crate::types::{BatchPersistId, GroupId, GroupPriority, MultiError};
 use crate::window::WindowCoordinator;
 
+/// Lifecycle precondition enforced by [`MultiShard::admit`] and [`MultiShard::check_admit`].
+#[derive(Clone, Copy)]
+pub(crate) enum Gate {
+    /// Any live, non-fenced group is admitted regardless of active lifecycle.
+    Any,
+    /// Rejects groups currently draining for a merge (`MultiError::GroupMerging`).
+    NotMerging,
+    /// Rejects groups with any active split or merge lifecycle (`MultiError::LifecycleConflict`).
+    NoLifecycle,
+}
+
+impl Gate {
+    fn check(self, slot: &GroupSlot, group: GroupId) -> Result<(), MultiError> {
+        match self {
+            Self::Any => Ok(()),
+            Self::NotMerging if slot.lifecycle.is_merging() => Err(MultiError::GroupMerging(group)),
+            Self::NoLifecycle if !slot.lifecycle.is_idle() => Err(MultiError::LifecycleConflict(group)),
+            Self::NotMerging | Self::NoLifecycle => Ok(()),
+        }
+    }
+}
+
 impl MultiShard {
+    pub(crate) fn check_admit(&self, group: GroupId, gate: Gate) -> Result<&GroupSlot, MultiError> {
+        if self.fenced {
+            return Err(MultiError::Fenced);
+        }
+        let slot = self.slots.get(&group).ok_or(MultiError::UnknownGroup(group))?;
+        if slot.replica.is_fenced() {
+            return Err(MultiError::Fenced);
+        }
+        gate.check(slot, group)?;
+        Ok(slot)
+    }
+
+    pub(crate) fn admit(
+        &mut self,
+        now: Timestamp,
+        group: GroupId,
+        gate: Gate,
+    ) -> Result<&mut GroupSlot, MultiError> {
+        if self.fenced {
+            return Err(MultiError::Fenced);
+        }
+        self.now = self.now.max(now);
+        let slot = self.slots.get_mut(&group).ok_or(MultiError::UnknownGroup(group))?;
+        if slot.replica.is_fenced() {
+            return Err(MultiError::Fenced);
+        }
+        gate.check(slot, group)?;
+        Ok(slot)
+    }
+
+    pub(crate) fn settle(&mut self, group: GroupId) {
+        if let Some(slot) = self.slots.get_mut(&group) {
+            slot.deferred_poll_at = None;
+        }
+        self.drain_group_actions(group);
+    }
+
+    pub(crate) fn finish_proposal(&mut self, group: GroupId, id: ProposalId, payload_len: usize) {
+        if let Some(slot) = self.slots.get_mut(&group) {
+            slot.in_flight_props.insert(id, payload_len);
+            slot.outstanding_bytes = slot.outstanding_bytes.saturating_add(payload_len as u64);
+        }
+        self.shard_outstanding_proposals += 1;
+        self.shard_outstanding_bytes = self.shard_outstanding_bytes.saturating_add(payload_len as u64);
+        self.settle(group);
+    }
+
+    fn propose_control(
+        &mut self,
+        now: Timestamp,
+        group: GroupId,
+        f: impl FnOnce(&mut Replica) -> Result<ProposalId, quepaxa::Error>,
+    ) -> Result<ProposalId, MultiError> {
+        let slot = self.admit(now, group, Gate::NotMerging)?;
+        let id = f(&mut slot.replica)?;
+        self.finish_proposal(group, id, 0);
+        Ok(id)
+    }
+
     /// Submits a proposal to `group`, enforcing per-group and shard backpressure (`FR-M8`).
     ///
     /// # Errors
@@ -24,28 +105,20 @@ impl MultiShard {
         group: GroupId,
         payload: Bytes,
     ) -> Result<ProposalId, MultiError> {
-        if self.fenced {
-            return Err(MultiError::Fenced);
-        }
-        self.now = self.now.max(now);
         let payload_len = payload.len();
-        let Some(slot) = self.slots.get_mut(&group) else {
-            return Err(MultiError::UnknownGroup(group));
+        let max_group_props = self.cfg.max_group_outstanding_proposals;
+        let max_group_bytes = self.cfg.max_group_outstanding_bytes;
+        let (group_busy, check_shard_busy) = {
+            let slot = self.admit(now, group, Gate::NotMerging)?;
+            let g_busy = slot.in_flight_props.len() >= max_group_props
+                || slot.outstanding_bytes.saturating_add(payload_len as u64) > max_group_bytes;
+            (g_busy, slot.priority == GroupPriority::Normal)
         };
-        if slot.fenced {
-            return Err(MultiError::Fenced);
-        }
-        if slot.merge.is_some() {
-            return Err(MultiError::GroupMerging(group));
-        }
-        if slot.in_flight_props.len() >= self.cfg.max_group_outstanding_proposals
-            || slot.outstanding_bytes.saturating_add(payload_len as u64)
-                > self.cfg.max_group_outstanding_bytes
-        {
+        if group_busy {
             self.metrics.group_busy_rejects += 1;
             return Err(MultiError::GroupBusy(group));
         }
-        if slot.priority == GroupPriority::Normal
+        if check_shard_busy
             && (self.shard_outstanding_proposals >= self.cfg.max_shard_outstanding_proposals
                 || self.shard_outstanding_bytes.saturating_add(payload_len as u64)
                     > self.cfg.max_shard_outstanding_bytes)
@@ -53,14 +126,9 @@ impl MultiShard {
             self.metrics.shard_busy_rejects += 1;
             return Err(MultiError::ShardBusy);
         }
-
+        let slot = self.slots.get_mut(&group).ok_or(MultiError::UnknownGroup(group))?;
         let id = slot.replica.propose(now, payload)?;
-        slot.deferred_poll_at = None;
-        slot.in_flight_props.insert(id, payload_len);
-        slot.outstanding_bytes = slot.outstanding_bytes.saturating_add(payload_len as u64);
-        self.shard_outstanding_proposals += 1;
-        self.shard_outstanding_bytes = self.shard_outstanding_bytes.saturating_add(payload_len as u64);
-        self.drain_group_actions(group);
+        self.finish_proposal(group, id, payload_len);
         Ok(id)
     }
 
@@ -79,20 +147,10 @@ impl MultiShard {
     ///
     /// Returns [`MultiError::Fenced`], [`MultiError::UnknownGroup`], or [`MultiError::Replica`].
     pub fn read_barrier(&mut self, now: Timestamp, group: GroupId) -> Result<ProposalId, MultiError> {
-        if self.fenced {
-            return Err(MultiError::Fenced);
-        }
-        self.now = self.now.max(now);
-        let Some(slot) = self.slots.get_mut(&group) else {
-            return Err(MultiError::UnknownGroup(group));
-        };
-        if slot.fenced {
-            return Err(MultiError::Fenced);
-        }
+        let slot = self.admit(now, group, Gate::Any)?;
         let id = slot.replica.read_barrier(now)?;
-        slot.deferred_poll_at = None;
         slot.pending_reads.insert(id);
-        self.drain_group_actions(group);
+        self.settle(group);
         Ok(id)
     }
 
@@ -109,25 +167,7 @@ impl MultiShard {
         members: Vec<quepaxa::NodeId>,
         leader_order: Vec<quepaxa::NodeId>,
     ) -> Result<ProposalId, MultiError> {
-        if self.fenced {
-            return Err(MultiError::Fenced);
-        }
-        self.now = self.now.max(now);
-        let Some(slot) = self.slots.get_mut(&group) else {
-            return Err(MultiError::UnknownGroup(group));
-        };
-        if slot.fenced {
-            return Err(MultiError::Fenced);
-        }
-        if slot.merge.is_some() {
-            return Err(MultiError::GroupMerging(group));
-        }
-        let id = slot.replica.propose_reconfiguration(now, members, leader_order)?;
-        slot.deferred_poll_at = None;
-        slot.in_flight_props.insert(id, 0);
-        self.shard_outstanding_proposals += 1;
-        self.drain_group_actions(group);
-        Ok(id)
+        self.propose_control(now, group, |r| r.propose_reconfiguration(now, members, leader_order))
     }
 
     /// Proposes a leader-order update on `group` (`FR-M10`).
@@ -142,25 +182,7 @@ impl MultiShard {
         group: GroupId,
         leader_order: Vec<quepaxa::NodeId>,
     ) -> Result<ProposalId, MultiError> {
-        if self.fenced {
-            return Err(MultiError::Fenced);
-        }
-        self.now = self.now.max(now);
-        let Some(slot) = self.slots.get_mut(&group) else {
-            return Err(MultiError::UnknownGroup(group));
-        };
-        if slot.fenced {
-            return Err(MultiError::Fenced);
-        }
-        if slot.merge.is_some() {
-            return Err(MultiError::GroupMerging(group));
-        }
-        let id = slot.replica.propose_leader_order(now, leader_order)?;
-        slot.deferred_poll_at = None;
-        slot.in_flight_props.insert(id, 0);
-        self.shard_outstanding_proposals += 1;
-        self.drain_group_actions(group);
-        Ok(id)
+        self.propose_control(now, group, |r| r.propose_leader_order(now, leader_order))
     }
 
     /// Requests linearizable read barriers across multiple groups (`FR-M13`).
@@ -200,7 +222,7 @@ impl MultiShard {
                 let Some(slot) = self.slots.get_mut(&group) else {
                     return Ok(());
                 };
-                if slot.fenced {
+                if slot.replica.is_fenced() {
                     return Ok(());
                 }
                 let rejected_before = slot.replica.metrics().messages_rejected;
@@ -234,7 +256,7 @@ impl MultiShard {
             let Some(slot) = self.slots.get(&entry.group) else {
                 continue;
             };
-            if slot.fenced {
+            if slot.replica.is_fenced() {
                 continue;
             }
             let expected = expected_by_group.entry(entry.group).or_insert(slot.next_persist_id);
@@ -258,12 +280,11 @@ impl MultiShard {
                 // Group was removed since batch issuance: discard `then` sends cleanly.
                 continue;
             };
-            if slot.fenced {
+            if slot.replica.is_fenced() {
                 continue;
             }
             let priority = slot.priority;
             slot.next_persist_id = slot.next_persist_id.saturating_add(1);
-            slot.deferred_poll_at = None;
             match slot.replica.handle(now, Input::Persisted(entry.persist_id)) {
                 Ok(()) => self.outbound.extend(entry.then, priority),
                 Err(e) => {
@@ -272,7 +293,7 @@ impl MultiShard {
                     }
                 }
             }
-            self.drain_group_actions(group);
+            self.settle(group);
         }
         match first_err {
             Some(err) => Err(err),
@@ -295,7 +316,7 @@ impl MultiShard {
             return Err(MultiError::UnknownBatchId(batch_id));
         };
         for entry in entries {
-            self.fence_slot(entry.group, Some((now, entry.persist_id)));
+            self.fence_slot(entry.group);
         }
         Ok(())
     }
@@ -318,10 +339,6 @@ impl MultiShard {
             let _ = self.timers.pop_first();
             if let Some(slot) = self.slots.get_mut(&group) {
                 slot.scheduled_deadline = None;
-                if slot.has_timer {
-                    slot.has_timer = false;
-                    self.active_timers = self.active_timers.saturating_sub(1);
-                }
                 due_groups.push(group);
             }
         }
@@ -330,7 +347,7 @@ impl MultiShard {
         let mut first_err: Option<MultiError> = None;
         for group in due_groups {
             let defer = self.slots.get(&group).is_some_and(|slot| {
-                !slot.fenced
+                !slot.replica.is_fenced()
                     && slot.is_observer()
                     && !slot.has_urgent_observer_work()
                     && idle_observer_polls >= self.cfg.max_observer_polls_per_tick
@@ -344,21 +361,20 @@ impl MultiShard {
                 continue;
             }
             if let Some(slot) = self.slots.get_mut(&group) {
-                if slot.fenced {
+                if slot.replica.is_fenced() {
                     self.sync_group_accounting(group);
                     continue;
                 }
                 if slot.is_observer() && !slot.has_urgent_observer_work() {
                     idle_observer_polls += 1;
                 }
-                slot.deferred_poll_at = None;
                 if let Err(e) = slot.replica.handle_timeout(now)
                     && first_err.is_none()
                 {
                     first_err = Some(MultiError::Replica(e));
                 }
             }
-            self.drain_group_actions(group);
+            self.settle(group);
         }
         match first_err {
             Some(err) => Err(err),
@@ -372,7 +388,7 @@ impl MultiShard {
         self.now = self.now.max(now);
         self.rtt_cache.note(now, peer, rtt_ns);
         for slot in self.slots.values_mut() {
-            if !slot.fenced {
+            if !slot.replica.is_fenced() {
                 slot.replica.note_peer_rtt(now, peer, rtt_ns);
             }
         }
@@ -386,7 +402,7 @@ impl MultiShard {
     pub fn rebalance_in_flight_slots(&mut self, total_budget: u32) {
         let mut active: Vec<(GroupId, u64, u32)> = Vec::new();
         for (&gid, slot) in &mut self.slots {
-            if slot.fenced {
+            if slot.replica.is_fenced() {
                 continue;
             }
             if slot.replica.is_idle() {

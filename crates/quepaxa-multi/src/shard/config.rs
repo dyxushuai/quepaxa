@@ -1,7 +1,7 @@
 //! Configuration for [`crate::MultiShard`].
 
 use crate::budget::SnapshotBudgetConfig;
-use crate::types::{MultiError, ShardId};
+use crate::types::{ConfigError, MultiError, ShardId};
 
 /// Default per-batch durable byte cap for coalesced [`crate::PersistBatch`] emission (16 MiB).
 pub const DEFAULT_MAX_PERSIST_BATCH_BYTES: u64 = 16 * 1024 * 1024;
@@ -77,25 +77,25 @@ impl MultiShardConfig {
     /// or any turn/backpressure/batch/observer bound is zero.
     pub fn validate(&self) -> Result<(), MultiError> {
         if self.num_shards == 0 {
-            return Err(MultiError::InvalidConfig("num_shards must be at least 1"));
+            return Err(ConfigError::ZeroShards.into());
         }
         if (self.shard_id.0 as usize) >= self.num_shards {
-            return Err(MultiError::InvalidConfig("shard_id must be less than num_shards"));
+            return Err(ConfigError::ShardIdOutOfRange.into());
         }
         if self.max_ops_per_group_turn == 0 {
-            return Err(MultiError::InvalidConfig("max_ops_per_group_turn must be positive"));
+            return Err(ConfigError::ZeroOpsPerGroupTurn.into());
         }
         if self.max_group_outstanding_proposals == 0 || self.max_group_outstanding_bytes == 0 {
-            return Err(MultiError::InvalidConfig("group outstanding limits must be positive"));
+            return Err(ConfigError::ZeroGroupOutstandingLimits.into());
         }
         if self.max_shard_outstanding_proposals == 0 || self.max_shard_outstanding_bytes == 0 {
-            return Err(MultiError::InvalidConfig("shard outstanding limits must be positive"));
+            return Err(ConfigError::ZeroShardOutstandingLimits.into());
         }
         if self.max_persist_batch_bytes == 0 {
-            return Err(MultiError::InvalidConfig("max_persist_batch_bytes must be positive"));
+            return Err(ConfigError::ZeroPersistBatchBytes.into());
         }
         if self.max_observer_polls_per_tick == 0 || self.observer_poll_backoff_ns == 0 {
-            return Err(MultiError::InvalidConfig("observer throttle limits must be positive"));
+            return Err(ConfigError::ZeroObserverThrottleLimits.into());
         }
         Ok(())
     }

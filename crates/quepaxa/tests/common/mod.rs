@@ -30,8 +30,8 @@ pub fn settle(r: &mut Replica, durable: &mut Vec<Bytes>) -> Vec<Action> {
         let mut acks = Vec::new();
         for a in pending.drain(..) {
             match a {
-                Action::Persist { id, records, replace, .. } => {
-                    if replace {
+                Action::Persist { id, records, mode, .. } => {
+                    if mode.is_replace() {
                         durable.clear();
                     }
                     durable.extend(records.into_iter().map(Frame::into_bytes));

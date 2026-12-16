@@ -20,9 +20,9 @@ fn after_a_hedge_new_entries_are_proposed_here_not_forwarded() {
 fn suspecting_hedges_every_entry_already_forwarded() {
     let mut r = replica_as(1);
     let mut out = Vec::new();
-    r.commit_latency = Some(20 * MS);
+    r.pacing.set_commit_latency_for_test(20 * MS);
     r.watch.seed_reply_delay(NodeId(0), 5 * MS);
-    r.cfg.hedge_max = 80 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(80 * MS);
     let first = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     // A second entry forwarded later: its own hedge deadline is further away.
@@ -100,9 +100,9 @@ fn a_follower_behind_the_deputy_hands_its_entries_to_the_deputy() {
     // Replica 2 of three: once it suspects leader 0, replica 1 is next in the order.
     let mut r = replica_as(2);
     let mut out = Vec::new();
-    r.commit_latency = Some(20 * MS);
+    r.pacing.set_commit_latency_for_test(20 * MS);
     r.watch.seed_reply_delay(NodeId(0), 5 * MS);
-    r.cfg.hedge_max = 80 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(80 * MS);
     let id = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(forwards_to(&out, 0), 1);
@@ -123,9 +123,9 @@ fn a_deputy_not_yet_heard_from_is_waited_for_the_hedge_delay() {
     // R was measured against the leader; the deputy may be farther away.
     let mut r = replica_as(2);
     let mut out = Vec::new();
-    r.commit_latency = Some(20 * MS);
+    r.pacing.set_commit_latency_for_test(20 * MS);
     r.watch.seed_reply_delay(NodeId(0), 5 * MS);
-    r.cfg.hedge_max = 80 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(80 * MS);
     r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     let at = hedge_deadline(&r).expect("the hedge is scheduled");
@@ -224,7 +224,7 @@ fn entries_handed_to_a_leader_this_replica_now_is_are_not_left_waiting() {
     // forever.
     let mut r = replica_as(1);
     let mut out = Vec::new();
-    r.commit_latency = Some(20 * MS);
+    r.pacing.set_commit_latency_for_test(20 * MS);
     let id = r.propose(Timestamp(1), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     r.watch.seed_suspect(NodeId(0), Timestamp(1));
@@ -239,8 +239,8 @@ fn entries_handed_to_a_leader_this_replica_now_is_are_not_left_waiting() {
 fn changing_target_does_not_reuse_an_old_forwards_silence_deadline() {
     let mut r = replica_as(2);
     let mut out = Vec::new();
-    r.commit_latency = Some(20 * MS);
-    r.cfg.hedge_max = 80 * MS;
+    r.pacing.set_commit_latency_for_test(20 * MS);
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(80 * MS);
     r.watch.seed_reply_delay(NodeId(0), 5 * MS);
     r.watch.seed_reply_delay(NodeId(1), 5 * MS);
     let old_at = Timestamp(MS);
@@ -291,9 +291,9 @@ fn a_late_reply_from_a_suspected_leader_raises_its_reply_delay() {
     // again on the stale short σ (#231).
     let mut r = replica_as(1);
     let mut out = Vec::new();
-    r.commit_latency = Some(20 * MS);
+    r.pacing.set_commit_latency_for_test(20 * MS);
     r.watch.seed_reply_delay(NodeId(0), 5 * MS);
-    r.cfg.hedge_max = 1_000 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(1_000 * MS);
     r.propose(Timestamp(10 * MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
     let at = hedge_deadline(&r).expect("silence deadline");

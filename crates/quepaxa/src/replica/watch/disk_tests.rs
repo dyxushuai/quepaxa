@@ -156,8 +156,8 @@ fn stepping_aside_and_back_alternate_once_per_stall() {
 #[test]
 fn commits_emitted_during_disk_stall_do_not_stretch_delta() {
     let (mut r, id) = leader_with_a_stuck_disk();
-    r.commit_latency = Some(5 * MS);
-    let baseline = r.commit_latency;
+    r.pacing.set_commit_latency_for_test(5 * MS);
+    let baseline = r.pacing.commit_latency();
     let delta = r.hedge_delay();
 
     // Advance into a stuck disk phase (past `delta` with a peer decision elsewhere).
@@ -171,7 +171,7 @@ fn commits_emitted_during_disk_stall_do_not_stretch_delta() {
     // `commit_latency` / `delta` must stay pinned at the healthy baseline.
     let prop = r.proposers.get(&Slot(0)).map(|a| a.prop.working().clone()).expect("slot 0 active");
     r.learn(Slot(0), prop, false, None, false);
-    assert_eq!(r.commit_latency, baseline, "stalled-disk commit must not inflate delta");
+    assert_eq!(r.pacing.commit_latency(), baseline, "stalled-disk commit must not inflate delta");
     let _ = id;
 }
 

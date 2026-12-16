@@ -69,8 +69,8 @@ fn run_cluster(rs: &mut [Replica], disks: &mut [Vec<Bytes>]) {
     for (i, r) in rs.iter_mut().enumerate() {
         for a in drain(r) {
             match a {
-                Action::Persist { id, records, then, replace } => {
-                    if replace {
+                Action::Persist { id, records, then, mode } => {
+                    if mode.is_replace() {
                         disks[i].clear();
                     }
                     disks[i].extend(records.into_iter().map(|f| f.into_bytes()));
@@ -88,8 +88,8 @@ fn run_cluster(rs: &mut [Replica], disks: &mut [Vec<Bytes>]) {
         rs[idx].handle(T0, inp).unwrap();
         for a in drain(&mut rs[idx]) {
             match a {
-                Action::Persist { id, records, then, replace } => {
-                    if replace {
+                Action::Persist { id, records, then, mode } => {
+                    if mode.is_replace() {
                         disks[idx].clear();
                     }
                     disks[idx].extend(records.into_iter().map(|f| f.into_bytes()));
@@ -143,7 +143,7 @@ fn bootstrap_vs_new_rejects_empty_durable_state() {
     let cfg = config(&[0, 1, 2]);
     assert_eq!(
         Replica::new(cfg.clone(), [], T0).err(),
-        Some(Error::InvalidConfig("durable state is empty; use Replica::bootstrap"))
+        Some(Error::InvalidConfig(quepaxa::ConfigError::EmptyDurable))
     );
     let mut r = Replica::bootstrap(cfg.clone(), T0).unwrap();
     let mut disk = Vec::new();
@@ -397,8 +397,8 @@ fn content_mismatch_eviction_and_refetch_commits_valid_batch() {
     let mut q = VecDeque::new();
     let mut to_n2 = Vec::new();
     let mut enqueue_01 = |idx: usize, a: Action, q: &mut VecDeque<(usize, Input)>| match a {
-        Action::Persist { id, records, then, replace } => {
-            if replace {
+        Action::Persist { id, records, then, mode } => {
+            if mode.is_replace() {
                 disks[idx].clear();
             }
             disks[idx].extend(records.into_iter().map(|f| f.into_bytes()));

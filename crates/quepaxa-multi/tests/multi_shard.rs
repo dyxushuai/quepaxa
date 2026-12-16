@@ -292,10 +292,11 @@ fn split_and_merge_lifecycle_and_snapshot_budget() {
         .expect("SplitReady expected");
     assert!(core_state.is_some());
     let child_cfg = Config::new(child.to_cluster_id(), NodeId(0), vec![NodeId(0)], [6; 32]);
+    let marker = shard.take_split_marker(parent, child).unwrap();
     shard
-        .complete_split(
+        .complete_split_with_marker(
             Timestamp(12),
-            Some(parent),
+            &marker,
             GroupSpec::new(child, child_cfg),
             SplitInit::FromCoreState { through: split_slot, core_state: core_state.unwrap() },
         )
@@ -354,7 +355,7 @@ fn observer_throttling_and_window_rebalance_and_leader_order() {
 
     for id in 0..3u64 {
         let mut c = Config::new(GroupId(id).to_cluster_id(), NodeId(9), vec![NodeId(0), NodeId(1)], [9; 32]);
-        c.follow_interval = 16 * MS;
+        c.follow_interval = Some(core::time::Duration::from_millis(16));
         let mut s = GroupSpec::new(GroupId(id), c);
         s.role = GroupRole::Observer;
         shard.create_group(Timestamp(0), s).unwrap();

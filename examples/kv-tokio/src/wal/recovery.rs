@@ -1,9 +1,9 @@
 //! Multi-segment WAL directory recovery and pinned-group scanning.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bytes::Bytes;
 use quepaxa::Frame;
@@ -13,6 +13,7 @@ use super::format::{
     FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, GROUP_SUBHEADER_LEN, WalRecovery, parse_segment_seq,
     scan_segment_bytes_with_tail, segment_file_name,
 };
+pub(crate) use super::fsutil::sync_dir;
 use super::tombstones::load_tombstones;
 
 /// Scans all `wal-<seq:016>.seg` files in `dir` in ascending sequence order.
@@ -156,36 +157,53 @@ pub(crate) fn scan_segment_for_groups(
 }
 
 pub(super) fn create_preallocated_segment(dir: &Path, seq: u64, size: u64) -> io::Result<File> {
-    let path = dir.join(segment_file_name(seq));
-    let file = OpenOptions::new().create_new(true).read(true).write(true).open(&path)?;
-    file.set_len(size)?;
-    file.sync_all()?;
-    sync_dir(dir)?;
-    Ok(file)
-}
-
-pub(crate) fn create_dir_durably(dir: &Path) -> io::Result<()> {
-    let dir = std::path::absolute(dir)?;
-    let created: Vec<PathBuf> = dir.ancestors().take_while(|d| !d.exists()).map(Path::to_path_buf).collect();
-    fs::create_dir_all(&dir)?;
-    for parent in dir.ancestors().skip(1) {
-        match sync_dir(parent) {
-            Err(e)
-                if e.kind() == io::ErrorKind::PermissionDenied
-                    && !created.iter().any(|c| c.parent() == Some(parent)) => {}
-            r => r?,
+    let final_path = dir.join(segment_file_name(seq));
+    if final_path.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("WAL segment {} already exists", final_path.display()),
+        ));
+    }
+    let tmp_path = dir.join(format!("seg-{seq:016}.tmp"));
+    let _ = fs::remove_file(&tmp_path);
+    let mut renamed = false;
+    let res = (|| -> io::Result<File> {
+        let file = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp_path)?;
+        file.set_len(size)?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, &final_path)?;
+        renamed = true;
+        sync_dir(dir)?;
+        Ok(file)
+    })();
+    if res.is_err() {
+        if renamed {
+            let _ = fs::remove_file(&final_path);
+        } else {
+            let _ = fs::remove_file(&tmp_path);
         }
     }
-    Ok(())
+    res
 }
 
-#[cfg(unix)]
-pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
+pub(super) fn cleanup_stale_tmp_files(dir: &Path) -> io::Result<()> {
+    let mut removed_any = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("tmp")
+            && entry.file_type().is_ok_and(|ft| ft.is_file())
+        {
+            match fs::remove_file(&path) {
+                Ok(()) => removed_any = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if removed_any {
+        sync_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -236,4 +254,33 @@ pub(crate) fn chunk_reloc_groups(
         chunks.push(cur_refs);
     }
     chunks
+}
+
+/// Soft byte cap per relocation batch for a segment size.
+pub(crate) fn max_reloc_batch_bytes(segment_size: u64) -> u64 {
+    (segment_size / 2).clamp(4096, 8 * 1024 * 1024)
+}
+
+/// Returns whether relocating `pinned` out of the oldest segment can reduce live segments
+/// rather than causing `O(N^2)` relocation churn for an uncompacted large group.
+pub(crate) fn should_relocate_pinned(
+    segments: &VecDeque<u64>,
+    group_pins: &BTreeMap<GroupId, u64>,
+    group_live_bytes: &BTreeMap<GroupId, u64>,
+    pinned: &BTreeSet<GroupId>,
+    segment_size: u64,
+    head_seq: u64,
+) -> bool {
+    let max_reloc_bytes = max_reloc_batch_bytes(segment_size);
+    let pinned_bytes =
+        pinned.iter().fold(0u64, |acc, g| acc.saturating_add(group_live_bytes.get(g).copied().unwrap_or(0)));
+    if pinned_bytes < max_reloc_bytes {
+        return true;
+    }
+    let next_other_pin =
+        group_pins.iter().filter(|(g, _)| !pinned.contains(g)).map(|(_, &seq)| seq).min().unwrap_or(head_seq);
+    let stop_seq = next_other_pin.min(head_seq);
+    let reclaimable = segments.iter().take_while(|&&seq| seq < stop_seq).count();
+    let reloc_segs = usize::try_from(pinned_bytes.div_ceil(max_reloc_bytes)).unwrap_or(usize::MAX);
+    reloc_segs < reclaimable
 }

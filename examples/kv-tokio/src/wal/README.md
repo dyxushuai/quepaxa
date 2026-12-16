@@ -5,8 +5,9 @@ Shared segmented group-commit write-ahead log (`WalEngine`, `WalWriter`) coalesc
 
 ## Interface
 - `mod`: `WalEngine` (`open_recovered`, `submit_batch`, `mark_group_removed`, `metrics`, `shutdown`) and re-exports (`WalRecovery`, `AutoWalBackend`, `WalBackend`, `WalConfig`, `WalMetrics`, `WalWriter`) `[mod.rs:WalEngine]`.
-- `format`: Constants (`WAL_MAGIC`, `WAL_VERSION`, `BATCH_HEADER_LEN = 40`, `GROUP_SUBHEADER_LEN = 24`, `SECTOR_SIZE = 512`, `FLAG_RELOCATION`, `FLAG_INTERNAL`, `FLAG_RELOC_PARTIAL`), `segment_file_name`, `parse_segment_seq`, `BatchGroupRef`, `EncodedBatch` (`encode`, `aligned_len`, `io_slices`), and `WalRecovery` `[format.rs:EncodedBatch]`, `[format.rs:WalRecovery]`.
-- `recovery`: `recover_dir`, `scan_segment_for_groups`, `create_preallocated_segment`, `create_dir_durably`, and `sync_dir` `[recovery.rs:recover_dir]`, `[recovery.rs:scan_segment_for_groups]`.
+- `format`: Constants (`WAL_MAGIC`, `WAL_VERSION`, `BATCH_HEADER_LEN = 40`, `GROUP_SUBHEADER_LEN = 24`, `SECTOR_SIZE = 512`, `FLAG_RELOCATION`, `FLAG_INTERNAL`, `FLAG_RELOC_PARTIAL`, `WAL_KNOWN_FLAGS`), `segment_file_name`, `parse_segment_seq`, `BatchGroupRef`, `EncodedBatch` (`encode`, `aligned_len`, `io_slices`), and `WalRecovery` `[format.rs:EncodedBatch]`, `[format.rs:WalRecovery]`.
+- `fsutil`: Durable directory helpers (`create_dir_durably`, `sync_dir`) `[fsutil.rs:create_dir_durably]`, `[fsutil.rs:sync_dir]`.
+- `recovery`: `recover_dir`, `scan_segment_for_groups`, `create_preallocated_segment`, and `cleanup_stale_tmp_files` `[recovery.rs:recover_dir]`, `[recovery.rs:scan_segment_for_groups]`.
 - `tombstones`: Atomic `tombstones.bin` (`QTMB` v1) persistence (`load_tombstones`, `save_tombstones`) `[tombstones.rs:load_tombstones]`, `[tombstones.rs:save_tombstones]`.
 - `writer`: `WalConfig` (`new`), `WalMetrics`, and `WalWriter` (`open_with_backend_and_recovery`, `batch_has_tombstone`, `note_gc_failure`, `write_coalesced`, `write_coalesced_no_gc`, `mark_group_removed`, `maybe_gc`, `metrics`) `[writer.rs:WalWriter]`, `[writer.rs:WalConfig]`.
 - `vectored`: `BackendStats`, `WalBackend` trait (`name`, `register_segment`, `write_batch_and_sync`, `stats`), `VectoredSyncBackend` (`new`), and `write_zeros_at` `[vectored.rs:WalBackend]`, `[vectored.rs:VectoredSyncBackend]`.

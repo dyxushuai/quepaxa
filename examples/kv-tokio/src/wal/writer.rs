@@ -12,9 +12,10 @@ use super::format::{
     BatchGroupRef, EncodedBatch, FLAG_INTERNAL, FLAG_RELOC_PARTIAL, FLAG_RELOCATION, SECTOR_SIZE,
     WalRecovery, segment_file_name,
 };
+use super::fsutil::{create_dir_durably, sync_dir};
 use super::recovery::{
-    chunk_reloc_groups, create_dir_durably, create_preallocated_segment, scan_segment_for_groups,
-    scrub_failed_write, sync_dir,
+    chunk_reloc_groups, cleanup_stale_tmp_files, create_preallocated_segment, max_reloc_batch_bytes,
+    scan_segment_for_groups, scrub_failed_write, should_relocate_pinned,
 };
 use super::tombstones::save_tombstones;
 use super::vectored::{self, WalBackend};
@@ -88,7 +89,7 @@ pub struct WalWriter<B: WalBackend> {
     segments: VecDeque<u64>,
     group_pins: BTreeMap<GroupId, u64>,
     group_max_seg: BTreeMap<GroupId, u64>,
-    seg_pin_counts: BTreeMap<u64, usize>,
+    group_live_bytes: BTreeMap<GroupId, u64>,
     tombstones: BTreeSet<GroupId>,
     next_internal_batch: u64,
     batches_submitted: u64,
@@ -124,13 +125,18 @@ impl<B: WalBackend> WalWriter<B> {
         }
         cfg.gc_segment_threshold = cfg.gc_segment_threshold.max(1);
         create_dir_durably(&cfg.dir)?;
-        let mut seg_pin_counts: BTreeMap<u64, usize> = BTreeMap::new();
-        for &seq in rec.group_pins.values() {
-            *seg_pin_counts.entry(seq).or_insert(0) += 1;
+        cleanup_stale_tmp_files(&cfg.dir)?;
+        let mut group_live_bytes: BTreeMap<GroupId, u64> = BTreeMap::new();
+        for (&gid, recs) in &rec.groups {
+            if !rec.tombstones.contains(&gid) {
+                let bytes = recs.iter().fold(0u64, |acc, r| acc.saturating_add(r.len() as u64));
+                group_live_bytes.insert(gid, bytes);
+            }
         }
 
         let mut segments: VecDeque<u64> = rec.segment_seqs.iter().copied().collect();
         let mut segments_created = 0u64;
+        let mut created_initial = false;
         let (head_seq, head_file, head_offset) = if let Some(&last_seq) = segments.back() {
             sync_dir(&cfg.dir)?;
             let path = cfg.dir.join(segment_file_name(last_seq));
@@ -150,10 +156,18 @@ impl<B: WalBackend> WalWriter<B> {
             let file = create_preallocated_segment(&cfg.dir, seq, cfg.segment_size)?;
             segments.push_back(seq);
             segments_created = 1;
+            created_initial = true;
             (seq, file, 0u64)
         };
 
-        backend.register_segment(&head_file)?;
+        if let Err(err) = backend.register_segment(&head_file) {
+            if created_initial {
+                drop(head_file);
+                let _ = fs::remove_file(cfg.dir.join(segment_file_name(head_seq)));
+                let _ = sync_dir(&cfg.dir);
+            }
+            return Err(err);
+        }
         Ok(Self {
             cfg,
             backend,
@@ -163,7 +177,7 @@ impl<B: WalBackend> WalWriter<B> {
             segments,
             group_pins: rec.group_pins.clone(),
             group_max_seg: rec.group_max_seg.clone(),
-            seg_pin_counts,
+            group_live_bytes,
             tombstones: rec.tombstones.clone(),
             next_internal_batch: 1,
             batches_submitted: 0,
@@ -219,7 +233,7 @@ impl<B: WalBackend> WalWriter<B> {
                 .map(|g| BatchGroupRef {
                     group: g.group,
                     persist_id: g.persist_id,
-                    replace: g.replace,
+                    replace: g.mode.is_replace(),
                     removed: false,
                     records: &g.records,
                 })
@@ -246,7 +260,8 @@ impl<B: WalBackend> WalWriter<B> {
         let seg = self.head_seq;
         for (_, batch) in batches {
             for g in &batch.groups {
-                self.note_group_written(g.group, g.replace, seg);
+                let bytes = g.records.iter().fold(0u64, |acc, f| acc.saturating_add(f.len() as u64));
+                self.note_group_written(g.group, g.mode.is_replace(), seg, bytes);
             }
         }
         Ok(())
@@ -289,10 +304,9 @@ impl<B: WalBackend> WalWriter<B> {
         let slices = enc.io_slices();
         let written = self.backend.write_batch_and_sync(&self.head_file, self.head_offset, &slices)?;
         self.head_offset += written as u64;
-        if let Some(old_seq) = self.group_pins.remove(&group) {
-            self.decrement_pin(old_seq);
-        }
+        self.group_pins.remove(&group);
         self.group_max_seg.remove(&group);
+        self.group_live_bytes.remove(&group);
         if self.maybe_gc().is_err() {
             self.gc_failures += 1;
         }
@@ -316,10 +330,19 @@ impl<B: WalBackend> WalWriter<B> {
             let pinned: BTreeSet<GroupId> =
                 self.group_pins.iter().filter_map(|(&g, &seq)| (seq == oldest_seq).then_some(g)).collect();
             if !pinned.is_empty() {
+                if !should_relocate_pinned(
+                    &self.segments,
+                    &self.group_pins,
+                    &self.group_live_bytes,
+                    &pinned,
+                    self.cfg.segment_size,
+                    self.head_seq,
+                ) {
+                    break;
+                }
                 self.relocate_pinned_groups(&pinned)?;
             }
             let _ = self.segments.pop_front();
-            self.seg_pin_counts.remove(&oldest_seq);
             fs::remove_file(self.cfg.dir.join(segment_file_name(oldest_seq)))?;
             sync_dir(&self.cfg.dir)?;
             self.segments_deleted += 1;
@@ -347,30 +370,16 @@ impl<B: WalBackend> WalWriter<B> {
         }
     }
 
-    fn note_group_written(&mut self, group: GroupId, replace: bool, seg: u64) {
+    fn note_group_written(&mut self, group: GroupId, replace: bool, seg: u64, bytes: u64) {
         if replace {
-            if let Some(old) = self.group_pins.insert(group, seg) {
-                if old != seg {
-                    self.decrement_pin(old);
-                    *self.seg_pin_counts.entry(seg).or_insert(0) += 1;
-                }
-            } else {
-                *self.seg_pin_counts.entry(seg).or_insert(0) += 1;
-            }
-        } else if let std::collections::btree_map::Entry::Vacant(e) = self.group_pins.entry(group) {
-            e.insert(seg);
-            *self.seg_pin_counts.entry(seg).or_insert(0) += 1;
+            self.group_pins.insert(group, seg);
+            self.group_live_bytes.insert(group, bytes);
+        } else {
+            self.group_pins.entry(group).or_insert(seg);
+            let entry = self.group_live_bytes.entry(group).or_insert(0);
+            *entry = entry.saturating_add(bytes);
         }
         self.group_max_seg.insert(group, seg);
-    }
-
-    fn decrement_pin(&mut self, seg: u64) {
-        if let Some(cnt) = self.seg_pin_counts.get_mut(&seg) {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                self.seg_pin_counts.remove(&seg);
-            }
-        }
     }
 
     pub(crate) fn relocate_pinned_groups(&mut self, pinned: &BTreeSet<GroupId>) -> io::Result<()> {
@@ -398,7 +407,7 @@ impl<B: WalBackend> WalWriter<B> {
         if frames_by_group.is_empty() {
             return Ok(());
         }
-        let max_reloc_bytes = (self.cfg.segment_size / 2).clamp(4096, 8 * 1024 * 1024) as usize;
+        let max_reloc_bytes = max_reloc_batch_bytes(self.cfg.segment_size) as usize;
         let chunks = chunk_reloc_groups(&frames_by_group, max_reloc_bytes);
         let multi = chunks.len() > 1;
         let flags = if multi { FLAG_RELOCATION | FLAG_RELOC_PARTIAL } else { FLAG_RELOCATION };
@@ -433,8 +442,9 @@ impl<B: WalBackend> WalWriter<B> {
             self.write_internal_reloc_batch(FLAG_RELOCATION, commit_refs)?;
         }
         let head = self.head_seq;
-        for (gid, _) in &frames_by_group {
-            self.note_group_written(*gid, true, first_seq[gid]);
+        for (gid, frames) in &frames_by_group {
+            let bytes = frames.iter().fold(0u64, |acc, f| acc.saturating_add(f.len() as u64));
+            self.note_group_written(*gid, true, first_seq[gid], bytes);
             self.group_max_seg.insert(*gid, head);
         }
         self.gc_relocated_groups += frames_by_group.len() as u64;
@@ -470,7 +480,12 @@ impl<B: WalBackend> WalWriter<B> {
     fn rotate_segment(&mut self, min_size: u64) -> io::Result<()> {
         let next_seq = self.head_seq + 1;
         let file = create_preallocated_segment(&self.cfg.dir, next_seq, min_size)?;
-        self.backend.register_segment(&file)?;
+        if let Err(err) = self.backend.register_segment(&file) {
+            drop(file);
+            let _ = fs::remove_file(self.cfg.dir.join(segment_file_name(next_seq)));
+            let _ = sync_dir(&self.cfg.dir);
+            return Err(err);
+        }
         self.head_seq = next_seq;
         self.head_file = file;
         self.head_offset = 0;

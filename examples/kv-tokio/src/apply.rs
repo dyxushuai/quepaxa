@@ -5,14 +5,14 @@
 //! linearizable read sees every slot decided before its barrier, and a snapshot is a cut
 //! at the slot the event loop names.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use quepaxa::{DropReason, Entry, NodeId, ProposalId};
-use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 
 use crate::client::{Pending, Reply};
 use crate::kv::Kv;
-use crate::node::Ev;
 use crate::ops::{self, RangeReq, Request};
 use crate::storage::{SnapshotWriter, encode_snapshot};
 use crate::sync::mpsc::Receiver;
@@ -59,6 +59,15 @@ pub enum Job {
     },
 }
 
+/// Outcome of a background snapshot encode/save issued by [`Applier`].
+#[derive(Debug)]
+pub struct SnapshotSaved {
+    pub through: u64,
+    pub core: Bytes,
+    pub bytes: Bytes,
+    pub saved: Result<bool, String>,
+}
+
 pub struct Applier {
     kv: Kv,
     pending: Pending,
@@ -66,19 +75,24 @@ pub struct Applier {
     me: NodeId,
     incarnation: u64,
     snapshots: SnapshotWriter,
-    events: Sender<Ev>,
+    on_snapshot: Arc<dyn Fn(SnapshotSaved) + Send + Sync>,
     snapshot_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Applier {
-    pub fn new(me: NodeId, incarnation: u64, snapshots: SnapshotWriter, events: Sender<Ev>) -> Self {
+    pub fn new(
+        me: NodeId,
+        incarnation: u64,
+        snapshots: SnapshotWriter,
+        on_snapshot: impl Fn(SnapshotSaved) + Send + Sync + 'static,
+    ) -> Self {
         Self {
             kv: Kv::default(),
             pending: Pending::default(),
             me,
             incarnation,
             snapshots,
-            events,
+            on_snapshot: Arc::new(on_snapshot),
             snapshot_thread: None,
         }
     }
@@ -122,13 +136,13 @@ impl Applier {
     fn snapshot(&mut self, through: u64, core: Bytes) {
         let _ = self.snapshot_thread.take().map(thread::JoinHandle::join);
         let kv = self.kv.snapshot();
-        let (writer, events) = (self.snapshots.clone(), self.events.clone());
+        let (writer, on_snapshot) = (self.snapshots.clone(), self.on_snapshot.clone());
         self.snapshot_thread = Some(thread::spawn(move || {
             let bytes = Bytes::from(encode_snapshot(through, &core, &kv));
             // Unshare the shards now: until then writes to them wait in overlays.
             drop(kv);
             let saved = writer.save(through, &bytes).map_err(|e| e.to_string());
-            let _ = events.blocking_send(Ev::SnapshotSaved { through, core, bytes, saved });
+            on_snapshot(SnapshotSaved { through, core, bytes, saved });
         }));
     }
 

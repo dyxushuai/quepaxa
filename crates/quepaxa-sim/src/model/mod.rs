@@ -10,6 +10,7 @@
 //! States are deduplicated by fingerprint; every state is checked for agreement, ordered
 //! commits, and `Committed` only for logged entries.
 
+mod actions;
 mod state;
 mod steps;
 

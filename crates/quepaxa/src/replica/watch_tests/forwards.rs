@@ -9,7 +9,7 @@ use super::*;
 fn forwarded() -> (Replica, ProposalId, (u64, Vec<batch::Item>)) {
     let mut r = with_latency(Some(5));
     let mut out = Vec::new();
-    r.cfg.hedge_max = 400 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(400 * MS);
     r.watch.seed_ack_delay(NodeId(0), 5 * MS);
     let id = r.propose(Timestamp(MS), Bytes::from_static(b"x")).unwrap();
     r.poll_actions(&mut out);
@@ -97,7 +97,7 @@ fn an_acknowledged_entry_is_hedged_by_4_hedge_max_while_the_target_keeps_decidin
 #[test]
 fn every_forward_taken_is_acknowledged_by_its_number() {
     let mut r = replica_as(0);
-    r.cfg.max_outstanding_proposals = 1;
+    r.cfg.as_config_mut().max_outstanding_proposals = 1;
     let item = |id| batch::Item {
         entry: crate::batch::Entry {
             origin: NodeId(1),
@@ -141,7 +141,7 @@ fn every_forward_taken_is_acknowledged_by_its_number() {
     r.handle(Timestamp(3), forward(7, &[3, 4, 5, 6])).unwrap();
     r.poll_actions(&mut out);
     assert!(acks(&out).is_empty());
-    r.handle_timeout(Timestamp(1).after(r.cfg.retransmit_interval / 8)).unwrap();
+    r.handle_timeout(Timestamp(1).after(r.cfg.retransmit_interval_ns() / 8)).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(acks(&out), [alloc::vec![6]], "every forward taken, none refused");
 }
@@ -149,7 +149,7 @@ fn every_forward_taken_is_acknowledged_by_its_number() {
 #[test]
 fn the_forward_resend_floor_follows_the_acknowledgement_delay() {
     let mut r = with_latency(Some(5));
-    r.cfg.hedge_max = 400 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(400 * MS);
     // R (5 ms here) is not the acknowledgement delay: before one is seen, hedge_max.
     assert_eq!(r.forward_wait(NodeId(0), None), 400 * MS, "no acknowledgement yet: hedge_max");
     let mut out = Vec::new();
@@ -196,8 +196,8 @@ fn resends_count_the_bytes_they_carry() {
 #[test]
 fn follower_coalesces_subsequent_forwards_until_window_or_batch_full() {
     let mut r = with_latency(Some(80));
-    r.cfg.retransmit_interval = 400 * MS;
-    r.cfg.max_batch_bytes = 200;
+    r.cfg.as_config_mut().retransmit_interval = core::time::Duration::from_nanos(400 * MS);
+    r.cfg.as_config_mut().max_batch_bytes = 200;
     let mut out = Vec::new();
     // First proposal forwards immediately.
     r.propose(Timestamp(MS), Bytes::from_static(b"a")).unwrap();
@@ -264,9 +264,9 @@ fn control_messages_do_not_trigger_speculative_catch_up() {
 #[test]
 fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
     let mut r = with_latency(Some(80));
-    r.cfg.retransmit_interval = 400 * MS;
-    r.cfg.inline_batch_bytes = 64;
-    r.cfg.max_batch_bytes = 1024;
+    r.cfg.as_config_mut().retransmit_interval = core::time::Duration::from_nanos(400 * MS);
+    r.cfg.as_config_mut().inline_batch_bytes = 64;
+    r.cfg.as_config_mut().max_batch_bytes = 1024;
     let mut out = Vec::new();
 
     // Observe a 130 ms ForwardAck delay (80 ms network RTT past the 50 ms `ack_every`
@@ -283,7 +283,7 @@ fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
     // LAN case: an ack delay inside `ack_every` (6 ms vs 6.25 ms cooldown) must not inflate
     // coalescing beyond the true reply RTT.
     let mut lan = with_latency(None);
-    lan.cfg.retransmit_interval = 50 * MS;
+    lan.cfg.as_config_mut().retransmit_interval = core::time::Duration::from_nanos(50 * MS);
     lan.propose(Timestamp(MS), Bytes::from_static(b"lan")).unwrap();
     lan.poll_actions(&mut out);
     let lan_seq = forward_seqs(&out, 0)[0];
@@ -295,9 +295,9 @@ fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
     // Cold-start coalescing: with no reply/ack samples yet, once >=2 forwards are unacked and
     // pending exceeds inline_batch_bytes, coalescing engages at ack_every/2.
     let mut cold = with_latency(None);
-    cold.cfg.retransmit_interval = 400 * MS;
-    cold.cfg.inline_batch_bytes = 64;
-    cold.cfg.max_batch_bytes = 1024;
+    cold.cfg.as_config_mut().retransmit_interval = core::time::Duration::from_nanos(400 * MS);
+    cold.cfg.as_config_mut().inline_batch_bytes = 64;
+    cold.cfg.as_config_mut().max_batch_bytes = 1024;
     assert_eq!(cold.forward_coalesce(NodeId(0)), 0);
     cold.propose(Timestamp(MS), Bytes::from_static(b"one")).unwrap();
     cold.poll_actions(&mut out);
@@ -316,16 +316,16 @@ fn forward_coalesce_stays_anchored_to_ack_delay_and_engages_on_cold_start() {
         },
     );
     assert_eq!(cold.forward_coalesce(NodeId(0)), cold.ack_every() / 2);
-    cold.cfg.inline_batch_bytes = 128;
-    cold.cfg.max_batch_bytes = 128;
-    assert!(cold.entries.pending_exceeds(cold.cfg.inline_batch_bytes as usize));
+    cold.cfg.as_config_mut().inline_batch_bytes = 128;
+    cold.cfg.as_config_mut().max_batch_bytes = 128;
+    assert!(cold.entries.pending_exceeds(cold.cfg.as_config().inline_batch_bytes as usize));
     assert_eq!(cold.forward_coalesce(NodeId(0)), 0);
 }
 
 #[test]
 fn earliest_forwarded_hedge_at_matches_scan_beyond_debug_cutoff() {
     let mut r = with_latency(Some(5));
-    r.cfg.hedge_max = 400 * MS;
+    r.cfg.as_config_mut().hedge_max = core::time::Duration::from_nanos(400 * MS);
     r.watch.seed_reply_delay(NodeId(0), 2 * MS);
     let mut out = Vec::new();
     let mut seqs = Vec::new();

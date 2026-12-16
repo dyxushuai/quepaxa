@@ -11,7 +11,9 @@
 // Contract:
 // - Functions return a QPX_* status: 0 ok, positive informational, negative error.
 // - A handle may move between threads, but calls on one handle must not overlap.
-// - Pointers from qpx_poll / qpx_action_* borrow from the handle until its next call.
+// - Pointers from qpx_poll / qpx_action_* borrow from the handle until the next
+//   qpx_poll, any mutating call, or qpx_replica_free (pure queries and repeated
+//   qpx_action_* calls such as qpx_action_record(k) do not invalidate them).
 // - After a mutating call, drain qpx_poll until QPX_EMPTY before the next mutating call.
 // - Execute actions in order. A QPX_ACTION_PERSIST must be durable (after all earlier
 //   ones) before its `then` messages are sent and qpx_persisted is called.
@@ -51,8 +53,10 @@
 // `qpx_recover_new_cluster`.
 // 1.0: C ABI 1.0 freeze (freezes the 0.14 layout, constants, and exported symbols).
 // 1.1: `qpx_is_idle`, `qpx_note_peer_rtt`.
-// 1.2: `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_BOOTSTRAP`,
-// `QPX_ACTION_UNKNOWN`, concurrent-use `QPX_ERR_BUSY` guard.
+// 1.2: `qpx_replica_bootstrap`, `qpx_fence`, `qpx_can_install_snapshot`, `qpx_is_member`,
+// `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_MAX_OUTSTANDING_BYTES`,
+// `qpx_packet_header.from_incarnation`, `QPX_ACTION_UNKNOWN`, `QPX_ERR_CONCURRENT_CALL`;
+// `qpx_storage_failed` drops dead `id` parameter.
 #define QPX_ABI_VERSION_MINOR 2
 
 // Success.
@@ -76,7 +80,7 @@
 // A durable record passed to `qpx_replica_new` is corrupt.
 #define QPX_ERR_CORRUPT_RECORD -3
 
-// Too many outstanding proposals, or handle already in use by a concurrent call.
+// Too many outstanding proposals.
 #define QPX_ERR_BUSY -4
 
 // The payload does not fit in one batch.
@@ -99,6 +103,9 @@
 
 // Request ids exhausted in this incarnation; restart from durable records (ABI 0.8).
 #define QPX_ERR_REQUEST_ID_EXHAUSTED -11
+
+// Handle is already in use by a concurrent call (ABI 1.2).
+#define QPX_ERR_CONCURRENT_CALL -12
 
 // The library panicked; the handle is now poisoned.
 #define QPX_ERR_PANIC -100
@@ -221,9 +228,9 @@
 // 0 off (ABI 1.2).
 #define QPX_CONFIG_PROBE_PEER_RTT 15
 
-// Allow bootstrapping a fresh cluster from zero durable records in `qpx_replica_new`: 1 on,
-// 0 off (the default; requires `n_records > 0`, and `1` rejects `n_records > 0`) (ABI 1.2).
-#define QPX_CONFIG_BOOTSTRAP 16
+// Maximum total bytes of queued local proposals and forwarded entries (`u32`, at least
+// `max_batch_bytes`; `0` resets to the default `16 * max_batch_bytes`) (ABI 1.2).
+#define QPX_CONFIG_MAX_OUTSTANDING_BYTES 17
 
 // Network messages rejected (malformed, foreign or from non-members).
 #define QPX_METRIC_MESSAGES_REJECTED 1
@@ -301,8 +308,8 @@
 #define QPX_METRIC_FORWARD_RESENT_BYTES 25
 
 // Replica configuration: create it with `qpx_config_new`, adjust it with `qpx_config_set`
-// and `qpx_config_set_leader_order`, pass it to `qpx_replica_new` (which copies it), and
-// release it with `qpx_config_free`.
+// and `qpx_config_set_leader_order`, pass it to `qpx_replica_bootstrap` or
+// `qpx_replica_new` (which copies it), and release it with `qpx_config_free`.
 typedef struct qpx_config qpx_config;
 
 // An opaque replica handle.
@@ -316,7 +323,9 @@ typedef struct {
   size_t len;
 } qpx_bytes;
 
-// One action. Borrowed fields stay valid until the next call on the handle.
+// One action. Borrowed fields stay valid until the next `qpx_poll`, any mutating call,
+// or `qpx_replica_free` (pure queries and repeated `qpx_action_*` calls do not
+// invalidate prior borrowed pointers).
 typedef struct {
   // `QPX_ACTION_*`.
   uint32_t kind;
@@ -372,6 +381,8 @@ typedef struct {
   uint8_t outbound_class;
   // Reserved alignment padding (zeroed).
   uint8_t reserved[2];
+  // Sender's incarnation counter (ABI 1.2).
+  uint64_t from_incarnation;
 } qpx_packet_header;
 
 // One member of the epoch in force as this replica sees it, from [`qpx_member`].
@@ -404,11 +415,19 @@ uint32_t qpx_abi_version(void);
 // Static, NUL-terminated description of a status code.
 const char *qpx_status_str(int32_t status);
 
-// Creates a replica with configuration `cfg` (copied; free it whenever) from
-// `n_records` durable records (in persisted order).
+// Bootstraps a fresh replica from empty durable storage (cluster genesis) with
+// configuration `cfg` (copied; free it whenever) (ABI 1.2).
 //
-// Restarting from empty storage (`n_records == 0`) requires `QPX_CONFIG_BOOTSTRAP = 1`, which
-// calls `Replica::bootstrap` and rejects `n_records > 0` with `QPX_ERR_INVALID_ARGUMENT`.
+// Use [`qpx_replica_new`] when recovering an existing replica from durable records.
+//
+// # Safety
+// `cfg` must come from `qpx_config_new`; `out` must be writable. On success `*out` owns a
+// handle to release with `qpx_replica_free`.
+int32_t qpx_replica_bootstrap(const qpx_config *cfg, uint64_t now_ns, qpx_replica **out);
+
+// Recovers a replica with configuration `cfg` (copied; free it whenever) from `n_records`
+// durable records (in persisted order). Rejects empty storage (`n_records == 0`) with
+// `QPX_ERR_INVALID_CONFIG`; use [`qpx_replica_bootstrap`] for fresh cluster genesis.
 //
 // # Safety
 // `cfg` must come from `qpx_config_new`; `records` must point to `n_records` valid
@@ -494,7 +513,7 @@ int32_t qpx_config_new(const uint8_t *cluster_id,
 
 // Sets option `option` (`QPX_CONFIG_*`) to `value`. An unknown option, or a value too large
 // for it, is `QPX_ERR_INVALID_ARGUMENT`; whether the settings are consistent is checked by
-// `qpx_replica_new` (`QPX_ERR_INVALID_CONFIG`).
+// `qpx_replica_bootstrap` / `qpx_replica_new` (`QPX_ERR_INVALID_CONFIG`).
 //
 // # Safety
 // `cfg` must come from `qpx_config_new` and not be used concurrently.
@@ -513,6 +532,13 @@ int32_t qpx_config_set_leader_order(qpx_config *cfg, const uint32_t *order, size
 // # Safety
 // `cfg` must come from `qpx_config_new` and not be used afterwards.
 void qpx_config_free(qpx_config *cfg);
+
+// Reads counter or gauge `metric` (`QPX_METRIC_*`, see the Rust `Metrics`) into `out`; an
+// unknown metric is `QPX_ERR_INVALID_ARGUMENT`.
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_metric(qpx_replica *h, uint32_t metric, uint64_t *out);
 
 // Queues a write; its id is written to `out_id`.
 //
@@ -575,11 +601,18 @@ int32_t qpx_handle_message(qpx_replica *h, uint64_t now_ns, const uint8_t *msg, 
 // `h` must be a live handle.
 int32_t qpx_persisted(qpx_replica *h, uint64_t now_ns, uint64_t id);
 
-// Reports that persist `id` failed; the replica fences itself.
+// Reports that a storage operation failed; the replica fences itself.
 //
 // # Safety
 // `h` must be a live handle.
-int32_t qpx_storage_failed(qpx_replica *h, uint64_t now_ns, uint64_t id);
+int32_t qpx_storage_failed(qpx_replica *h, uint64_t now_ns);
+
+// Permanently fences the replica, dropping pending proposals and reads and queuing any
+// resulting `QPX_ACTION_DROPPED` actions (ABI 1.2).
+//
+// # Safety
+// `h` must be a live handle.
+int32_t qpx_fence(qpx_replica *h);
 
 // Fires timers due at `now_ns`.
 //
@@ -616,6 +649,19 @@ int32_t qpx_compact(qpx_replica *h,
                     uint64_t through,
                     const uint8_t *state,
                     size_t len);
+
+// Checks whether a snapshot covering slots up to `through` with `state` is valid and
+// newer than what this replica has already emitted, without mutating the replica or
+// requiring `qpx_poll` to be drained (ABI 1.2).
+//
+// # Safety
+// `h` must be a live handle; `state` must point to `len` readable bytes (or be null when
+// `len` is 0); `out` writable.
+int32_t qpx_can_install_snapshot(qpx_replica *h,
+                                 uint64_t through,
+                                 const uint8_t *state,
+                                 size_t len,
+                                 bool *out);
 
 // Adopts a snapshot covering slots up to `through`; `QPX_IGNORED` if the replica already
 // emitted past it (do not rewind the application state in that case).
@@ -659,13 +705,6 @@ int32_t qpx_set_in_flight_slots(qpx_replica *h, uint32_t slots);
 // # Safety
 // `h` must be a live handle.
 int32_t qpx_note_peer_rtt(qpx_replica *h, uint64_t now_ns, uint32_t peer, uint64_t rtt_ns);
-
-// Reads counter or gauge `metric` (`QPX_METRIC_*`, see the Rust `Metrics`) into `out`; an
-// unknown metric is `QPX_ERR_INVALID_ARGUMENT`.
-//
-// # Safety
-// `h` must be a live handle; `out` writable.
-int32_t qpx_metric(qpx_replica *h, uint32_t metric, uint64_t *out);
 
 // This replica's current incarnation number (ABI 0.14).
 //
@@ -719,6 +758,13 @@ int32_t qpx_member(qpx_replica *h, size_t index, qpx_member_view *out);
 // # Safety
 // `h` must be a live handle; `out_idle` writable.
 int32_t qpx_is_idle(qpx_replica *h, uint8_t *out_idle);
+
+// Whether this replica is a voting member of the epoch in force at the committed prefix
+// (ABI 1.2).
+//
+// # Safety
+// `h` must be a live handle; `out` writable.
+int32_t qpx_is_member(qpx_replica *h, bool *out);
 
 #ifdef __cplusplus
 }  // extern "C"

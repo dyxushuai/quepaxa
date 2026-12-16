@@ -22,31 +22,10 @@ use crate::sync::thread;
 pub mod inbox;
 mod snapshots;
 
+pub use inbox::Ev;
+pub(crate) use inbox::PeerSink;
 use inbox::{GROUP, Inbox, Received};
 use snapshots::Snapshots;
-
-#[derive(Debug)]
-pub enum Ev {
-    Peer {
-        from: u32,
-        frame: PeerFrame,
-    },
-    Client {
-        cmd: Cmd,
-        reply: oneshot::Sender<Reply>,
-    },
-    /// A background snapshot write finished: `Ok(false)` if a newer snapshot won.
-    SnapshotSaved {
-        through: u64,
-        core: Bytes,
-        bytes: Bytes,
-        saved: Result<bool, String>,
-    },
-    /// The writer thread has reports in `Written`.
-    Written,
-    /// Graceful loop shutdown signal (K12).
-    Shutdown,
-}
 
 /// Default admission budget in full batches: 16 × `max_batch_bytes` (16 MiB at the default
 /// 1 MiB batch), matching the historic default (`W = 8` × 2) without coupling admission to
@@ -128,7 +107,15 @@ impl Node {
         events: Sender<Ev>,
     ) -> Self {
         let (applies, jobs) = mpsc::sync_channel(apply::QUEUE);
-        let applier = Applier::new(replica.id(), replica.incarnation(), snapshots.clone(), events.clone());
+        let ev_tx = events.clone();
+        let applier = Applier::new(replica.id(), replica.incarnation(), snapshots.clone(), move |s| {
+            let _ = ev_tx.blocking_send(Ev::SnapshotSaved {
+                through: s.through,
+                core: s.core,
+                bytes: s.bytes,
+                saved: s.saved,
+            });
+        });
         Self {
             replica,
             disk,
@@ -193,7 +180,12 @@ impl Node {
         let mut inbox = Inbox::new(rx);
         let mut batch = Vec::with_capacity(GROUP + 1);
         if let DiskState::Local(disk) = std::mem::replace(&mut self.disk, DiskState::Detached) {
-            self.persist.start(disk, self.events.clone(), persist::MAX_UNWRITTEN);
+            let ev_tx = self.events.clone();
+            self.persist.start(
+                disk,
+                move || !matches!(ev_tx.try_send(Ev::Written), Err(tmpsc::error::TrySendError::Closed(_))),
+                persist::MAX_UNWRITTEN,
+            );
         }
         self.start_applier();
         self.drain();
@@ -332,8 +324,8 @@ impl Node {
                     self.drain();
                 }
                 PersistOutcome::Failed { id } => {
-                    eprintln!("kv-tokio: storage failed; fencing this replica");
-                    let _ = self.replica.handle(now, Input::StorageFailed(id));
+                    eprintln!("kv-tokio: storage failed on persist {}; fencing this replica", id.0);
+                    let _ = self.replica.handle(now, Input::StorageFailed);
                     self.drain();
                 }
             }
@@ -419,8 +411,8 @@ impl Node {
         self.drain();
         if let Err(e) = self.snapshots.save_installed(through, bytes) {
             eprintln!("kv-tokio: cannot save the received snapshot ({e}); fencing this replica");
-            if let Some(last) = self.persist.fence_last_id() {
-                let _ = self.replica.handle(now, Input::StorageFailed(last));
+            if let Some(_last) = self.persist.fence_last_id() {
+                let _ = self.replica.handle(now, Input::StorageFailed);
             }
         }
     }
@@ -432,8 +424,8 @@ impl Node {
         for a in actions {
             match a {
                 Action::Send(o) => self.peers.send_outbound(o),
-                Action::Persist { id, records, then, replace } => {
-                    self.persist.queue(id, records, then, replace);
+                Action::Persist { id, records, then, mode } => {
+                    self.persist.queue(id, records, then, mode.is_replace());
                 }
                 Action::Commit { slot, entries } => {
                     if slot.0 >= self.applied {

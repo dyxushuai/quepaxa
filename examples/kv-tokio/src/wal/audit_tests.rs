@@ -48,7 +48,7 @@ fn gp(group: u64, persist_id: u64, replace: bool, payloads: &[&[u8]]) -> GroupPe
     GroupPersist {
         group: GroupId(group),
         persist_id: PersistId(persist_id),
-        replace,
+        mode: if replace { quepaxa::PersistMode::Replace } else { quepaxa::PersistMode::Append },
         records: payloads.iter().map(|p| frame(p)).collect(),
     }
 }
@@ -666,5 +666,285 @@ fn wal_medium_6_wave_mixed_valid_and_tombstoned_preserves_fifo_completion_order(
         ]
     );
     drop(g);
+    engine.shutdown();
+}
+
+fn encode_raw_batch(flags: u16, replace: bool, removed: bool, payload: &[u8]) -> Vec<u8> {
+    let recs = [frame(payload)];
+    let enc = EncodedBatch::encode(
+        ShardId(0),
+        1,
+        flags,
+        vec![super::format::BatchGroupRef {
+            group: GroupId(1),
+            persist_id: PersistId(1),
+            replace,
+            removed,
+            records: &recs,
+        }],
+    )
+    .unwrap();
+    let mut out = Vec::with_capacity(enc.aligned_len());
+    for s in enc.io_slices() {
+        out.extend_from_slice(&s);
+    }
+    out
+}
+
+fn recompute_header_crc(raw: &mut [u8]) {
+    let crc = crc32c::crc32c(&raw[0..32]);
+    raw[32..36].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn recompute_payload_crc(raw: &mut [u8]) {
+    let payload_len = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
+    let crc = crc32c::crc32c(&raw[BATCH_HEADER_LEN..BATCH_HEADER_LEN + payload_len]);
+    raw[36..40].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn l2_qwal_v1_rejects_unknown_flags_nonzero_reserved_and_invalid_bool_bytes() {
+    // Unknown flag bits are rejected at encode time.
+    let recs = [frame(b"x")];
+    let err = EncodedBatch::encode(
+        ShardId(0),
+        1,
+        1 << 3,
+        vec![super::format::BatchGroupRef {
+            group: GroupId(1),
+            persist_id: PersistId(1),
+            replace: false,
+            removed: false,
+            records: &recs,
+        }],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+    // Valid baseline batch for byte-level mutation with recomputed CRCs.
+    let base = encode_raw_batch(0, false, false, b"valid-payload");
+
+    // 1. Unknown batch header flags (bits outside WAL_KNOWN_FLAGS).
+    for bad_flags in [1u16 << 3, 1u16 << 15, super::format::WAL_KNOWN_FLAGS | (1 << 4)] {
+        let mut mutated = base.clone();
+        mutated[6..8].copy_from_slice(&bad_flags.to_le_bytes());
+        recompute_header_crc(&mut mutated);
+        assert_eq!(
+            super::format::scan_segment_bytes(&mutated).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "unknown flags {bad_flags:#x} must be rejected"
+        );
+        assert_eq!(
+            super::format::scan_segment_bytes_with_tail(&mutated, false).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    // 2. Non-zero batch header reserved bytes (28..32).
+    for offset in 28..32 {
+        let mut mutated = base.clone();
+        mutated[offset] = 0x01;
+        recompute_header_crc(&mut mutated);
+        assert_eq!(
+            super::format::scan_segment_bytes(&mutated).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "non-zero header reserved byte at {offset} must be rejected"
+        );
+        assert_eq!(
+            super::format::scan_segment_bytes_with_tail(&mutated, false).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    // 3. Non-zero group subheader reserved bytes (18..20).
+    for offset in [BATCH_HEADER_LEN + 18, BATCH_HEADER_LEN + 19] {
+        let mut mutated = base.clone();
+        mutated[offset] = 0x42;
+        recompute_payload_crc(&mut mutated);
+        assert_eq!(
+            super::format::scan_segment_bytes(&mutated).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "non-zero subheader reserved byte at {offset} must be rejected"
+        );
+    }
+
+    // 4. Invalid boolean bytes (> 1) in replace (sub[16]) and removed (sub[17]).
+    for offset in [BATCH_HEADER_LEN + 16, BATCH_HEADER_LEN + 17] {
+        for bad_bool in [2u8, 255u8] {
+            let mut mutated = base.clone();
+            mutated[offset] = bad_bool;
+            recompute_payload_crc(&mut mutated);
+            assert_eq!(
+                super::format::scan_segment_bytes(&mutated).unwrap_err().kind(),
+                io::ErrorKind::InvalidData,
+                "invalid bool {bad_bool} at byte {offset} must be rejected"
+            );
+        }
+    }
+
+    // 5. Even in a multi-sector tail batch containing an all-zero sector inside payload,
+    // invalid subheader fields with valid CRC must still fail with InvalidData (not torn-tail).
+    let mut multi_zero_payload = encode_raw_batch(0, false, false, &vec![0u8; 1100]);
+    multi_zero_payload[BATCH_HEADER_LEN + 16] = 2;
+    recompute_payload_crc(&mut multi_zero_payload);
+    assert_eq!(
+        super::format::scan_segment_bytes(&multi_zero_payload).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // 6. A torn zero sector followed by an invalid-flags batch does not treat it as valid after hole,
+    // and non-zero reserved on disk fails recover_dir with InvalidData.
+    let mut torn_then_bad_flags = vec![0u8; SECTOR_SIZE * 2];
+    let mut bad_flags_batch = base.clone();
+    bad_flags_batch[6..8].copy_from_slice(&(1u16 << 3).to_le_bytes());
+    recompute_header_crc(&mut bad_flags_batch);
+    torn_then_bad_flags[SECTOR_SIZE..SECTOR_SIZE + bad_flags_batch.len()].copy_from_slice(&bad_flags_batch);
+    let (torn_batches, torn_pos, _) = super::format::scan_segment_bytes(&torn_then_bad_flags).unwrap();
+    assert!(torn_batches.is_empty());
+    assert_eq!(torn_pos, 0);
+
+    let dir = TempDir::new("l2-recover-dir");
+    let seg0 = dir.path().join(segment_file_name(0));
+    let mut bad_tail_on_disk = base;
+    bad_tail_on_disk[28] = 1;
+    recompute_header_crc(&mut bad_tail_on_disk);
+    fs::write(&seg0, &bad_tail_on_disk).unwrap();
+    assert_eq!(recover_dir(dir.path()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn l2_qtmb_v1_rejects_nonzero_reserved_bytes() {
+    let dir = TempDir::new("l2-qtmb-reserved");
+    let tombstones = BTreeSet::from([GroupId(7), GroupId(42)]);
+    super::tombstones::save_tombstones(dir.path(), &tombstones).unwrap();
+    assert_eq!(super::tombstones::load_tombstones(dir.path()).unwrap(), tombstones);
+
+    let path = dir.path().join("tombstones.bin");
+    let original = fs::read(&path).unwrap();
+    for offset in [6usize, 7usize] {
+        let mut mutated = original.clone();
+        mutated[offset] = 0x01;
+        let body_len = mutated.len() - 4;
+        let crc = crc32c::crc32c(&mutated[..body_len]);
+        mutated[body_len..].copy_from_slice(&crc.to_le_bytes());
+        fs::write(&path, &mutated).unwrap();
+        let err = super::tombstones::load_tombstones(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "reserved byte {offset} must fail");
+    }
+}
+
+#[test]
+fn l1_failed_rotation_leaves_no_orphan_and_recovers_on_subsequent_rotation() {
+    #[derive(Debug)]
+    struct FailNthRegisterBackend {
+        inner: VectoredSyncBackend,
+        fail_register_call: u64,
+        register_calls: u64,
+    }
+    impl super::WalBackend for FailNthRegisterBackend {
+        fn name(&self) -> &'static str {
+            "fail-register"
+        }
+        fn register_segment(&mut self, file: &fs::File) -> io::Result<()> {
+            self.register_calls += 1;
+            if self.register_calls == self.fail_register_call {
+                return Err(io::Error::other("injected register_segment failure"));
+            }
+            self.inner.register_segment(file)
+        }
+        fn write_batch_and_sync(
+            &mut self,
+            file: &fs::File,
+            offset: u64,
+            slices: &[io::IoSlice<'_>],
+        ) -> io::Result<usize> {
+            self.inner.write_batch_and_sync(file, offset, slices)
+        }
+        fn stats(&self) -> super::vectored::BackendStats {
+            self.inner.stats()
+        }
+    }
+
+    // Part 1: Initial open failure cleans up initial seg-0 orphan.
+    let init_dir = TempDir::new("l1-init-fail");
+    let mut init_cfg = WalConfig::new(init_dir.path());
+    init_cfg.segment_size = 4096;
+    init_cfg.prefer_io_uring = false;
+    let err = WalWriter::open_with_backend(
+        init_cfg,
+        FailNthRegisterBackend {
+            inner: VectoredSyncBackend::new(),
+            fail_register_call: 1,
+            register_calls: 0,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+    assert!(fs::read_dir(init_dir.path()).unwrap().next().is_none(), "no orphan segment on initial fail");
+
+    // Part 2: Rotation failure cleans up orphan seg-1, next rotation succeeds without EEXIST.
+    let dir = TempDir::new("l1-rotate-orphan");
+    let mut cfg = WalConfig::new(dir.path());
+    cfg.segment_size = 4096;
+    cfg.gc_segment_threshold = 4;
+    cfg.prefer_io_uring = false;
+
+    let backend = FailNthRegisterBackend {
+        inner: VectoredSyncBackend::new(),
+        fail_register_call: 2,
+        register_calls: 0,
+    };
+    let (mut w, _) = WalWriter::open_with_backend(cfg.clone(), backend).unwrap();
+    let payload_a = vec![b'A'; 2600];
+    w.write_coalesced(&[(
+        ShardId(0),
+        PersistBatch { id: BatchPersistId(1), groups: vec![gp(1, 1, false, &[&payload_a])] },
+    )])
+    .unwrap();
+
+    // Batch 2 exceeds seg-0 remaining space and triggers rotation -> register_segment #2 fails!
+    let payload_b = vec![b'B'; 2600];
+    let err = w
+        .write_coalesced(&[(
+            ShardId(0),
+            PersistBatch { id: BatchPersistId(2), groups: vec![gp(1, 2, false, &[&payload_b])] },
+        )])
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+
+    // No orphan seg-1 or *.tmp files may exist after failed rotation.
+    let entries: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![segment_file_name(0)], "unexpected files after failed rotation: {entries:?}");
+
+    // Subsequent rotation must NOT hit EEXIST and must write seg-1 cleanly.
+    w.write_coalesced(&[(
+        ShardId(0),
+        PersistBatch { id: BatchPersistId(2), groups: vec![gp(1, 2, false, &[&payload_b])] },
+    )])
+    .unwrap();
+    drop(w);
+
+    assert!(dir.path().join(segment_file_name(1)).exists());
+    let rec = recover_dir(dir.path()).unwrap();
+    assert_eq!(rec.segment_seqs, vec![0, 1]);
+    assert_eq!(rec.groups.get(&GroupId(1)), Some(&vec![Bytes::from(payload_a), Bytes::from(payload_b)]));
+
+    // Part 3: Preallocation error before rename leaves no *.tmp or *.seg, and WalEngine::open cleans stale *.tmp.
+    let err_prealloc = super::recovery::create_preallocated_segment(dir.path(), 99, u64::MAX).unwrap_err();
+    assert!(!dir.path().join(segment_file_name(99)).exists());
+    assert!(!dir.path().join("seg-0000000000000099.tmp").exists());
+    let _ = err_prealloc;
+
+    let stale_seg_tmp = dir.path().join("seg-0000000000000007.tmp");
+    let stale_tmb_tmp = dir.path().join("tombstones.tmp");
+    fs::write(&stale_seg_tmp, b"orphan").unwrap();
+    fs::write(&stale_tmb_tmp, b"orphan").unwrap();
+    let (engine, rec2) = WalEngine::open(cfg, |_, _, _| {}).unwrap();
+    assert!(!stale_seg_tmp.exists(), "stale seg *.tmp must be cleaned on WalEngine::open");
+    assert!(!stale_tmb_tmp.exists(), "stale tombstones.tmp must be cleaned on WalEngine::open");
+    assert_eq!(rec2.segment_seqs, vec![0, 1]);
     engine.shutdown();
 }

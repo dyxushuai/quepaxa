@@ -79,10 +79,18 @@ pub enum Request {
     /// Replicated merge freeze barrier: prevents any further writes or splits on `source`.
     MergeFreeze {
         target: u64,
+        source_start: Vec<u8>,
+        source_end: Option<Vec<u8>>,
     },
-    /// Replicated merge absorption: commits `source`'s exported KV entries and range into `target`'s log.
-    Absorb {
+    /// Replicated merge unfreeze barrier: clears `frozen_for_merge` when matching `target`.
+    MergeUnfreeze {
+        target: u64,
+    },
+    /// Replicated chunked merge absorption: commits a chunk of `source`'s exported KV entries into `target`'s log.
+    AbsorbChunk {
         source: u64,
+        part: u32,
+        is_last: bool,
         source_start: Vec<u8>,
         source_end: Option<Vec<u8>>,
         entries: Vec<(Vec<u8>, Vec<u8>)>,
@@ -99,6 +107,7 @@ pub enum Response {
     Txn { succeeded: bool, responses: Vec<Response> },
     Split,
     MergeFreeze,
+    MergeUnfreeze,
     Absorb,
 }
 
@@ -114,12 +123,23 @@ const PUT: u8 = 2;
 const DELETE: u8 = 3;
 const TXN: u8 = 4;
 const SPLIT: u8 = 5;
-const ABSORB: u8 = 6;
+const ABSORB_CHUNK: u8 = 6;
 const MERGE_FREEZE: u8 = 7;
+const MERGE_UNFREEZE: u8 = 8;
 
 fn put_bytes(b: &mut Vec<u8>, s: &[u8]) {
     b.extend_from_slice(&(s.len() as u32).to_le_bytes());
     b.extend_from_slice(s);
+}
+
+fn put_opt_bytes(b: &mut Vec<u8>, opt: Option<&[u8]>) {
+    match opt {
+        Some(bytes) => {
+            b.push(1);
+            put_bytes(b, bytes);
+        }
+        None => b.push(0),
+    }
 }
 
 impl Request {
@@ -185,21 +205,23 @@ impl Request {
                     b.extend_from_slice(&m.to_le_bytes());
                 }
             }
-            Request::MergeFreeze { target } => {
+            Request::MergeFreeze { target, source_start, source_end } => {
                 b.push(MERGE_FREEZE);
                 b.extend_from_slice(&target.to_le_bytes());
-            }
-            Request::Absorb { source, source_start, source_end, entries } => {
-                b.push(ABSORB);
-                b.extend_from_slice(&source.to_le_bytes());
                 put_bytes(b, source_start);
-                match source_end {
-                    Some(end) => {
-                        b.push(1);
-                        put_bytes(b, end);
-                    }
-                    None => b.push(0),
-                }
+                put_opt_bytes(b, source_end.as_deref());
+            }
+            Request::MergeUnfreeze { target } => {
+                b.push(MERGE_UNFREEZE);
+                b.extend_from_slice(&target.to_le_bytes());
+            }
+            Request::AbsorbChunk { source, part, is_last, source_start, source_end, entries } => {
+                b.push(ABSORB_CHUNK);
+                b.extend_from_slice(&source.to_le_bytes());
+                b.extend_from_slice(&part.to_le_bytes());
+                b.push(u8::from(*is_last));
+                put_bytes(b, source_start);
+                put_opt_bytes(b, source_end.as_deref());
                 b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
                 for (k, v) in entries {
                     put_bytes(b, k);
@@ -313,9 +335,16 @@ impl Reader<'_> {
                 }
                 Request::Split { key, child, members }
             }
-            MERGE_FREEZE if txn_allowed => Request::MergeFreeze { target: self.u64()? },
-            ABSORB if txn_allowed => {
+            MERGE_FREEZE if txn_allowed => Request::MergeFreeze {
+                target: self.u64()?,
+                source_start: self.bytes()?,
+                source_end: if self.flag()? { Some(self.bytes()?) } else { None },
+            },
+            MERGE_UNFREEZE if txn_allowed => Request::MergeUnfreeze { target: self.u64()? },
+            ABSORB_CHUNK if txn_allowed => {
                 let source = self.u64()?;
+                let part = self.u32()?;
+                let is_last = self.flag()?;
                 let source_start = self.bytes()?;
                 let source_end = if self.flag()? { Some(self.bytes()?) } else { None };
                 let n = self.u32()? as usize;
@@ -326,7 +355,7 @@ impl Reader<'_> {
                 for _ in 0..n {
                     entries.push((self.bytes()?, self.bytes()?));
                 }
-                Request::Absorb { source, source_start, source_end, entries }
+                Request::AbsorbChunk { source, part, is_last, source_start, source_end, entries }
             }
             _ => return None,
         })
@@ -418,7 +447,8 @@ fn run(kv: &mut Kv, req: &Request, rev: &mut Option<u64>) -> Response {
         }
         Request::Split { .. } => Response::Split,
         Request::MergeFreeze { .. } => Response::MergeFreeze,
-        Request::Absorb { entries, .. } => {
+        Request::MergeUnfreeze { .. } => Response::MergeUnfreeze,
+        Request::AbsorbChunk { entries, .. } => {
             for (k, v) in entries {
                 let at = revision(kv);
                 kv.put(k, v, at);

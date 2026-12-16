@@ -264,8 +264,7 @@ fn multi_shard_proposal_persist_and_linearizable_commit_handoff_pct() {
         let base_cfg = Config::new([1; 16], NodeId(0), vec![NodeId(0)], [7; 32]);
         for g in [g0, g1] {
             let idx = shard_for_group(g, SHARDS);
-            let mut c = Config::new(g.to_cluster_id(), NodeId(0), vec![NodeId(0)], [g.0 as u8 + 1; 32]);
-            c.probe_peer_rtt = false;
+            let c = Config::new(g.to_cluster_id(), NodeId(0), vec![NodeId(0)], [g.0 as u8 + 1; 32]);
             shards[idx].create_group(Timestamp(0), GroupSpec::new(g, c)).unwrap();
             appliers[idx].register_group(g, NodeId(0), None);
         }

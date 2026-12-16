@@ -1,140 +1,23 @@
-//! Durable seed KV persistence and apply-site Split/Merge lifecycle handlers for [`ShardWorker`].
+//! Apply-site Split lifecycle handlers and local group retirement for [`ShardWorker`].
 
-use std::collections::BTreeSet;
-use std::fs;
-use std::io;
-use std::path::Path;
-
-use bytes::Bytes;
-use quepaxa::{DropReason, NodeId, ProposalId, Timestamp};
+use quepaxa::{NodeId, Timestamp};
 use quepaxa_multi::{
-    GroupId, GroupSpec, MultiError, ShardId, SplitInit, SplitMarker, balanced_leader_order, shard_for_group,
+    GroupId, GroupSpec, MultiError, SplitInit, SplitMarker, balanced_leader_order, shard_for_group,
 };
 use tokio::sync::oneshot;
 
 use super::ShardEv;
 use super::group_config_for;
-use super::io_offload::{IoJob, SplitSeedJob, group_dir, seed_kv_path};
+use super::io_offload::{IoJob, SplitSeedJob};
 use super::worker::ShardWorker;
 use crate::client::{Failure, Reply};
 use crate::kv::Kv;
-use crate::multi_apply::{CommitLifecycleEvent, GroupMeta, decode_group_snapshot};
-use crate::ops::Request;
+use crate::multi_apply::{CommitLifecycleEvent, GroupMeta};
 
 pub(super) struct PendingSplit {
     pub(super) child: GroupId,
     pub(super) members: Vec<NodeId>,
     pub(super) reply: oneshot::Sender<Result<(), MultiError>>,
-}
-
-/// Restored per-group application state loaded from `snapshot.bin` or `seed_kv.bin`.
-pub enum RestoredGroupState {
-    /// Compacted snapshot at `through` (`applied` floor becomes `through + 1`).
-    Snapshot { through: u64, core: Bytes, kv: Kv, meta: GroupMeta, bytes: Bytes },
-    /// Pre-compaction `SplitInit::Fresh` seed KV (`applied` starts at `Slot(0)`).
-    FreshSeed { kv: Kv, meta: GroupMeta },
-}
-
-impl RestoredGroupState {
-    #[must_use]
-    pub fn meta(&self) -> &GroupMeta {
-        match self {
-            Self::Snapshot { meta, .. } | Self::FreshSeed { meta, .. } => meta,
-        }
-    }
-}
-
-/// Returns whether `data_dir/groups` contains any persisted snapshot or split seed state.
-#[must_use]
-pub fn has_any_group_state(data_dir: &Path) -> bool {
-    let groups_dir = data_dir.join("groups");
-    let Ok(entries) = fs::read_dir(groups_dir) else {
-        return false;
-    };
-    for ent in entries.flatten() {
-        let p = ent.path();
-        if p.join("snapshot.bin").exists() || p.join("seed_kv.bin").exists() {
-            return true;
-        }
-    }
-    false
-}
-
-/// Loads either `snapshot.bin` or `seed_kv.bin` for `gid` on startup.
-pub fn load_group_state(data_dir: &Path, gid: GroupId) -> io::Result<Option<RestoredGroupState>> {
-    let snap_path = group_dir(data_dir, gid).join("snapshot.bin");
-    match fs::read(&snap_path) {
-        Ok(b) => {
-            let bytes = Bytes::from(b);
-            let (snap, meta) = decode_group_snapshot(&bytes)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt group snapshot.bin"))?;
-            return Ok(Some(RestoredGroupState::Snapshot {
-                through: snap.through,
-                core: snap.core,
-                kv: snap.kv,
-                meta,
-                bytes,
-            }));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
-    let seed_path = seed_kv_path(data_dir, gid);
-    match fs::read(&seed_path) {
-        Ok(b) => {
-            let bytes = Bytes::from(b);
-            let (snap, meta) = decode_group_snapshot(&bytes)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "corrupt group seed_kv.bin"))?;
-            if !snap.core.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "corrupt group seed_kv.bin core payload",
-                ));
-            }
-            Ok(Some(RestoredGroupState::FreshSeed { kv: snap.kv, meta }))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-pub(super) struct OrphanSplitSeed {
-    pub(super) group: GroupId,
-    pub(super) kv: Kv,
-    pub(super) meta: GroupMeta,
-}
-
-/// Scans `data_dir/groups` for orphaned `seed_kv.bin` files whose WAL creation crashed before persisting.
-pub(super) fn load_orphan_split_seeds(
-    data_dir: &Path,
-    recovered: &BTreeSet<GroupId>,
-    tombstones: &BTreeSet<GroupId>,
-) -> io::Result<Vec<OrphanSplitSeed>> {
-    let groups_dir = data_dir.join("groups");
-    let entries = match fs::read_dir(groups_dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut out = Vec::new();
-    for ent in entries {
-        let ent = ent?;
-        let Some(name) = ent.file_name().to_str().map(str::to_owned) else { continue };
-        let Some(hex) = name.strip_prefix("g-") else { continue };
-        let Ok(raw_id) = u64::from_str_radix(hex, 16) else { continue };
-        let gid = GroupId(raw_id);
-        if recovered.contains(&gid) || tombstones.contains(&gid) {
-            continue;
-        }
-        if !ent.path().join("seed_kv.bin").exists() {
-            continue;
-        }
-        if let Some(RestoredGroupState::FreshSeed { kv, meta }) = load_group_state(data_dir, gid)? {
-            out.push(OrphanSplitSeed { group: gid, kv, meta });
-        }
-    }
-    Ok(out)
 }
 
 impl ShardWorker {
@@ -148,9 +31,13 @@ impl ShardWorker {
                     }
                 }
                 CommitLifecycleEvent::MergeFrozen { source, target } => {
+                    self.set_group_frozen(source, true);
                     if let Some((_, pending_target, reply)) = self.pending_merge_freezes.remove(&source) {
                         self.start_merge_drain_after_freeze(now, source, target, pending_target, reply);
                     }
+                }
+                CommitLifecycleEvent::MergeUnfrozen { source } => {
+                    self.set_group_frozen(source, false);
                 }
                 CommitLifecycleEvent::Absorb { target, source, target_meta } => {
                     self.update_group_range(target, Some(target_meta.range));
@@ -183,15 +70,11 @@ impl ShardWorker {
         }
         let child_spec = self.build_child_spec(ps.child, &seed.meta.members);
         let child_shard = shard_for_group(ps.child, self.num_shards);
-        let (marker, parent_opt) = if child_shard == self.shard_id.0 as usize {
-            (None, Some(parent))
-        } else {
-            match self.shard.take_split_marker(parent, ps.child) {
-                Ok(m) => (Some(m), None),
-                Err(e) => {
-                    let _ = ps.reply.send(Err(e));
-                    return;
-                }
+        let marker = match self.shard.take_split_marker(parent, ps.child) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                let _ = ps.reply.send(Err(e));
+                return;
             }
         };
         self.known_groups.insert(ps.child);
@@ -203,7 +86,7 @@ impl ShardWorker {
             kv: seed.kv,
             meta: seed.meta,
             marker,
-            parent: parent_opt,
+            parent: None,
             parent_group: parent,
             reply: Some(ps.reply),
         })));
@@ -255,7 +138,7 @@ impl ShardWorker {
         kv: Kv,
         meta: GroupMeta,
         marker: Option<SplitMarker>,
-        parent: Option<GroupId>,
+        _parent: Option<GroupId>,
         parent_group: GroupId,
         ok: bool,
         reply: Option<oneshot::Sender<Result<(), MultiError>>>,
@@ -263,12 +146,12 @@ impl ShardWorker {
         let (gid, me) = (spec.id, spec.config.id);
         if !ok {
             self.known_groups.remove(&gid);
-            if marker.is_none()
-                && let Some(pid) = parent
-            {
-                let _ = self.shard.cancel_split(pid);
+            let parent_shard = shard_for_group(parent_group, self.num_shards);
+            if parent_shard == self.shard_id.0 as usize {
+                let _ = self.shard.fence_group(now, parent_group);
+            } else {
+                self.send_ctrl_or_tx(parent_shard, ShardEv::FenceGroup { group: parent_group });
             }
-            self.clear_parent_in_flight_split(parent_group, gid, false);
             if let Some(tx) = reply {
                 let _ = tx.send(Err(MultiError::Fenced));
             }
@@ -276,7 +159,7 @@ impl ShardWorker {
         }
         let res = match marker {
             Some(ref m) => self.shard.complete_split_with_marker(now, m, spec, SplitInit::Fresh),
-            None => self.shard.complete_split(now, parent, spec, SplitInit::Fresh),
+            None => self.shard.complete_split_follower(now, spec, SplitInit::Fresh),
         };
         let mut parent_keep_known = true;
         if res.is_ok() {
@@ -302,165 +185,24 @@ impl ShardWorker {
         }
     }
 
-    pub(super) fn handle_merge_group(
-        &mut self,
-        now: Timestamp,
-        source: GroupId,
-        target: GroupId,
-        reply: oneshot::Sender<Result<(), MultiError>>,
-    ) {
-        if source == target {
-            let _ = reply.send(Err(MultiError::InvalidConfig("merge source and target must differ")));
-            return;
-        }
-        if self.pending_merge_freezes.contains_key(&source) || self.pending_merges.contains_key(&source) {
-            let _ = reply.send(Err(MultiError::LifecycleConflict(source)));
-            return;
-        }
-        if !self.shard.contains_group(source) {
-            let _ = reply.send(Err(MultiError::UnknownGroup(source)));
-            return;
-        }
-        if let Some(frozen_target) = self.applier.frozen_merge_target(source) {
-            self.start_merge_drain_after_freeze(now, source, frozen_target, target, reply);
-            return;
-        }
-        let payload = Bytes::from(Request::MergeFreeze { target: target.0 }.encode());
-        match self.shard.propose(now, source, payload) {
-            Ok(id) => drop(self.pending_merge_freezes.insert(source, (id, target, reply))),
-            Err(e) => drop(reply.send(Err(e))),
-        }
-    }
-
-    fn start_merge_drain_after_freeze(
-        &mut self,
-        now: Timestamp,
-        source: GroupId,
-        frozen_target: GroupId,
-        requested_target: GroupId,
-        reply: oneshot::Sender<Result<(), MultiError>>,
-    ) {
-        if frozen_target != requested_target {
-            let _ = reply.send(Err(MultiError::LifecycleConflict(source)));
-            return;
-        }
-        match self.shard.begin_merge_drain(now, source, requested_target) {
-            Ok(()) => drop(self.pending_merges.insert(source, reply)),
-            Err(e) => drop(reply.send(Err(e))),
-        }
-    }
-
-    pub(super) fn handle_merge_freeze_committed(&mut self, now: Timestamp, group: GroupId, id: ProposalId) {
-        if self.pending_merge_freezes.get(&group).is_some_and(|(fid, _, _)| *fid == id) {
-            let (_, target, reply) = self.pending_merge_freezes.remove(&group).expect("checked present");
-            match self.applier.frozen_merge_target(group) {
-                Some(frozen) => self.start_merge_drain_after_freeze(now, group, frozen, target, reply),
-                None => drop(reply.send(Err(MultiError::InvalidLifecycleState(group)))),
-            }
-        }
-    }
-
-    pub(super) fn handle_merge_freeze_dropped(&mut self, group: GroupId, id: ProposalId, reason: DropReason) {
-        if self
-            .pending_merge_freezes
-            .get(&group)
-            .is_some_and(|(fid, _, _)| *fid == id || reason == DropReason::Fenced)
-        {
-            let (_, _, reply) = self.pending_merge_freezes.remove(&group).expect("checked present");
-            let err = if reason == DropReason::Fenced {
-                MultiError::Fenced
-            } else {
-                MultiError::InvalidLifecycleState(group)
-            };
-            let _ = reply.send(Err(err));
-        }
-    }
-
-    pub(super) fn handle_retire_absorbed_source(&mut self, now: Timestamp, source: GroupId) {
-        if self.pending_merges.contains_key(&source) {
-            self.complete_merge_remove(now, source);
-        } else if self.shard.contains_group(source) || self.applier.contains_group(source) {
-            let _ = self.shard.remove_group(source);
-            let _ = self.retire_local_group(now, source);
-        }
-    }
-
-    pub(super) fn notify_merge_abort(&mut self, ack_shard: ShardId, source: GroupId, err: MultiError) {
-        if ack_shard == self.shard_id {
-            self.abort_merge(source, err);
-        } else {
-            self.send_ctrl_or_tx(ack_shard.0 as usize, ShardEv::AbortMerge { source, err });
-        }
-    }
-
-    pub(super) fn handle_merge_drain_ready(&mut self, now: Timestamp, source: GroupId, target: GroupId) {
-        let entries = self.applier.export_kv_pairs(source);
-        let source_range = self.applier.group_range(source).unwrap_or_default();
-        let target_shard = shard_for_group(target, self.num_shards);
-        if target_shard == self.shard_id.0 as usize {
-            self.handle_propose_absorb(
-                now,
-                target,
-                source,
-                source_range.start,
-                source_range.end,
-                entries,
-                self.shard_id,
-            );
-        } else {
-            self.send_ctrl_or_tx(
-                target_shard,
-                ShardEv::ProposeAbsorb {
-                    target,
-                    source,
-                    source_start: source_range.start,
-                    source_end: source_range.end,
-                    entries,
-                    ack_shard: self.shard_id,
-                },
-            );
-        }
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "absorbs source range bounds alongside entries")]
-    pub(super) fn handle_propose_absorb(
-        &mut self,
-        now: Timestamp,
-        target: GroupId,
-        source: GroupId,
-        source_start: Vec<u8>,
-        source_end: Option<Vec<u8>>,
-        entries: Vec<(Vec<u8>, Vec<u8>)>,
-        ack_shard: ShardId,
-    ) {
-        let payload =
-            Bytes::from(Request::Absorb { source: source.0, source_start, source_end, entries }.encode());
-        match self.shard.propose(now, target, payload) {
-            Ok(id) => drop(self.pending_absorbs.insert((target, id), (ack_shard, source))),
-            Err(err) => self.notify_merge_abort(ack_shard, source, err),
-        }
-    }
-
-    pub(super) fn complete_merge_remove(&mut self, now: Timestamp, source: GroupId) {
-        let mut res = self.shard.complete_merge_remove(source);
-        if res.is_ok() && !self.retire_local_group(now, source) {
-            res = Err(MultiError::Fenced);
-        }
-        if let Some(reply) = self.pending_merges.remove(&source) {
-            let _ = reply.send(res);
-        }
-    }
-
-    pub(super) fn abort_merge(&mut self, source: GroupId, err: MultiError) {
-        let _ = self.shard.cancel_merge(source);
-        if let Some(reply) = self.pending_merges.remove(&source) {
-            let _ = reply.send(Err(err));
-        }
-    }
-
     pub(super) fn retire_local_group(&mut self, now: Timestamp, group: GroupId) -> bool {
         if let Some((_, _, reply)) = self.pending_merge_freezes.remove(&group) {
             let _ = reply.send(Err(MultiError::Fenced));
+        }
+        if let Some(ps) = self.pending_splits.remove(&group) {
+            let _ = ps.reply.send(Err(MultiError::Fenced));
+        }
+        if let Some(reply) = self.pending_merges.remove(&group) {
+            let _ = reply.send(Err(MultiError::Fenced));
+        }
+        if let Some((_, err, Some(reply))) = self.pending_merge_unfreezes.remove(&group) {
+            let _ = reply.send(Err(err));
+        }
+        let absorb_keys: Vec<_> = self.pending_absorbs.keys().copied().filter(|&(g, _)| g == group).collect();
+        for key in absorb_keys {
+            if let Some(stream) = self.pending_absorbs.remove(&key) {
+                self.notify_merge_abort(now, stream.ack_shard, stream.source, MultiError::Fenced);
+            }
         }
         let keys: Vec<_> = self.pending_reads.keys().copied().filter(|&(g, _)| g == group).collect();
         for key in keys {
@@ -470,6 +212,7 @@ impl ShardWorker {
         }
         self.applier.remove_group(group);
         self.update_group_range(group, None);
+        self.set_group_frozen(group, false);
         self.own_snapshots.remove(&group);
         self.snap_fetches.remove(&group);
         self.incoming_snap_chunks.retain(|&(g, _), _| g != group);

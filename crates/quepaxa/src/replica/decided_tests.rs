@@ -3,8 +3,12 @@
 
 use super::tests::{from_peer, proposal, r_wire, replica_as};
 use super::*;
+use crate::api::Input;
+use crate::batch::{self, Entry, Item, Kind};
 use crate::codec::reply_proposal;
-use crate::proposal::LEADER_PRIORITY;
+use crate::proposal::{LEADER_PRIORITY, Proposal};
+use crate::types::ProposalId;
+use bytes::Bytes;
 
 fn with_value(p: Proposal, value: &'static [u8]) -> Proposal {
     let item = Item {
@@ -136,7 +140,7 @@ fn an_unknown_value_is_caught_up_from_the_sender_and_retried_on_the_timer() {
     // A repeat announcement asks nothing more: one request per slot until the timer.
     r.handle(Timestamp(2), from_peer(0, 1, Body::decided(Slot(0), p.clone()))).unwrap();
     assert!(catch_ups(&sent(&mut r)).is_empty());
-    let due = Timestamp(1).after(r.cfg.retransmit_interval);
+    let due = Timestamp(1).after(r.cfg.retransmit_interval_ns());
     assert_eq!(r.next_deadline(), Some(due));
     r.handle_timeout(due).unwrap();
     // The decider may be gone: the retry goes to the slot's next member.
@@ -146,7 +150,7 @@ fn an_unknown_value_is_caught_up_from_the_sender_and_retried_on_the_timer() {
     sent(&mut r);
     assert_eq!(decided_value(&r, 0), Some(p.value));
     assert!(r.unresolved.is_empty(), "learning the slot clears its retry");
-    let later = due.after(r.cfg.retransmit_interval);
+    let later = due.after(r.cfg.retransmit_interval_ns());
     r.handle_timeout(later).unwrap();
     assert!(catch_ups(&sent(&mut r)).is_empty());
 }
@@ -161,7 +165,7 @@ fn unresolved_slots_share_one_catch_up_per_peer() {
         asked.extend(catch_ups(&sent(&mut r)));
     }
     assert_eq!(asked, [(NodeId(0), Slot(0)), (NodeId(0), Slot(1)), (NodeId(0), Slot(2))]);
-    r.handle_timeout(Timestamp(1).after(r.cfg.retransmit_interval)).unwrap();
+    r.handle_timeout(Timestamp(1).after(r.cfg.retransmit_interval_ns())).unwrap();
     assert_eq!(catch_ups(&sent(&mut r)), [(NodeId(2), Slot(0))]);
 }
 
@@ -174,7 +178,7 @@ fn a_decision_far_ahead_is_asked_for_on_the_timer() {
     let p = with_value(proposal(1, 0, 9), b"far");
     r.handle(Timestamp(1), from_peer(0, 1, Body::decided(far, p.clone()))).unwrap();
     assert!(catch_ups(&sent(&mut r)).is_empty());
-    let due = Timestamp(1).after(r.cfg.retransmit_interval);
+    let due = Timestamp(1).after(r.cfg.retransmit_interval_ns());
     r.handle_timeout(due).unwrap();
     assert!(catch_ups(&sent(&mut r)).contains(&(NodeId(2), far)));
     r.handle(

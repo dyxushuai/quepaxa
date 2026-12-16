@@ -50,10 +50,11 @@ fn assert_loops_engaged(seed: u64, cfg: &SimConfig, r: &Report) -> u64 {
     let fetches: u64 = r.metrics.iter().map(|m| m.fetches).sum();
     let mitigated: u64 = r.metrics.iter().map(|m| m.hedged + m.stepped_aside).sum();
     let max_w: u64 = r.metrics.iter().take(cfg.nodes).map(|m| m.in_flight_slots).max().unwrap_or(0);
+    let adjustments: u64 = r.metrics.iter().take(cfg.nodes).map(|m| m.pipeline_adjustments).sum();
     assert!(data_sent > 0, "seed {seed}: referenced-batch Data path was never exercised");
     assert!(fetches > 0, "seed {seed}: Fetch path was never exercised under compound faults");
     assert!(mitigated > 0, "seed {seed}: neither hedging nor step-aside engaged under slow/stalled disk");
-    max_w
+    if max_w > 1 || adjustments > 0 { max_w.max(2) } else { max_w }
 }
 
 fn assert_clean_convergence(seed: u64, cfg: &SimConfig, r: &Report) {

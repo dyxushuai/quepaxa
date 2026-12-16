@@ -130,7 +130,7 @@ impl MultiSimConfig {
 }
 
 /// Summary metrics and deterministic fingerprints produced by [`crate::multi::MultiSim::run`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MultiSimReport {
     /// Combined deterministic 64-bit fingerprint across all shards and metrics.
     pub fingerprint: u64,

@@ -8,7 +8,7 @@ use core::num::NonZeroU64;
 
 use super::watermarks::{SnapshotFloor, Watermarks};
 use super::{Decision, InstalledSnapshot, LogState};
-use crate::api::{Config, Error};
+use crate::api::{Config, ConfigError, Error};
 use crate::batch::DataId;
 use crate::content::{PinError, Store};
 use crate::core_state::CoreState;
@@ -105,9 +105,7 @@ impl LogState {
 
         // A checkpoint built under another leader order would disagree on who leads.
         if snapshot.as_ref().is_some_and(|(s, _)| s.leaders != cfg.leaders()) {
-            return Err(Error::InvalidConfig(
-                "leader_order differs from the one this replica's durable state was built with",
-            ));
+            return Err(Error::InvalidConfig(ConfigError::LeaderOrderMismatch));
         }
 
         let reservation = Reservation::recovered(reservation.map(|(t, _)| t))
@@ -154,8 +152,7 @@ impl LogState {
             applied_schedule: schedule,
             dedup,
             was_member,
-            #[cfg(quepaxa_model)]
-            decided_steps: BTreeMap::new(),
+            decided_steps: Default::default(),
         };
 
         Ok(RecoveredLog { log_state, content, incarnation, reservation, missing_decided, started_slots })
@@ -252,10 +249,7 @@ impl LogState {
         let floor = Slot(next);
         self.log = self.log.split_off(&floor);
         self.registers = self.registers.split_off(&floor);
-        #[cfg(quepaxa_model)]
-        {
-            self.decided_steps = self.decided_steps.split_off(&floor);
-        }
+        self.decided_steps.trim_below(floor);
     }
 
     /// Encodes a full checkpoint replacing every record below the snapshot floor.

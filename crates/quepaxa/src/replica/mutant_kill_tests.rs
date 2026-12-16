@@ -7,6 +7,7 @@ use bytes::Bytes;
 use super::log_state::LogState;
 use super::tests::proposal;
 use super::*;
+use crate::api::{Action, Config, Input};
 use crate::batch::{self, DataId, Item, Kind};
 use crate::codec::{Body, Envelope, Message};
 use crate::core_state::CoreState;
@@ -186,7 +187,7 @@ fn advance_committed_and_on_message_branches() {
 
     for (interval, expect_timer) in [(0u64, false), (5_000_000u64, true)] {
         let mut cfg = Config::new([3; 16], NodeId(9), members.clone(), [9; 32]);
-        cfg.follow_interval = interval;
+        cfg.follow_interval = (interval > 0).then(|| core::time::Duration::from_nanos(interval));
         let mut obs = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         persist_all(&mut obs);
         obs.follow.stop();
@@ -198,8 +199,8 @@ fn advance_committed_and_on_message_branches() {
     }
 
     let mut obs_cfg = Config::new([3; 16], NodeId(9), members.clone(), [9; 32]);
-    obs_cfg.follow_interval = 10_000_000;
-    obs_cfg.retransmit_interval = 1_000_000;
+    obs_cfg.follow_interval = Some(core::time::Duration::from_millis(10));
+    obs_cfg.retransmit_interval = core::time::Duration::from_millis(1);
     let mut obs = Replica::bootstrap(obs_cfg, Timestamp(0)).unwrap();
     persist_all(&mut obs);
 
@@ -210,7 +211,7 @@ fn advance_committed_and_on_message_branches() {
     assert_eq!(obs.metrics().messages_rejected, 2);
     drain(&mut obs);
 
-    let lag = obs.cfg.max_in_flight_slots as u64;
+    let lag = obs.cfg.as_config().max_in_flight_slots as u64;
     obs.handle(
         Timestamp(5_000_000),
         encode_msg(0, 9, lag + 1, Body::RttProbe { incarnation: 1, sent: 1, commit: 0, table: Vec::new() }),
@@ -225,7 +226,7 @@ fn advance_committed_and_on_message_branches() {
             _ => None,
         })
     };
-    let mut obs_follow = Replica::bootstrap(obs.cfg.clone(), Timestamp(0)).unwrap();
+    let mut obs_follow = Replica::bootstrap(obs.cfg.as_config().clone(), Timestamp(0)).unwrap();
     persist_all(&mut obs_follow);
     obs_follow
         .handle(
@@ -288,7 +289,7 @@ fn advance_committed_and_on_message_branches() {
     let make_tuned_member = |me: u32| {
         let mut cfg = Config::new([3; 16], NodeId(me), members.clone(), [9; 32]);
         cfg.tune_in_flight_slots = true;
-        cfg.retransmit_interval = 1_000_000_000;
+        cfg.retransmit_interval = core::time::Duration::from_secs(1);
         let mut r = Replica::bootstrap(cfg, Timestamp(0)).unwrap();
         persist_all(&mut r);
         r.learn(Slot(0), proposal(1, 0, 1), false, Some(NodeId(0)), true);
@@ -306,7 +307,7 @@ fn advance_committed_and_on_message_branches() {
             .unwrap();
         drain(&mut non_leader);
     }
-    assert_eq!(non_leader.tuner.as_mut().unwrap().max_peer_lag_ns(), 0);
+    assert_eq!(non_leader.window.tuner_mut().unwrap().max_peer_lag_ns(), 0);
 
     let mut leader = make_tuned_member(0);
     leader
@@ -331,7 +332,7 @@ fn advance_committed_and_on_message_branches() {
         leader.handle(ts, encode_msg(99, 0, 0, Body::ReadQuery { incarnation: 1, round: step })).unwrap();
         drain(&mut leader);
     }
-    assert_eq!(leader.tuner.as_mut().unwrap().max_peer_lag_ns(), 0);
+    assert_eq!(leader.window.tuner_mut().unwrap().max_peer_lag_ns(), 0);
 
     for step in 0..2u64 {
         leader
@@ -342,7 +343,7 @@ fn advance_committed_and_on_message_branches() {
             .unwrap();
         drain(&mut leader);
     }
-    assert!(leader.tuner.as_mut().unwrap().max_peer_lag_ns() > 0);
+    assert!(leader.window.tuner_mut().unwrap().max_peer_lag_ns() > 0);
     leader
         .handle(Timestamp(500_000_000), encode_msg(99, 0, 0, Body::decided(Slot(1), proposal(1, 0, 2))))
         .unwrap();
@@ -350,4 +351,19 @@ fn advance_committed_and_on_message_branches() {
     leader.handle(Timestamp(510_000_000), encode_msg(99, 0, 0, Body::CatchUp { from: Slot(0) })).unwrap();
     assert_eq!(leader.metrics().messages_rejected, 1);
     drain(&mut leader);
+}
+
+#[test]
+fn on_fetch_validates_slot_bounds_nonempty_ids_and_metrics() {
+    let mut r = super::tests::replica_as(0);
+    let (id, bytes) = dummy_data(1);
+    r.custody.insert_test_batch(id, bytes);
+    r.on_fetch(NodeId(1), Slot(MAX_SLOT), alloc::vec![id]);
+    r.on_fetch(NodeId(1), Slot(MAX_SLOT), alloc::vec![id]);
+    assert_eq!((r.metrics().fetches_served, r.metrics().messages_rejected), (2, 0));
+    r.on_fetch(NodeId(1), Slot(0), Vec::new());
+    assert_eq!(r.metrics().messages_rejected, 1);
+    r.on_fetch(NodeId(1), Slot(MAX_SLOT + 1), alloc::vec![id]);
+    r.on_fetch(NodeId(1), Slot(MAX_SLOT + 1), alloc::vec![id]);
+    assert_eq!((r.metrics().fetches_served, r.metrics().messages_rejected), (2, 3));
 }

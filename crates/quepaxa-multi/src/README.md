@@ -4,14 +4,14 @@
 Core `#![no_std]` implementation of the `quepaxa-multi` multi-group coordinator: value types and errors, zero-copy `cluster_id` shard routing and tombstone tracking, cross-group `PersistBatch` coalescing, priority-ordered `OutboundBatch` aggregation, FIFO `SnapshotBudget` throttling, split and merge state machines, observability metrics, shared `RttCache` and `WindowCoordinator`, embedded `guide` documentation, and the `MultiShard` coordinator submodule.
 
 ## Interface
-- `[lib.rs]`: `#![no_std]` crate root re-exporting public types, exposing `pub mod guide`, and statically asserting `Send + Sync` on `MultiShard`, `MultiShardConfig`, `MultiAction`, `PersistBatch`, `GroupPersist`, `OutboundBatch`, `SnapshotBudget`, `SnapshotPermit`, `SnapshotRequest`, `MultiMetrics`, `GroupStats`, `MultiError`, `Router`, and `RttCache`.
+- `[lib.rs]`: `#![no_std]` crate root re-exporting public types, exposing `pub mod guide`, and statically asserting `Send + Sync` on `MultiShard`, `MultiShardConfig`, `MultiAction`, `PersistBatch`, `GroupPersist`, `OutboundBatch`, `SnapshotBudget`, `SnapshotPermit`, `SnapshotRequest`, `MultiMetrics`, `GroupStats`, `MultiError`, `ConfigError`, `Router`, `RttCache`, and `SplitMarker`.
 - `[guide.rs]`: Public `guide` documentation modules (`driving`, `snapshots`, `lifecycle`) included from `../docs/*.md`.
-- `[types.rs]`: `GroupId` (`to_cluster_id`), `ShardId`, `BatchPersistId`, `SnapshotPermitId`, `GroupPriority`, `GroupRole`, `CompactReason`, `SplitInit`, `GroupSpec` (`new`), and `MultiError` (`From<quepaxa::Error>`, `OutOfOrderPersist`, `Display`, `core::error::Error`).
+- `[types.rs]`: `GroupId` (`to_cluster_id`), `ShardId`, `BatchPersistId`, `SnapshotPermitId`, `GroupPriority`, `GroupRole`, `CompactReason`, `SplitInit`, `GroupSpec` (`new`, `is_observer`), `ConfigError`, and `MultiError` (`From<quepaxa::Error>`, `From<ConfigError>`, `WrongShard`, `SelfMerge`, `OutOfOrderPersist`, `Display`, `core::error::Error`).
 - `[routing.rs]`: `shard_for`, `shard_for_group`, `RouteTarget`, and `Router` (`new`, `is_tombstoned`, `register`, `update_route`, `retire`, `lookup`, `len`, `is_empty`).
-- `[persist.rs]`: `GroupPersist`, `PersistBatch` (`total_records`, `total_bytes`), `pub(crate) PendingEntry`, and `pub(crate) BatchTable` (`push`, `remove_pending_for`, `take_batch`, `peek`, `complete`, `is_empty`).
+- `[persist.rs]`: `GroupPersist` (with `mode: PersistMode`), `PersistBatch` (`total_records`, `total_bytes`), `pub(crate) PendingEntry`, and `pub(crate) BatchTable` (`push`, `remove_pending_for`, `take_batch`, `peek`, `complete`, `is_empty`).
 - `[outbound.rs]`: `OutboundBatch` and `pub(crate) OutboundQueue` (`push`, `extend`, `drain`, `is_empty`).
 - `[budget.rs]`: `SnapshotBudgetConfig` (`new`, `with_max_waiters`, `max_waiters`), `SnapshotRequest`, `SnapshotPermit`, and `SnapshotBudget` (`new`, `request`, `release`, `cancel_group_waiters`, `active_count`, `inflight_bytes`, `queued_len`).
-- `[lifecycle.rs]`: `SplitState`, `SplitMarker`, `MergeState`, and `balanced_leader_order`.
+- `[lifecycle.rs]`: `SplitMarker`, `balanced_leader_order`, and `pub(crate) GroupLifecycle` / `SplitState` / `MergeState`.
 - `[metrics.rs]`: `MultiMetrics` (`unknown_replica_actions`, plus `#[cfg(quepaxa_model)] MultiMetrics::fingerprint`) and `GroupStats`.
 - `[window.rs]`: `RttCache` (`new`, `note`, `iter`, `len`, `is_empty`) and `WindowCoordinator::allocate`.
 - Subdirectory `./shard`: [./shard/README.md](./shard/README.md) - `MultiShard`, `MultiShardConfig`, `MultiAction`, and all hot-path, lifecycle, and drain methods.

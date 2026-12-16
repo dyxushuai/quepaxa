@@ -57,6 +57,7 @@ static void enqueue(uint32_t to, qpx_bytes head, qpx_bytes tail) {
   qpx_packet_header hdr;
   expect_rc(qpx_peek_header(net[net_len].data, total, &hdr), QPX_OK, "qpx_peek_header");
   assert(hdr.version == 5);
+  assert(hdr.from_incarnation >= 1);
   assert(memcmp(hdr.cluster_id, expected_wire_id, 16) == 0);
   assert(hdr.msg_count >= 1);
   assert(hdr.outbound_class >= QPX_OUTBOUND_CONTROL && hdr.outbound_class <= QPX_OUTBOUND_BULK);
@@ -127,9 +128,11 @@ int main(void) {
     check(qpx_config_new((const uint8_t *)"c-smoke-cluster!", (uint32_t)i, members, N, seed, &cfg),
           "qpx_config_new");
     check(qpx_config_set(cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 16), "qpx_config_set");
-    check(qpx_config_set(cfg, QPX_CONFIG_BOOTSTRAP, 1), "qpx_config_set bootstrap");
-    check(qpx_replica_new(cfg, NULL, 0, 0, &r[i]), "qpx_replica_new");
+    check(qpx_replica_bootstrap(cfg, 0, &r[i]), "qpx_replica_bootstrap");
     qpx_config_free(cfg); /* the replica keeps its own copy */
+    bool member = false;
+    check(qpx_is_member(r[i], &member), "qpx_is_member");
+    assert(member);
     uint8_t idle = 1;
     check(qpx_is_idle(r[i], &idle), "qpx_is_idle initial");
     assert(idle == 0);
@@ -247,15 +250,18 @@ int main(void) {
   check(qpx_config_new((const uint8_t *)"c-smoke-cluster!", 2, members, N, snap_seed, &snap_cfg),
         "qpx_config_new snap");
   check(qpx_config_set(snap_cfg, QPX_CONFIG_MAX_IN_FLIGHT_SLOTS, 16), "qpx_config_set snap");
-  check(qpx_config_set(snap_cfg, QPX_CONFIG_BOOTSTRAP, 1), "qpx_config_set snap bootstrap");
   qpx_replica *r_snap = NULL;
-  check(qpx_replica_new(snap_cfg, NULL, 0, now_ns, &r_snap), "qpx_replica_new snap");
+  check(qpx_replica_bootstrap(snap_cfg, now_ns, &r_snap), "qpx_replica_bootstrap snap");
   qpx_config_free(snap_cfg);
   drain(&r_snap, 0, now_ns);
 
   uint64_t fresh_ci = 99;
   check(qpx_commit_index(r_snap, &fresh_ci), "qpx_commit_index fresh");
   assert(fresh_ci == 0);
+  bool can_install = false;
+  check(qpx_can_install_snapshot(r_snap, snap_emitted - 1, cs, cs_len, &can_install),
+        "qpx_can_install_snapshot before");
+  assert(can_install);
   expect_rc(qpx_install_snapshot(r_snap, now_ns, snap_emitted - 1, cs, cs_len),
             QPX_OK, "qpx_install_snapshot adopt");
   drain(&r_snap, 0, now_ns);
@@ -263,8 +269,15 @@ int main(void) {
   uint64_t installed_ci = 0;
   check(qpx_commit_index(r_snap, &installed_ci), "qpx_commit_index installed");
   assert(installed_ci == snap_emitted);
+  check(qpx_can_install_snapshot(r_snap, snap_emitted - 1, cs, cs_len, &can_install),
+        "qpx_can_install_snapshot stale");
+  assert(!can_install);
   expect_rc(qpx_install_snapshot(r_snap, now_ns, snap_emitted - 1, cs, cs_len),
             QPX_IGNORED, "qpx_install_snapshot stale r_snap");
+  check(qpx_fence(r_snap), "qpx_fence");
+  drain(&r_snap, 0, now_ns);
+  expect_rc(qpx_can_install_snapshot(r_snap, snap_emitted - 1, cs, cs_len, &can_install),
+            QPX_ERR_FENCED, "qpx_can_install_snapshot fenced");
 
   for (size_t k = 0; k < net_len; k++) free(net[k].data);
   net_len = 0;

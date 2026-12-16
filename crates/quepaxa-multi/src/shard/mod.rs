@@ -13,12 +13,12 @@ use alloc::vec::Vec;
 use bytes::Bytes;
 use quepaxa::{DropReason, Entry, NodeId, PacketHeader, ProposalId, Replica, Slot, Timestamp};
 
-use crate::lifecycle::{MergeState, SplitState};
+use crate::lifecycle::GroupLifecycle;
 use crate::metrics::{GroupStats, MultiMetrics};
 use crate::outbound::{OutboundBatch, OutboundQueue};
 use crate::persist::{BatchTable, PersistBatch};
 use crate::routing::Router;
-use crate::types::{CompactReason, GroupId, GroupPriority, GroupRole, MultiError};
+use crate::types::{CompactReason, GroupId, GroupPriority, GroupRole, MultiError, is_observer};
 use crate::window::RttCache;
 
 /// Action emitted by [`MultiShard::poll_actions`] for the host driver to execute.
@@ -150,6 +150,30 @@ pub enum MultiAction {
         /// Target group.
         target: GroupId,
     },
+    /// Unrecognized `#[non_exhaustive]` [`quepaxa::Action`] forwarded verbatim for `group`.
+    Replica {
+        /// Target group.
+        group: GroupId,
+        /// Forwarded replica action.
+        action: quepaxa::Action,
+    },
+}
+
+impl MultiAction {
+    /// Whether this action is a terminal proposal or lifecycle completion report that must be
+    /// delivered even after its group is removed from the shard.
+    #[must_use]
+    pub fn is_terminal_report(&self) -> bool {
+        matches!(
+            self,
+            Self::Dropped { .. }
+                | Self::Committed { .. }
+                | Self::ReadReady { .. }
+                | Self::SplitAborted { .. }
+                | Self::MergeAborted { .. }
+                | Self::GroupRetired { .. }
+        )
+    }
 }
 
 #[cfg_attr(quepaxa_model, derive(Clone, Hash))]
@@ -160,12 +184,9 @@ pub(crate) struct GroupSlot {
     pub(crate) role: GroupRole,
     pub(crate) priority: GroupPriority,
     pub(crate) max_in_flight_slots: u32,
-    pub(crate) fenced: bool,
     pub(crate) active: bool,
-    pub(crate) has_timer: bool,
     pub(crate) scheduled_deadline: Option<Timestamp>,
     pub(crate) deferred_poll_at: Option<Timestamp>,
-    pub(crate) in_dirty: bool,
     pub(crate) staged_actions: VecDeque<MultiAction>,
     pub(crate) next_persist_id: u64,
     pub(crate) in_flight_props: BTreeMap<ProposalId, usize>,
@@ -174,13 +195,12 @@ pub(crate) struct GroupSlot {
     pub(crate) max_peer_commit: u64,
     pub(crate) durable_bytes_since_compact: u64,
     pub(crate) last_compact_rec_at: Option<Timestamp>,
-    pub(crate) split: Option<SplitState>,
-    pub(crate) merge: Option<MergeState>,
+    pub(crate) lifecycle: GroupLifecycle,
 }
 
 impl GroupSlot {
     pub(crate) fn effective_deadline(&self) -> Option<Timestamp> {
-        if self.fenced {
+        if self.replica.is_fenced() {
             return None;
         }
         let rep_dl = self.replica.next_deadline()?;
@@ -188,7 +208,7 @@ impl GroupSlot {
     }
 
     pub(crate) fn is_observer(&self) -> bool {
-        self.role == GroupRole::Observer || !self.replica.is_member()
+        is_observer(self.role, self.replica.is_member())
     }
 
     pub(crate) fn has_urgent_observer_work(&self) -> bool {
@@ -213,8 +233,6 @@ pub struct MultiShard {
     pub(crate) fenced: bool,
     pub(crate) now: Timestamp,
     pub(crate) active_groups: usize,
-    pub(crate) active_timers: usize,
-    pub(crate) staged_total: usize,
     pub(crate) shard_outstanding_proposals: usize,
     pub(crate) shard_outstanding_bytes: u64,
 }
@@ -230,7 +248,7 @@ impl core::fmt::Debug for MultiShard {
             .field("shard_id", &self.cfg.shard_id)
             .field("groups", &self.slots.len())
             .field("active_groups", &self.active_groups)
-            .field("active_timers", &self.active_timers)
+            .field("active_timers", &self.timers.len())
             .field("fenced", &self.fenced)
             .finish_non_exhaustive()
     }
@@ -259,8 +277,6 @@ impl MultiShard {
             fenced: false,
             now: Timestamp(0),
             active_groups: 0,
-            active_timers: 0,
-            staged_total: 0,
             shard_outstanding_proposals: 0,
             shard_outstanding_bytes: 0,
         })
@@ -298,12 +314,11 @@ impl MultiShard {
     pub fn is_idle(&self) -> bool {
         !self.fenced
             && self.dirty.is_empty()
-            && self.active_timers == 0
+            && self.timers.is_empty()
             && self.persist_table.is_empty()
             && self.outbound.is_empty()
             && self.unknown_actions.is_empty()
             && self.detached_actions.is_empty()
-            && self.staged_total == 0
             && self.active_groups == 0
     }
 
@@ -328,7 +343,7 @@ impl MultiShard {
             durable_bytes_since_compact: slot.durable_bytes_since_compact,
             in_flight_slots: slot.replica.in_flight_slots(),
             outstanding_proposals: slot.in_flight_props.len(),
-            fenced: slot.fenced,
+            fenced: slot.replica.is_fenced(),
         })
     }
 

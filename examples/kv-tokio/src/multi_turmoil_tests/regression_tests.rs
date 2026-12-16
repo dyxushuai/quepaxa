@@ -224,3 +224,45 @@ fn compacted_snapshot_kv_survives_restart_when_wal_already_compacted() {
         other => panic!("compacted snapshot KV wiped on restart when WAL already compacted: {other:?}"),
     }
 }
+
+#[test]
+fn h1_merge_source_over_1_5_mib_kv_data_chunks_cleanly() -> turmoil::Result {
+    let dir = TempDir::new("reg-merge-large");
+    let slots = NodeSlots::new(3);
+    let mut sim = sim(1, 5);
+    for id in 0..3u32 {
+        host_start_node(&mut sim, id, 3, 2, 1, dir.path().join(format!("n{id}")), slots.clone());
+    }
+
+    let c_slots = slots.clone();
+    sim.client("driver", async move {
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        let (parent, child) = (GroupId(1), GroupId(10));
+        let members = vec![NodeId(0), NodeId(1), NodeId(2)];
+
+        put_ok(&c_slots, 0, parent, b"a-keep", b"va").await;
+        for rx in c_slots.split_all(parent, child, b"m", &members) {
+            assert!(await_lifecycle(rx).await.is_ok());
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // Write ~1.92 MiB (> 1.5 MiB and > max_batch_bytes) into `child` before merging into `parent`.
+        let big_val = vec![b'B'; 96 * 1024];
+        for i in 0..20u32 {
+            let k = format!("m-big-{i:02}");
+            put_ok(&c_slots, (i % 3) as usize, child, k.as_bytes(), &big_val).await;
+        }
+
+        let merge_res = await_lifecycle(c_slots.merge_one(0, child, parent)).await;
+        assert!(merge_res.is_ok(), "large >1.5 MiB merge failed: {merge_res:?}");
+
+        get_eq(&c_slots, 2, parent, b"a-keep", Some(b"va")).await;
+        get_eq(&c_slots, 1, parent, b"m-big-00", Some(&big_val)).await;
+        get_eq(&c_slots, 2, parent, b"m-big-19", Some(&big_val)).await;
+        Ok(())
+    });
+
+    let res = sim.run();
+    slots.shutdown_all();
+    res
+}

@@ -94,16 +94,16 @@ impl Entries {
         let handed = b.handed;
         let refs = b.refs;
         self.take_back(seq, pieces, handed, dedup, |s, p| {
-            #[cfg(quepaxa_model)]
-            if let Piece::Entry(e) = &p {
-                if !s.mine(e) {
-                    s.probes.d2_foreign += u64::from(handed);
-                } else if s.forwarded.contains_key(&e.entry.id)
-                    || s.pending.iter().any(|q| matches!(q, Piece::Entry(i) if i.key() == e.key()))
-                {
-                    s.probes.d2_own += 1;
-                }
-            }
+            let (me, inc, forwarded, pending, probes) =
+                (s.me, s.incarnation, &s.forwarded, &s.pending, &mut s.probes);
+            probes.record_d2_lost_slot(
+                || matches!(&p, Piece::Entry(e) if !(e.entry.origin == me && e.entry.incarnation == inc)),
+                handed,
+                || {
+                    matches!(&p, Piece::Entry(e) if forwarded.contains_key(&e.entry.id)
+                        || pending.iter().any(|q| matches!(q, Piece::Entry(i) if i.key() == e.key())))
+                },
+            );
             let to_pending = super::piece_origin(&p) == s.me || deciding;
             if to_pending { s.push_pending(p) } else { s.push_relayed(p) }
         });

@@ -3,10 +3,7 @@
 //! outbound messages until durable, and fences permanently on any storage failure.
 
 use quepaxa::{Frame, PersistId};
-use tokio::sync::mpsc::Sender;
-use tokio::sync::mpsc::error::TrySendError;
 
-use crate::node::Ev;
 use crate::storage::Log;
 use crate::sync::mpsc::{self, Receiver};
 use crate::sync::{Arc, Condvar, Mutex, MutexGuard, thread};
@@ -113,11 +110,18 @@ impl Persister {
     }
 
     /// Spawns the background writer thread on `log`, enforcing `max_unwritten` backpressure.
-    pub fn start(&mut self, log: impl Log + Send + 'static, events: Sender<Ev>, max_unwritten: u64) {
+    /// `on_written` wakes the event loop after each durable batch and returns `false` once the
+    /// event loop has closed.
+    pub fn start(
+        &mut self,
+        log: impl Log + Send + 'static,
+        on_written: impl Fn() -> bool + Send + 'static,
+        max_unwritten: u64,
+    ) {
         let (jobs, queue) = mpsc::channel();
         let written = self.written.clone();
         let handle = thread::spawn(move || {
-            write_persists(log, &queue, &events, &written);
+            write_persists(log, &queue, &on_written, &written);
             // Nothing more will be written: the event loop must not wait for it.
             written.advance(u64::MAX, None);
         });
@@ -261,7 +265,7 @@ fn batch_bytes(batch: &[PendingPersist]) -> u64 {
 fn write_persists(
     mut disk: impl Log,
     queue: &Receiver<Vec<PendingPersist>>,
-    events: &Sender<Ev>,
+    on_written: &impl Fn() -> bool,
     written: &Written,
 ) {
     let mut total = 0;
@@ -290,7 +294,7 @@ fn write_persists(
         written.advance(total, Some(Report { id, then, ok }));
         // A full queue needs no wake-up: the event loop has events to handle and takes
         // the reports with them.
-        if matches!(events.try_send(Ev::Written), Err(TrySendError::Closed(_))) || !ok {
+        if !on_written() || !ok {
             return;
         }
     }

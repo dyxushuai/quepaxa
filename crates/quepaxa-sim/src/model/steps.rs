@@ -252,7 +252,7 @@ pub(super) fn replay(cfg: &super::ModelConfig, path: &[Step]) {
             .skip(before.saturating_sub(1))
             .map(|e| match e {
                 Event::Deliver { to, bytes, .. } => {
-                    format!("msg->{to} k{}", super::state::first_wire_sub_kind(bytes).unwrap_or(0))
+                    format!("msg->{to} k{}", super::actions::first_wire_sub_kind(bytes).unwrap_or(0))
                 }
                 Event::Persisted { node, data, .. } => {
                     let kinds: Vec<u8> =

@@ -2,13 +2,13 @@ diff --git a/examples/kv-tokio/src/persist.rs b/examples/kv-tokio/src/persist.rs
 index 0000000..0000000 100644
 --- a/examples/kv-tokio/src/persist.rs
 +++ b/examples/kv-tokio/src/persist.rs
-@@ -270,7 +270,8 @@ fn write_persists(
+@@ -294,7 +294,8 @@ fn write_persists(
          written.advance(total, Some(Report { id, then, ok }));
          // A full queue needs no wake-up: the event loop has events to handle and takes
          // the reports with them.
--        if matches!(events.try_send(Ev::Written), Err(TrySendError::Closed(_))) || !ok {
-+        let _ = events;
-+        if matches!(Ok::<(), TrySendError<Ev>>(()), Err(TrySendError::Closed(_))) || !ok {
+-        if !on_written() || !ok {
++        let _ = on_written;
++        if !ok {
              return;
          }
      }

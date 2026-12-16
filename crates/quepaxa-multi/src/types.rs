@@ -82,10 +82,53 @@ pub enum SplitInit {
     },
 }
 
+/// Returns whether a group replica acts as an observer (explicit [`GroupRole::Observer`] or
+/// absent from the active member set).
+#[must_use]
+pub(crate) fn is_observer(role: GroupRole, is_member: bool) -> bool {
+    role == GroupRole::Observer || !is_member
+}
+
+/// Why a [`crate::MultiShardConfig`] validation check failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// `num_shards` must be at least 1.
+    ZeroShards,
+    /// `shard_id` must be strictly less than `num_shards`.
+    ShardIdOutOfRange,
+    /// `max_ops_per_group_turn` must be positive.
+    ZeroOpsPerGroupTurn,
+    /// `max_group_outstanding_proposals` and `max_group_outstanding_bytes` must be positive.
+    ZeroGroupOutstandingLimits,
+    /// `max_shard_outstanding_proposals` and `max_shard_outstanding_bytes` must be positive.
+    ZeroShardOutstandingLimits,
+    /// `max_persist_batch_bytes` must be positive.
+    ZeroPersistBatchBytes,
+    /// `max_observer_polls_per_tick` and `observer_poll_backoff_ns` must be positive.
+    ZeroObserverThrottleLimits,
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ZeroShards => f.write_str("num_shards must be at least 1"),
+            Self::ShardIdOutOfRange => f.write_str("shard_id must be less than num_shards"),
+            Self::ZeroOpsPerGroupTurn => f.write_str("max_ops_per_group_turn must be positive"),
+            Self::ZeroGroupOutstandingLimits => f.write_str("group outstanding limits must be positive"),
+            Self::ZeroShardOutstandingLimits => f.write_str("shard outstanding limits must be positive"),
+            Self::ZeroPersistBatchBytes => f.write_str("max_persist_batch_bytes must be positive"),
+            Self::ZeroObserverThrottleLimits => f.write_str("observer throttle limits must be positive"),
+        }
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
 /// Registration parameters for creating or recovering a group inside a [`crate::MultiShard`].
 #[derive(Clone, Debug)]
 pub struct GroupSpec {
-    /// Logical group identifier (`config.cluster_id[0..8]` must match `id.0.to_le_bytes()`).
+    /// Logical group identifier (stamped into `config.cluster_id[0..8]` on registration).
     pub id: GroupId,
     /// Single-group replica configuration.
     pub config: Config,
@@ -96,10 +139,18 @@ pub struct GroupSpec {
 }
 
 impl GroupSpec {
-    /// Constructs a [`GroupSpec`] with default `Voter` role and `Normal` priority.
+    /// Constructs a [`GroupSpec`] with default `Voter` role and `Normal` priority, stamping
+    /// `id.0.to_le_bytes()` into `config.cluster_id[0..8]` while preserving `[8..16]`.
     #[must_use]
-    pub fn new(id: GroupId, config: Config) -> Self {
+    pub fn new(id: GroupId, mut config: Config) -> Self {
+        config.cluster_id[0..8].copy_from_slice(&id.0.to_le_bytes());
         Self { id, config, role: GroupRole::Voter, priority: GroupPriority::Normal }
+    }
+
+    /// Returns whether this group registration operates as an observer.
+    #[must_use]
+    pub fn is_observer(&self) -> bool {
+        is_observer(self.role, self.config.members.contains(&self.config.id))
     }
 }
 
@@ -108,12 +159,14 @@ impl GroupSpec {
 #[must_use]
 #[non_exhaustive]
 pub enum MultiError {
-    /// Shard or group configuration broke a documented invariant.
-    InvalidConfig(&'static str),
+    /// Shard configuration broke a documented invariant.
+    InvalidConfig(ConfigError),
     /// Underlying single-group [`quepaxa::Error`].
     Replica(quepaxa::Error),
-    /// `spec.config.cluster_id[0..8]` did not equal `spec.id.0.to_le_bytes()`.
-    ClusterIdMismatch,
+    /// `group` does not hash to this shard's `shard_id` under `num_shards`.
+    WrongShard(GroupId),
+    /// Merge `source` and `target` must be distinct groups.
+    SelfMerge,
     /// A live group with this [`GroupId`] already exists in this shard.
     GroupAlreadyExists(GroupId),
     /// No live group with this [`GroupId`] exists in this shard.
@@ -145,6 +198,12 @@ pub enum MultiError {
     InvalidLifecycleState(GroupId),
 }
 
+impl From<ConfigError> for MultiError {
+    fn from(err: ConfigError) -> Self {
+        Self::InvalidConfig(err)
+    }
+}
+
 impl From<quepaxa::Error> for MultiError {
     fn from(err: quepaxa::Error) -> Self {
         Self::Replica(err)
@@ -156,9 +215,8 @@ impl fmt::Display for MultiError {
         match self {
             Self::InvalidConfig(why) => write!(f, "invalid config: {why}"),
             Self::Replica(err) => write!(f, "replica error: {err}"),
-            Self::ClusterIdMismatch => {
-                f.write_str("config.cluster_id[0..8] must match GroupId and differ on recovery")
-            }
+            Self::WrongShard(id) => write!(f, "group {} does not hash to this shard", id.0),
+            Self::SelfMerge => f.write_str("merge source and target must differ"),
             Self::GroupAlreadyExists(id) => write!(f, "group {} already exists", id.0),
             Self::UnknownGroup(id) => write!(f, "unknown group {}", id.0),
             Self::Tombstoned(id) => write!(f, "group {} is tombstoned", id.0),
@@ -180,4 +238,12 @@ impl fmt::Display for MultiError {
     }
 }
 
-impl core::error::Error for MultiError {}
+impl core::error::Error for MultiError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidConfig(e) => Some(e),
+            Self::Replica(e) => Some(e),
+            _ => None,
+        }
+    }
+}

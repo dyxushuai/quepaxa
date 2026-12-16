@@ -2,21 +2,23 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
-use quepaxa::{Config, NodeId};
-use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc as tmpsc};
+use quepaxa::{Config, NodeId, PlacementConfig};
 
-use crate::client::{self, AuthPolicy};
-use crate::node::Ev;
 use crate::peer_io;
 
-const MAX_CLIENT_CONNS: usize = 1024;
-const MAX_ADMIN_CONNS: usize = 64;
+mod serve;
+pub(crate) use serve::{ShutdownToken, serve_line_listeners, shutdown_channel};
 
-pub(crate) const USAGE: &str = "\
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+const IO_URING_HELP: &str = "  --io-uring on|off            Prefer Linux io_uring WAL with vectored fallback (default: on; compiled with io-uring)";
+#[cfg(not(all(target_os = "linux", feature = "io-uring")))]
+const IO_URING_HELP: &str = "  --io-uring on|off            Prefer Linux io_uring WAL (default: on; binary built without --features io-uring, uses vectored-sync)";
+
+pub(crate) fn usage() -> String {
+    format!(
+        "\
 Usage: kv-tokio --id ID --members ID=ADDR,... --client ADDR --data DIR [--bootstrap] [OPTIONS]
        kv-tokio redline --help
 
@@ -24,6 +26,7 @@ Options:
   --peers ID=ADDR,...          Non-voting / future peer addresses
   --admin-listen ADDR          Separate listener for admin commands
   --admin-token SECRET         Admin bearer token (or QUEPAXA_ADMIN_TOKEN env)
+  --allow-unauthenticated-admin  Allow non-loopback --admin-listen without --admin-token
   --etcd ADDR                  etcd v3 KV gRPC address (single-group mode only)
   --snapshot-every SLOTS       Snapshot interval in slots (default: 10000; 0 disables)
   --leader-order ID,...        Preferred leader order
@@ -44,137 +47,10 @@ Options:
   --tls-self-signed            Dev-only shared CA (requires --features insecure-dev-tls)
   --shards N                   Multi-group shard worker count (default: 1)
   --groups N                   Initial consensus groups (enables multi-group mode)
-  --io-uring on|off            Prefer Linux io_uring WAL (default: on)
-  -h, --help                   Show this help";
-
-async fn os_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+{IO_URING_HELP}
+  -h, --help                   Show this help"
+    )
 }
-
-pub(crate) struct ShutdownSignal(tokio::sync::watch::Sender<bool>);
-
-impl ShutdownSignal {
-    pub(crate) fn trigger(&self) {
-        let _ = self.0.send(true);
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ShutdownToken(Option<tokio::sync::watch::Receiver<bool>>);
-
-impl ShutdownToken {
-    pub(crate) fn os_only() -> Self {
-        Self(None)
-    }
-
-    pub(crate) async fn wait(&mut self) {
-        match &mut self.0 {
-            Some(rx) => {
-                tokio::select! {
-                    _ = os_shutdown_signal() => {}
-                    _ = rx.wait_for(|&done| done) => {}
-                }
-            }
-            None => os_shutdown_signal().await,
-        }
-    }
-}
-
-pub(crate) fn shutdown_channel() -> (ShutdownSignal, ShutdownToken) {
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    (ShutdownSignal(tx), ShutdownToken(Some(rx)))
-}
-
-pub(crate) async fn serve_line_listeners(
-    client_listener: TcpListener,
-    admin_listener: Option<TcpListener>,
-    events: tmpsc::Sender<Ev>,
-    admin_token: Option<String>,
-    mut shutdown: ShutdownToken,
-) {
-    let cap = Arc::new(Semaphore::new(MAX_CLIENT_CONNS));
-    let admin_cap = Arc::new(Semaphore::new(MAX_ADMIN_CONNS));
-    let client_policy = if admin_listener.is_some() {
-        AuthPolicy::public_client(None)
-    } else {
-        AuthPolicy::public_client(admin_token.clone())
-    };
-    let admin_handle = admin_listener.map(|admin_listener| {
-        let admin_events = events.clone();
-        let admin_policy = AuthPolicy::admin(admin_token);
-        tokio::spawn(async move {
-            loop {
-                let s = match admin_listener.accept().await {
-                    Ok((s, _)) => s,
-                    Err(err) => {
-                        eprintln!("admin listener accept error: {err}");
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        continue;
-                    }
-                };
-                let Ok(permit) = admin_cap.clone().try_acquire_owned() else {
-                    drop(s);
-                    continue;
-                };
-                let _ = s.set_nodelay(true);
-                let (r, w) = s.into_split();
-                let ev = admin_events.clone();
-                let pol = admin_policy.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    client::serve_line_with_policy(r, w, ev, pol).await;
-                });
-            }
-        })
-    });
-    let wait = shutdown.wait();
-    tokio::pin!(wait);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut wait => break,
-            res = client_listener.accept() => {
-                let s = match res {
-                    Ok((s, _)) => s,
-                    Err(err) => {
-                        eprintln!("client listener accept error: {err}");
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        continue;
-                    }
-                };
-                let Ok(permit) = cap.clone().try_acquire_owned() else {
-                    drop(s);
-                    continue;
-                };
-                let _ = s.set_nodelay(true);
-                let (r, w) = s.into_split();
-                let ev = events.clone();
-                let pol = client_policy.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    client::serve_line_with_policy(r, w, ev, pol).await;
-                });
-            }
-        }
-    }
-    if let Some(h) = admin_handle {
-        h.abort();
-    }
-}
-
-pub(crate) const MILLI: u64 = 1_000_000;
 
 pub(crate) struct Args {
     pub id: u32,
@@ -186,6 +62,8 @@ pub(crate) struct Args {
     pub admin_listen: Option<SocketAddr>,
     /// Optional shared bearer token required for admin commands.
     pub admin_token: Option<String>,
+    /// Explicit opt-in to allow non-loopback `--admin-listen` without `--admin-token`.
+    pub allow_unauthenticated_admin: bool,
     /// Where to serve etcd's v3 KV gRPC API, if anywhere.
     pub etcd: Option<SocketAddr>,
     pub data: PathBuf,
@@ -220,7 +98,7 @@ pub(crate) enum ParseOutcome {
 
 pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOutcome, String> {
     let (mut id, mut members, mut client, mut data, mut every) = (None, Vec::new(), None, None, 10_000);
-    let (mut admin_listen, mut admin_token) = (None, None);
+    let (mut admin_listen, mut admin_token): (Option<SocketAddr>, Option<String>) = (None, None);
     let (mut leader_order, mut peers, mut etcd) = (Vec::new(), Vec::new(), None);
     let (mut retransmit_ms, mut hedge_max_ms, mut placement) = (None, None, false);
     let (mut placement_periods, mut max_in_flight_slots, mut hedge_min_ms) = (None, None, None);
@@ -230,6 +108,7 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOu
     let (mut tls_ca, mut tls_cert, mut tls_key) = (None, None, None);
     let mut tls_self_signed = false;
     let mut bootstrap = false;
+    let mut allow_unauthenticated_admin = false;
     let (mut shards, mut groups, mut io_uring) = (1usize, None, true);
     let addrs = |flag: &str, value: &str| -> Result<Vec<(u32, SocketAddr)>, String> {
         value
@@ -253,6 +132,10 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOu
         }
         if flag == "--bootstrap" {
             bootstrap = true;
+            continue;
+        }
+        if flag == "--allow-unauthenticated-admin" {
+            allow_unauthenticated_admin = true;
             continue;
         }
         let value = it.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -379,11 +262,21 @@ pub(crate) fn parse_args(mut it: impl Iterator<Item = String>) -> Result<ParseOu
         return Err(format!("replica {} is listed twice in --members/--peers", w[0]));
     }
     let admin_token = resolve_admin_token(admin_token, std::env::var("QUEPAXA_ADMIN_TOKEN").ok());
+    if let Some(addr) = admin_listen
+        && admin_token.is_none()
+        && !addr.ip().is_loopback()
+        && !allow_unauthenticated_admin
+    {
+        return Err(format!(
+            "--admin-listen {addr} on a non-loopback address requires --admin-token (or --allow-unauthenticated-admin)"
+        ));
+    }
     Ok(ParseOutcome::Args(Box::new(Args {
         id,
         client: client.ok_or("--client is required")?,
         admin_listen,
         admin_token,
+        allow_unauthenticated_admin,
         etcd,
         data: data.ok_or("--data is required")?,
         bootstrap,
@@ -437,18 +330,21 @@ pub(crate) fn config(args: &Args) -> Config {
     // instead of queueing them.
     cfg.max_outstanding_proposals = 1 << 16;
     if let Some(ms) = args.retransmit_ms {
-        cfg.retransmit_interval = ms.saturating_mul(MILLI);
+        cfg.retransmit_interval = Duration::from_millis(ms);
     }
     if let Some(ms) = args.hedge_min_ms {
-        cfg.hedge_min = ms.saturating_mul(MILLI);
+        cfg.hedge_min = Duration::from_millis(ms);
     }
     if let Some(ms) = args.hedge_max_ms {
-        cfg.hedge_max = ms.saturating_mul(MILLI);
+        cfg.hedge_max = Duration::from_millis(ms);
     }
-    cfg.placement = args.placement;
-    if let Some((sustain, hold)) = args.placement_periods {
-        cfg.placement_sustain = sustain.saturating_mul(MILLI);
-        cfg.placement_hold = hold.saturating_mul(MILLI);
+    if args.placement {
+        let mut placement = PlacementConfig::default();
+        if let Some((sustain, hold)) = args.placement_periods {
+            placement.sustain = Duration::from_millis(sustain);
+            placement.hold = Duration::from_millis(hold);
+        }
+        cfg.placement = Some(placement);
     }
     if let Some(slots) = args.max_in_flight_slots {
         cfg.max_in_flight_slots = slots;
@@ -458,9 +354,10 @@ pub(crate) fn config(args: &Args) -> Config {
         cfg.inline_batch_bytes = bytes;
     }
     cfg.follow_interval = match args.follow_ms {
-        Some(ms) => ms.saturating_mul(MILLI),
-        None if !cfg.members.contains(&cfg.id) => cfg.retransmit_interval,
-        None => 0,
+        Some(0) => None,
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None if !cfg.members.contains(&cfg.id) => Some(cfg.retransmit_interval),
+        None => None,
     };
     cfg
 }

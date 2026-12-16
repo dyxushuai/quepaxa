@@ -1,13 +1,13 @@
-diff --git a/examples/kv-tokio/src/peer_io/tcp.rs b/examples/kv-tokio/src/peer_io/tcp.rs
+diff --git a/examples/kv-tokio/src/peer_io/lane.rs b/examples/kv-tokio/src/peer_io/lane.rs
 index 0000000..0000000 100644
---- a/examples/kv-tokio/src/peer_io/tcp.rs
-+++ b/examples/kv-tokio/src/peer_io/tcp.rs
-@@ -90,7 +90,7 @@ async fn send_hello(w: &mut (impl AsyncWrite + Unpin), me: u32) -> bool {
- }
- 
- async fn send_paced_slice(w: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> bool {
--    for chunk in bytes.chunks(BULK_CHUNK) {
-+    for chunk in bytes.chunks(BULK_CHUNK.max(bytes.len())) {
+--- a/examples/kv-tokio/src/peer_io/lane.rs
++++ b/examples/kv-tokio/src/peer_io/lane.rs
+@@ -63,7 +63,7 @@ pub(super) async fn within_stall(io: impl Future<Output = io::Result<()>>) -> bo
+ async fn send_paced_bytes(stream: &mut impl LaneStream, bytes: Bytes) -> bool {
+     let mut off = 0;
+     while off < bytes.len() {
+-        let end = (off + BULK_CHUNK).min(bytes.len());
++        let end = (off + BULK_CHUNK.max(bytes.len())).min(bytes.len());
+         let chunk = bytes.slice(off..end);
          let started = tokio::time::Instant::now();
-         if !within_stall(async {
-             w.write_all(chunk).await?;
+         if !stream.write_paced_chunk(chunk).await {

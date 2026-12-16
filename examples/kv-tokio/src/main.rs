@@ -19,6 +19,7 @@
 //! `--admin-listen`) or separated onto `--admin-listen`.
 
 mod apply;
+mod bell;
 mod cli_args;
 mod client;
 mod grpc;
@@ -50,8 +51,8 @@ use tokio::sync::mpsc as tmpsc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use cli_args::{ParseOutcome, USAGE, config, parse_args, serve_line_listeners, shutdown_channel, tls_mode};
-use node::Node;
+use cli_args::{ParseOutcome, config, parse_args, serve_line_listeners, shutdown_channel, tls_mode, usage};
+use node::{Node, PeerSink};
 use storage::Disk;
 
 fn exit_err(code: i32, e: impl std::fmt::Display) -> ! {
@@ -68,7 +69,7 @@ async fn main() {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(ParseOutcome::Args(a)) => *a,
         Ok(ParseOutcome::Help) => {
-            println!("{USAGE}");
+            println!("{}", usage());
             return;
         }
         Err(e) => exit_err(2, e),
@@ -85,6 +86,15 @@ async fn main() {
         .find_map(|&(id, addr)| (id == args.id).then_some(addr))
         .unwrap_or_else(|| exit_err(2, "--members or --peers must include --id"));
     let tls_mode = tls_mode(&args);
+    if args.allow_unauthenticated_admin
+        && args.admin_token.is_none()
+        && args.admin_listen.is_some_and(|a| !a.ip().is_loopback())
+    {
+        eprintln!(
+            "kv-tokio {}: WARNING: --allow-unauthenticated-admin enabled for non-loopback --admin-listen without --admin-token",
+            args.id
+        );
+    }
     if args.groups.is_some() || args.shards > 1 {
         multi_node::run_cli(multi_node::cli::MultiCliArgs {
             cfg,
@@ -125,6 +135,8 @@ async fn main() {
     };
 
     let (events, rx) = tmpsc::channel(65_536);
+    let configured_peers: Vec<u32> =
+        all_addrs.iter().filter(|&&(id, _)| id != args.id).map(|&(id, _)| id).collect();
     let peers = match args.transport {
         peer_io::TransportKind::Tcp => {
             let tls = peer_io::tls::build_tls_config_for_node(&tls_mode, args.id)
@@ -133,7 +145,12 @@ async fn main() {
             let peer_listener = TcpListener::bind(listen)
                 .await
                 .unwrap_or_else(|e| exit_err(1, format!("bind peer {listen}: {e}")));
-            peer_io::spawn_tcp_inbound(peer_listener, events.clone(), tls.as_ref());
+            peer_io::spawn_tcp_inbound_sink(
+                peer_listener,
+                PeerSink(events.clone()),
+                tls.as_ref(),
+                configured_peers,
+            );
             peers
         }
         peer_io::TransportKind::Quic => {
@@ -141,7 +158,7 @@ async fn main() {
             let (endpoint, client_cfg) =
                 peer_io::quic::bind_endpoint(listen, &tls).unwrap_or_else(|e| exit_err(1, e));
             let peers = peer_io::quic::quic_peers(args.id, &endpoint, &client_cfg, &tls, all_addrs);
-            peer_io::quic::spawn_quic_inbound(endpoint, events.clone());
+            peer_io::quic::spawn_quic_inbound_sink(endpoint, PeerSink(events.clone()));
             peers
         }
     };

@@ -18,7 +18,7 @@ the application state.
 2. Store both **durably** (write, `fsync`, rename).
 3. Call [`compact(now, Slot(through), core_state)`](crate::Replica::compact). The replica drops the
    covered slots (and any data batches referenced only below the new floor) from memory and
-   emits a **checkpoint**: a [`Persist`](crate::Action::Persist) with `replace: true` whose
+   emits a **checkpoint**: a [`Persist`](crate::Action::Persist) with `mode: PersistMode::Replace` whose
    records replace all earlier ones, rewriting every `Data` record still referenced by a
    retained register or decided slot ahead of the records that reference it.
 
@@ -33,8 +33,8 @@ use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Slot, Timestamp};
 #     while !actions.is_empty() {
 #         for action in std::mem::take(&mut actions) {
 #             match action {
-#                 Action::Persist { id, records, replace, .. } => {
-#                     if replace { disk.clear(); }
+#                 Action::Persist { id, records, mode, .. } => {
+#                     if mode.is_replace() { disk.clear(); }
 #                     disk.extend(records.into_iter().map(Frame::into_bytes));
 #                     r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
 #                 }
@@ -53,8 +53,8 @@ use quepaxa::{Action, Config, Frame, Input, NodeId, Replica, Slot, Timestamp};
 #     while !actions.is_empty() {
 #         for action in std::mem::take(&mut actions) {
 #             match action {
-#                 Action::Persist { id, records, replace, .. } => {
-#                     if replace { disk.clear(); }
+#                 Action::Persist { id, records, mode, .. } => {
+#                     if mode.is_replace() { disk.clear(); }
 #                     disk.extend(records.into_iter().map(Frame::into_bytes));
 #                     r.handle(Timestamp(0), Input::Persisted(id)).unwrap();
 #                 }
