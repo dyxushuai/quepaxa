@@ -214,3 +214,62 @@ proptest! {
         prop_assert_eq!(budget.queued_len(), 0);
     }
 }
+
+#[test]
+fn propose_batch_coalesces_per_group_and_enforces_backpressure() {
+    let mut scfg = MultiShardConfig::new(ShardId(0), 1);
+    scfg.max_group_outstanding_proposals = 3;
+    let mut shard = MultiShard::new(scfg).unwrap();
+    for raw in [1u64, 2] {
+        let g = GroupId(raw);
+        let cfg = Config::new(g.to_cluster_id(), NodeId(0), vec![NodeId(0)], [raw as u8 + 7; 32]);
+        shard.create_group(Timestamp(0), GroupSpec::new(g, cfg)).unwrap();
+    }
+    let mut out = Vec::new();
+    shard.poll_actions(&mut out);
+    for a in out.drain(..) {
+        if let MultiAction::Persist(b) = a {
+            shard.handle_persisted(Timestamp(1), b.id).unwrap();
+        }
+    }
+    shard.poll_actions(&mut out);
+    out.clear();
+
+    let res = shard.propose_batch(
+        Timestamp(2),
+        [
+            (GroupId(1), Bytes::from_static(b"g1-a")),
+            (GroupId(2), Bytes::from_static(b"g2-a")),
+            (GroupId(1), Bytes::from_static(b"g1-b")),
+            (GroupId(99), Bytes::from_static(b"missing")),
+            (GroupId(1), Bytes::from_static(b"g1-c")),
+            (GroupId(1), Bytes::from_static(b"g1-overflow")),
+            (GroupId(2), Bytes::from_static(b"g2-b")),
+        ],
+    );
+    assert!(res[0].is_ok());
+    assert!(res[1].is_ok());
+    assert!(res[2].is_ok());
+    assert_eq!(res[3], Err(MultiError::UnknownGroup(GroupId(99))));
+    assert!(res[4].is_ok());
+    assert_eq!(res[5], Err(MultiError::GroupBusy(GroupId(1))));
+    assert!(res[6].is_ok());
+
+    let mut commits_g1 = Vec::new();
+    let mut commits_g2 = Vec::new();
+    for step in 0..4u64 {
+        shard.poll_actions(&mut out);
+        for a in out.drain(..) {
+            match a {
+                MultiAction::Persist(b) => shard.handle_persisted(Timestamp(3 + step), b.id).unwrap(),
+                MultiAction::Commit { group: GroupId(1), entries, .. } => commits_g1.push(entries.len()),
+                MultiAction::Commit { group: GroupId(2), entries, .. } => commits_g2.push(entries.len()),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(commits_g1, vec![3]);
+    assert_eq!(commits_g2, vec![2]);
+    assert_eq!(shard.group_stats(GroupId(1)).unwrap().outstanding_proposals, 0);
+    assert_eq!(shard.group_stats(GroupId(2)).unwrap().outstanding_proposals, 0);
+}

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use bytes::Bytes;
@@ -162,6 +162,30 @@ pub(crate) fn scan_segment_for_groups(
     Ok(())
 }
 
+/// Materializes physical zeroed blocks up to `min(target_size, 64 MiB)` so `fdatasync` on
+/// filesystems like `ext4` performs in-place overwrites without per-write extent allocation
+/// journal commits; any remainder beyond 64 MiB uses `set_len`.
+pub(super) fn preallocate_zeros(file: &File, start_off: u64, target_size: u64) -> io::Result<()> {
+    const MAX_PREZERO_BYTES: u64 = 64 * 1024 * 1024;
+    static ZERO_CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
+
+    let zero_end = target_size.min(MAX_PREZERO_BYTES);
+    if start_off < zero_end {
+        let mut f = file;
+        f.seek(SeekFrom::Start(start_off))?;
+        let mut pos = start_off;
+        while pos < zero_end {
+            let chunk = ((zero_end - pos) as usize).min(ZERO_CHUNK.len());
+            f.write_all(&ZERO_CHUNK[..chunk])?;
+            pos += chunk as u64;
+        }
+    }
+    if target_size > zero_end {
+        file.set_len(target_size)?;
+    }
+    Ok(())
+}
+
 pub(super) fn create_preallocated_segment(dir: &Path, seq: u64, size: u64) -> io::Result<File> {
     let final_path = dir.join(segment_file_name(seq));
     if final_path.try_exists()? {
@@ -175,7 +199,7 @@ pub(super) fn create_preallocated_segment(dir: &Path, seq: u64, size: u64) -> io
     let mut renamed = false;
     let res = (|| -> io::Result<File> {
         let file = OpenOptions::new().create_new(true).read(true).write(true).open(&tmp_path)?;
-        file.set_len(size)?;
+        preallocate_zeros(&file, 0, size)?;
         file.sync_all()?;
         fs::rename(&tmp_path, &final_path)?;
         renamed = true;

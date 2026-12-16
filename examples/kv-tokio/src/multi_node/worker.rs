@@ -60,6 +60,7 @@ pub struct ShardWorker {
     pub(super) compact_in_flight: BTreeSet<GroupId>,
     pub(super) snap_save_in_flight: BTreeSet<GroupId>,
     actions: Vec<MultiAction>,
+    drain_buf: Vec<MultiAction>,
     wal_reports: Vec<(BatchPersistId, bool)>,
 }
 
@@ -113,6 +114,7 @@ impl ShardWorker {
             compact_in_flight: BTreeSet::new(),
             snap_save_in_flight: BTreeSet::new(),
             actions: Vec::with_capacity(128),
+            drain_buf: Vec::with_capacity(128),
             wal_reports: Vec::with_capacity(64),
         }
     }
@@ -155,7 +157,7 @@ impl ShardWorker {
         self.own_snapshots = snaps;
     }
 
-    fn now(&self) -> Timestamp {
+    pub(super) fn now(&self) -> Timestamp {
         Timestamp(self.start.elapsed().as_nanos() as u64)
     }
 
@@ -185,14 +187,13 @@ impl ShardWorker {
             batch.clear();
             match inbox.recv(deadline, &mut batch) {
                 RecvStatus::Events => {
+                    self.drain_wal_completions();
                     #[cfg(not(test))]
-                    for ev in std::mem::take(&mut batch) {
-                        self.on_event(ev);
-                    }
+                    self.dispatch_event_batch(&mut batch);
                     #[cfg(test)]
                     {
                         let mut stopping = false;
-                        for ev in std::mem::take(&mut batch) {
+                        for ev in batch.drain(..) {
                             if !stopping && matches!(ev, ShardEv::Shutdown) {
                                 stopping = true;
                                 continue;
@@ -233,7 +234,7 @@ impl ShardWorker {
         self.drain_wal_and_actions();
     }
 
-    fn on_event(&mut self, ev: ShardEv) {
+    pub(super) fn on_event(&mut self, ev: ShardEv) {
         let now = self.now();
         match ev {
             ShardEv::Peer { from, frame } => self.on_peer(now, from, frame),
@@ -351,9 +352,12 @@ impl ShardWorker {
         }
     }
 
-    pub(super) fn drain_wal_and_actions(&mut self) {
+    fn drain_wal_completions(&mut self) {
         self.wal_reports.clear();
         self.wal_mailbox.drain_into(&mut self.wal_reports);
+        if self.wal_reports.is_empty() {
+            return;
+        }
         let now = self.now();
         for (bid, ok) in self.wal_reports.drain(..) {
             if ok {
@@ -365,6 +369,10 @@ impl ShardWorker {
                 let _ = self.shard.handle_storage_failed(now, bid);
             }
         }
+    }
+
+    pub(super) fn drain_wal_and_actions(&mut self) {
+        self.drain_wal_completions();
 
         loop {
             self.actions.clear();
@@ -372,10 +380,12 @@ impl ShardWorker {
             if self.actions.is_empty() {
                 break;
             }
-            let drained = std::mem::take(&mut self.actions);
-            for action in drained {
+            let mut buf = std::mem::take(&mut self.drain_buf);
+            std::mem::swap(&mut self.actions, &mut buf);
+            for action in buf.drain(..) {
                 self.handle_action(action);
             }
+            self.drain_buf = buf;
         }
     }
 

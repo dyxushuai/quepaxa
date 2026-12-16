@@ -195,6 +195,30 @@ impl Replica {
         self.enqueue(now, payload, Kind::App)
     }
 
+    /// Queues a batch of `payloads` to be appended to the log, pumping and flushing once so
+    /// concurrent entries share consensus slots and timer/action bookkeeping is amortized.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::NotDrained`] if the previous call's actions were not taken.
+    pub fn propose_batch(
+        &mut self,
+        now: Timestamp,
+        payloads: impl IntoIterator<Item = Bytes>,
+    ) -> Result<Vec<Result<ProposalId, Error>>, Error> {
+        self.begin(now)?;
+        let iter = payloads.into_iter();
+        let mut out = Vec::with_capacity(iter.size_hint().0);
+        for payload in iter {
+            out.push(self.submit(payload, Kind::App));
+        }
+        if !out.is_empty() {
+            self.pump();
+            self.flush();
+        }
+        Ok(out)
+    }
+
     /// Requests a linearizable read point.
     ///
     /// The returned id later appears in exactly one of [`Action::ReadReady`] or
@@ -335,7 +359,7 @@ impl Replica {
         if !batch::fits_alone(&item, cfg.max_batch_bytes as usize) {
             return Err(Error::PayloadTooLarge);
         }
-        let weight = batch::piece_weight(&crate::batch::Piece::Entry(item.clone()));
+        let weight = crate::batch::Weighted::weight(&item);
         if self.entries.own_bytes().saturating_add(weight) > cfg.outstanding_bytes_cap() {
             return Err(Error::Busy);
         }

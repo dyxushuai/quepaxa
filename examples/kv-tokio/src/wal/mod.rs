@@ -317,7 +317,7 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
                 fail_remaining(shared, removals, &mut on_complete);
                 return;
             }
-            if has_valid {
+            if has_valid && writer.needs_gc() {
                 if writer.maybe_gc().is_err() {
                     writer.note_gc_failure();
                 }
