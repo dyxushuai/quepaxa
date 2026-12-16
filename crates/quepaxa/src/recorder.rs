@@ -56,6 +56,82 @@ impl Register {
     }
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::proposal::ValueKey;
+    use crate::types::NodeId;
+    use bytes::Bytes;
+
+    fn any_proposal() -> Proposal {
+        Proposal {
+            priority: kani::any(),
+            key: ValueKey { origin: NodeId(kani::any()), incarnation: kani::any(), seq: kani::any() },
+            value: Bytes::from_static(b""),
+        }
+    }
+
+    fn key_of(p: &Option<Proposal>) -> Option<(u64, ValueKey)> {
+        p.as_ref().map(|x| (x.priority, x.key))
+    }
+
+    /// Inductive proof of paper invariants R1–R6 and Rule R (`would_change == record`) over
+    /// ANY valid pre-state and ANY symbolic transition `(s, v)` (proves all unbounded traces).
+    #[kani::proof]
+    fn prove_register_r1_to_r6_and_would_change() {
+        let pre_step: Step = kani::any();
+        let has_cur: bool = kani::any();
+        let first = if has_cur { Some(any_proposal()) } else { None };
+        let agg = if has_cur { Some(any_proposal()) } else { None };
+        if let (Some(f), Some(a)) = (&first, &agg) {
+            kani::assume(a >= f);
+        }
+        let prev_agg = if kani::any() { Some(any_proposal()) } else { None };
+        let mut r = Register { step: pre_step, first, agg, prev_agg };
+
+        let b_first = key_of(&r.first);
+        let b_agg = key_of(&r.agg);
+        let b_prev = key_of(&r.prev_agg);
+
+        let s: Step = kani::any();
+        let v = any_proposal();
+        let v_key = (v.priority, v.key);
+        let predicted = r.would_change(s, &v);
+        let changed = r.record(s, v);
+
+        assert_eq!(predicted, changed, "Rule R: would_change must match record");
+        assert!(r.step >= pre_step, "R1: step monotonic");
+        let mutated = r.step != pre_step
+            || key_of(&r.first) != b_first
+            || key_of(&r.agg) != b_agg
+            || key_of(&r.prev_agg) != b_prev;
+        assert_eq!(changed, mutated, "changed iff register state mutated");
+
+        if s < pre_step {
+            assert_eq!(r.step, pre_step, "R5: stale step ignored");
+            assert_eq!(key_of(&r.first), b_first);
+            assert_eq!(key_of(&r.agg), b_agg);
+            assert_eq!(key_of(&r.prev_agg), b_prev);
+        } else if s == pre_step {
+            assert_eq!(key_of(&r.first), b_first, "R2: first write-once in same step");
+            let expected_agg = match b_agg {
+                Some(a) if a >= v_key => Some(a),
+                _ => Some(v_key),
+            };
+            assert_eq!(key_of(&r.agg), expected_agg, "R3: agg is max in step");
+        } else {
+            let expected_prev = if pre_step.checked_add(1) == Some(s) { b_agg } else { None };
+            assert_eq!(key_of(&r.prev_agg), expected_prev, "R4: prev_agg carries adjacent prior agg");
+            assert_eq!(key_of(&r.first), Some(v_key), "R2: first set on step advance");
+            assert_eq!(key_of(&r.agg), Some(v_key), "R3: agg initialized to first on advance");
+        }
+        let sum = r.summary();
+        assert_eq!(sum.step, r.step, "R6: summary.step");
+        assert_eq!(key_of(&sum.first), key_of(&r.first), "R6: summary.first");
+        assert_eq!(key_of(&sum.prev_agg), key_of(&r.prev_agg), "R6: summary.prev_agg");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

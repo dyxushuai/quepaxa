@@ -26,6 +26,7 @@ pub(super) enum Mode {
     Probe { origin: u32, origin_score: u64, origin_lag: u64 },
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ProbeEval {
     pub(super) upward: bool,
     pub(super) distress: bool,
@@ -122,6 +123,56 @@ pub(super) fn prev_rung(ladder: &[u32], w: u32) -> u32 {
 
 pub(super) fn ceil_rung(ladder: &[u32], max_w: u32, needed: u32) -> u32 {
     ladder.iter().copied().find(|&r| r >= needed).unwrap_or(max_w)
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn prove_ladder_strictly_increasing_and_bounded() {
+        let max_w: u32 = kani::any();
+        kani::assume((1..=64).contains(&max_w));
+        let (ladder, len) = build_ladder(max_w);
+        assert!(len >= 1 && len <= MAX_LADDER);
+        assert_eq!(ladder[0], 1);
+        assert_eq!(ladder[len - 1], max_w);
+        for i in 1..len {
+            assert!(ladder[i - 1] < ladder[i]);
+            assert!(ladder[i] <= max_w);
+        }
+        let w: u32 = kani::any();
+        kani::assume((1..=max_w).contains(&w));
+        let next = next_rung(&ladder[..len], max_w, w);
+        let prev = prev_rung(&ladder[..len], w);
+        let ceil = ceil_rung(&ladder[..len], max_w, w);
+        assert!(next >= w && next <= max_w);
+        assert!(prev >= 1 && prev <= w);
+        assert!(ceil >= w && ceil <= max_w);
+    }
+
+    #[kani::proof]
+    fn prove_probe_won_never_accepts_distress_or_below_floor() {
+        let eval = ProbeEval {
+            upward: kani::any(),
+            distress: kani::any(),
+            score: kani::any(),
+            origin_score: kani::any(),
+            peer_lag: kani::any(),
+            origin_lag: kani::any(),
+            current: kani::any(),
+            w_floor: kani::any(),
+        };
+        if probe_won(eval) {
+            assert!(!eval.distress, "probe must never win under distress");
+            if !eval.upward {
+                assert!(eval.current >= eval.w_floor, "downward probe must respect w_floor");
+            } else {
+                assert!(eval.score <= eval.origin_score, "upward probe must improve score");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

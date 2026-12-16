@@ -93,7 +93,7 @@
 #![no_std]
 #![warn(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 // A replica must never take its host down: failures are `Error`s or fencing.
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+#![cfg_attr(not(any(test, kani)), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 extern crate alloc;
 
