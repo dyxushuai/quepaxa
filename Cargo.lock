@@ -907,6 +907,7 @@ dependencies = [
  "io-uring",
  "libc",
  "mimalloc",
+ "proptest",
  "prost",
  "protox",
  "quepaxa",

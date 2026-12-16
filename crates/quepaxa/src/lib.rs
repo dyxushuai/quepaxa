@@ -99,6 +99,8 @@ extern crate alloc;
 
 mod api;
 mod batch;
+#[cfg(test)]
+mod bug_prop_tests;
 mod codec;
 mod content;
 mod core_state;

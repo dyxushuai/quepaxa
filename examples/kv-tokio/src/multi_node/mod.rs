@@ -14,6 +14,8 @@ pub mod lifecycle;
 mod lifecycle_tests;
 mod merge;
 mod peer_handlers;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod prop_tests;
 mod recovery;
 pub mod router;
 #[cfg(all(test, feature = "shuttle"))]

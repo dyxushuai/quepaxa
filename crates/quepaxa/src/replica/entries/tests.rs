@@ -206,4 +206,77 @@ mod batch_unit_tests {
         );
         assert!(!e.is_idle());
     }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+        /// Gap 3: `Entries` E1–E5 invariants hold across arbitrary submit, route, cut,
+        /// received_capped, step_aside, and resolution sequences.
+        #[test]
+        fn entries_state_machine_upholds_e1_to_e5_invariants(
+            ops in proptest::collection::vec((0u8..6, 0u32..3, 1usize..=32), 1..30),
+        ) {
+            let mut entries = Entries::new(NodeId(0), 1);
+            let dedup = crate::dedup::Dedup::default();
+            let mut next_own = 0u64;
+            let mut next_foreign = 0u64;
+            let mut live_own = Vec::new();
+
+            for (step, (op, peer, len)) in ops.into_iter().enumerate() {
+                let ts = Timestamp(step as u64 + 1);
+                match op {
+                    0 => {
+                        let id = ProposalId(next_own);
+                        next_own += 1;
+                        let item = crate::batch::Item {
+                            entry: crate::batch::Entry::new(
+                                NodeId(0),
+                                1,
+                                id,
+                                bytes::Bytes::from(alloc::vec![b'a'; len]),
+                            ),
+                            kind: Kind::App,
+                        };
+                        entries.submit(ts, item);
+                        live_own.push(id);
+                    }
+                    1 => {
+                        let _ = entries.route(false, ts, &dedup);
+                    }
+                    2 => {
+                        let _ = entries.cut(
+                            true,
+                            crate::schedule::BatchKind::Normal,
+                            1024,
+                            ts,
+                            &dedup,
+                            |_| false,
+                        );
+                    }
+                    3 => {
+                        let item = crate::batch::Item {
+                            entry: crate::batch::Entry::new(
+                                NodeId(peer + 1),
+                                1,
+                                ProposalId(next_foreign),
+                                bytes::Bytes::from(alloc::vec![b'f'; len]),
+                            ),
+                            kind: Kind::App,
+                        };
+                        next_foreign += 1;
+                        let _ = entries.received_capped(alloc::vec![Piece::Entry(item)], peer % 2 == 0, 64, 4096, ts);
+                    }
+                    4 => {
+                        let _ = entries.route(true, ts, &dedup);
+                    }
+                    _ => {
+                        if let Some(id) = live_own.pop() {
+                            let _ = entries.resolved(id);
+                        }
+                    }
+                }
+                proptest::prop_assert!(entries.check(true, &dedup).is_ok());
+            }
+        }
+    }
 }

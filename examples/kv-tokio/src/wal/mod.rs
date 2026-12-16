@@ -9,6 +9,8 @@
 mod audit_tests;
 pub mod format;
 pub(crate) mod fsutil;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod prop_tests;
 pub(crate) mod recovery;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod regression_tests;
