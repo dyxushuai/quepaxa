@@ -1,10 +1,11 @@
 # verification
 
 ## Overview
-Top-level formal verification, seeded-bug canary, and mutation-testing ratchet suite for QuePaxa. Directly houses the working-tree canary harness (`canaries.sh`, `canaries.tsv`, `canaries/*.patch`) and mutation-coverage ratchet (`mutants-check.sh`), and aggregates the independent TLA+/TLAPS/everystate/TLC models (`./tla/README.md`) and Verus deductive proofs (`./verus/README.md`).
+Top-level formal verification, seeded-bug canary, and mutation-testing ratchet suite for QuePaxa. Directly houses the working-tree canary harness (`canaries.sh`, `canaries.tsv`, `canaries/*.patch`), staged mutation runner (`mutants-run.sh`), and mutation-coverage ratchet (`mutants-check.sh`), and aggregates the independent TLA+/TLAPS/everystate/TLC models (`./tla/README.md`) and Verus deductive proofs (`./verus/README.md`).
 
 ## Interface
 - `[canaries.sh:rev]`, `[canaries.sh:ran]`: Snapshots the current working tree (including unstaged/untracked non-ignored files) via `git commit-tree`, verifies every `.patch` in `verification/canaries/` is listed in `verification/canaries.tsv`, applies each matching patch in a detached `git worktree`, runs its listed `<env>` + `<cmd>`, and asserts non-zero exit matching `<expect>` (supports optional `[name-filter]`).
+- `[mutants-run.sh:run_stage]`: Runs `cargo-mutants` as a staged `--iterate` cascade (fast unit/integration tests under `[profile.mutants-fast]` first, then `quepaxa-sim` / `model_check` only on surviving mutants), caps local host concurrency by default, and supports `--in-place` in CI to reuse cached `target/` artifacts.
 - `[mutants-check.sh:missed]`, `[mutants-check.sh:normalize]`: Ratchets `cargo-mutants` missed mutants (`mutants.out/missed.txt`) against `verification/mutants-accepted.txt` by stripping `:line:col:` spans (`normalize`) and failing if any `(file, operator, function)` occurrence count exceeds its accepted multiplicity.
 - `./tla/README.md`: Independent TLA+ specifications (`QuePaxa.tla`, `Membership.tla`, `Reads.tla`, `Entries.tla`, `Content.tla`), TLAPS safety proofs, TLC configurations, seeded-bug checks, and Rust-to-TLA+ trace validation (`run.sh`, `prove.sh`, `traces.sh`).
 - `./verus/README.md`: Verus deductive verification ports (`gate.rs`, `dedup.rs`, `schedule.rs`, `disk_health.rs`, `placement.rs`, `retirement.rs`, `entries.rs`, `recovery.rs`, `follow.rs`, `content.rs`) and regression-bug verifier (`prove.sh`).
@@ -21,5 +22,6 @@ Top-level formal verification, seeded-bug canary, and mutation-testing ratchet s
 
 ## Verification
 - Run: `./verification/canaries.sh` (optional `[name-filter]`)
+- Run: `./verification/mutants-run.sh --mode <core|multi|diff> [-- <cargo-mutants-args>...]`
 - Run: `./verification/mutants-check.sh <mutants.out/missed.txt>`
 - Run: `./verification/tla/run.sh`, `./verification/tla/prove.sh`, and `./verification/verus/prove.sh` (child verification suites)
