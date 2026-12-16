@@ -1598,6 +1598,32 @@ Observations:
 - Under `50 ms` / `1%` WAN steady writes, `quepaxa` (`111.1 ms` p50, `202.0 ms` p99) and `openraft` (`107.5 ms` p50, `194.2 ms` p99) cut p99 tail latency by >2× compared with `etcd` (`152.0 ms` p50, `419.3 ms` p99).
 - On `mixed` (90% linearizable `GET`), `openraft` leads (`1.34 ms` LAN / `110.7 ms` WAN p50) because `kv-tokio` routes follower reads through leader quorum confirmation (`4.21 ms` LAN / `140.2 ms` WAN p50) and `etcd` serves serializable/quorum reads across members (`4.04 ms` LAN / `147.0 ms` WAN p50).
 
+## Against Openraft: 2026-12-16 Native LAN Check
+
+Measured 2026-12-16 at `0bac929` on the 16-vCPU VM (`Linux 7.0.14-30-pve`, `/dev/mapper/pve-vm--102--disk--0` `ext4`, observed host load average `11.1–15.9` during the run). Both `kv-tokio` (`quepaxa-auto`: `--tune-in-flight-slots on --max-in-flight-slots 16`, default `vectored-sync` `fsync` WAL) and `openraft-kv` (`openraft 0.10.1`, `--heartbeat-ms 50 --election-min-ms 150 --election-max-ms 300`, `fsync` WAL) ran natively as 3-node clusters pinned to CPUs `0-2`, `3-5`, `6-8`, driven over the same etcd v3 KV gRPC API by `kv-bench` on CPUs `9-12` (`16` connections, `SNAPSHOT_EVERY=1000000000000`, `6 s`/case across `5` alternating interleaved rounds). Numbers are medians with min–max ranges across the 5 rounds. Single-host shared-VM measurements; treat as directional hypotheses rather than multi-host production claims.
+
+| Workload | System | Completed/s (range) | p50 ms (range) | p90 ms (range) | p99 ms (range) | Errors / Unans / Missed |
+|---|---|---|---|---|---|---|
+| `put` 5,000/s (17 B) | `quepaxa-auto` | 5,017 (4,959–5,039) | 7.33 (5.18–9.66) | 13.06 (7.24–15.48) | 18.78 (13.01–32.35) | 0 / 0 / 0 |
+| `put` 5,000/s (17 B) | `openraft` | 5,017 (4,959–5,039) | **6.93** (5.03–7.74) | **10.87** (6.13–12.43) | **16.86** (14.71–21.59) | 0 / 0 / 0 |
+| `put` 30,000/s (17 B) | `quepaxa-auto` | 30,039 (29,807–30,140) | **10.11** (5.73–28.25) | **16.95** (7.96–577.92) | **24.71** (15.00–972.02) | 0 / 0 / 0 |
+| `put` 30,000/s (17 B) | `openraft` | 30,039 (29,807–30,140) | 11.83 (9.49–805.56) | 48.50 (15.26–1,328.19) | 102.87 (26.67–1,460.28) | 0 / 0 / 0 |
+| `mixed` 20,000/s (90% GET) | `quepaxa-auto` | 20,010 (19,922–20,080) | 6.80 (4.23–14.88) | 12.55 (5.84–155.28) | 18.18 (17.16–305.33) | 0 / 0 / 0 |
+| `mixed` 20,000/s (90% GET) | `openraft` | 20,010 (19,922–20,080) | **2.90** (1.44–3.48) | **7.49** (3.22–8.45) | **12.90** (6.10–14.68) | 0 / 0 / 0 |
+| `put` 5,000/s (4 KiB) | `quepaxa-auto` | 5,017 (4,959–5,039) | 8.90 (5.62–9.86) | 14.49 (7.37–23.71) | 21.07 (9.68–35.14) | 0 / 0 / 0 |
+| `put` 5,000/s (4 KiB) | `openraft` | 5,017 (4,959–5,039) | **7.09** (5.04–8.55) | **10.73** (6.04–14.46) | **14.81** (7.33–287.17) | 0 / 0 / 0 |
+
+Limiters and observations:
+- All 40 runs (5 rounds × 4 workloads × 2 systems) completed 100% of offered requests with zero errors, zero unanswered requests, and zero missed open-loop arrivals.
+- At `5,000/s` writes (`17 B` and `4 KiB`), both systems are bounded by host `ext4` `fsync` latency plus shared-VM contention; `openraft` holds a small steady-state median advantage (`6.93` vs `7.33 ms` at `17 B`; `7.09` vs `8.90 ms` at `4 KiB`, though `openraft` saw one `287.17 ms` p99 spike vs `quepaxa-auto`'s `9.68–35.14 ms` range).
+- At `30,000/s` `17 B` writes, `openraft` begins queuing on single-leader replication and `fsync` batching (`102.87 ms` median p99, `48.50 ms` median p90), while `quepaxa-auto` keeps `24.71 ms` median p99 (`4.16×` lower) and `16.95 ms` median p90 (`2.86×` lower). Each system experienced one host-stall outlier round (`quepaxa-auto` round 4 p99 `972.02 ms`; `openraft` round 5 p99 `1,460.28 ms`).
+- On `20,000/s` `90%` linearizable `GET` / `10%` `PUT`, `openraft` clearly leads (`2.90 / 12.90 ms` vs `6.80 / 18.18 ms`) via lightweight heartbeat-quorum `ensure_linearizable`, whereas `kv-tokio` runs a peer quorum read round per follower read.
+
+### Core & Multi-Shard WAL Follow-Up (`0bac929`)
+
+- **Core sans-IO hot path (pinned P-core 0, 5× interleaved vs `3287b66`):** 3-way SSE4.2 CRC32C and GF(2) `crc32c_combine`/`uncombine` cut `replica/three_members_follower_propose_to_commit_64k` from `140.1 µs` to `31.6 µs` (**`4.44×`**), `broadcast/five_members_follower_64k` from `153.0 µs` to `57.8 µs` (**`2.65×`**), and `broadcast/five_members_follower_4k` from `22.0 µs` to `17.2 µs` (**`1.28×`**).
+- **Multi-shard `io_uring` WAL (`multi-bench --mode wal-scaling`, 32 groups, `ext4`, `IO_LINK` + pre-zeroed segments + direct `sync_data`):** `168.6k commits/s` (1 shard), `168.4k` (2 shards), `164.6k` (4 shards), `165.1k` (8 shards), up from `42.5k–57.2k commits/s` before `propose_batch` and pre-zeroed WAL segments.
+
 ## Not measured
 
 - No comparison against the Go reference implementation: running the Go code was out of
