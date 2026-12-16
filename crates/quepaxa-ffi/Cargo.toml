@@ -1,6 +1,6 @@
 [package]
 name = "quepaxa-ffi"
-description = "Stable C ABI for the QuePaxa consensus core: an embeddable replicated log for C, C++, Go, Swift and other FFI languages"
+description = "Stable C ABI for the fast, low-latency QuePaxa consensus core. Embeddable 1-RTT replicated log for C, C++, Go, Swift, and other FFI languages."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

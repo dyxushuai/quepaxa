@@ -1,7 +1,9 @@
-# Benchmarks
+# QuePaxa performance and benchmarks
 
-Measurements of one machine and configuration. They are hypotheses about performance, not
-production claims; rerun them on your own hardware before drawing conclusions.
+Measurements of QuePaxa consensus latency, write throughput, failover speed, and multi-group
+WAL scaling against OpenRaft `0.10.1` and etcd `v3.7.2` on one machine and configuration.
+They are hypotheses about performance, not production claims. Rerun them on your own hardware
+before drawing conclusions.
 
 ## Environment (2026-10-13)
 

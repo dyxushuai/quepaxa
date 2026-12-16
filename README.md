@@ -7,19 +7,28 @@
 [![no_std](https://img.shields.io/badge/no__std-alloc-blue)](#status-and-platforms)
 [![license](https://img.shields.io/crates/l/quepaxa.svg)](#license)
 
-A Rust implementation of [QuePaxa](https://bford.info/pub/os/quepaxa/quepaxa.pdf) (SOSP'23),
-a consensus algorithm for replicated state machines whose availability never depends on
-timeouts or leader elections. A leader is a one-round-trip fast path, and hedged
-proposers keep the log moving when the leader is slow, partitioned, or dead. QuePaxa is
-the protocol behind Cloudflare Research's
+Fast, low-latency Rust implementation of
+[QuePaxa](https://bford.info/pub/os/quepaxa/quepaxa.pdf) (SOSP'23), a high-throughput
+consensus engine for replicated state machines that commits in one round trip and never
+stalls on election timeouts. A leader drives a 1-RTT fast path with adaptive slot
+pipelining, and hedged proposers keep the log moving when the leader is slow, partitioned,
+or dead. QuePaxa is the protocol behind Cloudflare Research's
 [Meerkat](https://blog.cloudflare.com/meerkat-introduction/) global consensus service
 ([why they chose QuePaxa](https://blog.cloudflare.com/choosing-quepaxa/)).
 
-- **No elections or leader leases.** A slow or crashed leader adds latency, never a stall.
+- **Low latency and high throughput.** Sustains `50k PUT/s` at `6.3 ms` p50 and `12.6 ms`
+  p99 on a 3-node `fsync`ed `ext4` LAN cluster with `0` errors (`1,813 ms` p50 and
+  `2,896 ms` p99 on OpenRaft `0.10.1`). Core propose-to-commit takes `5.1 µs` (`332 ns`
+  pipelined), CPU-bound tmpfs hits `99.8k ops/s` at `0.58 ms` p50, and 32-group `io_uring`
+  WAL coalescing reaches `165k–169k commits/s` ([benchmarks](#performance-and-benchmarks)).
+- **Fast failover without elections or leader leases.** Survives a LAN leader `SIGKILL` at
+  `5k PUT/s` with `0` errors and a `53 ms` median gap (`519 ms` and `2,417` errors on
+  OpenRaft), and hedges around `200 ms` `SIGSTOP` pauses at `22.7 ms` p99.
 - **Sans-IO and `no_std`.** Core safety depends only on `bytes` and touches no network,
   disk, or clock. Drive it from Tokio, OS threads, an event loop, or a simulator.
-- **Multi-group and C ABI ready.** Includes `quepaxa-multi` (0 idle wakeups across 1,024
-  groups) and a frozen C ABI (`1.2`) with prebuilt libraries for desktop and mobile.
+- **Multi-group and C ABI ready.** Includes `quepaxa-multi` (`0` idle wakeups and `0.001%`
+  CPU across `1,024` groups) and a frozen C ABI (`1.2`) with prebuilt libraries for desktop
+  and mobile.
 - **Continuously verified.** Backed by TLAPS, Verus, and Kani proofs, deterministic
   simulation, delay-bounded model checking, fuzzing, Miri, and mutation baselines
   ([details](#guarantees-and-verification)).
@@ -91,12 +100,13 @@ Next, read the three-replica example in
 [`crates/quepaxa/examples/cluster.rs`](https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa/examples/cluster.rs)
 and the [API guide](https://docs.rs/quepaxa/latest/quepaxa/guide/index.html).
 
-## Benchmarks and comparison
+## Performance and benchmarks
 
 In Raft and Multi-Paxos, one leader drives progress. A crashed leader blocks writes for an
 election timeout, and a slow leader that still answers heartbeats degrades every write.
-QuePaxa keeps the leader's one-round-trip fast path and hedges across replicas when a slot
-stalls, trading extra messages on slow rounds for uninterrupted progress.
+QuePaxa combines a 1-RTT leader fast path and adaptive slot pipelining with quorum hedging
+on stalled slots. The protocol trades extra messages on slow rounds for lower tail latency,
+higher write throughput, and uninterrupted failover.
 
 ### QuePaxa vs OpenRaft (`0.10.1`)
 

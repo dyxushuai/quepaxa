@@ -1,6 +1,6 @@
 [package]
 name = "quepaxa"
-description = "QuePaxa consensus for state machine replication: a sans-IO, no_std replicated log that, unlike Raft or Multi-Paxos, never stalls on election timeouts"
+description = "Fast, low-latency QuePaxa consensus in Rust. Sans-IO, no_std 1-RTT Raft and Multi-Paxos alternative with high throughput and zero election-timeout stalls."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ readme = "../../README.md"
 exclude = ["benches/**/README.md", "examples/**/README.md", "src/**/README.md"]
 documentation = "https://docs.rs/quepaxa"
 categories = ["algorithms", "database-implementations", "no-std"]
-keywords = ["consensus", "paxos", "raft", "replication", "distributed"]
+keywords = ["consensus", "paxos", "raft", "replication", "low-latency"]
 
 [lints]
 workspace = true
