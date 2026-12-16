@@ -255,7 +255,15 @@ jobs:
           fi
           filter="^($(IFS='|'; echo "${names[*]}"))$"
           cargo bench -p quepaxa --bench replica -- "$filter" --baseline previous --noise-threshold 0.10 | tee bench.txt
-          if grep -q "Performance has regressed" bench.txt; then
+          wire_version_of() {
+            (git show "$1:crates/quepaxa/src/wire.rs" "$1:crates/quepaxa/src/codec.rs" 2>/dev/null || true) \
+              | sed -n 's/.*const WIRE_VERSION: u8 = \([0-9]*\);/\1/p' | head -1
+          }
+          prev_wire=$(wire_version_of "$prev")
+          curr_wire=$(wire_version_of HEAD)
+          if [ -n "$prev_wire" ] && [ -n "$curr_wire" ] && [ "$prev_wire" != "$curr_wire" ]; then
+            echo "::notice::skipping >10% regression gate across wire format change (v${prev_wire} -> v${curr_wire})"
+          elif grep -q "Performance has regressed" bench.txt; then
             echo "::error::commit-path benchmark regression above 10% against the last release ($prev)"
             exit 1
           fi

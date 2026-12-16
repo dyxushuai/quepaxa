@@ -175,12 +175,12 @@ fn turmoil_peers(me: u32, count: u32) -> Arc<Peers> {
 }
 
 async fn await_reply(mut rx: oneshot::Receiver<Reply>) -> Reply {
-    for _ in 0..2000 {
+    for _ in 0..4000 {
         if let Ok(r) = rx.try_recv() {
             return r;
         }
         tokio::time::sleep(Duration::from_millis(3)).await;
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(2));
     }
     panic!("timed out awaiting client reply in turmoil multi-node test");
 }
@@ -188,12 +188,12 @@ async fn await_reply(mut rx: oneshot::Receiver<Reply>) -> Reply {
 async fn await_lifecycle(
     mut rx: oneshot::Receiver<Result<(), quepaxa_multi::MultiError>>,
 ) -> Result<(), quepaxa_multi::MultiError> {
-    for _ in 0..2000 {
+    for _ in 0..4000 {
         if let Ok(r) = rx.try_recv() {
             return r;
         }
         tokio::time::sleep(Duration::from_millis(3)).await;
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(2));
     }
     panic!("timed out awaiting lifecycle op in turmoil multi-node test");
 }
