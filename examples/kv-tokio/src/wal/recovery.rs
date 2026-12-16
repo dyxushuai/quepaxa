@@ -1,6 +1,6 @@
 //! Multi-segment WAL directory recovery and pinned-group scanning.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -254,4 +254,33 @@ pub(crate) fn chunk_reloc_groups(
         chunks.push(cur_refs);
     }
     chunks
+}
+
+/// Soft byte cap per relocation batch for a segment size.
+pub(crate) fn max_reloc_batch_bytes(segment_size: u64) -> u64 {
+    (segment_size / 2).clamp(4096, 8 * 1024 * 1024)
+}
+
+/// Returns whether relocating `pinned` out of the oldest segment can reduce live segments
+/// rather than causing `O(N^2)` relocation churn for an uncompacted large group.
+pub(crate) fn should_relocate_pinned(
+    segments: &VecDeque<u64>,
+    group_pins: &BTreeMap<GroupId, u64>,
+    group_live_bytes: &BTreeMap<GroupId, u64>,
+    pinned: &BTreeSet<GroupId>,
+    segment_size: u64,
+    head_seq: u64,
+) -> bool {
+    let max_reloc_bytes = max_reloc_batch_bytes(segment_size);
+    let pinned_bytes =
+        pinned.iter().fold(0u64, |acc, g| acc.saturating_add(group_live_bytes.get(g).copied().unwrap_or(0)));
+    if pinned_bytes < max_reloc_bytes {
+        return true;
+    }
+    let next_other_pin =
+        group_pins.iter().filter(|(g, _)| !pinned.contains(g)).map(|(_, &seq)| seq).min().unwrap_or(head_seq);
+    let stop_seq = next_other_pin.min(head_seq);
+    let reclaimable = segments.iter().take_while(|&&seq| seq < stop_seq).count();
+    let reloc_segs = usize::try_from(pinned_bytes.div_ceil(max_reloc_bytes)).unwrap_or(usize::MAX);
+    reloc_segs < reclaimable
 }

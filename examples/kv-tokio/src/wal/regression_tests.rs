@@ -113,3 +113,49 @@ fn torn_single_sector_payload_inside_preallocated_segment_recovers() {
     assert_eq!(rec.tail_valid_offset, valid_end as u64);
     assert_eq!(rec.groups[&GroupId(1)], vec![Bytes::from_static(b"committed")]);
 }
+
+#[test]
+fn large_uncompacted_group_avoids_quadratic_gc_relocation_churn() {
+    let dir = TempDir::new("gc-no-churn");
+    let mut cfg = WalConfig::new(dir.path());
+    cfg.segment_size = 64 * 1024;
+    cfg.gc_segment_threshold = 4;
+    cfg.prefer_io_uring = false;
+
+    let (mut w, _) = WalWriter::open_with_backend(cfg.clone(), VectoredSyncBackend::new()).unwrap();
+    let big = vec![b'B'; 96 * 1024];
+    for i in 1..=20u64 {
+        w.write_coalesced(&[(
+            ShardId(0),
+            PersistBatch {
+                id: BatchPersistId(i),
+                groups: vec![GroupPersist {
+                    group: GroupId(10),
+                    persist_id: PersistId(i),
+                    mode: quepaxa::PersistMode::Append,
+                    records: vec![Frame::from_bytes(Bytes::copy_from_slice(&big))],
+                }],
+            },
+        )])
+        .unwrap();
+    }
+    let m = w.metrics();
+    assert_eq!(
+        m.gc_relocated_batches, 0,
+        "uncompacted group spanning > gc_segment_threshold must not churn relocations: {m:?}"
+    );
+    assert!(m.segments_created <= 21, "expected O(N) segment creation without GC churn: {m:?}");
+    drop(w);
+
+    let rec = recover_dir(dir.path()).unwrap();
+    assert_eq!(rec.groups.get(&GroupId(10)).map(Vec::len), Some(20));
+
+    // Once the oversized group is removed, GC reclaims all obsolete segments cleanly.
+    let (mut w2, _) = WalWriter::open_with_backend(cfg, VectoredSyncBackend::new()).unwrap();
+    w2.mark_group_removed(GroupId(10)).unwrap();
+    assert!(
+        w2.metrics().live_segments <= 4,
+        "removed group's segments must be reclaimed cleanly: {:?}",
+        w2.metrics()
+    );
+}
