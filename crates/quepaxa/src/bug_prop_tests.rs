@@ -68,7 +68,7 @@ proptest! {
                 _ => Body::ForwardAck { seqs: vec![i as u64] },
             };
             let frame = if broadcast {
-                Message::encode_broadcast_frame(cid, NodeId(9), from_incarnation, commit_index, &body)
+                Message::encode_broadcast_frame(cid, NodeId(9), from_incarnation, commit_index, &body, None)
             } else {
                 Message {
                     env: Envelope {

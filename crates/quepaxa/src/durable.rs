@@ -9,7 +9,7 @@ use bytes::{BufMut, Bytes};
 
 use crate::batch::DataId;
 use crate::codec::{put_data_id, put_head, put_opt_proposal, put_value};
-use crate::crc::{crc32c, crc32c_append, crc32c_append2};
+use crate::crc::{crc32c, crc32c_append, crc32c_append2, crc32c_combine};
 use crate::frame::Frame;
 use crate::proposal::Proposal;
 use crate::recorder::Register;
@@ -80,6 +80,24 @@ impl Record {
                 out.put_u32_le(bytes.len() as u32);
             }),
         }
+    }
+
+    pub fn encode_data_with_crc(id: DataId, bytes: Bytes, bytes_crc: u32) -> Frame {
+        let mut out = Vec::with_capacity(HEADER_LEN + 24);
+        out.put_slice(&MAGIC);
+        out.put_u8(FORMAT_VERSION);
+        out.put_u8(0);
+        out.put_u32_le(0);
+        out.put_u8(KIND_DATA);
+        out.put_u32_le((24 + bytes.len()) as u32);
+        put_data_id(&mut out, id);
+        out.put_u32_le(bytes.len() as u32);
+        debug_assert_eq!(out.len(), out.capacity());
+        let head_crc = crc32c_append(HEADER_PREFIX_CRC_V4, &out[8..]);
+        let crc = crc32c_combine(head_crc, bytes_crc, bytes.len());
+        debug_assert_eq!(crc, crc32c_append2(HEADER_PREFIX_CRC_V4, &out[8..], &bytes));
+        out[4..8].copy_from_slice(&crc.to_le_bytes());
+        Frame::from_parts(Bytes::from(out), bytes)
     }
 
     pub fn encode_recorder(slot: Slot, reg: &Register) -> Frame {

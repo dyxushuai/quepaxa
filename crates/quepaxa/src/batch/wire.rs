@@ -143,10 +143,17 @@ pub(crate) fn is_hedge(buf: &Bytes) -> bool {
 
 /// The membership changes in an encoded batch, in order: `(key, payload)`. Allocates only
 /// when there is one, and skips scanning in O(1) when `HAS_CHANGES_FLAG` is unset.
+#[inline]
 pub(crate) fn changes(buf: &Bytes) -> Vec<((NodeId, u64, ProposalId), Bytes)> {
     if buf.len() < HEADER || (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & HAS_CHANGES_FLAG) == 0 {
         return Vec::new();
     }
+    changes_slow(buf)
+}
+
+#[cold]
+#[inline(never)]
+fn changes_slow(buf: &Bytes) -> Vec<((NodeId, u64, ProposalId), Bytes)> {
     let mut found = Vec::new();
     let ok = visit_raw_entries(buf, false, |raw| {
         if raw.tag == ENTRY_RECONFIGURE {
@@ -159,10 +166,17 @@ pub(crate) fn changes(buf: &Bytes) -> Vec<((NodeId, u64, ProposalId), Bytes)> {
 
 /// The references in an encoded batch, in order. Allocates only when there is one, and skips
 /// scanning in O(1) when `HAS_REFS_FLAG` is unset.
+#[inline]
 pub(crate) fn refs(buf: &Bytes) -> Vec<Ref> {
     if buf.len() < HEADER || (u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) & HAS_REFS_FLAG) == 0 {
         return Vec::new();
     }
+    refs_slow(buf)
+}
+
+#[cold]
+#[inline(never)]
+fn refs_slow(buf: &Bytes) -> Vec<Ref> {
     let mut found = Vec::new();
     let ok = visit_raw_entries(buf, false, |raw| {
         if raw.tag == ENTRY_REF {

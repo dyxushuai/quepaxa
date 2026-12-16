@@ -9,7 +9,7 @@ use super::{
 };
 use crate::api::Outbound;
 use crate::batch::DataId;
-use crate::crc::{crc32c, crc32c_append2};
+use crate::crc::{crc32c, crc32c_append, crc32c_append2, crc32c_combine};
 use crate::frame::Frame;
 use crate::proposal::{Proposal, ValueKey};
 use crate::types::{NodeId, Slot};
@@ -41,13 +41,20 @@ const PREFIX_CRCS_V5: [u32; 16] = {
 };
 
 #[inline]
-pub(super) fn prefix_crc_v5(flags: u8, prefix: &[u8]) -> u32 {
+pub(crate) fn prefix_crc_v5(flags: u8, prefix: &[u8]) -> u32 {
     if (flags as usize) < PREFIX_CRCS_V5.len() { PREFIX_CRCS_V5[flags as usize] } else { crc32c(prefix) }
 }
 
 #[inline]
 pub(crate) fn seal_wire_crc(head: &mut [u8], tail: &[u8]) {
     let crc = crc32c_append2(prefix_crc_v5(head[3], &head[0..4]), &head[8..], tail);
+    head[4..8].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[inline]
+pub(crate) fn seal_wire_crc_with_tail_crc(head: &mut [u8], tail_len: usize, tail_crc: u32) {
+    let head_crc = crc32c_append(prefix_crc_v5(head[3], &head[0..4]), &head[8..]);
+    let crc = crc32c_combine(head_crc, tail_crc, tail_len);
     head[4..8].copy_from_slice(&crc.to_le_bytes());
 }
 

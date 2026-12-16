@@ -6,7 +6,7 @@
 
 mod io;
 
-pub(crate) use io::{coalesce_outbound, put_data_id, put_head, put_opt_proposal, put_value};
+pub(crate) use io::{coalesce_outbound, prefix_crc_v5, put_data_id, put_head, put_opt_proposal, put_value};
 #[cfg(test)]
 pub(crate) use io::{has_coalesce_pair, seal_wire_crc};
 
@@ -20,7 +20,7 @@ use crate::frame::Frame;
 use crate::proposal::{Proposal, ValueKey};
 use crate::types::{NodeId, Slot, Step};
 pub(crate) use crate::wire::{DecodeError, MAGIC, Reader, WIRE_VERSION};
-use io::{DATA_ID_LEN, decode_body, prefix_crc_v5, write_sub_message};
+use io::{DATA_ID_LEN, decode_body, write_sub_message};
 
 pub(crate) const HEADER_LEN: usize = 50;
 
@@ -86,12 +86,8 @@ pub fn peek_header(bytes: &[u8]) -> Option<PacketHeader> {
     if flags & FLAG_BROADCAST != 0 && to.0 != u32::MAX {
         return None;
     }
-    let commit_index = u64::from_le_bytes([
-        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
-    ]);
-    let from_incarnation = u64::from_le_bytes([
-        bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
-    ]);
+    let commit_index = u64::from_le_bytes(bytes[32..40].try_into().ok()?);
+    let from_incarnation = u64::from_le_bytes(bytes[40..48].try_into().ok()?);
     let msg_count = u16::from_le_bytes([bytes[48], bytes[49]]);
     if !(1..=MAX_BATCH_MESSAGES as u16).contains(&msg_count) {
         return None;
@@ -317,7 +313,7 @@ fn write_header(out: &mut Vec<u8>, env: &Envelope, class: OutboundClass, msg_cou
 }
 
 #[inline]
-fn encode_single_frame(env: &Envelope, body: &Body) -> Frame {
+fn encode_single_frame_opt_crc(env: &Envelope, body: &Body, tail_crc: Option<u32>) -> Frame {
     let total_len = HEADER_LEN + 6 + body.framing_len();
     let split = total_len > COALESCE_MAX_FRAME_BYTES;
     let tail_len = match body {
@@ -329,16 +325,18 @@ fn encode_single_frame(env: &Envelope, body: &Body) -> Frame {
     write_header(&mut out, env, body.class(), 1);
     let tail = write_sub_message(&mut out, body, split);
     debug_assert_eq!(out.len(), out.capacity());
-    io::seal_wire_crc(&mut out, tail.as_deref().unwrap_or(&[]));
-    match tail {
-        Some(tail) => Frame::from_parts(Bytes::from(out), tail),
-        None => Frame::from_bytes(Bytes::from(out)),
+    if let (Some(t), Some(tc)) = (&tail, tail_crc) {
+        io::seal_wire_crc_with_tail_crc(&mut out, t.len(), tc);
+    } else {
+        io::seal_wire_crc(&mut out, tail.as_deref().unwrap_or(&[]));
     }
+    let head = Bytes::from(out);
+    if let Some(t) = tail { Frame::from_parts(head, t) } else { Frame::from_bytes(head) }
 }
 
 impl Message {
     pub fn encode_frame(&self) -> Frame {
-        encode_single_frame(&self.env, &self.body)
+        encode_single_frame_opt_crc(&self.env, &self.body, None)
     }
 
     pub fn encode_broadcast_frame(
@@ -347,6 +345,7 @@ impl Message {
         from_incarnation: u64,
         commit_index: u64,
         body: &Body,
+        tail_crc: Option<u32>,
     ) -> Frame {
         let env = Envelope {
             cluster_id,
@@ -356,7 +355,7 @@ impl Message {
             from_incarnation,
             broadcast: true,
         };
-        encode_single_frame(&env, body)
+        encode_single_frame_opt_crc(&env, body, tail_crc)
     }
 
     #[cfg(test)]
@@ -378,7 +377,7 @@ impl Message {
 pub(crate) fn decode_header<'a>(
     buf: &'a Bytes,
     ctx: &WireCtx,
-) -> Result<(Envelope, usize, Reader<'a>), DecodeError> {
+) -> Result<(Envelope, usize, Reader<'a>, u32), DecodeError> {
     if buf.len() > ctx.max_message_bytes as usize {
         return Err(DecodeError::TooLarge);
     }
@@ -424,6 +423,7 @@ pub(crate) fn decode_header<'a>(
         Envelope { cluster_id: ctx.cluster_id, from, to, commit_index, from_incarnation, broadcast },
         msg_count,
         r,
+        expected_crc,
     ))
 }
 
@@ -468,7 +468,7 @@ impl Packet {
     pub fn encode_frame(&self) -> Frame {
         debug_assert!(!self.bodies.is_empty() && self.bodies.len() <= MAX_BATCH_MESSAGES);
         if self.bodies.len() == 1 {
-            return encode_single_frame(&self.env, &self.bodies[0]);
+            return encode_single_frame_opt_crc(&self.env, &self.bodies[0], None);
         }
         let class = self.bodies[0].class();
         let total: usize = self.bodies.iter().map(|b| 6 + b.framing_len()).sum();
@@ -483,7 +483,7 @@ impl Packet {
     }
 
     pub fn decode(buf: &Bytes, ctx: &WireCtx) -> Result<Self, DecodeError> {
-        let (env, msg_count, mut r) = decode_header(buf, ctx)?;
+        let (env, msg_count, mut r, _) = decode_header(buf, ctx)?;
         if msg_count == 1 {
             let body = decode_one_sub(&mut r, ctx)?;
             r.finish()?;
