@@ -15,13 +15,16 @@ use pb::etcdserverpb::{
     range_request, request_op, response_op,
 };
 use tonic::Code;
-use tonic::transport::Channel;
+use tonic::transport::{Channel, Endpoint};
 
 async fn connect(c: &Cluster, i: usize) -> KvClient<Channel> {
     let deadline = Instant::now() + Duration::from_secs(20);
+    let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{}", c.etcd[i]))
+        .unwrap()
+        .timeout(Duration::from_secs(10));
     loop {
-        if let Ok(k) = KvClient::connect(format!("http://127.0.0.1:{}", c.etcd[i])).await {
-            return k;
+        if let Ok(ch) = endpoint.connect().await {
+            return KvClient::new(ch);
         }
         assert!(Instant::now() < deadline, "replica {i} serves no etcd API");
         tokio::time::sleep(Duration::from_millis(100)).await;

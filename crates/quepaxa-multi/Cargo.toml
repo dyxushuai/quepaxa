@@ -17,7 +17,7 @@ workspace = true
 
 [dependencies]
 bytes = { version = "1.12", default-features = false }
-quepaxa = { path = "../quepaxa", version = "1.0.0-rc.2" }
+quepaxa = { path = "../quepaxa", version = "1.0.0-rc.3" }
 
 [dev-dependencies]
 proptest = "1.12"
