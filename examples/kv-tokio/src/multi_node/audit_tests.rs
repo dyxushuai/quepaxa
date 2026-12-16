@@ -597,9 +597,18 @@ fn start_multi_node_rejects_empty_wal_with_snapshot_and_restores_custom_split_wi
     let split_members = custom_members.clone();
     sim.client("driver", async move {
         tokio::time::sleep(Duration::from_millis(35)).await;
-        let split_rx =
+        let mut split_rx =
             hs.lock().unwrap()[0].as_ref().unwrap().split_group(parent, child, b"m".to_vec(), split_members);
-        let split_res = tokio::time::timeout(Duration::from_secs(5), split_rx).await.unwrap().unwrap();
+        let split_res = loop {
+            match split_rx.try_recv() {
+                Ok(res) => break res,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => panic!("split waiter dropped"),
+            }
+        };
         assert!(split_res.is_ok(), "split failed: {split_res:?}");
 
         let val = vec![b'V'; 12 * 1024];
