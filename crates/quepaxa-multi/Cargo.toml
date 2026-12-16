@@ -1,6 +1,6 @@
 [package]
 name = "quepaxa-multi"
-description = "Multi-group Sans-IO QuePaxa coordinator: zero-copy routing, cross-group persist batching, active-only timing wheel, and split/merge orchestration"
+description = "High-throughput multi-group sans-IO QuePaxa coordinator with zero-copy routing, cross-group WAL batching, 0 idle wakeups, and online split and merge support."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ readme = "../../README.md"
 exclude = ["src/**/README.md"]
 documentation = "https://docs.rs/quepaxa-multi"
 categories = ["algorithms", "database-implementations", "no-std"]
-keywords = ["consensus", "paxos", "multi-group", "replication", "no-std"]
+keywords = ["consensus", "paxos", "multi-group", "replication", "high-throughput"]
 
 [lints]
 workspace = true

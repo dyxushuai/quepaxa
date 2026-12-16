@@ -1,4 +1,4 @@
-//! Multi-group Sans-IO coordinator over [`quepaxa::Replica`].
+//! High-throughput, low-latency multi-group sans-IO coordinator over [`quepaxa::Replica`].
 //!
 //! Provides zero-copy packet header routing (`cluster_id[0..8]`), single-owner lock-free
 //! [`MultiShard`] scheduling, active-only timer management with zero-heartbeat quiescence,

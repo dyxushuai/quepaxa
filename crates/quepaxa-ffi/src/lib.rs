@@ -1,5 +1,5 @@
-//! Stable C ABI over the [`quepaxa`] consensus core, for C, C++, Go, Swift, Kotlin/JNI,
-//! Python (ctypes/cffi) or any language that can call C.
+//! Stable C ABI over the fast, low-latency [`quepaxa`] consensus core for C, C++, Go, Swift,
+//! Kotlin/JNI, Python (ctypes/cffi), or any language that can call C.
 //!
 //! The ABI exposes the same sans-IO [`quepaxa::Replica`]: your program feeds it events and
 //! carries out the actions it returns. Read [`quepaxa::guide::driving`] for the model; this
