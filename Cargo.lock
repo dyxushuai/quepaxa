@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "kv-tokio"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "bytes",
  "crc32c",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "quepaxa"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "bolero",
  "bytes",
@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "quepaxa-ffi"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "bytes",
  "quepaxa",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "quepaxa-sim"
-version = "1.0.0-rc.2"
+version = "1.0.0-rc.3"
 dependencies = [
  "bytes",
  "quepaxa",

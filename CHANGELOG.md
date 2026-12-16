@@ -3,6 +3,25 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
+## 1.0.0-rc.3 (2026-12-16)
+
+1.0 release candidate 3 freezes the 1.0 Rust APIs, binary formats, and C ABI 1.2; simplifies
+and speeds up the core, multi-group coordinator, and WAL/CRC32C hot paths; expands formal
+proofs and property-test coverage; and hardens the release and nightly assurance gates.
+
+- `quepaxa` (#341, #342, #343):
+  - Freeze 1.0 public API types, config sub-models, error variants, and golden Wire v5 / Durable v4 / CoreState v7 compatibility fixtures.
+  - Parallelize SSE4.2 CRC-32C with GF(2) CRC combination (`crc32c_combine`) and precomputed payload CRCs, trim hot-path allocations, and simplify codec, batch, durable, and message dispatch paths.
+  - Add 5 `#[cfg(kani)]` formal proofs (`recorder`, `watermarks`, `reservation`, and `pipeline_tuner::scoring`) and historical bug-to-proptest regression suites.
+- `quepaxa-multi` 0.1.0 (#341, #342, #343):
+  - Simplify shard state, errors, and lifecycle APIs; batch proposals; close implicit-invariant counterexamples in apply and lifecycle transitions; and add lifecycle property tests.
+- `quepaxa-ffi` (ABI 1.2, #341, #342, #343):
+  - Complete the C ABI 1.2 freeze (`QPX_ERR_CONCURRENT_CALL` and macro tables) and factor out-pointer wrappers across action, query, metrics, and ops modules.
+- `examples/kv-tokio` (#341, #342):
+  - Enforce QWAL v1 and QTMB v1 freeze checks, pre-zero WAL segments with direct `fdatasync`, avoid quadratic GC relocation churn, unify atomic writes and replay, unify `peer_io` lanes and slab reading, harden merge/split/routing and auth boundaries, and bound gRPC request timeouts in `tests/etcd_api.rs`.
+- `verification`, CI, docs, and release (#341, #342, #343):
+  - Harden `quepaxa-sim` invariants, expand module acyclicity and LOC guards, sync Verus `sources.tsv` and canary patches, fix `nightly.yml` codec fuzz target paths, exclude `kani_proofs::` and `kv-tokio` process tests in `.cargo/mutants.toml`, patch workspace `quepaxa` during `release.yml` packaging/dry-run, mark prerelease tags with `--prerelease` in GitHub Releases, and add QuePaxa vs OpenRaft benchmarks and updated documentation across `README.md`, crates, and `docs/benchmarks.md`.
+
 ## 1.0.0-rc.2 (2026-12-10)
 
 1.0 release candidate 2 adds multi-group pre-adaptation in `quepaxa`, the `quepaxa-multi 0.1.0`

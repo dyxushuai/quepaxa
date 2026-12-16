@@ -230,7 +230,7 @@ validation, fuzzing, Miri, mutation baselines, and seeded-bug canaries.
 
 ## Status and platforms
 
-`1.0.0-rc.2` (1.0 release candidate). Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI
+`1.0.0-rc.3` (1.0 release candidate). Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI
 1.2 are frozen for 1.0, and backwards-compatible additions bump minor versions. Byzantine
 faults and vote-only witnesses are not supported.
 
