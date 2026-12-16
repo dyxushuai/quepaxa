@@ -31,8 +31,18 @@ opt-level = 3
 incremental = false
 codegen-units = 1
 
-# Mutation testing runs the whole workspace per mutant, simulations and model checking
-# included: optimized, with debug assertions and overflow checks kept.
+# Fast first-pass mutation testing (unit/integration suites): skip optimizing
+# the mutated crate and debuginfo while keeping dependencies optimized.
+[profile.mutants-fast]
+inherits = "dev"
+opt-level = 0
+debug = false
+
+[profile.mutants-fast.package."*"]
+opt-level = 2
+
+# Mutation testing runs simulations and model checking on Stage-1 survivors:
+# optimized, with debug assertions and overflow checks kept.
 [profile.mutants]
 inherits = "dev"
 opt-level = 3
