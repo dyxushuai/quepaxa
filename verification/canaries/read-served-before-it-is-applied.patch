@@ -1,11 +1,13 @@
 --- a/examples/kv-tokio/src/node.rs
 +++ b/examples/kv-tokio/src/node.rs
-@@ -421,7 +421,7 @@
+@@ -440,7 +440,9 @@
                  // Queued behind every commit emitted before it, so it reads their effects.
                  Action::ReadReady { id, .. } => {
                      if let Some((range, reply)) = self.reads.remove(&id) {
 -                        self.to_apply.push(Job::Read { range, reply });
-+                        let _ = self.applies.send(vec![Job::Read { range, reply }]);
++                        if let Some(tx) = &self.applies {
++                            let _ = tx.send(vec![Job::Read { range, reply }]);
++                        }
                      }
                  }
                  Action::SnapshotNeeded { peer, .. } => {

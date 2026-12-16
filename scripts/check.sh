@@ -12,6 +12,7 @@ cd "$(dirname "$0")/.."
 lint() {
   cargo fmt --all --check
   cargo clippy --workspace --exclude quepaxa-sim --all-targets -- -D warnings
+  RUSTFLAGS="${RUSTFLAGS:-} --cfg=quepaxa_model" cargo clippy -p quepaxa --tests -- -D warnings
   RUSTFLAGS="${RUSTFLAGS:-} --cfg=quepaxa_model" cargo clippy -p quepaxa-sim --all-targets -- -D warnings
   # Check quepaxa and quepaxa-multi standalone without model instrumentation.
   cargo clippy -p quepaxa --tests -- -D warnings

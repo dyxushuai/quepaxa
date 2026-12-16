@@ -22,7 +22,7 @@ diff --git a/crates/quepaxa/src/replica/proposing.rs b/crates/quepaxa/src/replic
          let recorders = self.log_state.schedule().members(slot).to_vec();
 -        let prop = SlotProposer::new(recorders, role, proposal, &mut self.rng);
 +        let prop = SlotProposer::new(recorders, role, proposal, &mut self.rng)
-+            .with_quorum(self.cfg.members.len() / 2 + 1);
++            .with_quorum(self.cfg.as_config().members.len() / 2 + 1);
          self.proposers.insert(
              slot,
              Active {

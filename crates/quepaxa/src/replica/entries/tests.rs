@@ -78,21 +78,21 @@ mod route_model_tests {
         let dedup = Dedup::default();
         entries.submit(Timestamp(10), item.clone());
         entries.route(false, Timestamp(10), &dedup);
-        assert_eq!(entries.probes.d2_restarts, 0);
+        assert_eq!(entries.probes.view().d2_restarts, 0);
 
         // Re-routing the same own entry at identical timestamp keeps `old_at < now` false.
         assert!(entries.received(alloc::vec![Piece::Entry(item.clone())], true, 16, Timestamp(10)));
         entries.route(false, Timestamp(10), &dedup);
-        assert_eq!(entries.probes.d2_restarts, 0);
+        assert_eq!(entries.probes.view().d2_restarts, 0);
 
         // Strictly later re-forwards accumulate `d2_restarts` additively (1 -> 2, not *= 1).
         assert!(entries.received(alloc::vec![Piece::Entry(item.clone())], true, 16, Timestamp(20)));
         entries.route(false, Timestamp(20), &dedup);
-        assert_eq!(entries.probes.d2_restarts, 1);
+        assert_eq!(entries.probes.view().d2_restarts, 1);
 
         assert!(entries.received(alloc::vec![Piece::Entry(item)], true, 16, Timestamp(30)));
         entries.route(false, Timestamp(30), &dedup);
-        assert_eq!(entries.probes.d2_restarts, 2);
+        assert_eq!(entries.probes.view().d2_restarts, 2);
     }
 
     #[test]

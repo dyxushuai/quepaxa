@@ -478,10 +478,8 @@ fn borrowed_action_record_pointers_stay_valid_across_repeated_calls_and_queries(
 #[test]
 fn macro_option_and_metric_tables_match_header_and_abi() {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
-    let header_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("include/quepaxa.h");
-    let header = std::fs::read_to_string(&header_path).expect("read quepaxa.h");
+    let header = include_str!("../include/quepaxa.h");
     let mut header_cfg = BTreeMap::new();
     let mut header_metrics = BTreeMap::new();
     for line in header.lines() {

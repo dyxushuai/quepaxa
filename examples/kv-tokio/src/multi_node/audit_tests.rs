@@ -596,6 +596,10 @@ fn start_multi_node_rejects_empty_wal_with_snapshot_and_restores_custom_split_wi
     let hs = handles.clone();
     let split_members = custom_members.clone();
     sim.client("driver", async move {
+        while hs.lock().unwrap().iter().any(Option::is_none) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            std::thread::sleep(Duration::from_millis(2));
+        }
         tokio::time::sleep(Duration::from_millis(35)).await;
         let mut split_rx =
             hs.lock().unwrap()[0].as_ref().unwrap().split_group(parent, child, b"m".to_vec(), split_members);
@@ -613,18 +617,24 @@ fn start_multi_node_rejects_empty_wal_with_snapshot_and_restores_custom_split_wi
 
         let val = vec![b'V'; 12 * 1024];
         for k in [b"z-1".as_slice(), b"z-2".as_slice()] {
-            loop {
-                let rx = hs.lock().unwrap()[0].as_ref().unwrap().submit_client(
+            'retry: loop {
+                let mut rx = hs.lock().unwrap()[0].as_ref().unwrap().submit_client(
                     child,
                     Cmd::Write(Request::Put { key: k.to_vec(), value: val.clone(), prev_kv: false }),
                 );
-                if matches!(
-                    tokio::time::timeout(Duration::from_secs(2), rx).await,
-                    Ok(Ok(Reply::Done(Applied { response: Response::Put { .. }, .. })))
-                ) {
-                    break;
+                for _ in 0..200 {
+                    match rx.try_recv() {
+                        Ok(Reply::Done(Applied { response: Response::Put { .. }, .. })) => break 'retry,
+                        Ok(_) => break,
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
+                std::thread::sleep(Duration::from_millis(2));
             }
         }
 
