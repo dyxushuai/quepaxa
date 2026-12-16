@@ -330,4 +330,24 @@ fn decode_rejects_oversized_history_and_epoch_zero_with_positive_from() {
         Schedule::decode(&mut crate::wire::Reader::new(&bad_epoch), &ids(&[0, 1, 2])).err(),
         Some(crate::wire::DecodeError::BadTag)
     );
+
+    // Exact upper bound n == LAG + 1 must decode cleanly.
+    let n_max = LAG as usize + 1;
+    let mut exact_max = alloc::vec::Vec::new();
+    exact_max.put_u64_le(0); // epoch
+    exact_max.put_u64_le(0); // epoch_from
+    exact_max.put_u64_le(0); // generation
+    exact_max.put_u32_le(0); // streak
+    exact_max.put_u64_le(0); // quiet_until
+    exact_max.put_u32_le(n_max as u32);
+    for idx in 0..n_max {
+        exact_max.put_u64_le(idx as u64);
+        exact_max.put_u32_le(3);
+        for n in 0..3u32 {
+            exact_max.put_u32_le(n);
+        }
+    }
+    let exact_max = bytes::Bytes::from(exact_max);
+    let decoded = Schedule::decode(&mut crate::wire::Reader::new(&exact_max), &ids(&[0, 1, 2])).unwrap();
+    assert_eq!(decoded.history.len(), n_max);
 }

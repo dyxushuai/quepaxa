@@ -5,13 +5,26 @@
 # moved and the canary must be refreshed. Either way this script fails.
 #
 # Usage: verification/canaries.sh [name-filter]
+# Optional sharding: CANARY_SHARD=K/N (0-indexed shard K of N).
 set -uo pipefail
 root=$(git rev-parse --show-toplevel)
 filter=${1:-}
+shard_idx=0
+shard_total=1
+if [[ -n ${CANARY_SHARD:-} ]]; then
+  if [[ $CANARY_SHARD =~ ^([0-9]+)/([0-9]+)$ ]] && (( BASH_REMATCH[2] > 0 && BASH_REMATCH[1] < BASH_REMATCH[2] )); then
+    shard_idx=${BASH_REMATCH[1]}
+    shard_total=${BASH_REMATCH[2]}
+  else
+    echo "invalid CANARY_SHARD '$CANARY_SHARD' (expected K/N with 0 <= K < N)" >&2
+    exit 2
+  fi
+fi
 work=$(mktemp -d)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target/canaries}
 failed=0
 ran=0
+seen=0
 # Canaries run against a snapshot of the working tree (new files included, ignored files
 # not), so local edits are checked too.
 index=$(mktemp)
@@ -47,6 +60,11 @@ done
 while IFS=$'\t' read -r name env cmd expect; do
   [[ -z "$name" || "$name" == \#* ]] && continue
   [[ -n "$filter" && "$name" != *"$filter"* ]] && continue
+  cur_idx=$seen
+  seen=$((seen + 1))
+  if (( cur_idx % shard_total != shard_idx )); then
+    continue
+  fi
   ran=$((ran + 1))
   tree="$work/$name"
   if ! git -C "$root" worktree add -q --detach "$tree" "$rev"; then

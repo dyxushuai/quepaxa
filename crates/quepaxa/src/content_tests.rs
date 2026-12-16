@@ -299,3 +299,29 @@ fn global_cap_evicts_largest_origin_fairly() {
     assert!(s.get(&id(1, 1)).is_some() && s.get(&id(1, 2)).is_some() && s.get(&id(2, 0)).is_some());
     check_accounting(&s);
 }
+
+#[test]
+fn evict_mismatched_releases_loose_accounting_for_unpinned_batches() {
+    let mut s = Store::new(100);
+    assert!(s.insert(id(1, 0), batch(60, 1)));
+    s.evict_mismatched(id(1, 0));
+    assert_eq!(s.get(&id(1, 0)), None);
+    assert!(s.insert(id(1, 1), batch(60, 2)));
+    assert!(s.get(&id(1, 1)).is_some(), "unpinned eviction must decrement loose bytes");
+    check_accounting(&s);
+}
+
+#[test]
+fn global_cap_trims_multiple_batches_when_one_eviction_is_not_enough() {
+    let mut s = Store::with_caps(10, 12);
+    assert!(s.insert(id(1, 0), batch(6, 1)));
+    assert!(s.insert(id(1, 1), batch(4, 2)));
+    assert!(s.insert(id(2, 0), batch(6, 3)));
+    // Inserting 4 B from origin 2 brings total loose to 20 > 12; one 6 B eviction leaves 14 > 12,
+    // so trim must loop a second time and evict origin 2's oldest 6 B batch as well.
+    assert!(s.insert(id(2, 1), batch(4, 4)));
+    assert_eq!(s.get(&id(1, 0)), None);
+    assert_eq!(s.get(&id(2, 0)), None);
+    assert!(s.get(&id(1, 1)).is_some() && s.get(&id(2, 1)).is_some());
+    check_accounting(&s);
+}

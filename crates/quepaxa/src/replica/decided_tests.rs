@@ -236,3 +236,128 @@ fn decided_broadcast_advertises_the_advanced_held_prefix() {
     assert!(r1.seen.contains_key(&Slot(1)), "n1 must schedule slot 1 after hearing commit_index = 2");
     assert!(r1.next_deadline().is_some());
 }
+
+#[test]
+fn on_decided_rejects_past_max_slot_and_advance_committed_prunes_seen() {
+    use crate::core_state::CoreState;
+    use crate::dedup::Dedup;
+    use crate::schedule::Schedule;
+    use crate::types::MAX_SLOT;
+
+    // Recover at committed == MAX_SLOT so MAX_SLOT + 1 is within committed + 4 * window:
+    // on_decided must still reject it via !is_valid_slot(slot).
+    let members = alloc::vec![NodeId(0), NodeId(1), NodeId(2)];
+    let old_cs = CoreState {
+        cluster_id: [1u8; 16],
+        next: MAX_SLOT,
+        leaders: members.clone(),
+        schedule: Schedule::with_order(members.clone()),
+        dedup: Dedup::default(),
+    }
+    .encode();
+    let cfg = crate::api::Config::new([2u8; 16], NodeId(0), members, [7; 32]);
+    let mut r_max = Replica::recover_new_cluster(cfg, Slot(MAX_SLOT - 1), old_cs, Timestamp(0)).unwrap();
+    sent(&mut r_max);
+    let key = ValueKey { origin: NodeId(1), incarnation: 1, seq: 9 };
+    r_max.on_decided(NodeId(1), Slot(MAX_SLOT + 1), 1, key);
+    assert!(r_max.unresolved.is_empty(), "slots above MAX_SLOT must never enter unresolved");
+
+    // advance_committed pops seen slots < committed and keeps slots >= committed.
+    let mut r = replica_as(0);
+    r.seen.insert(Slot(0), Timestamp(1));
+    r.seen.insert(Slot(5), Timestamp(1));
+    r.learn(Slot(0), proposal(LEADER_PRIORITY, 0, 0), false, None, false);
+    sent(&mut r);
+    assert!(!r.seen.contains_key(&Slot(0)));
+    assert!(r.seen.contains_key(&Slot(5)));
+}
+
+#[test]
+fn emit_commits_and_retain_watch_peers_prune_departed_peers_only_on_reconfig() {
+    use crate::batch::{self, Entry, Item, Kind};
+    use crate::schedule::{LAG, encode_change};
+    use crate::types::ProposalId;
+
+    let mut r = replica_as(0);
+    r.watch.seed_heard(NodeId(99), Timestamp(10));
+    r.watch.seed_ack_delay(NodeId(99), 500);
+
+    // Normal (non-reconfig) slot emission must NOT prune watch peers.
+    r.learn(Slot(0), with_value(proposal(LEADER_PRIORITY, 0, 0), b"normal"), false, None, false);
+    sent(&mut r);
+    assert_eq!(r.watch.last_heard(NodeId(99)), Some(Timestamp(10)));
+    assert_eq!(r.watch.ack_delay(NodeId(99)), Some(500));
+
+    // Reconfiguration slot emission calls retain_watch_peers, pruning departed peer 99 from both
+    // Watch::peers and Forwards::ack_delay while keeping current and upcoming members.
+    let change = encode_change(0, &[NodeId(0), NodeId(1), NodeId(3)]);
+    let reconfig_val = batch::encode(&[Item {
+        entry: Entry::new(NodeId(0), 1, ProposalId(1), change),
+        kind: Kind::Reconfigure,
+    }]);
+    r.watch.seed_heard(NodeId(3), Timestamp(20));
+    r.watch.seed_ack_delay(NodeId(3), 300);
+    r.learn(
+        Slot(1),
+        Proposal {
+            priority: LEADER_PRIORITY,
+            key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 1 },
+            value: reconfig_val,
+        },
+        false,
+        None,
+        false,
+    );
+    sent(&mut r);
+    assert_eq!(r.watch.last_heard(NodeId(99)), None);
+    assert_eq!(r.watch.ack_delay(NodeId(99)), None);
+    assert_eq!(r.watch.last_heard(NodeId(3)), Some(Timestamp(20)));
+    assert_eq!(r.watch.ack_delay(NodeId(3)), Some(300));
+
+    // Exercise all three disjuncts of retain_watch_peers independently:
+    // epoch 0 (applied = 0): [0, 1, 2]; epoch 1 (from LAG+1, committed = LAG+1): [0, 1, 3];
+    // epoch 2 (latest, from 2*LAG+1): [0, 1, 4]. Peer 99 is in none.
+    let mut r2 = replica_as(0);
+    let c1 = encode_change(0, &[NodeId(0), NodeId(1), NodeId(3)]);
+    let v1 = batch::encode(&[Item {
+        entry: Entry::new(NodeId(0), 1, ProposalId(10), c1),
+        kind: Kind::Reconfigure,
+    }]);
+    r2.log_state.learn_slot(
+        Slot(0),
+        Proposal {
+            priority: LEADER_PRIORITY,
+            key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 10 },
+            value: v1,
+        },
+    );
+    for s in 1..=LAG {
+        r2.log_state.learn_slot(Slot(s), proposal(LEADER_PRIORITY, 0, 10 + s));
+    }
+    let c2 = encode_change(1, &[NodeId(0), NodeId(1), NodeId(4)]);
+    let v2 = batch::encode(&[Item {
+        entry: Entry::new(NodeId(0), 1, ProposalId(200), c2),
+        kind: Kind::Reconfigure,
+    }]);
+    r2.log_state.learn_slot(
+        Slot(LAG + 1),
+        Proposal {
+            priority: LEADER_PRIORITY,
+            key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 200 },
+            value: v2,
+        },
+    );
+    r2.log_state.advance_committed(NodeId(0), |_| {});
+    assert_eq!(r2.log_state.emitted(), 0);
+    assert_eq!(r2.log_state.committed(), LAG + 2);
+    for peer in [NodeId(2), NodeId(3), NodeId(4), NodeId(99)] {
+        r2.watch.seed_heard(peer, Timestamp(5));
+        r2.watch.seed_ack_delay(peer, 100);
+    }
+    r2.retain_watch_peers();
+    assert_eq!(r2.watch.last_heard(NodeId(2)), Some(Timestamp(5)), "applied-only peer retained");
+    assert_eq!(r2.watch.last_heard(NodeId(3)), Some(Timestamp(5)), "committed-only peer retained");
+    assert_eq!(r2.watch.last_heard(NodeId(4)), Some(Timestamp(5)), "latest-only peer retained");
+    assert_eq!(r2.watch.last_heard(NodeId(99)), None, "departed peer pruned");
+    assert_eq!(r2.watch.ack_delay(NodeId(99)), None, "departed peer forward ack_delay pruned");
+}

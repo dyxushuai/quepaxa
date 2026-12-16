@@ -3,11 +3,12 @@
 //! `PersistBatch` accounting, `MultiShardConfig` validation, and `MultiShard` lifecycle guards.
 
 use bytes::Bytes;
+use core::error::Error as _;
 use quepaxa::{Config, Frame, NodeId, OutboundClass, PersistId, PersistMode, Slot, Timestamp};
 use quepaxa_multi::{
-    BatchPersistId, GroupId, GroupPersist, GroupPriority, GroupRole, GroupSpec, MultiAction, MultiError,
-    MultiShard, MultiShardConfig, PersistBatch, RouteTarget, Router, RttCache, ShardId, SnapshotBudget,
-    SnapshotBudgetConfig, SnapshotPermitId, SnapshotRequest, WindowCoordinator, shard_for,
+    BatchPersistId, ConfigError, GroupId, GroupPersist, GroupPriority, GroupRole, GroupSpec, MultiAction,
+    MultiError, MultiShard, MultiShardConfig, PersistBatch, RouteTarget, Router, RttCache, ShardId,
+    SnapshotBudget, SnapshotBudgetConfig, SnapshotPermitId, SnapshotRequest, WindowCoordinator, shard_for,
 };
 
 const MS: u64 = 1_000_000;
@@ -42,6 +43,8 @@ fn snapshot_budget_grants_monotonic_ids_and_cancels_only_target_group_waiters() 
 
     assert!(b.request(req(10, 1, 40)).is_none());
     assert!(b.request(req(20, 1, 40)).is_none());
+    // Equal `through` must NOT overwrite `estimated_bytes` (kills `>` -> `>=` in enqueue_waiter).
+    assert!(b.request(req(20, 1, 99)).is_none());
     assert!(b.request(req(10, 2, 40)).is_none());
     assert_eq!(b.queued_len(), 3);
 
@@ -51,7 +54,10 @@ fn snapshot_budget_grants_monotonic_ids_and_cancels_only_target_group_waiters() 
 
     let woken = b.release(p1.id);
     assert_eq!(woken.len(), 1);
-    assert_eq!((woken[0].group, woken[0].id), (GroupId(20), SnapshotPermitId(3)));
+    assert_eq!(
+        (woken[0].group, woken[0].id, woken[0].reserved_bytes),
+        (GroupId(20), SnapshotPermitId(3), 40)
+    );
     assert_eq!((b.active_count(), b.inflight_bytes(), b.queued_len()), (3, 160, 0));
 
     assert!(b.release(p0.id).is_empty());
@@ -84,6 +90,13 @@ fn window_coordinator_and_rtt_cache_enforce_weights_caps_and_timestamps() {
     let (eq_allocs, sat_eq) = WindowCoordinator::allocate(&[(GroupId(1), 5, 10), (GroupId(2), 5, 10)], 5);
     assert!(!sat_eq);
     assert_eq!(eq_allocs, vec![(GroupId(1), 3), (GroupId(2), 2)]);
+
+    // Strongly skewed weights where proportional pass differs from round-robin fallback (kills
+    // `WindowCoordinator::allocate` proportional-pass guard and `*` -> `+`/`/`).
+    let (skew_allocs, sat_skew) =
+        WindowCoordinator::allocate(&[(GroupId(1), 10, 20), (GroupId(2), 1, 20)], 13);
+    assert!(!sat_skew);
+    assert_eq!(skew_allocs, vec![(GroupId(1), 11), (GroupId(2), 2)]);
 
     let mut cache = RttCache::new();
     assert!(cache.is_empty());
@@ -255,11 +268,13 @@ fn multi_shard_tombstone_fence_all_note_peer_rtt_and_outbound_classes() {
         bshard.propose(Timestamp(0), GroupId(1), Bytes::from_static(b"1")),
         Err(MultiError::GroupBusy(GroupId(1)))
     );
+    assert_eq!(bshard.metrics().group_busy_rejects, 1);
     assert!(bshard.propose(Timestamp(0), GroupId(2), Bytes::from_static(b"123")).is_ok()); // shard total 5+3 == 8
     assert_eq!(
         bshard.propose(Timestamp(0), GroupId(2), Bytes::from_static(b"1")),
         Err(MultiError::ShardBusy)
     );
+    assert_eq!(bshard.metrics().shard_busy_rejects, 1);
 
     // Observer stagger sets a non-default follow deadline when spec.id % 16 != 0.
     let mut obs_spec = spec(8, vec![NodeId(1)], NodeId(0));
@@ -272,4 +287,79 @@ fn multi_shard_tombstone_fence_all_note_peer_rtt_and_outbound_classes() {
     shard.fence_all(Timestamp(4 * MS));
     assert_eq!(shard.propose(Timestamp(4 * MS), g1, Bytes::from_static(b"nope")), Err(MultiError::Fenced));
     assert_eq!(shard.propose(Timestamp(4 * MS), g2, Bytes::from_static(b"nope")), Err(MultiError::Fenced));
+
+    let dbg = format!("{shard:?}");
+    assert!(dbg.contains("MultiShard") && dbg.contains("shard_id"), "unexpected Debug: {dbg}");
+}
+
+#[test]
+fn config_defaults_and_error_display_source_are_exact() {
+    let def = MultiShardConfig::default();
+    assert_eq!(def.max_group_outstanding_bytes, 64 * 1024 * 1024);
+    assert_eq!(def.max_shard_outstanding_bytes, 512 * 1024 * 1024);
+    assert_eq!(def.max_persist_batch_bytes, 16 * 1024 * 1024);
+    assert_eq!(def.straggler_durable_bytes, 64 * 1024 * 1024);
+
+    let cfg_errs = [
+        ConfigError::ZeroShards,
+        ConfigError::ShardIdOutOfRange,
+        ConfigError::ZeroOpsPerGroupTurn,
+        ConfigError::ZeroGroupOutstandingLimits,
+        ConfigError::ZeroShardOutstandingLimits,
+        ConfigError::ZeroPersistBatchBytes,
+        ConfigError::ZeroObserverThrottleLimits,
+    ];
+    for err in cfg_errs {
+        assert!(!err.to_string().is_empty(), "empty Display for {err:?}");
+    }
+
+    let multi_errs = [
+        MultiError::InvalidConfig(ConfigError::ZeroShards),
+        MultiError::Replica(quepaxa::Error::Fenced),
+        MultiError::WrongShard(GroupId(1)),
+        MultiError::SelfMerge,
+        MultiError::GroupAlreadyExists(GroupId(1)),
+        MultiError::UnknownGroup(GroupId(1)),
+        MultiError::Tombstoned(GroupId(1)),
+        MultiError::GroupBusy(GroupId(1)),
+        MultiError::ShardBusy,
+        MultiError::UnknownBatchId(BatchPersistId(9)),
+        MultiError::OutOfOrderPersist { group: GroupId(1), expected: PersistId(0), got: PersistId(1) },
+        MultiError::Fenced,
+        MultiError::LifecycleConflict(GroupId(1)),
+        MultiError::GroupMerging(GroupId(1)),
+        MultiError::InvalidLifecycleState(GroupId(1)),
+    ];
+    for err in multi_errs {
+        assert!(!err.to_string().is_empty(), "empty Display for {err:?}");
+    }
+    assert!(MultiError::InvalidConfig(ConfigError::ZeroShards).source().is_some());
+    assert!(MultiError::Replica(quepaxa::Error::Fenced).source().is_some());
+    assert!(MultiError::Fenced.source().is_none());
+}
+
+#[cfg(quepaxa_model)]
+#[test]
+fn outbound_batch_hash_is_non_trivial() {
+    use core::hash::{Hash, Hasher};
+    use std::collections::hash_map::DefaultHasher;
+
+    let hash_of = |b: &quepaxa_multi::OutboundBatch| {
+        let mut h = DefaultHasher::new();
+        b.hash(&mut h);
+        h.finish()
+    };
+    let a = quepaxa_multi::OutboundBatch {
+        to: NodeId(1),
+        class: OutboundClass::Consensus,
+        high_priority: false,
+        frames: vec![Frame::from_bytes(Bytes::from_static(b"a"))],
+    };
+    let b = quepaxa_multi::OutboundBatch {
+        to: NodeId(2),
+        class: OutboundClass::Control,
+        high_priority: true,
+        frames: vec![Frame::from_bytes(Bytes::from_static(b"b"))],
+    };
+    assert_ne!(hash_of(&a), hash_of(&b));
 }

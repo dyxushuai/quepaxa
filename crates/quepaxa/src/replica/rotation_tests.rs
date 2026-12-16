@@ -106,10 +106,13 @@ impl Loopback {
     }
 
     fn run_until(&mut self, until: u64) {
+        let mut steps = 0usize;
         while let Some(Reverse((at, _, _))) = self.queue.peek() {
             if *at > until {
                 break;
             }
+            steps += 1;
+            assert!(steps <= 200_000, "timer storm in loopback harness at {at}ns");
             let Reverse((at, _, ev)) = self.queue.pop().unwrap();
             let target = match &ev {
                 Ev::Msg { to, .. } => *to,

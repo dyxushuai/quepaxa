@@ -280,3 +280,34 @@ mod batch_unit_tests {
         }
     }
 }
+
+#[test]
+fn foreign_in_counts_foreign_refs_and_received_capped_allows_exact_bytes_cap() {
+    let mut e = Entries::new(NodeId(0), 1);
+    let d = crate::dedup::Dedup::default();
+    let foreign_ref = Piece::Ref(crate::batch::Ref {
+        id: crate::batch::DataId { origin: NodeId(1), incarnation: 1, seq: 0 },
+        len: 100,
+        crc: 7,
+    });
+    let exact_weight = crate::batch::piece_weight(&foreign_ref);
+    assert!(e.received_capped(alloc::vec![foreign_ref], false, 4, exact_weight, Timestamp(1)));
+    assert!(e.deputy());
+    let (seq, _, _) = e.cut(true, crate::schedule::BatchKind::Normal, 1024, Timestamp(2), &d, |_| false);
+    assert!(seq.is_some());
+    assert!(e.deputy(), "foreign ref in cut LocalBatch must keep deputy() true");
+    assert!(e.check(true, &d).is_ok());
+
+    let mut e2 = Entries::new(NodeId(0), 1);
+    let own_ref = Piece::Ref(crate::batch::Ref {
+        id: crate::batch::DataId { origin: NodeId(0), incarnation: 1, seq: 0 },
+        len: 100,
+        crc: 9,
+    });
+    assert!(e2.received_capped(alloc::vec![own_ref], false, 4, 1024, Timestamp(1)));
+    assert!(!e2.deputy());
+    let (seq2, _, _) = e2.cut(true, crate::schedule::BatchKind::Normal, 1024, Timestamp(2), &d, |_| false);
+    assert!(seq2.is_some());
+    assert!(!e2.deputy(), "own ref in cut LocalBatch must not count as foreign");
+    assert!(e2.check(true, &d).is_ok());
+}

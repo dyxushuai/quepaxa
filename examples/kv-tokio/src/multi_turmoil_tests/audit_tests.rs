@@ -9,7 +9,7 @@ use quepaxa_multi::GroupId;
 
 use super::{
     NodeSlots, TempDir, await_lifecycle, await_reply, base_cfg, get_eq, get_out_of_range, host_start_node,
-    host_start_node_with_bootstrap, put_ok, sim,
+    host_start_node_with_bootstrap, large_payload_cfg, put_ok, sim,
 };
 use crate::client::{Cmd, Failure, Reply};
 use crate::multi_node::{MultiNodeConfig, start_multi_node};
@@ -303,7 +303,7 @@ fn k6_compaction_and_subsequent_put_commits_promptly_and_streams_large_snapshot(
             async move {
                 let listener = turmoil::net::TcpListener::bind(("0.0.0.0", super::PORT)).await?;
                 let peers = super::turmoil_peers(id, 3);
-                let mut mcfg = MultiNodeConfig::new(1, 1, d, base_cfg(id, 3));
+                let mut mcfg = MultiNodeConfig::new(1, 1, d, large_payload_cfg(id, 3));
                 mcfg.bootstrap = true;
                 mcfg.wal.segment_size = 512 * 1024;
                 mcfg.wal.prefer_io_uring = false;

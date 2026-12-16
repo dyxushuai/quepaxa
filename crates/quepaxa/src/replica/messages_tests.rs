@@ -277,3 +277,100 @@ fn wire_cluster_id_and_core_state_cluster_id_are_enforced() {
     assert_eq!(reqs[0].frame.tail_bytes().as_ptr(), reqs[1].frame.tail_bytes().as_ptr());
     assert!(!reqs[0].frame.tail().is_empty());
 }
+
+#[test]
+fn on_message_rejects_trailing_bytes_bad_multi_and_handles_extended_data() {
+    use crate::batch::{self, DataId, Entry, Item, Kind};
+    use crate::codec::{FLAG_HAS_EXT, HEADER_LEN, seal_wire_crc};
+    use crate::types::ProposalId;
+
+    let mut r = started_replica(0, &[0, 1, 2]);
+    let env = Envelope {
+        cluster_id: r.wire.cluster_id,
+        from: NodeId(1),
+        to: NodeId(0),
+        commit_index: 0,
+        from_incarnation: 1,
+        broadcast: false,
+    };
+
+    // Single sub-message with an extra trailing byte: r.finish() fails and increments twice.
+    let base = Message { env, body: Body::CatchUp { from: Slot(0) } }.encode();
+    let mut with_tail = base.to_vec();
+    with_tail.push(0xAA);
+    seal_wire_crc(&mut with_tail, &[]);
+    let with_tail = Bytes::from(with_tail);
+    r.handle(Timestamp(1), Input::Message(with_tail.clone())).unwrap();
+    r.handle(Timestamp(2), Input::Message(with_tail)).unwrap();
+    assert_eq!(r.metrics().messages_rejected, 2);
+
+    // Multi-message header (msg_count = 2) with only one sub-message body: decode_multi fails twice.
+    let mut bad_multi = base.to_vec();
+    bad_multi[48..50].copy_from_slice(&2u16.to_le_bytes());
+    seal_wire_crc(&mut bad_multi, &[]);
+    let bad_multi = Bytes::from(bad_multi);
+    r.handle(Timestamp(3), Input::Message(bad_multi.clone())).unwrap();
+    r.handle(Timestamp(4), Input::Message(bad_multi)).unwrap();
+    assert_eq!(r.metrics().messages_rejected, 4);
+
+    // Extended single Body::Data (FLAG_HAS_EXT set): fast-path CRC uncombine must be skipped so
+    // custody computes CRC over the real payload instead of slicing at the unextended offset.
+    let data_bytes = batch::encode(&[Item {
+        entry: Entry::new(NodeId(1), 1, ProposalId(0), Bytes::from_static(b"ext-data")),
+        kind: Kind::App,
+    }]);
+    let data_id = DataId { origin: NodeId(1), incarnation: 1, seq: 0 };
+    let plain_data = Message { env, body: Body::Data { id: data_id, bytes: data_bytes.clone() } }.encode();
+    let mut ext_data = Vec::with_capacity(plain_data.len() + 4);
+    ext_data.extend_from_slice(&plain_data[..HEADER_LEN]);
+    ext_data[3] |= FLAG_HAS_EXT;
+    ext_data.extend_from_slice(&2u16.to_le_bytes());
+    ext_data.extend_from_slice(&[0xDE, 0xAD]);
+    ext_data.extend_from_slice(&plain_data[HEADER_LEN..]);
+    seal_wire_crc(&mut ext_data, &[]);
+    r.handle(Timestamp(5), Input::Message(Bytes::from(ext_data))).unwrap();
+    assert_eq!(r.metrics().messages_rejected, 4);
+    assert_eq!(r.custody.get(&data_id), Some(&data_bytes));
+}
+
+#[test]
+fn prune_peer_incarnations_keeps_schedule_only_and_dedup_only_peers() {
+    let mut r = started_replica(0, &[0, 1, 2]);
+    let env = |from: u32, inc: u64| Envelope {
+        cluster_id: r.wire.cluster_id,
+        from: NodeId(from),
+        to: NodeId(0),
+        commit_index: 0,
+        from_incarnation: inc,
+        broadcast: false,
+    };
+    // Peer 1 is in schedule (not in dedup) with observed incarnation 5.
+    r.handle(
+        Timestamp(1),
+        Input::Message(Message { env: env(1, 5), body: Body::CatchUp { from: Slot(0) } }.encode()),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+
+    // Peer 9 is in dedup (not in schedule) with incarnation 3; peer 8 is in neither.
+    r.peer_incarnations.get_or_insert_with(Default::default).0.insert(NodeId(8), 7);
+    let mut cs_dedup = crate::dedup::Dedup::default();
+    cs_dedup.first_time(NodeId(9), 3, crate::types::ProposalId(0));
+    let cs = CoreState {
+        cluster_id: r.cfg.as_config().cluster_id,
+        next: 1,
+        leaders: alloc::vec![NodeId(0), NodeId(1), NodeId(2)],
+        schedule: Schedule::with_order(alloc::vec![NodeId(0), NodeId(1), NodeId(2)]),
+        dedup: cs_dedup,
+    }
+    .encode();
+    r.install_snapshot(Timestamp(2), Slot(0), cs).unwrap();
+    r.poll_actions(&mut out);
+    r.prune_peer_incarnations();
+
+    let map = &r.peer_incarnations.as_ref().unwrap().0;
+    assert_eq!(map.get(&NodeId(1)), Some(&5), "schedule-only peer must be retained");
+    assert_eq!(map.get(&NodeId(9)), Some(&3), "dedup-only peer must be retained");
+    assert_eq!(map.get(&NodeId(8)), None, "peer in neither schedule nor dedup must be pruned");
+}

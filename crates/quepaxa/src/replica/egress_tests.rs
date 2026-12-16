@@ -3,7 +3,7 @@
 use alloc::collections::{BTreeMap, VecDeque};
 
 use super::*;
-use crate::api::{Config, Input};
+use crate::api::{Config, Input, Outbound};
 use bytes::Bytes;
 
 const CLUSTER: [u8; 16] = [3; 16];
@@ -169,4 +169,147 @@ fn leader_egress_bytes_per_slot_with_references() {
             }
         }
     }
+}
+
+fn collect_outbound(r: &mut Replica) -> Vec<Outbound> {
+    let mut out = Vec::new();
+    r.poll_actions(&mut out);
+    out.into_iter()
+        .flat_map(|a| match a {
+            Action::Send(o) => alloc::vec![o],
+            Action::Persist { then, .. } => then,
+            _ => alloc::vec![],
+        })
+        .collect()
+}
+
+fn persist_all_sync(r: &mut Replica, now: Timestamp) -> Vec<Outbound> {
+    let mut out = Vec::new();
+    let mut sent = Vec::new();
+    loop {
+        r.poll_actions(&mut out);
+        if out.is_empty() {
+            break;
+        }
+        let mut ids = Vec::new();
+        for a in out.drain(..) {
+            match a {
+                Action::Send(o) => sent.push(o),
+                Action::Persist { id, then, .. } => {
+                    sent.extend(then);
+                    ids.push(id);
+                }
+                _ => {}
+            }
+        }
+        for id in ids {
+            r.handle(now, Input::Persisted(id)).unwrap();
+        }
+    }
+    sent
+}
+
+#[test]
+fn send_requests_broadcast_vs_unicast_and_nine_node_spill() {
+    use crate::codec::peek_header;
+    use crate::proposal::Proposal;
+    use crate::proposer::{ProposerRole, SlotProposer};
+
+    // 1) Leader step 4 resend after self already replied: still broadcasts (FLAG_BROADCAST == true).
+    let mut leader = Replica::bootstrap(
+        Config::new(CLUSTER, NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [1; 32]),
+        Timestamp(0),
+    )
+    .unwrap();
+    persist_all_sync(&mut leader, Timestamp(0));
+    leader.propose(Timestamp(1), Bytes::from_static(b"l")).unwrap();
+    let first_sends = persist_all_sync(&mut leader, Timestamp(1));
+    assert_eq!(first_sends.len(), 2);
+    assert!(first_sends.iter().all(|o| peek_header(&o.frame.to_bytes()).unwrap().is_broadcast()));
+    leader.send_requests(Slot(0), true);
+    let resent = collect_outbound(&mut leader);
+    assert_eq!(resent.len(), 2);
+    assert!(resent.iter().all(|o| peek_header(&o.frame.to_bytes()).unwrap().is_broadcast()));
+
+    // 2) Phase 1 (step 5): identical proposal across peers must use broadcast framing.
+    let mut r_step5 = Replica::bootstrap(
+        Config::new(CLUSTER, NodeId(1), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [2; 32]),
+        Timestamp(0),
+    )
+    .unwrap();
+    persist_all_sync(&mut r_step5, Timestamp(0));
+    let p_a = crate::replica::tests::proposal(10, 0, 1);
+    let p_b = crate::replica::tests::proposal(20, 2, 2);
+    let mut prop = SlotProposer::new(
+        alloc::vec![NodeId(0), NodeId(1), NodeId(2)],
+        ProposerRole::Follower,
+        p_a.clone(),
+        &mut r_step5.rng,
+    );
+    let _ = prop.on_reply(
+        NodeId(0),
+        crate::proposer::Reply { req_step: 4, step: 4, first: Some(p_a.clone()), prev_agg: None },
+        &mut r_step5.rng,
+    );
+    let _ = prop.on_reply(
+        NodeId(1),
+        crate::proposer::Reply { req_step: 4, step: 4, first: Some(p_b), prev_agg: None },
+        &mut r_step5.rng,
+    );
+    assert_eq!(prop.step(), 5);
+    r_step5.proposers.insert(
+        Slot(0),
+        Active {
+            prop,
+            batch: 0,
+            phase: ProposerPhase::WaitingContent,
+            started: Timestamp(1),
+            holder: None,
+            holders: BTreeMap::new(),
+        },
+    );
+    r_step5.send_requests(Slot(0), false);
+    let step5_sends = collect_outbound(&mut r_step5);
+    assert_eq!(step5_sends.len(), 2);
+    assert!(step5_sends.iter().all(|o| peek_header(&o.frame.to_bytes()).unwrap().is_broadcast()));
+
+    // 3) Follower step 4 resend with a single unanswered remote peer (2-node cluster):
+    // randomized phase-0 step must stay unicast (FLAG_BROADCAST == false).
+    let mut follower = Replica::bootstrap(
+        Config::new(CLUSTER, NodeId(1), alloc::vec![NodeId(0), NodeId(1)], [3; 32]),
+        Timestamp(0),
+    )
+    .unwrap();
+    persist_all_sync(&mut follower, Timestamp(0));
+    let f_prop = SlotProposer::new(
+        alloc::vec![NodeId(0), NodeId(1)],
+        ProposerRole::Follower,
+        Proposal { priority: 0, key: p_a.key, value: p_a.value },
+        &mut follower.rng,
+    );
+    follower.proposers.insert(
+        Slot(0),
+        Active {
+            prop: f_prop,
+            batch: 0,
+            phase: ProposerPhase::WaitingContent,
+            started: Timestamp(1),
+            holder: None,
+            holders: BTreeMap::new(),
+        },
+    );
+    follower.send_requests(Slot(0), true);
+    let unicast = collect_outbound(&mut follower);
+    assert_eq!(unicast.len(), 1);
+    assert!(!peek_header(&unicast[0].frame.to_bytes()).unwrap().is_broadcast());
+
+    // 4) 9-node cluster (> 8 stack_peers slots): leader step 4 spills to heap_peers without panicking.
+    let members9: Vec<NodeId> = (0..9).map(NodeId).collect();
+    let mut leader9 =
+        Replica::bootstrap(Config::new(CLUSTER, NodeId(0), members9, [9; 32]), Timestamp(0)).unwrap();
+    persist_all_sync(&mut leader9, Timestamp(0));
+    leader9.propose(Timestamp(1), Bytes::from_static(b"nine")).unwrap();
+    let sends9 = persist_all_sync(&mut leader9, Timestamp(1));
+    assert_eq!(sends9.len(), 8);
+    assert!(sends9.iter().all(|o| peek_header(&o.frame.to_bytes()).unwrap().is_broadcast()));
 }
