@@ -454,3 +454,45 @@ fn model_fingerprint_is_deterministic_and_sensitive() {
     let _ = drain_all_persists(&mut s2, Timestamp(1));
     assert_eq!(s1.fingerprint(), s2.fingerprint());
 }
+
+#[test]
+fn remove_group_during_split_and_merge_emits_terminal_aborts() {
+    let mut shard = MultiShard::new(MultiShardConfig::new(ShardId(0), 1)).unwrap();
+    for raw in [1u64, 2, 3] {
+        let g = GroupId(raw);
+        let cfg = Config::new(g.to_cluster_id(), NodeId(0), vec![NodeId(0), NodeId(1)], [raw as u8; 32]);
+        shard.create_group(Timestamp(0), GroupSpec::new(g, cfg)).unwrap();
+    }
+    let _ = drain_all_persists(&mut shard, Timestamp(1));
+
+    // Group 1 starts a split (Proposed), then is removed before commit -> must emit SplitAborted.
+    shard.begin_split(Timestamp(2), GroupId(1), GroupId(10), Bytes::from_static(b"split")).unwrap();
+    let _ = drain_all_persists(&mut shard, Timestamp(3));
+    shard.remove_group(GroupId(1)).unwrap();
+    let mut split_out = Vec::new();
+    shard.poll_actions(&mut split_out);
+    assert!(
+        split_out.iter().any(|a| matches!(
+            a,
+            MultiAction::SplitAborted { parent, child, .. } if *parent == GroupId(1) && *child == GroupId(10)
+        )),
+        "remove_group during Proposed split must emit SplitAborted: {split_out:?}"
+    );
+
+    // Group 2 starts a merge drain toward Group 3, then is removed -> must emit MergeAborted.
+    shard.begin_merge_drain(Timestamp(4), GroupId(2), GroupId(3)).unwrap();
+    let _ = drain_all_persists(&mut shard, Timestamp(5));
+    shard.remove_group(GroupId(2)).unwrap();
+
+    let mut out = Vec::new();
+    shard.poll_actions(&mut out);
+    assert!(
+        out.iter().any(|a| matches!(
+            a,
+            MultiAction::MergeAborted { source, target } if *source == GroupId(2) && *target == GroupId(3)
+        )),
+        "remove_group during active merge must emit MergeAborted: {out:?}"
+    );
+    assert_eq!(shard.metrics().splits_aborted, 1);
+    assert_eq!(shard.metrics().merges_aborted, 1);
+}

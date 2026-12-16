@@ -7,7 +7,7 @@ use quepaxa::{DropReason, Replica, Slot, Timestamp};
 
 use super::ops::Gate;
 use super::{GroupSlot, MultiAction, MultiShard};
-use crate::lifecycle::GroupLifecycle;
+use crate::lifecycle::{GroupLifecycle, SplitState};
 use crate::routing::shard_for_group;
 use crate::types::{GroupId, GroupSpec, MultiError};
 
@@ -182,6 +182,22 @@ impl MultiShard {
         }
         for &id in &slot.pending_reads {
             self.detached_actions.push_back(MultiAction::Dropped { group, id, reason: DropReason::Fenced });
+        }
+        match slot.lifecycle {
+            GroupLifecycle::Split(SplitState::Proposed { child, .. }) => {
+                self.metrics.splits_aborted += 1;
+                self.detached_actions.push_back(MultiAction::SplitAborted {
+                    parent: group,
+                    child,
+                    reason: DropReason::Fenced,
+                });
+            }
+            GroupLifecycle::Merge(state) => {
+                self.metrics.merges_aborted += 1;
+                self.detached_actions
+                    .push_back(MultiAction::MergeAborted { source: group, target: state.target() });
+            }
+            GroupLifecycle::Idle | GroupLifecycle::Split(SplitState::Ready { .. }) => {}
         }
         self.metrics.groups_removed += 1;
         self.metrics.total_groups = self.slots.len() as u64;

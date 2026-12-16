@@ -334,6 +334,7 @@ impl ShardWorker {
                         if self.shard.install_snapshot(now, group, through, core) == Ok(true) {
                             self.applier.install_snapshot(group, through.0, kv, meta.clone());
                             self.update_group_range(group, Some(meta.range));
+                            self.set_group_frozen(group, meta.frozen_for_merge.is_some());
                             self.snap_fetches.remove(&group);
                             if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
                                 self.own_snapshots.insert(group, (through.0, bytes));
@@ -417,6 +418,7 @@ impl ShardWorker {
                 if !self.compact_in_flight.contains(&group)
                     && !self.pending_splits.contains_key(&group)
                     && !self.in_flight_child_splits.iter().any(|&(p, _)| p == group)
+                    && !self.applier.has_staged_absorbs(group)
                     && let Some((expected_through, core)) = self.shard.group_core_state(group)
                     && expected_through == through
                     && let Some((kv, meta)) = self.applier.snapshot_kv_and_meta(group)

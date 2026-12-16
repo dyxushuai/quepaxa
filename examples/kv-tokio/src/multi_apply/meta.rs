@@ -36,6 +36,13 @@ impl KeyRange {
             || (other.end.is_some() && other.end.as_deref() == Some(self.start.as_slice()))
     }
 
+    /// Whether `key` is a valid split point (empty clone-split, or strictly inside `(start, end)`).
+    #[must_use]
+    pub fn can_split_at(&self, key: &[u8]) -> bool {
+        key.is_empty()
+            || (key > self.start.as_slice() && self.end.as_ref().is_none_or(|e| key < e.as_slice()))
+    }
+
     fn contains_span(&self, key: &[u8], end: &[u8]) -> bool {
         if end.is_empty() {
             return self.contains(key);
@@ -44,7 +51,7 @@ impl KeyRange {
             return key >= self.start.as_slice() && self.end.is_none();
         }
         if end <= key {
-            return true;
+            return self.contains(key);
         }
         key >= self.start.as_slice() && self.end.as_ref().is_none_or(|e| end <= e.as_slice())
     }
@@ -73,7 +80,7 @@ impl KeyRange {
                     && success.iter().all(|r| self.allows_request(r))
                     && failure.iter().all(|r| self.allows_request(r))
             }
-            Request::Split { key, .. } => key.is_empty() || self.contains(key),
+            Request::Split { key, .. } => self.can_split_at(key),
             Request::MergeFreeze { .. } | Request::MergeUnfreeze { .. } | Request::AbsorbChunk { .. } => true,
         }
     }
@@ -243,4 +250,35 @@ pub fn decode_group_snapshot(bytes: &Bytes) -> Option<(Snapshot, GroupMeta)> {
     } else {
         decode_snapshot(bytes).map(|snap| (snap, GroupMeta::default()))
     }
+}
+
+pub(super) fn split_kv_state(parent_kv: &mut Kv, split_key: &[u8]) -> Kv {
+    let rev = parent_kv.revision();
+    if split_key.is_empty() {
+        return Kv::restore(rev, parent_kv.iter().map(|(k, e)| (k.to_vec(), e.clone())));
+    }
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    for (k, e) in parent_kv.iter() {
+        let dst = if k >= split_key { &mut right } else { &mut left };
+        dst.push((k.to_vec(), e.clone()));
+    }
+    *parent_kv = Kv::restore(rev, left);
+    Kv::restore(rev, right)
+}
+
+pub(super) fn widen_range_for_absorb(
+    meta: &mut GroupMeta,
+    source_start: &[u8],
+    source_end: Option<&[u8]>,
+) -> bool {
+    let src = KeyRange { start: source_start.to_vec(), end: source_end.map(<[u8]>::to_vec) };
+    if !meta.range.is_adjacent_to(&src) {
+        return false;
+    }
+    if meta.range.end.as_deref() == Some(source_start) {
+        meta.range.end = src.end;
+    } else {
+        meta.range.start = src.start;
+    }
+    true
 }

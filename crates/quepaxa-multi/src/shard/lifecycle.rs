@@ -202,12 +202,13 @@ impl MultiShard {
     /// Returns [`MultiError::UnknownGroup`] or [`MultiError::InvalidLifecycleState`] if `source`
     /// has not reached merge drain-ready state.
     pub fn complete_merge_remove(&mut self, source: GroupId) -> Result<(), MultiError> {
-        let Some(slot) = self.slots.get(&source) else {
+        let Some(slot) = self.slots.get_mut(&source) else {
             return Err(MultiError::UnknownGroup(source));
         };
         if !matches!(slot.lifecycle, GroupLifecycle::Merge(MergeState::DrainReady { .. })) {
             return Err(MultiError::InvalidLifecycleState(source));
         }
+        slot.lifecycle = GroupLifecycle::Idle;
         self.remove_group(source)?;
         self.metrics.merges_completed += 1;
         Ok(())

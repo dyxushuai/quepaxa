@@ -6,6 +6,8 @@ mod audit_tests;
 pub mod cli;
 pub mod handle;
 pub mod inbox;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod invariant_tests;
 pub mod io_offload;
 pub mod lifecycle;
 #[cfg(all(test, not(feature = "shuttle")))]

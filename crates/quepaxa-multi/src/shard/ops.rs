@@ -284,9 +284,11 @@ impl MultiShard {
                 continue;
             }
             let priority = slot.priority;
-            slot.next_persist_id = slot.next_persist_id.saturating_add(1);
             match slot.replica.handle(now, Input::Persisted(entry.persist_id)) {
-                Ok(()) => self.outbound.extend(entry.then, priority),
+                Ok(()) => {
+                    slot.next_persist_id = slot.next_persist_id.saturating_add(1);
+                    self.outbound.extend(entry.then, priority);
+                }
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(MultiError::Replica(e));

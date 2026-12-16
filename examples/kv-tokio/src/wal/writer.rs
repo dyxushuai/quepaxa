@@ -253,7 +253,7 @@ impl<B: WalBackend> WalWriter<B> {
         for enc in &encoded {
             slices.extend(enc.io_slices());
         }
-        let written = self.backend.write_batch_and_sync(&self.head_file, self.head_offset, &slices)?;
+        let written = self.write_slices_and_sync(&slices)?;
         self.head_offset += written as u64;
         self.batches_submitted += batches.len() as u64;
 
@@ -302,7 +302,7 @@ impl<B: WalBackend> WalWriter<B> {
             self.rotate_segment(self.cfg.segment_size)?;
         }
         let slices = enc.io_slices();
-        let written = self.backend.write_batch_and_sync(&self.head_file, self.head_offset, &slices)?;
+        let written = self.write_slices_and_sync(&slices)?;
         self.head_offset += written as u64;
         self.group_pins.remove(&group);
         self.group_max_seg.remove(&group);
@@ -451,10 +451,23 @@ impl<B: WalBackend> WalWriter<B> {
         Ok(())
     }
 
-    fn write_internal_reloc_batch(&mut self, flags: u16, refs: Vec<BatchGroupRef<'_>>) -> io::Result<u64> {
+    fn write_slices_and_sync(&mut self, slices: &[IoSlice<'_>]) -> io::Result<usize> {
         if self.corrupt_head {
             return Err(io::Error::other("wal head dirty after failed write"));
         }
+        let total_len: usize = slices.iter().map(|s| s.len()).sum();
+        match self.backend.write_batch_and_sync(&self.head_file, self.head_offset, slices) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if vectored::write_zeros_at(&self.head_file, self.head_offset, total_len).is_err() {
+                    self.corrupt_head = true;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn write_internal_reloc_batch(&mut self, flags: u16, refs: Vec<BatchGroupRef<'_>>) -> io::Result<u64> {
         let bid = self.next_internal_batch;
         self.next_internal_batch += 1;
         let enc = EncodedBatch::encode(ShardId(u32::MAX), bid, flags, refs)?;
@@ -462,16 +475,7 @@ impl<B: WalBackend> WalWriter<B> {
             self.rotate_segment(self.cfg.segment_size.max(enc.aligned_len() as u64))?;
         }
         let slices = enc.io_slices();
-        let total_len: usize = slices.iter().map(|s| s.len()).sum();
-        let written = match self.backend.write_batch_and_sync(&self.head_file, self.head_offset, &slices) {
-            Ok(n) => n,
-            Err(e) => {
-                if vectored::write_zeros_at(&self.head_file, self.head_offset, total_len).is_err() {
-                    self.corrupt_head = true;
-                }
-                return Err(e);
-            }
-        };
+        let written = self.write_slices_and_sync(&slices)?;
         self.head_offset += written as u64;
         self.gc_relocated_batches += 1;
         Ok(self.head_seq)

@@ -21,7 +21,7 @@ pub mod uring;
 pub mod vectored;
 pub mod writer;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io;
 
 use quepaxa_multi::{BatchPersistId, GroupId, PersistBatch, ShardId};
@@ -277,8 +277,14 @@ fn writer_loop<B: WalBackend, F: FnMut(ShardId, BatchPersistId, bool)>(
 
             let mut valid_batches = Vec::with_capacity(batches.len());
             let mut slots = Vec::with_capacity(batches.len());
+            let mut tainted_groups = BTreeSet::new();
             for (s, b) in batches {
-                if writer.batch_has_tombstone(&b) {
+                let tainted = writer.batch_has_tombstone(&b)
+                    || b.groups.iter().any(|g| tainted_groups.contains(&g.group));
+                if tainted {
+                    for g in &b.groups {
+                        tainted_groups.insert(g.group);
+                    }
                     slots.push(WaveSlot::Rejected(s, b.id));
                 } else {
                     slots.push(WaveSlot::Valid(s, b.id));
