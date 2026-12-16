@@ -4,8 +4,8 @@
 //! latency-sensitive consensus shard threads onto a dedicated background disk worker thread.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -19,7 +19,7 @@ use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, encode_group_snapshot_from_kv};
 use crate::storage::SnapshotWriter;
 use crate::sync::{Arc, Condvar, Mutex, thread};
-use crate::wal::fsutil::{create_dir_durably, sync_dir};
+use crate::wal::fsutil::{create_dir_durably, write_file_atomic};
 
 pub(super) struct SplitSeedJob {
     pub(super) target_shard: usize,
@@ -259,13 +259,8 @@ pub(super) fn seed_kv_path(data_dir: &Path, gid: GroupId) -> PathBuf {
 pub(super) fn save_fresh_seed(data_dir: &Path, gid: GroupId, kv: &Kv, meta: &GroupMeta) -> io::Result<()> {
     let dir = group_dir(data_dir, gid);
     create_dir_durably(&dir)?;
-    let tmp = dir.join("seed_kv.tmp");
     let bytes = encode_group_snapshot_from_kv(0, &[], kv, meta);
-    let mut f = File::create(&tmp)?;
-    f.write_all(&bytes)?;
-    f.sync_all()?;
-    fs::rename(&tmp, seed_kv_path(data_dir, gid))?;
-    sync_dir(&dir)
+    write_file_atomic(&dir, "seed_kv.tmp", "seed_kv.bin", &bytes)
 }
 
 pub(super) fn remove_fresh_seed(data_dir: &Path, gid: GroupId) {

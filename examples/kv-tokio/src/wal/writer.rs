@@ -15,7 +15,7 @@ use super::format::{
 use super::fsutil::{create_dir_durably, sync_dir};
 use super::recovery::{
     chunk_reloc_groups, cleanup_stale_tmp_files, create_preallocated_segment, max_reloc_batch_bytes,
-    scan_segment_for_groups, scrub_failed_write, should_relocate_pinned,
+    scan_segment_for_groups, should_relocate_pinned,
 };
 use super::tombstones::save_tombstones;
 use super::vectored::{self, WalBackend};
@@ -386,7 +386,7 @@ impl<B: WalBackend> WalWriter<B> {
         let max_seg =
             pinned.iter().filter_map(|g| self.group_max_seg.get(g).copied()).max().unwrap_or(self.head_seq);
         let mut accum: BTreeMap<GroupId, Vec<bytes::Bytes>> = BTreeMap::new();
-        let mut pending_reloc: BTreeMap<GroupId, Vec<bytes::Bytes>> = BTreeMap::new();
+        let mut pending_reloc: BTreeMap<GroupId, (u64, Vec<bytes::Bytes>)> = BTreeMap::new();
         for &seq in &self.segments {
             if seq > max_seg {
                 break;
@@ -466,7 +466,7 @@ impl<B: WalBackend> WalWriter<B> {
         let written = match self.backend.write_batch_and_sync(&self.head_file, self.head_offset, &slices) {
             Ok(n) => n,
             Err(e) => {
-                if scrub_failed_write(&self.head_file, self.head_offset, total_len).is_err() {
+                if vectored::write_zeros_at(&self.head_file, self.head_offset, total_len).is_err() {
                     self.corrupt_head = true;
                 }
                 return Err(e);

@@ -17,7 +17,7 @@ use quepaxa::Frame;
 
 use crate::kv::{Entry, Kv};
 use crate::sync::{Arc, Mutex};
-use crate::wal::fsutil::{create_dir_durably, sync_dir};
+use crate::wal::fsutil::{create_dir_durably, sync_dir, write_file_atomic, write_file_atomic_with};
 
 /// The application state persisted with a snapshot.
 #[derive(Debug)]
@@ -63,12 +63,7 @@ impl SnapshotWriter {
         if newest.is_some_and(|n| n >= through) {
             return Ok(false);
         }
-        let tmp = self.dir.join("snapshot.tmp");
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        fs::rename(&tmp, self.dir.join("snapshot.bin"))?;
-        sync_dir(&self.dir)?;
+        write_file_atomic(&self.dir, "snapshot.tmp", "snapshot.bin", bytes)?;
         *newest = Some(through);
         Ok(true)
     }
@@ -265,12 +260,7 @@ impl Log for Disk {
 
     /// Writes a new file, fsyncs it, renames it over the log and fsyncs the directory.
     fn replace(&mut self, records: &[Frame]) -> io::Result<()> {
-        let tmp = self.dir.join("records.tmp");
-        let mut f = File::create(&tmp)?;
-        write_records(&mut f, records)?;
-        f.sync_all()?;
-        fs::rename(&tmp, self.dir.join("records.log"))?;
-        sync_dir(&self.dir)?;
+        write_file_atomic_with(&self.dir, "records.tmp", "records.log", |f| write_records(f, records))?;
         self.log = OpenOptions::new().append(true).open(self.dir.join("records.log"))?;
         Ok(())
     }

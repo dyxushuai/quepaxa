@@ -208,8 +208,6 @@ pub struct WalRecovery {
     pub max_batch_per_shard: BTreeMap<ShardId, u64>,
     /// Groups marked permanently removed by a `removed = 1` marker in surviving segments.
     pub tombstones: BTreeSet<GroupId>,
-    /// Segment sequence number to assign next if rotating beyond recovered segments.
-    pub next_segment_seq: u64,
     /// Earliest segment sequence still pinning each live group.
     pub group_pins: BTreeMap<GroupId, u64>,
     /// Latest segment sequence containing records for each live group.
