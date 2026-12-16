@@ -1,6 +1,7 @@
 //! Observability metrics (`QPX_METRIC_*`) and [`qpx_metric`].
 
-use crate::{QPX_ERR_INVALID_ARGUMENT, QPX_OK, invalid, qpx_replica, set_last_error, valid_mut, with};
+use crate::handle::write_out;
+use crate::{QPX_ERR_INVALID_ARGUMENT, qpx_replica, set_last_error};
 
 /// Network messages rejected (malformed, foreign or from non-members).
 pub const QPX_METRIC_MESSAGES_REJECTED: u32 = 1;
@@ -118,16 +119,13 @@ metrics_table! {
 /// `h` must be a live handle; `out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_metric(h: *mut qpx_replica, metric: u32, out: *mut u64) -> i32 {
-    if !valid_mut(out) {
-        return invalid();
+    // SAFETY: caller guarantees `out` is writable.
+    unsafe {
+        write_out(h, out, |h| {
+            read_metric(h.replica.metrics(), metric).ok_or_else(|| {
+                set_last_error(&format!("unknown metric {metric}"));
+                QPX_ERR_INVALID_ARGUMENT
+            })
+        })
     }
-    with(h, |h| {
-        let Some(v) = read_metric(h.replica.metrics(), metric) else {
-            set_last_error(&format!("unknown metric {metric}"));
-            return QPX_ERR_INVALID_ARGUMENT;
-        };
-        // SAFETY: checked non-null and aligned; the caller guarantees it is writable.
-        unsafe { out.write(v) };
-        QPX_OK
-    })
 }
