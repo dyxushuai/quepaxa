@@ -217,7 +217,8 @@ fn snapshot_budget_throttling_and_lagging_recovery_over_turmoil() -> turmoil::Re
             if coord0.stats() == (0, 0, 0) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(coord0.stats(), (0, 0, 0));
 
