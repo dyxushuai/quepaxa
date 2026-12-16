@@ -1602,6 +1602,20 @@ Observations:
 
 Measured 2026-12-16 at `0bac929` on the 16-vCPU VM (`Linux 7.0.14-30-pve`, `/dev/mapper/pve-vm--102--disk--0` `ext4`, observed host load average `11.1–15.9` during the run). Both `kv-tokio` (`quepaxa-auto`: `--tune-in-flight-slots on --max-in-flight-slots 16`, default `vectored-sync` `fsync` WAL) and `openraft-kv` (`openraft 0.10.1`, `--heartbeat-ms 50 --election-min-ms 150 --election-max-ms 300`, `fsync` WAL) ran natively as 3-node clusters pinned to CPUs `0-2`, `3-5`, `6-8`, driven over the same etcd v3 KV gRPC API by `kv-bench` on CPUs `9-12` (`16` connections, `SNAPSHOT_EVERY=1000000000000`, `6 s`/case across `5` alternating interleaved rounds). Numbers are medians with min–max ranges across the 5 rounds. Single-host shared-VM measurements; treat as directional hypotheses rather than multi-host production claims.
 
+### Feature & Architecture Comparison
+
+| Dimension | QuePaxa (`1.0.0-rc.2`) | OpenRaft (`0.10.1`) | Benchmark impact |
+|---|---|---|---|
+| **Protocol & failover** | Multi-leader / round-robin QuePaxa (SOSP '23); no leader lease or election pause; quorum hedging | Leader-based Raft (Pre-Vote + `StreamAppend`); leader lease (`election_timeout_max`) + elections | QuePaxa keeps **0 errors** on `SIGKILL` (`53 ms` vs `519 ms` gap), hedges past `200 ms` pauses in `50 ms`, and avoids WAN adversary collapse |
+| **Write path & batching** | Adaptive slot pipeline (`quepaxa-auto`) + write batching across quorum rounds | Single-leader replication stream + follower forwarding queue | QuePaxa holds `6.28 / 12.61 ms` at `50k/s` LAN (`230×` lower p99) and `50k/s` 0-error WAN; OpenRaft streams lower p50 on calm low-rate WAN (`365` vs `408 ms`) |
+| **Large payloads** | Content-addressable indirect `Data` fetch above `--inline-batch-bytes` (1 KiB) | Inline log entries streamed over `StreamAppend` | OpenRaft leads high-rate `4 KiB` WAN (`0` vs `16.4k` err) and `5k/s` 4 KiB LAN (`7.09` vs `8.90 ms`) |
+| **Linearizable reads** | Any replica, 1 quorum round (`ReadReady`, no log slot/write, no clock dependency) | Leader `ensure_linearizable` (`ReadPolicy::ReadIndex` / `LeaseRead`) | OpenRaft leads `20k/s` 90%-read LAN mixed (`2.90` vs `6.80 ms` p50) via lightweight heartbeat quorums |
+| **Execution & targets** | Pure sans-IO `#![no_std]` + `alloc` (`bytes` only), caller-owned I/O/timers; frozen **C ABI 1.2** (`quepaxa-ffi`) | `std` async engine (`AsyncRuntime`, Tokio default); engine owns tasks, timers, and replication | QuePaxa embeds in `wasm32`, Cortex-M, C/C++, and custom runtimes; OpenRaft offers turnkey async Rust integration |
+| **Multi-group & membership** | Built-in `quepaxa-multi` (Split/Merge, **0 idle wakeups** across 1,024 groups, shared WAL); log-ordered reconfig (+64 slots), observers, auto WAN placement | Single-group per `Raft` instance (multi-Raft left to host); joint consensus (`change_membership`), learners, leader transfer | QuePaxa scales many idle/active groups on one shared WAL without heartbeat storms |
+| **Verification** | TLA+/TLAPS proof, Verus proofs, Kani proofs, delay-bounded model checker, DST + mutation ratchet | Extensive Rust integration/simulation tests and mature production ecosystem (Databend et al.) | Machine-checked safety (`FR1–FR4`) independent of clocks/timing |
+
+### Steady-State LAN Matrix (`0bac929`)
+
 | Workload | System | Completed/s (range) | p50 ms (range) | p90 ms (range) | p99 ms (range) | Errors / Unans / Missed |
 |---|---|---|---|---|---|---|
 | `put` 5,000/s (17 B) | `quepaxa-auto` | 5,017 (4,959–5,039) | 7.33 (5.18–9.66) | 13.06 (7.24–15.48) | 18.78 (13.01–32.35) | 0 / 0 / 0 |
