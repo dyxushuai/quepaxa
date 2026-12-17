@@ -184,7 +184,7 @@ impl MultiShard {
             self.detached_actions.push_back(MultiAction::Dropped { group, id, reason: DropReason::Fenced });
         }
         match slot.lifecycle {
-            GroupLifecycle::Split(SplitState::Proposed { child, .. }) => {
+            GroupLifecycle::Split(SplitState::Proposed { child, .. } | SplitState::Ready { child, .. }) => {
                 self.metrics.splits_aborted += 1;
                 self.detached_actions.push_back(MultiAction::SplitAborted {
                     parent: group,
@@ -197,7 +197,7 @@ impl MultiShard {
                 self.detached_actions
                     .push_back(MultiAction::MergeAborted { source: group, target: state.target() });
             }
-            GroupLifecycle::Idle | GroupLifecycle::Split(SplitState::Ready { .. }) => {}
+            GroupLifecycle::Idle => {}
         }
         self.metrics.groups_removed += 1;
         self.metrics.total_groups = self.slots.len() as u64;

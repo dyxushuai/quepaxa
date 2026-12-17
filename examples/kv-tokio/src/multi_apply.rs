@@ -16,17 +16,18 @@ use crate::client::{Failure, Pending, Reply};
 use crate::kv::Kv;
 use crate::ops::{self, RangeReq, Request};
 
+mod lifecycle;
 mod meta;
-pub use meta::{GroupMeta, KeyRange, StagedAbsorb, decode_group_snapshot, encode_group_snapshot_from_kv};
+use lifecycle::apply_lifecycle_request;
 #[cfg(all(test, not(feature = "shuttle")))]
-pub use meta::{decode_group_meta, encode_group_meta};
-use meta::{split_kv_state, widen_range_for_absorb};
+pub use meta::{CompletedSplit, decode_group_meta, encode_group_meta};
+pub use meta::{GroupMeta, KeyRange, decode_group_snapshot, encode_group_snapshot_from_kv};
 
 /// Deterministic lifecycle transition emitted when a replicated `Split`, `MergeFreeze`, `MergeUnfreeze`, or `Absorb` commits.
 #[derive(Clone, Debug)]
 pub enum CommitLifecycleEvent {
     Split { parent: GroupId, child: GroupId, parent_meta: GroupMeta },
-    MergeFrozen { source: GroupId, target: GroupId },
+    MergeFrozen { source: GroupId, target: GroupId, attempt: u64 },
     MergeUnfrozen { source: GroupId },
     Absorb { target: GroupId, source: GroupId, target_meta: GroupMeta },
 }
@@ -38,13 +39,13 @@ pub struct ReadySplitSeed {
     pub meta: GroupMeta,
 }
 
-struct GroupApply {
-    kv: Kv,
-    pending: Pending,
+pub(super) struct GroupApply {
+    pub(super) kv: Kv,
+    pub(super) pending: Pending,
     applied: u64,
     me: NodeId,
     min_live_incarnation: u64,
-    meta: GroupMeta,
+    pub(super) meta: GroupMeta,
 }
 
 /// Exclusive per-shard applier mapping every hosted [`GroupId`] to its local [`Kv`] state.
@@ -150,16 +151,34 @@ impl MultiApplier {
         self.groups.get(&group).map(|g| g.meta.range.clone())
     }
 
+    /// Returns the `(target, attempt)` recorded by a committed `MergeFreeze`, if any.
+    #[must_use]
+    pub fn frozen_merge_info(&self, group: GroupId) -> Option<(GroupId, u64)> {
+        self.groups.get(&group).and_then(|g| g.meta.frozen_for_merge.map(|(t, a)| (GroupId(t), a)))
+    }
+
     /// Returns the merge target recorded by a committed `MergeFreeze`, if any.
     #[must_use]
     pub fn frozen_merge_target(&self, group: GroupId) -> Option<GroupId> {
-        self.groups.get(&group).and_then(|g| g.meta.frozen_for_merge.map(GroupId))
+        self.frozen_merge_info(group).map(|(t, _)| t)
     }
 
     /// Returns whether `group` has applied `Absorb` for `source`.
     #[must_use]
     pub fn has_absorbed_source(&self, group: GroupId, source: GroupId) -> bool {
         self.groups.get(&group).is_some_and(|g| g.meta.absorbed_sources.contains_key(&source.0))
+    }
+
+    /// Returns whether `group` has committed `Request::MergeAbort` for `(source, attempt)`.
+    #[must_use]
+    pub fn is_merge_aborted(&self, group: GroupId, source: GroupId, attempt: u64) -> bool {
+        self.groups.get(&group).is_some_and(|g| g.meta.aborted_merges.contains(&(source.0, attempt)))
+    }
+
+    /// Returns all hosted `(GroupId, GroupMeta)` clones for startup lifecycle reconciliation.
+    #[must_use]
+    pub fn group_metas(&self) -> Vec<(GroupId, GroupMeta)> {
+        self.groups.iter().map(|(&gid, g)| (gid, g.meta.clone())).collect()
     }
 
     /// Takes the deterministic child seed produced by committing `Request::Split` on `parent`.
@@ -192,178 +211,20 @@ impl MultiApplier {
         }
         for e in entries {
             let Some(req) = Request::decode(&e.payload) else { continue };
-            match &req {
-                Request::MergeFreeze { target, source_start, source_end } => {
-                    if g.meta.range.start != *source_start || g.meta.range.end != *source_end {
-                        if g.pending.has_writes() {
-                            resolve_local_write(g, slot, e, Err("source range changed"));
-                        }
-                        continue;
-                    }
-                    match g.meta.frozen_for_merge {
-                        None => {
-                            g.meta.frozen_for_merge = Some(*target);
-                            events.push(CommitLifecycleEvent::MergeFrozen {
-                                source: group,
-                                target: GroupId(*target),
-                            });
-                            record_lifecycle_applied(g, slot, e, ops::Response::MergeFreeze);
-                        }
-                        Some(prev) if prev == *target => {
-                            record_lifecycle_applied(g, slot, e, ops::Response::MergeFreeze);
-                        }
-                        Some(_) => {
-                            if g.pending.has_writes() {
-                                resolve_local_write(g, slot, e, Err("group frozen for merge"));
-                            }
-                        }
-                    }
-                }
-                Request::MergeUnfreeze { target } => match g.meta.frozen_for_merge {
-                    Some(prev) if prev == *target => {
-                        g.meta.frozen_for_merge = None;
-                        events.push(CommitLifecycleEvent::MergeUnfrozen { source: group });
-                        record_lifecycle_applied(g, slot, e, ops::Response::MergeUnfreeze);
-                    }
-                    None => record_lifecycle_applied(g, slot, e, ops::Response::MergeUnfreeze),
-                    Some(_) => {
-                        if g.pending.has_writes() {
-                            resolve_local_write(g, slot, e, Err("merge freeze target mismatch"));
-                        }
-                    }
-                },
-                Request::Split { key, child, members } => {
-                    let bad = g.meta.frozen_for_merge.map(|_| "group frozen for merge").or_else(|| {
-                        (!g.meta.range.can_split_at(key)).then_some("split key outside parent range")
-                    });
-                    if let Some(reason) = bad {
-                        if g.pending.has_writes() {
-                            resolve_local_write(g, slot, e, Err(reason));
-                        }
-                        continue;
-                    }
-                    let child_id = GroupId(*child);
-                    if !g.meta.completed_splits.contains_key(child) {
-                        g.meta.staged_absorbs.clear();
-                        let child_kv = split_kv_state(&mut g.kv, key);
-                        let (child_start, child_end) = if key.is_empty() {
-                            (g.meta.range.start.clone(), g.meta.range.end.clone())
-                        } else {
-                            let prev_end = g.meta.range.end.replace(key.clone());
-                            (key.clone(), prev_end)
-                        };
-                        let child_meta = GroupMeta {
-                            range: KeyRange { start: child_start, end: child_end },
-                            members: members.iter().copied().map(NodeId).collect(),
-                            ..Default::default()
-                        };
-                        self.ready_splits
-                            .insert((group, child_id), ReadySplitSeed { kv: child_kv, meta: child_meta });
-                        g.meta.completed_splits.insert(*child, slot);
-                        events.push(CommitLifecycleEvent::Split {
-                            parent: group,
-                            child: child_id,
-                            parent_meta: g.meta.clone(),
-                        });
-                    }
-                    record_lifecycle_applied(g, slot, e, ops::Response::Split);
-                }
-                Request::AbsorbChunk { source, part, is_last, source_start, source_end, entries } => {
-                    if g.meta.frozen_for_merge.is_some() {
-                        if g.pending.has_writes() {
-                            resolve_local_write(g, slot, e, Err("group frozen for merge"));
-                        }
-                        continue;
-                    }
-                    if g.meta.absorbed_sources.contains_key(source) {
-                        record_lifecycle_applied(g, slot, e, ops::Response::Absorb);
-                        continue;
-                    }
-                    let src_range = KeyRange { start: source_start.clone(), end: source_end.clone() };
-                    if !g.meta.range.is_adjacent_to(&src_range) {
-                        if g.pending.has_writes() {
-                            resolve_local_write(g, slot, e, Err("non-adjacent merge range"));
-                        }
-                        continue;
-                    }
-                    let final_entries = if *part == 0 {
-                        g.meta.staged_absorbs.remove(source);
-                        if *is_last {
-                            None
-                        } else {
-                            g.meta.staged_absorbs.insert(
-                                *source,
-                                StagedAbsorb {
-                                    source_start: source_start.clone(),
-                                    source_end: source_end.clone(),
-                                    next_part: 1,
-                                    entries: entries.clone(),
-                                },
-                            );
-                            record_lifecycle_applied(g, slot, e, ops::Response::Absorb);
-                            continue;
-                        }
-                    } else {
-                        let valid_cont = g.meta.staged_absorbs.get(source).is_some_and(|st| {
-                            st.next_part == *part
-                                && st.source_start == *source_start
-                                && st.source_end == *source_end
-                        });
-                        if !valid_cont {
-                            if g.pending.has_writes() {
-                                resolve_local_write(g, slot, e, Err("out-of-order absorb chunk"));
-                            }
-                            continue;
-                        }
-                        if !*is_last {
-                            let st = g.meta.staged_absorbs.get_mut(source).expect("checked present");
-                            st.next_part += 1;
-                            st.entries.extend(entries.iter().cloned());
-                            record_lifecycle_applied(g, slot, e, ops::Response::Absorb);
-                            continue;
-                        }
-                        let mut st = g.meta.staged_absorbs.remove(source).expect("checked present");
-                        st.entries.extend(entries.iter().cloned());
-                        Some(st.entries)
-                    };
-                    let applied = match final_entries {
-                        None => ops::apply(&mut g.kv, &req),
-                        Some(all_entries) => {
-                            let merged = Request::AbsorbChunk {
-                                source: *source,
-                                part: 0,
-                                is_last: true,
-                                source_start: source_start.clone(),
-                                source_end: source_end.clone(),
-                                entries: all_entries,
-                            };
-                            ops::apply(&mut g.kv, &merged)
-                        }
-                    };
-                    if widen_range_for_absorb(&mut g.meta, source_start, source_end.as_deref()) {
-                        g.meta.absorbed_sources.insert(*source, slot);
-                        events.push(CommitLifecycleEvent::Absorb {
-                            target: group,
-                            source: GroupId(*source),
-                            target_meta: g.meta.clone(),
-                        });
-                    }
-                    if g.pending.has_writes() {
-                        resolve_local_write(g, slot, e, Ok(applied));
-                    }
-                }
-                _ => {
-                    let bad = g.meta.frozen_for_merge.map(|_| "group frozen for merge").or_else(|| {
-                        (!g.meta.range.allows_request(&req)).then_some("key outside group range")
-                    });
-                    if let Some(reason) = bad {
-                        resolve_local_write(g, slot, e, Err(reason));
-                        continue;
-                    }
-                    let applied = ops::apply(&mut g.kv, &req);
-                    resolve_local_write(g, slot, e, Ok(applied));
-                }
+            if apply_lifecycle_request(group, slot, e, &req, g, &mut self.ready_splits, &mut events) {
+                continue;
             }
+            let bad = g
+                .meta
+                .frozen_for_merge
+                .map(|_| "group frozen for merge")
+                .or_else(|| (!g.meta.range.allows_request(&req)).then_some("key outside group range"));
+            if let Some(reason) = bad {
+                resolve_local_write(g, slot, e, Err(reason));
+                continue;
+            }
+            let applied = ops::apply(&mut g.kv, &req);
+            resolve_local_write(g, slot, e, Ok(applied));
         }
         g.applied = slot + 1;
         events
@@ -448,13 +309,13 @@ impl MultiApplier {
     }
 }
 
-fn record_lifecycle_applied(g: &mut GroupApply, slot: u64, e: &Entry, response: ops::Response) {
+pub(super) fn record_lifecycle_applied(g: &mut GroupApply, slot: u64, e: &Entry, response: ops::Response) {
     if g.pending.has_writes() {
         resolve_local_write(g, slot, e, Ok(ops::Applied { revision: g.kv.revision(), response }));
     }
 }
 
-fn resolve_local_write(
+pub(super) fn resolve_local_write(
     g: &mut GroupApply,
     slot: u64,
     e: &Entry,

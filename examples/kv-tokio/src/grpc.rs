@@ -254,7 +254,8 @@ fn op_response(r: Response, op: &RequestOp, header: Option<ResponseHeader>) -> R
         | Response::Split
         | Response::Absorb
         | Response::MergeFreeze
-        | Response::MergeUnfreeze => {
+        | Response::MergeUnfreeze
+        | Response::MergeAbort => {
             unreachable!("unexpected response inside transaction/gRPC op")
         }
     };

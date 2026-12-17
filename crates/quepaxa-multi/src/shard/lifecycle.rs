@@ -34,7 +34,7 @@ impl MultiShard {
             return Err(MultiError::Tombstoned(child));
         }
         let payload_len = command.len();
-        let slot = self.admit(now, parent, Gate::NoLifecycle)?;
+        let slot = self.admit_proposal(now, parent, Gate::NoLifecycle, payload_len)?;
         let barrier_id = slot.replica.propose(now, command)?;
         slot.lifecycle = GroupLifecycle::Split(SplitState::Proposed { child, barrier_id });
         self.metrics.splits_started += 1;
@@ -286,6 +286,9 @@ impl MultiShard {
             GroupLifecycle::Split(SplitState::Proposed { child, barrier_id })
                 if barrier_id == id || reason == DropReason::Fenced =>
             {
+                self.emit_split_aborted(group, child, reason);
+            }
+            GroupLifecycle::Split(SplitState::Ready { child, .. }) if reason == DropReason::Fenced => {
                 self.emit_split_aborted(group, child, reason);
             }
             GroupLifecycle::Merge(merge_state) => {

@@ -50,16 +50,9 @@ impl MultiShard {
         group: GroupId,
         gate: Gate,
     ) -> Result<&mut GroupSlot, MultiError> {
-        if self.fenced {
-            return Err(MultiError::Fenced);
-        }
+        let _ = self.check_admit(group, gate)?;
         self.now = self.now.max(now);
-        let slot = self.slots.get_mut(&group).ok_or(MultiError::UnknownGroup(group))?;
-        if slot.replica.is_fenced() {
-            return Err(MultiError::Fenced);
-        }
-        gate.check(slot, group)?;
-        Ok(slot)
+        self.slots.get_mut(&group).ok_or(MultiError::UnknownGroup(group))
     }
 
     pub(crate) fn settle(&mut self, group: GroupId) {
@@ -79,13 +72,43 @@ impl MultiShard {
         self.settle(group);
     }
 
+    pub(crate) fn admit_proposal(
+        &mut self,
+        now: Timestamp,
+        group: GroupId,
+        gate: Gate,
+        payload_len: usize,
+    ) -> Result<&mut GroupSlot, MultiError> {
+        let (max_gp, max_gb) =
+            (self.cfg.max_group_outstanding_proposals, self.cfg.max_group_outstanding_bytes);
+        let (group_busy, check_shard_busy) = {
+            let slot = self.admit(now, group, gate)?;
+            let g_busy = slot.in_flight_props.len() >= max_gp
+                || slot.outstanding_bytes.saturating_add(payload_len as u64) > max_gb;
+            (g_busy, slot.priority == GroupPriority::Normal)
+        };
+        if group_busy {
+            self.metrics.group_busy_rejects += 1;
+            return Err(MultiError::GroupBusy(group));
+        }
+        if check_shard_busy
+            && (self.shard_outstanding_proposals >= self.cfg.max_shard_outstanding_proposals
+                || self.shard_outstanding_bytes.saturating_add(payload_len as u64)
+                    > self.cfg.max_shard_outstanding_bytes)
+        {
+            self.metrics.shard_busy_rejects += 1;
+            return Err(MultiError::ShardBusy);
+        }
+        self.slots.get_mut(&group).ok_or(MultiError::UnknownGroup(group))
+    }
+
     fn propose_control(
         &mut self,
         now: Timestamp,
         group: GroupId,
         f: impl FnOnce(&mut Replica) -> Result<ProposalId, quepaxa::Error>,
     ) -> Result<ProposalId, MultiError> {
-        let slot = self.admit(now, group, Gate::NotMerging)?;
+        let slot = self.admit_proposal(now, group, Gate::NotMerging, 0)?;
         let id = f(&mut slot.replica)?;
         self.finish_proposal(group, id, 0);
         Ok(id)
@@ -105,27 +128,7 @@ impl MultiShard {
         payload: Bytes,
     ) -> Result<ProposalId, MultiError> {
         let payload_len = payload.len();
-        let max_group_props = self.cfg.max_group_outstanding_proposals;
-        let max_group_bytes = self.cfg.max_group_outstanding_bytes;
-        let (group_busy, check_shard_busy) = {
-            let slot = self.admit(now, group, Gate::NotMerging)?;
-            let g_busy = slot.in_flight_props.len() >= max_group_props
-                || slot.outstanding_bytes.saturating_add(payload_len as u64) > max_group_bytes;
-            (g_busy, slot.priority == GroupPriority::Normal)
-        };
-        if group_busy {
-            self.metrics.group_busy_rejects += 1;
-            return Err(MultiError::GroupBusy(group));
-        }
-        if check_shard_busy
-            && (self.shard_outstanding_proposals >= self.cfg.max_shard_outstanding_proposals
-                || self.shard_outstanding_bytes.saturating_add(payload_len as u64)
-                    > self.cfg.max_shard_outstanding_bytes)
-        {
-            self.metrics.shard_busy_rejects += 1;
-            return Err(MultiError::ShardBusy);
-        }
-        let slot = self.slots.get_mut(&group).ok_or(MultiError::UnknownGroup(group))?;
+        let slot = self.admit_proposal(now, group, Gate::NotMerging, payload_len)?;
         let id = slot.replica.propose(now, payload)?;
         self.finish_proposal(group, id, payload_len);
         Ok(id)
@@ -196,14 +199,7 @@ impl MultiShard {
                 }
             }
             if payloads.is_empty() {
-                for (idx, _, err) in deferred {
-                    if matches!(err, MultiError::GroupBusy(_)) {
-                        self.metrics.group_busy_rejects += 1;
-                    } else {
-                        self.metrics.shard_busy_rejects += 1;
-                    }
-                    results[idx] = Err(err);
-                }
+                reject_deferred(&mut self.metrics, deferred, results);
                 return;
             }
             let Some(slot) = self.slots.get_mut(&group) else { return };
@@ -234,14 +230,7 @@ impl MultiShard {
             self.shard_outstanding_bytes = self.shard_outstanding_bytes.saturating_add(acc_b);
             self.settle(group);
             if !had_err || deferred.is_empty() {
-                for (idx, _, err) in deferred {
-                    if matches!(err, MultiError::GroupBusy(_)) {
-                        self.metrics.group_busy_rejects += 1;
-                    } else {
-                        self.metrics.shard_busy_rejects += 1;
-                    }
-                    results[idx] = Err(err);
-                }
+                reject_deferred(&mut self.metrics, deferred, results);
                 return;
             }
             pending = deferred.into_iter().map(|(idx, p, _)| (idx, p)).collect();
@@ -449,6 +438,12 @@ impl MultiShard {
             }
         }
 
+        // Rotate due groups past `observer_poll_cursor` so deferred idle observer polls advance
+        // round-robin and never starve higher `GroupId`s when backoff ties with `follow_interval`.
+        due_groups.sort_unstable();
+        let rot = due_groups.partition_point(|&g| g <= self.observer_poll_cursor);
+        due_groups.rotate_left(rot);
+
         let mut idle_observer_polls = 0usize;
         let mut first_err: Option<MultiError> = None;
         for group in due_groups {
@@ -473,6 +468,7 @@ impl MultiShard {
                 }
                 if slot.is_observer() && !slot.has_urgent_observer_work() {
                     idle_observer_polls += 1;
+                    self.observer_poll_cursor = group;
                 }
                 if let Err(e) = slot.replica.handle_timeout(now)
                     && first_err.is_none()
@@ -483,5 +479,20 @@ impl MultiShard {
             self.settle(group);
         }
         first_err.map_or(Ok(()), Err)
+    }
+}
+
+fn reject_deferred(
+    metrics: &mut crate::metrics::MultiMetrics,
+    deferred: Vec<(usize, Bytes, MultiError)>,
+    results: &mut [Result<ProposalId, MultiError>],
+) {
+    for (idx, _, err) in deferred {
+        if matches!(err, MultiError::GroupBusy(_)) {
+            metrics.group_busy_rejects += 1;
+        } else {
+            metrics.shard_busy_rejects += 1;
+        }
+        results[idx] = Err(err);
     }
 }

@@ -9,7 +9,7 @@ This reference describes the exact layouts implemented in the workspace:
 - C ABI 1.2 header: [`crates/quepaxa-ffi/include/quepaxa.h`](../crates/quepaxa-ffi/include/quepaxa.h)
 - Golden compatibility fixtures: [`crates/quepaxa/tests/format_freeze.rs`](../crates/quepaxa/tests/format_freeze.rs)
 - Host WAL (`QWAL` v1 and `tombstones.bin`): [`examples/kv-tokio/src/wal/format.rs`](../examples/kv-tokio/src/wal/format.rs), [`examples/kv-tokio/src/wal/tombstones.rs`](../examples/kv-tokio/src/wal/tombstones.rs)
-- Host multi-group snapshots (`QMSN` / `QRNG` v2): [`examples/kv-tokio/src/multi_apply.rs`](../examples/kv-tokio/src/multi_apply.rs), [`examples/kv-tokio/src/multi_node/io_offload.rs`](../examples/kv-tokio/src/multi_node/io_offload.rs), [`examples/kv-tokio/src/storage.rs`](../examples/kv-tokio/src/storage.rs)
+- Host multi-group snapshots (`QMSN` / `QRNG` v3) & genesis manifest (`QGEN` v1): [`examples/kv-tokio/src/multi_apply.rs`](../examples/kv-tokio/src/multi_apply.rs), [`examples/kv-tokio/src/multi_node/io_offload.rs`](../examples/kv-tokio/src/multi_node/io_offload.rs), [`examples/kv-tokio/src/multi_node/recovery.rs`](../examples/kv-tokio/src/multi_node/recovery.rs), [`examples/kv-tokio/src/storage.rs`](../examples/kv-tokio/src/storage.rs)
 
 Host network framing (`QXTP` 8-byte preface and `PeerFrame` envelopes) is documented in [docs/transport.md](transport.md).
 
@@ -263,36 +263,42 @@ On startup, `recover_dir` scans `wal-<seq:016>.seg` files in ascending `seq` ord
 
 ## `QMSN` multi-group snapshots (`examples/kv-tokio`)
 
-Multi-group snapshots and split seeds wrap the per-group `GroupMeta` (`QRNG` v2) alongside the standard KV [`Snapshot`](../examples/kv-tokio/src/storage.rs) payload (`encode_group_snapshot_from_kv` / `decode_group_snapshot`):
+Multi-group snapshots and split seeds wrap the per-group `GroupMeta` (`QRNG` v3) alongside the standard KV [`Snapshot`](../examples/kv-tokio/src/storage.rs) payload (`encode_group_snapshot_from_kv` / `decode_group_snapshot`):
 
 ```text
 Offset      Size      Field       Notes
 0           4         magic       b"QMSN" (0x51, 0x4D, 0x53, 0x4E)
-4           4         meta_len    u32 byte length of the following QRNG v2 GroupMeta block
-8           meta_len  meta        CRC-32C-protected QRNG v2 GroupMeta (see below)
+4           4         meta_len    u32 byte length of the following QRNG v3 GroupMeta block
+8           meta_len  meta        CRC-32C-protected QRNG v3 GroupMeta (see below)
 8+meta_len  var       snapshot    [through: u64][core_len: u32][core: CoreState v7][revision: u64][count: u32][entries...][crc32: u32]
 ```
 
-If `b"QMSN"` is absent, `decode_group_snapshot` falls back to decoding a bare `Snapshot` with `GroupMeta::default()`. Pre-compaction split seeds (`seed_kv.bin`) use `through = 0` and `core_len = 0` (non-empty `core` payloads are rejected), storing custom group `members` exclusively in the `QRNG` v2 `GroupMeta` header.
+If `b"QMSN"` is absent, `decode_group_snapshot` falls back to decoding a bare `Snapshot` with `GroupMeta::default()`. Pre-compaction split seeds (`seed_kv.bin`) use `through = 0` and `core_len = 0` (non-empty `core` payloads are rejected), storing custom group `members` exclusively in the `QRNG` v3 `GroupMeta` header.
 
-### `QRNG` v2 `GroupMeta` layout
+### `QRNG` v3 `GroupMeta` layout
 
 ```text
 Offset  Size        Field             Notes
 0       4           magic             b"QRNG" (0x51, 0x52, 0x4E, 0x47)
-4       2           version           2 (RANGE_VERSION)
+4       2           version           3 (RANGE_VERSION)
 6       1           has_end           0 = unbounded upper end (None), non-zero = bounded end key
-7       1           flags             bit 0 = META_FLAG_FROZEN, bit 1 = META_FLAG_MEMBERS (other bits rejected)
+7       1           flags             bit 0 = FROZEN, bit 1 = MEMBERS, bit 2 = ABORTED_MERGES, bit 3 = STAGED_ABSORBS (other bits rejected)
 8       4           start_len         u32 byte length of range.start
 12      start_len   start             [u8; start_len] inclusive range lower bound
 ...     4           end_len           u32 byte length of range.end (0 when has_end == 0)
 ...     end_len     end               [u8; end_len] exclusive range upper bound
 ...     4           split_count       u32 count of completed_splits entries
-...     16*s        completed_splits  [(child_group_id: u64, split_slot: u64); split_count]
+...     var         completed_splits  [(child_id: u64, slot: u64, has_end: u8, start, end, member_count: u32, members: [u32]); split_count]
 ...     4           absorb_count      u32 count of absorbed_sources entries
 ...     16*a        absorbed_sources  [(source_group_id: u64, absorb_slot: u64); absorb_count]
-...     8           frozen_for_merge  u64 merge target GroupId (present iff flags & 0x01 != 0)
-...     4           member_count      u32 count of custom members (present iff flags & 0x02 != 0)
-...     4*m         members           [u32 NodeId; member_count] (present iff flags & 0x02 != 0)
+...     16          frozen_for_merge  (target_group_id: u64, attempt_slot: u64) (present iff flags & 0x01 != 0)
+...     4+4*m       members           [member_count: u32, [u32 NodeId; member_count]] (present iff flags & 0x02 != 0)
+...     4+16*k      aborted_merges    [count: u32, [(source_id: u64, attempt_slot: u64); count]] (present iff flags & 0x04 != 0)
+...     var         staged_absorbs    [count: u32, [(source: u64, attempt: u64, next_part: u32, range, entries); count]] (present iff flags & 0x08 != 0)
 len-4   4           crc32c            u32 Castagnoli CRC-32C over [0..len - 4]
 ```
+
+### `QGEN` v1 genesis manifest (`genesis_manifest.bin`)
+
+Written atomically on `--bootstrap` before creating initial groups so partial bootstrap crashes recover all `1..=initial_groups` cleanly:
+`[magic = b"QGEN": 4B][version = 1: u16][reserved = 0: u16][initial_groups: u64][crc32c: u32]` (20 bytes total).

@@ -17,6 +17,7 @@ use super::ShardEv;
 use super::inbox::CtrlMailbox;
 use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, encode_group_snapshot_from_kv};
+use crate::peer_io::MAX_SNAPSHOT_REASSEMBLY_BYTES;
 use crate::storage::SnapshotWriter;
 use crate::sync::{Arc, Condvar, Mutex, thread};
 use crate::wal::fsutil::{create_dir_durably, write_file_atomic};
@@ -61,6 +62,7 @@ pub(super) enum IoJob {
 struct QueueState {
     jobs: VecDeque<IoJob>,
     seeded_through: BTreeMap<GroupId, u64>,
+    max_snapshot_bytes: usize,
     closed: bool,
 }
 
@@ -96,9 +98,21 @@ impl IoOffloader {
             data_dir,
             ctrl_mailboxes,
             shard_txs,
-            shared: Arc::new(Shared { state: Mutex::new(QueueState::default()), has_work: Condvar::new() }),
+            shared: Arc::new(Shared {
+                state: Mutex::new(QueueState {
+                    max_snapshot_bytes: MAX_SNAPSHOT_REASSEMBLY_BYTES,
+                    ..QueueState::default()
+                }),
+                has_work: Condvar::new(),
+            }),
             handle: Mutex::new(None),
         }
+    }
+
+    /// Overrides the maximum persisted snapshot byte budget (defaults to `MAX_SNAPSHOT_REASSEMBLY_BYTES`).
+    #[cfg(all(test, not(feature = "shuttle")))]
+    pub(super) fn set_max_snapshot_bytes(&self, max_bytes: usize) {
+        self.shared.state.lock().expect("io offload lock poisoned").max_snapshot_bytes = max_bytes;
     }
 
     pub(super) fn seed_snapshot(&self, group: GroupId, through: u64) {
@@ -175,7 +189,7 @@ fn run_worker(
 ) {
     let mut writers: BTreeMap<GroupId, SnapshotWriter> = BTreeMap::new();
     loop {
-        let job = {
+        let (job, max_snap_bytes) = {
             let mut st = shared.state.lock().expect("io offload lock poisoned");
             for (g, t) in std::mem::take(&mut st.seeded_through) {
                 writers
@@ -185,7 +199,7 @@ fn run_worker(
             while st.jobs.is_empty() {
                 st = shared.has_work.wait(st).expect("io offload lock poisoned");
             }
-            st.jobs.pop_front()
+            (st.jobs.pop_front(), st.max_snapshot_bytes)
         };
         let Some(job) = job else { continue };
         match job {
@@ -193,8 +207,12 @@ fn run_worker(
             IoJob::SaveCompactSnapshot { shard_id, group, through, core, kv, meta } => {
                 let bytes = Bytes::from(encode_group_snapshot_from_kv(through.0, &core, &kv, &meta));
                 drop(kv);
-                let saved = save_snapshot_file(&mut writers, &data_dir, group, through.0, &bytes)
-                    .map_err(|e| e.to_string());
+                let saved = if bytes.len() > max_snap_bytes {
+                    Ok(false)
+                } else {
+                    save_snapshot_file(&mut writers, &data_dir, group, through.0, &bytes)
+                        .map_err(|e| e.to_string())
+                };
                 if matches!(saved, Ok(true)) {
                     remove_fresh_seed(&data_dir, group);
                 }
@@ -220,8 +238,11 @@ fn run_worker(
             }
             IoJob::SaveSplitSeed(job) => {
                 let SplitSeedJob { target_shard, now, spec, kv, meta, marker, parent_group, reply } = *job;
-                let ok = save_fresh_seed(&data_dir, spec.id, &kv, &meta).is_ok();
-                if !ok {
+                let save_res = save_fresh_seed(&data_dir, spec.id, &kv, &meta);
+                let ok = save_res.is_ok();
+                if let Err(ref e) = save_res
+                    && e.kind() != io::ErrorKind::AlreadyExists
+                {
                     remove_fresh_seed(&data_dir, spec.id);
                 }
                 deliver_shard_ev(
@@ -260,6 +281,12 @@ pub(super) fn seed_kv_path(data_dir: &Path, gid: GroupId) -> PathBuf {
 
 pub(super) fn save_fresh_seed(data_dir: &Path, gid: GroupId, kv: &Kv, meta: &GroupMeta) -> io::Result<()> {
     let dir = group_dir(data_dir, gid);
+    if dir.join("seed_kv.bin").exists() || dir.join("snapshot.bin").exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to overwrite existing group seed or snapshot",
+        ));
+    }
     create_dir_durably(&dir)?;
     let bytes = encode_group_snapshot_from_kv(0, &[], kv, meta);
     write_file_atomic(&dir, "seed_kv.tmp", "seed_kv.bin", &bytes)

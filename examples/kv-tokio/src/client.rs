@@ -106,7 +106,10 @@ pub fn line(reply: Reply) -> String {
             Some((_, e)) => format!("VALUE {}", String::from_utf8_lossy(&e.value)),
             None => "NONE".to_owned(),
         },
-        Reply::Done(_) | Reply::Unknown { .. } => "OK".to_owned(),
+        Reply::Done(_) => "OK".to_owned(),
+        Reply::Unknown { revision } => {
+            format!("ERR outcome unknown (resolved by snapshot at rev {revision})")
+        }
         Reply::Text(t) => t,
         Reply::Failed(Failure::Refused(e)) => format!("ERR {e}"),
         Reply::Failed(Failure::OutcomeUnknown) => "ERR outcome unknown (replica fenced)".to_owned(),

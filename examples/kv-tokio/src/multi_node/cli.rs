@@ -117,6 +117,7 @@ fn route_txn(
             | Request::Split { .. }
             | Request::MergeFreeze { .. }
             | Request::MergeUnfreeze { .. }
+            | Request::MergeAbort { .. }
             | Request::AbsorbChunk { .. } => {
                 return Err("ERR cross-group txn not supported");
             }
@@ -137,6 +138,7 @@ pub(super) fn route_client_cmd(handle: &MultiNodeHandle, cmd: &Cmd) -> Result<Gr
             Request::Split { .. }
             | Request::MergeFreeze { .. }
             | Request::MergeUnfreeze { .. }
+            | Request::MergeAbort { .. }
             | Request::AbsorbChunk { .. } => handle.active_groups().into_iter().next().unwrap_or(GroupId(1)),
         },
         Cmd::Read { range, .. } => handle.route_key(&range.key)?,
