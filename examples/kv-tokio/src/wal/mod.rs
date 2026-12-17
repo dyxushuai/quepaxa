@@ -14,6 +14,7 @@ mod prop_tests;
 pub(crate) mod recovery;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod regression_tests;
+pub(crate) mod scan;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 #[cfg(all(test, not(feature = "shuttle")))]
@@ -21,6 +22,8 @@ mod tests;
 pub(crate) mod tombstones;
 pub mod uring;
 pub mod vectored;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod wave3_regression_tests;
 pub mod writer;
 
 use std::collections::{BTreeSet, VecDeque};

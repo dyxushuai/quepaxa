@@ -692,123 +692,98 @@ fn encode_raw_batch(flags: u16, replace: bool, removed: bool, payload: &[u8]) ->
 }
 
 fn recompute_header_crc(raw: &mut [u8]) {
-    let crc = crc32c::crc32c(&raw[0..32]);
-    raw[32..36].copy_from_slice(&crc.to_le_bytes());
+    let h = super::format::SECTOR_HEADER_LEN;
+    let crc = crc32c::crc32c(&raw[h..h + 32]);
+    raw[h + 32..h + 36].copy_from_slice(&crc.to_le_bytes());
 }
 
 fn recompute_payload_crc(raw: &mut [u8]) {
-    let payload_len = u32::from_le_bytes(raw[24..28].try_into().unwrap()) as usize;
-    let crc = crc32c::crc32c(&raw[BATCH_HEADER_LEN..BATCH_HEADER_LEN + payload_len]);
-    raw[36..40].copy_from_slice(&crc.to_le_bytes());
+    let h = super::format::SECTOR_HEADER_LEN;
+    let mut rem = u32::from_le_bytes(raw[h + 24..h + 28].try_into().unwrap()) as usize;
+    let (mut crc, mut sec) = (0u32, 0usize);
+    while rem > 0 {
+        let start = sec * SECTOR_SIZE + h + if sec == 0 { BATCH_HEADER_LEN } else { 0 };
+        let take = rem.min((sec + 1) * SECTOR_SIZE - start);
+        crc = crc32c::crc32c_append(crc, &raw[start..start + take]);
+        rem -= take;
+        sec += 1;
+    }
+    raw[h + 36..h + 40].copy_from_slice(&crc.to_le_bytes());
 }
 
 #[test]
 fn l2_qwal_v1_rejects_unknown_flags_nonzero_reserved_and_invalid_bool_bytes() {
-    // Unknown flag bits are rejected at encode time.
+    let h = super::format::SECTOR_HEADER_LEN;
     let recs = [frame(b"x")];
-    let err = EncodedBatch::encode(
-        ShardId(0),
-        1,
-        1 << 3,
-        vec![super::format::BatchGroupRef {
+    for bad in [1u16 << 3, 1u16 << 4] {
+        let g = super::format::BatchGroupRef {
             group: GroupId(1),
             persist_id: PersistId(1),
             replace: false,
             removed: false,
             records: &recs,
-        }],
-    )
-    .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-
-    // Valid baseline batch for byte-level mutation with recomputed CRCs.
-    let base = encode_raw_batch(0, false, false, b"valid-payload");
-
-    // 1. Unknown batch header flags (bits outside WAL_KNOWN_FLAGS).
-    for bad_flags in [1u16 << 3, 1u16 << 15, super::format::WAL_KNOWN_FLAGS | (1 << 4)] {
-        let mut mutated = base.clone();
-        mutated[6..8].copy_from_slice(&bad_flags.to_le_bytes());
-        recompute_header_crc(&mut mutated);
+        };
         assert_eq!(
-            super::format::scan_segment_bytes(&mutated).unwrap_err().kind(),
-            io::ErrorKind::InvalidData,
-            "unknown flags {bad_flags:#x} must be rejected"
-        );
-        assert_eq!(
-            super::format::scan_segment_bytes_with_tail(&mutated, false).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
+            EncodedBatch::encode(ShardId(0), 1, bad, vec![g]).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
         );
     }
-
-    // 2. Non-zero batch header reserved bytes (28..32).
+    let assert_corrupt = |buf: &[u8], msg: &str| {
+        assert_eq!(
+            super::format::scan_segment_bytes(buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData,
+            "{msg}"
+        );
+        assert_eq!(
+            super::format::scan_segment_bytes_with_tail(buf, false).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    };
+    let base = encode_raw_batch(0, false, false, b"valid-payload");
+    for bad_flags in [1u16 << 4, 1u16 << 15, super::format::WAL_KNOWN_FLAGS | (1 << 4)] {
+        let mut mutated = base.clone();
+        mutated[h + 6..h + 8].copy_from_slice(&bad_flags.to_le_bytes());
+        recompute_header_crc(&mut mutated);
+        assert_corrupt(&mutated, &format!("unknown flags {bad_flags:#x}"));
+    }
     for offset in 28..32 {
         let mut mutated = base.clone();
-        mutated[offset] = 0x01;
+        mutated[h + offset] = 0x01;
         recompute_header_crc(&mut mutated);
-        assert_eq!(
-            super::format::scan_segment_bytes(&mutated).unwrap_err().kind(),
-            io::ErrorKind::InvalidData,
-            "non-zero header reserved byte at {offset} must be rejected"
-        );
-        assert_eq!(
-            super::format::scan_segment_bytes_with_tail(&mutated, false).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
+        assert_corrupt(&mutated, &format!("header reserved byte {offset}"));
     }
-
-    // 3. Non-zero group subheader reserved bytes (18..20).
-    for offset in [BATCH_HEADER_LEN + 18, BATCH_HEADER_LEN + 19] {
+    for offset in [h + BATCH_HEADER_LEN + 18, h + BATCH_HEADER_LEN + 19] {
         let mut mutated = base.clone();
         mutated[offset] = 0x42;
         recompute_payload_crc(&mut mutated);
-        assert_eq!(
-            super::format::scan_segment_bytes(&mutated).unwrap_err().kind(),
-            io::ErrorKind::InvalidData,
-            "non-zero subheader reserved byte at {offset} must be rejected"
-        );
+        assert_corrupt(&mutated, &format!("subheader reserved byte {offset}"));
     }
-
-    // 4. Invalid boolean bytes (> 1) in replace (sub[16]) and removed (sub[17]).
-    for offset in [BATCH_HEADER_LEN + 16, BATCH_HEADER_LEN + 17] {
+    for offset in [h + BATCH_HEADER_LEN + 16, h + BATCH_HEADER_LEN + 17] {
         for bad_bool in [2u8, 255u8] {
             let mut mutated = base.clone();
             mutated[offset] = bad_bool;
             recompute_payload_crc(&mut mutated);
-            assert_eq!(
-                super::format::scan_segment_bytes(&mutated).unwrap_err().kind(),
-                io::ErrorKind::InvalidData,
-                "invalid bool {bad_bool} at byte {offset} must be rejected"
-            );
+            assert_corrupt(&mutated, &format!("invalid bool {bad_bool} at {offset}"));
         }
     }
-
-    // 5. Even in a multi-sector tail batch containing an all-zero sector inside payload,
-    // invalid subheader fields with valid CRC must still fail with InvalidData (not torn-tail).
     let mut multi_zero_payload = encode_raw_batch(0, false, false, &vec![0u8; 1100]);
-    multi_zero_payload[BATCH_HEADER_LEN + 16] = 2;
+    multi_zero_payload[h + BATCH_HEADER_LEN + 16] = 2;
     recompute_payload_crc(&mut multi_zero_payload);
-    assert_eq!(
-        super::format::scan_segment_bytes(&multi_zero_payload).unwrap_err().kind(),
-        io::ErrorKind::InvalidData
-    );
+    assert_corrupt(&multi_zero_payload, "multi-sector invalid bool");
 
-    // 6. A torn zero sector followed by an invalid-flags batch does not treat it as valid after hole,
-    // and non-zero reserved on disk fails recover_dir with InvalidData.
     let mut torn_then_bad_flags = vec![0u8; SECTOR_SIZE * 2];
     let mut bad_flags_batch = base.clone();
-    bad_flags_batch[6..8].copy_from_slice(&(1u16 << 3).to_le_bytes());
+    bad_flags_batch[h + 6..h + 8].copy_from_slice(&(1u16 << 4).to_le_bytes());
     recompute_header_crc(&mut bad_flags_batch);
     torn_then_bad_flags[SECTOR_SIZE..SECTOR_SIZE + bad_flags_batch.len()].copy_from_slice(&bad_flags_batch);
     let (torn_batches, torn_pos, _) = super::format::scan_segment_bytes(&torn_then_bad_flags).unwrap();
-    assert!(torn_batches.is_empty());
-    assert_eq!(torn_pos, 0);
+    assert!(torn_batches.is_empty() && torn_pos == 0);
 
     let dir = TempDir::new("l2-recover-dir");
-    let seg0 = dir.path().join(segment_file_name(0));
     let mut bad_tail_on_disk = base;
-    bad_tail_on_disk[28] = 1;
+    bad_tail_on_disk[h + 28] = 1;
     recompute_header_crc(&mut bad_tail_on_disk);
-    fs::write(&seg0, &bad_tail_on_disk).unwrap();
+    fs::write(dir.path().join(segment_file_name(0)), &bad_tail_on_disk).unwrap();
     assert_eq!(recover_dir(dir.path()).unwrap_err().kind(), io::ErrorKind::InvalidData);
 }
 
