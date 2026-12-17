@@ -196,9 +196,18 @@ Validation requires every `id` in `above` to satisfy `id > below && id != u64::M
 ## QWAL v1 (host multi-group WAL in `examples/kv-tokio`)
 
 Segment files are named `wal-<seq:016>.seg`.
-Each batch starts on a 512-byte (`SECTOR_SIZE`) boundary and is zero-padded to a multiple of 512 bytes.
+Each physical commit occupies `K >= 1` contiguous 512-byte (`SECTOR_SIZE`) sectors. Every written 512-byte sector starts with an 8-byte non-zero sector prefix (`SECTOR_HEADER_LEN = 8`), leaving 504 logical payload bytes (`SECTOR_PAYLOAD_LEN = 504`) per sector:
 
-### Batch header (`BATCH_HEADER_LEN = 40` bytes)
+```text
+Offset  Size  Field         Notes
+0       4     sector_magic  b"QWS1" (0x51, 0x57, 0x53, 0x31; non-zero on every written sector)
+4       4     sector_idx    u32 zero-based sector index (0 .. K - 1) within this physical commit
+8       504   body_chunk    Slice of the physical commit logical stream
+```
+
+Because every written sector begins with `b"QWS1"`, an unwritten pre-allocated all-zero sector (`[0u8; 512]`) is strictly distinguishable from arbitrary all-zero user payloads. A coalesced group commit (`write_coalesced_no_gc` across `N > 1` shards) is always framed as ONE physical commit (`FLAG_COALESCED`), so an out-of-order sector tear before `fdatasync` can never leave a later valid commit after an unwritten sector.
+
+### Commit header (`BATCH_HEADER_LEN = 40` bytes, start of logical stream)
 
 ```text
 Offset  Size  Field           Notes
@@ -207,18 +216,30 @@ Offset  Size  Field           Notes
 6       2     flags           bit 0: FLAG_RELOCATION (0x01; GC relocation)
                               bit 1: FLAG_INTERNAL (0x02; internal metadata or removal marker)
                               bit 2: FLAG_RELOC_PARTIAL (0x04; uncommitted chunk of a multi-batch GC relocation)
-8       4     shard_id        u32 ShardId
-12      8     batch_id        u64 monotonic shard batch id
-20      4     group_count     u32 number of group blocks in payload
-24      4     payload_len     u32 byte length of payload before sector zero-padding
+                              bit 3: FLAG_COALESCED (0x08; coalesced physical commit carrying multiple shard sub-batches)
+8       4     shard_id        u32 ShardId (u32::MAX when FLAG_COALESCED or FLAG_INTERNAL/FLAG_RELOCATION)
+12      8     batch_id        u64 per-incarnation monotonic shard batch id (0 when FLAG_COALESCED)
+20      4     group_count     u32 number of group blocks (or shard sub-batches when FLAG_COALESCED)
+24      4     payload_len     u32 byte length of logical payload before trailer and sector padding
 28      4     reserved        0
-32      4     header_crc32c   u32 CRC-32C over bytes [0..32]
-36      4     payload_crc32c  u32 CRC-32C over payload ([40 .. 40 + payload_len])
+32      4     header_crc32c   u32 CRC-32C over header bytes [0..32]
+36      4     payload_crc32c  u32 CRC-32C over logical payload ([40 .. 40 + payload_len])
 ```
 
-### Group subheaders and record frames (`payload`)
+### Group subheaders, coalesced sub-batches, and record frames (`payload`)
 
-`payload` holds `group_count` contiguous group blocks, each starting with a 24-byte subheader (`GROUP_SUBHEADER_LEN = 24`):
+When `FLAG_COALESCED` is clear, `payload` holds `group_count` contiguous group blocks. When `FLAG_COALESCED` is set, `payload` holds `group_count` contiguous shard sub-batches, each starting with a 20-byte sub-batch header (`SUB_BATCH_HEADER_LEN = 20`):
+
+```text
+Offset  Size  Field        Notes
+0       4     shard_id     u32 ShardId
+4       8     batch_id     u64 per-incarnation monotonic shard batch id
+12      2     sub_flags    u16 sub-batch flags (must not set FLAG_COALESCED)
+14      2     reserved     0
+16      4     group_count  u32 number of following group blocks for this shard
+```
+
+Each group block starts with a 24-byte subheader (`GROUP_SUBHEADER_LEN = 24`):
 
 ```text
 Offset  Size  Field         Notes
@@ -230,12 +251,12 @@ Offset  Size  Field         Notes
 20      4     record_count  u32 number of Durable v4 frames in this group block
 ```
 
-Each group subheader is followed by `record_count` length-prefixed frames (`[len: u32][frame_bytes: len bytes]`). After all `group_count` group blocks, the batch ends with a 4-byte non-zero trailer `b"LAWQ"` and `[0u8; padding_len]` rounding `40 + payload_len + 4` up to the next 512-byte sector boundary.
+Each group subheader is followed by `record_count` length-prefixed frames (`[len: u32][frame_bytes: len bytes]`). After all blocks, the logical stream ends with a 4-byte non-zero trailer `b"LAWQ"` and `[0u8; padding_len]` rounding `40 + payload_len + 4` up to a multiple of `SECTOR_PAYLOAD_LEN` (504 bytes).
 
 ### Recovery, torn-tail, and `tombstones.bin` (`QTMB` v1) rules
 
-On startup, `recover_dir` scans `wal-<seq:016>.seg` files in ascending `seq` order and loads `tombstones.bin`:
-- **Active tail vs. sealed segments.** Only the final segment (`is_tail == true`) may end in an incomplete or sector-reordered torn tail (`!has_valid_batch_after(bytes, pos)` and either truncated end or a zero-filled sector overlapping the failed batch). Any invalid batch in a sealed non-tail segment or followed by a valid batch fails recovery with `io::ErrorKind::InvalidData`.
+On startup, `recover_dir` scans `wal-<seq:016>.seg` files in ascending `seq` order and loads `tombstones.bin`; `WalWriter` then unconditionally `sync_all()`s the active tail segment (and wipes any torn tail) before returning recovered pins or permitting segment rotation/GC:
+- **Active tail vs. sealed segments.** Only the final segment (`is_tail == true`) may end in an incomplete or sector-reordered torn tail (`!has_valid_commit_after`, with either a truncated file, an unwritten all-zero 512-byte sector inside the physical commit, or `zero_run < trailer_physical_end`). Any bit-flip in a fully written commit — even with arbitrary all-zero payloads — has zero all-zero sectors and `zero_run >= trailer_physical_end`, so it always fails closed with `io::ErrorKind::InvalidData`. Any invalid commit in a sealed non-tail segment or followed by a valid commit also fails with `io::ErrorKind::InvalidData`.
 - **`replace` and `removed`.** `replace = 1` discards earlier recovered records for that `group_id`; `removed = 1` clears the group's records and inserts a permanent tombstone.
 - **Multi-batch GC relocations (`FLAG_RELOC_PARTIAL`).** When WAL GC splits a large group's relocated records across multiple batches, intermediate chunks set `FLAG_RELOC_PARTIAL | FLAG_RELOCATION` and are staged in `pending_reloc` during recovery; only the final committing batch (carrying `FLAG_RELOCATION` without `FLAG_RELOC_PARTIAL`) applies the staged records, so an interrupted relocation never partially overwrites live state.
 - **`tombstones.bin` (`QTMB` v1).** Layout: `magic = b"QTMB"` (4B), `version = 1` (`u16`), `reserved = 0` (`u16`), `count` (`u32`), `group_ids` (`[u64; count]`), trailing `crc32c` (`u32`). Updated atomically via `tombstones.tmp` + `sync_all` + `rename` + `sync_dir` so segment GC never resurrects retired groups.

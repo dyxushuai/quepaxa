@@ -1,27 +1,41 @@
-//! On-disk segmented group-commit WAL wire format and sector-512 torn-tail scanner.
+//! On-disk segmented group-commit WAL wire format (`QWAL v1`) with sector-tagged physical framing.
 //!
-//! Layout of each batch inside `wal-<seq:016>.seg`:
-//! - 40-byte little-endian batch header (`magic = b"QWAL"`, `version = 1`, `flags`,
-//!   `shard_id: u32`, `batch_id: u64`, `group_count: u32`, `payload_len: u32`, `reserved: u32`,
-//!   `header_crc32c: u32`, `payload_crc32c: u32`).
-//! - `group_count` group blocks, each starting with a 24-byte little-endian subheader
-//!   (`group_id: u64`, `persist_id: u64`, `replace: u8`, `removed: u8`, `reserved: u16`,
-//!   `record_count: u32`), followed by `record_count` length-prefixed frames
-//!   (`[len: u32 LE][frame bytes]`).
-//! - 4-byte non-zero trailer `b"LAWQ"`, then zero-padded to a 512-byte [`SECTOR_SIZE`]
-//!   boundary so every batch begins on a distinct hardware sector.
+//! Layout of each physical commit inside `wal-<seq:016>.seg`:
+//! - Every 512-byte [`SECTOR_SIZE`] sector begins with an 8-byte non-zero sector prefix
+//!   (`SECTOR_MAGIC = b"QWS1"`, `sector_idx: u32 LE`), leaving 504 payload bytes per sector.
+//!   Because every written sector carries a non-zero prefix, an unwritten pre-allocated
+//!   all-zero sector is strictly distinguishable from arbitrary all-zero user payloads.
+//! - The logical byte stream formed by concatenating bytes `8..512` of sectors `0..K` holds:
+//!   - 40-byte little-endian commit header (`magic = b"QWAL"`, `version = 1`, `flags`,
+//!     `shard_id: u32`, `batch_id: u64`, `group_count: u32`, `payload_len: u32`, `reserved: u32`,
+//!     `header_crc32c: u32`, `payload_crc32c: u32`).
+//!   - When `FLAG_COALESCED` is clear: `group_count` group blocks, each starting with a 24-byte
+//!     little-endian subheader (`group_id: u64`, `persist_id: u64`, `replace: u8`, `removed: u8`,
+//!     `reserved: u16`, `record_count: u32`), followed by `record_count` length-prefixed frames
+//!     (`[len: u32 LE][frame bytes]`).
+//!   - When `FLAG_COALESCED` is set: `group_count` shard sub-batches from one physical group
+//!     commit, each starting with a 20-byte header (`shard_id: u32`, `batch_id: u64`,
+//!     `sub_flags: u16`, `reserved: u16`, `group_count: u32`) followed by its group blocks.
+//!   - 4-byte non-zero trailer `b"LAWQ"`, zero-padded to the end of the final 504-byte sector body.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, IoSlice};
 
 use bytes::Bytes;
 use quepaxa::{Frame, PersistId};
-use quepaxa_multi::{GroupId, ShardId};
+use quepaxa_multi::{GroupId, PersistBatch, ShardId};
 
 pub use super::recovery::recover_dir;
+pub(crate) use super::scan::scan_segment_bytes_with_tail;
 
 /// Magic bytes identifying a batch header.
 pub const WAL_MAGIC: [u8; 4] = *b"QWAL";
+/// Non-zero 4-byte prefix starting every written 512-byte WAL sector.
+pub const SECTOR_MAGIC: [u8; 4] = *b"QWS1";
+/// Fixed per-sector header size (`SECTOR_MAGIC` + `sector_idx: u32 LE`).
+pub const SECTOR_HEADER_LEN: usize = 8;
+/// Logical commit payload bytes carried inside each 512-byte sector.
+pub const SECTOR_PAYLOAD_LEN: usize = SECTOR_SIZE - SECTOR_HEADER_LEN;
 /// Current on-disk WAL batch format version.
 pub const WAL_VERSION: u16 = 1;
 /// Fixed batch header size in bytes.
@@ -30,9 +44,11 @@ pub const BATCH_HEADER_LEN: usize = 40;
 pub const WAL_TRAILER: [u8; 4] = *b"LAWQ";
 /// Fixed batch trailer size in bytes.
 pub const BATCH_TRAILER_LEN: usize = 4;
+/// Fixed per-shard sub-batch header size inside a `FLAG_COALESCED` physical commit.
+pub const SUB_BATCH_HEADER_LEN: usize = 20;
 /// Fixed per-group subheader size in bytes.
 pub const GROUP_SUBHEADER_LEN: usize = 24;
-/// Disk sector size used for batch alignment and torn-tail zero-run detection.
+/// Disk sector size used for physical commit alignment and torn-tail detection.
 pub const SECTOR_SIZE: usize = 512;
 /// Batch flag indicating live records relocated from an older segment by WAL GC.
 pub const FLAG_RELOCATION: u16 = 1 << 0;
@@ -40,10 +56,12 @@ pub const FLAG_RELOCATION: u16 = 1 << 0;
 pub const FLAG_INTERNAL: u16 = 1 << 1;
 /// Batch flag marking an uncommitted chunk of a multi-batch WAL GC relocation.
 pub const FLAG_RELOC_PARTIAL: u16 = 1 << 2;
+/// Batch flag indicating a coalesced physical commit carrying multiple shard sub-batches.
+pub const FLAG_COALESCED: u16 = 1 << 3;
 /// Bitmask of all defined `QWAL` v1 batch header flags.
-pub const WAL_KNOWN_FLAGS: u16 = FLAG_RELOCATION | FLAG_INTERNAL | FLAG_RELOC_PARTIAL;
+pub const WAL_KNOWN_FLAGS: u16 = FLAG_RELOCATION | FLAG_INTERNAL | FLAG_RELOC_PARTIAL | FLAG_COALESCED;
 
-const ZERO_SECTOR: [u8; SECTOR_SIZE] = [0u8; SECTOR_SIZE];
+pub(crate) const ZERO_SECTOR: [u8; SECTOR_SIZE] = [0u8; SECTOR_SIZE];
 
 /// Formats the canonical segment file name (`wal-0000000000000000.seg`).
 #[must_use]
@@ -76,10 +94,25 @@ pub struct BatchGroupRef<'a> {
     pub records: &'a [Frame],
 }
 
-/// Pre-encoded batch metadata ready for zero-copy vectored disk writes.
+/// One shard sub-batch included in a coalesced physical commit (`FLAG_COALESCED`).
+#[derive(Debug)]
+pub struct CoalescedSubBatch<'a> {
+    /// Owning shard identifier.
+    pub shard_id: ShardId,
+    /// Shard-local monotonic batch identifier.
+    pub batch_id: u64,
+    /// Sub-batch flags (must not include `FLAG_COALESCED`).
+    pub flags: u16,
+    /// Group writes carried by this shard batch.
+    pub groups: Vec<BatchGroupRef<'a>>,
+}
+
+/// Pre-encoded physical commit metadata ready for zero-copy sector-tagged vectored disk writes.
 #[derive(Debug)]
 pub struct EncodedBatch<'a> {
+    sector_headers: Vec<[u8; SECTOR_HEADER_LEN]>,
     header: [u8; BATCH_HEADER_LEN],
+    sub_batch_headers: Vec<([u8; SUB_BATCH_HEADER_LEN], usize)>,
     subheaders: Vec<[u8; GROUP_SUBHEADER_LEN]>,
     record_lens: Vec<[u8; 4]>,
     groups: Vec<BatchGroupRef<'a>>,
@@ -87,19 +120,122 @@ pub struct EncodedBatch<'a> {
     total_aligned_len: usize,
 }
 
+fn encode_group_refs<'a>(
+    groups: &[BatchGroupRef<'a>],
+    subheaders: &mut Vec<[u8; GROUP_SUBHEADER_LEN]>,
+    record_lens: &mut Vec<[u8; 4]>,
+    payload_len: &mut usize,
+    payload_crc: &mut u32,
+) -> io::Result<()> {
+    for g in groups {
+        let rec_count = u32::try_from(g.records.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many records for group"))?;
+        let mut sub = [0u8; GROUP_SUBHEADER_LEN];
+        sub[0..8].copy_from_slice(&g.group.0.to_le_bytes());
+        sub[8..16].copy_from_slice(&g.persist_id.0.to_le_bytes());
+        sub[16] = u8::from(g.replace);
+        sub[17] = u8::from(g.removed);
+        sub[20..24].copy_from_slice(&rec_count.to_le_bytes());
+        *payload_crc = crc32c::crc32c_append(*payload_crc, &sub);
+        *payload_len = payload_len
+            .checked_add(GROUP_SUBHEADER_LEN)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL payload size overflow"))?;
+        subheaders.push(sub);
+
+        for rec in g.records {
+            let rlen = u32::try_from(rec.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record exceeds u32::MAX"))?;
+            let len_le = rlen.to_le_bytes();
+            *payload_crc = crc32c::crc32c_append(*payload_crc, &len_le);
+            if !rec.head().is_empty() {
+                *payload_crc = crc32c::crc32c_append(*payload_crc, rec.head());
+            }
+            if !rec.tail().is_empty() {
+                *payload_crc = crc32c::crc32c_append(*payload_crc, rec.tail());
+            }
+            *payload_len = payload_len
+                .checked_add(4 + rec.len())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL payload size overflow"))?;
+            record_lens.push(len_le);
+        }
+    }
+    Ok(())
+}
+
+struct CommitHeaderSpec {
+    shard_id: ShardId,
+    batch_id: u64,
+    flags: u16,
+    count_field: u32,
+    payload_len: usize,
+    payload_crc: u32,
+}
+
+struct CommitParts<'a> {
+    sub_batch_headers: Vec<([u8; SUB_BATCH_HEADER_LEN], usize)>,
+    subheaders: Vec<[u8; GROUP_SUBHEADER_LEN]>,
+    record_lens: Vec<[u8; 4]>,
+    groups: Vec<BatchGroupRef<'a>>,
+}
+
+fn finish_commit<'a>(spec: CommitHeaderSpec, parts: CommitParts<'a>) -> io::Result<EncodedBatch<'a>> {
+    let payload_len_u32 = u32::try_from(spec.payload_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL batch exceeds u32::MAX"))?;
+    let mut header = [0u8; BATCH_HEADER_LEN];
+    header[0..4].copy_from_slice(&WAL_MAGIC);
+    header[4..6].copy_from_slice(&WAL_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&spec.flags.to_le_bytes());
+    header[8..12].copy_from_slice(&spec.shard_id.0.to_le_bytes());
+    header[12..20].copy_from_slice(&spec.batch_id.to_le_bytes());
+    header[20..24].copy_from_slice(&spec.count_field.to_le_bytes());
+    header[24..28].copy_from_slice(&payload_len_u32.to_le_bytes());
+    let header_crc = crc32c::crc32c(&header[0..32]);
+    header[32..36].copy_from_slice(&header_crc.to_le_bytes());
+    header[36..40].copy_from_slice(&spec.payload_crc.to_le_bytes());
+
+    let raw_len = BATCH_HEADER_LEN
+        .checked_add(spec.payload_len)
+        .and_then(|v| v.checked_add(BATCH_TRAILER_LEN))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL commit length overflow"))?;
+    let num_sectors = raw_len.div_ceil(SECTOR_PAYLOAD_LEN);
+    let total_aligned_len = num_sectors
+        .checked_mul(SECTOR_SIZE)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL aligned length overflow"))?;
+    let padding_len = num_sectors * SECTOR_PAYLOAD_LEN - raw_len;
+    let mut sector_headers = Vec::with_capacity(num_sectors);
+    for s in 0..num_sectors {
+        let idx = u32::try_from(s)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL sector count exceeds u32::MAX"))?;
+        let mut sh = [0u8; SECTOR_HEADER_LEN];
+        sh[0..4].copy_from_slice(&SECTOR_MAGIC);
+        sh[4..8].copy_from_slice(&idx.to_le_bytes());
+        sector_headers.push(sh);
+    }
+    Ok(EncodedBatch {
+        sector_headers,
+        header,
+        sub_batch_headers: parts.sub_batch_headers,
+        subheaders: parts.subheaders,
+        record_lens: parts.record_lens,
+        groups: parts.groups,
+        padding_len,
+        total_aligned_len,
+    })
+}
+
 impl<'a> EncodedBatch<'a> {
-    /// Builds zero-copy serialization metadata and CRC-32C checksums for a batch.
+    /// Builds zero-copy serialization metadata and CRC-32C checksums for a single-shard batch.
     ///
     /// # Errors
     ///
-    /// Returns [`io::ErrorKind::InvalidInput`] if total payload or record count overflows `u32`.
+    /// Returns [`io::ErrorKind::InvalidInput`] if flags are invalid or payload/counts overflow `u32`.
     pub fn encode(
         shard_id: ShardId,
         batch_id: u64,
         flags: u16,
         groups: Vec<BatchGroupRef<'a>>,
     ) -> io::Result<Self> {
-        if flags & !WAL_KNOWN_FLAGS != 0 {
+        if flags & !(WAL_KNOWN_FLAGS & !FLAG_COALESCED) != 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown WAL batch flags"));
         }
         let group_count = u32::try_from(groups.len())
@@ -107,94 +243,182 @@ impl<'a> EncodedBatch<'a> {
         let mut subheaders = Vec::with_capacity(groups.len());
         let total_records: usize = groups.iter().map(|g| g.records.len()).sum();
         let mut record_lens = Vec::with_capacity(total_records);
-        let mut payload_len: usize = 0;
-        let mut payload_crc: u32 = 0;
-
-        for g in &groups {
-            let rec_count = u32::try_from(g.records.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many records for group"))?;
-            let mut sub = [0u8; GROUP_SUBHEADER_LEN];
-            sub[0..8].copy_from_slice(&g.group.0.to_le_bytes());
-            sub[8..16].copy_from_slice(&g.persist_id.0.to_le_bytes());
-            sub[16] = u8::from(g.replace);
-            sub[17] = u8::from(g.removed);
-            sub[20..24].copy_from_slice(&rec_count.to_le_bytes());
-            payload_crc = crc32c::crc32c_append(payload_crc, &sub);
-            payload_len = payload_len
-                .checked_add(GROUP_SUBHEADER_LEN)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL payload size overflow"))?;
-            subheaders.push(sub);
-
-            for rec in g.records {
-                let rlen = u32::try_from(rec.len())
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "record exceeds u32::MAX"))?;
-                let len_le = rlen.to_le_bytes();
-                payload_crc = crc32c::crc32c_append(payload_crc, &len_le);
-                if !rec.head().is_empty() {
-                    payload_crc = crc32c::crc32c_append(payload_crc, rec.head());
-                }
-                if !rec.tail().is_empty() {
-                    payload_crc = crc32c::crc32c_append(payload_crc, rec.tail());
-                }
-                payload_len = payload_len.checked_add(4 + rec.len()).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "WAL payload size overflow")
-                })?;
-                record_lens.push(len_le);
-            }
-        }
-
-        let payload_len_u32 = u32::try_from(payload_len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL batch exceeds u32::MAX"))?;
-        let mut header = [0u8; BATCH_HEADER_LEN];
-        header[0..4].copy_from_slice(&WAL_MAGIC);
-        header[4..6].copy_from_slice(&WAL_VERSION.to_le_bytes());
-        header[6..8].copy_from_slice(&flags.to_le_bytes());
-        header[8..12].copy_from_slice(&shard_id.0.to_le_bytes());
-        header[12..20].copy_from_slice(&batch_id.to_le_bytes());
-        header[20..24].copy_from_slice(&group_count.to_le_bytes());
-        header[24..28].copy_from_slice(&payload_len_u32.to_le_bytes());
-        let header_crc = crc32c::crc32c(&header[0..32]);
-        header[32..36].copy_from_slice(&header_crc.to_le_bytes());
-        header[36..40].copy_from_slice(&payload_crc.to_le_bytes());
-
-        let raw_len = BATCH_HEADER_LEN + payload_len + BATCH_TRAILER_LEN;
-        let total_aligned_len = raw_len.next_multiple_of(SECTOR_SIZE);
-        let padding_len = total_aligned_len - raw_len;
-
-        Ok(Self { header, subheaders, record_lens, groups, padding_len, total_aligned_len })
+        let mut payload_len = 0usize;
+        let mut payload_crc = 0u32;
+        encode_group_refs(&groups, &mut subheaders, &mut record_lens, &mut payload_len, &mut payload_crc)?;
+        finish_commit(
+            CommitHeaderSpec {
+                shard_id,
+                batch_id,
+                flags,
+                count_field: group_count,
+                payload_len,
+                payload_crc,
+            },
+            CommitParts { sub_batch_headers: Vec::new(), subheaders, record_lens, groups },
+        )
     }
 
-    /// Returns the total aligned on-disk byte footprint of this batch (multiple of 512 bytes).
+    /// Encodes multiple shard sub-batches into ONE physical `FLAG_COALESCED` WAL commit so a
+    /// torn `pwritev` can never leave a later valid sub-batch after an unwritten earlier sector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `sub_batches` is empty, flags are invalid, or
+    /// payload/counts overflow `u32`.
+    pub fn encode_coalesced(sub_batches: Vec<CoalescedSubBatch<'a>>) -> io::Result<Self> {
+        if sub_batches.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty coalesced WAL commit"));
+        }
+        let sub_count = u32::try_from(sub_batches.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many coalesced sub-batches"))?;
+        let total_groups: usize = sub_batches.iter().map(|s| s.groups.len()).sum();
+        let total_records: usize =
+            sub_batches.iter().flat_map(|s| s.groups.iter()).map(|g| g.records.len()).sum();
+        let mut sub_batch_headers = Vec::with_capacity(sub_batches.len());
+        let mut subheaders = Vec::with_capacity(total_groups);
+        let mut record_lens = Vec::with_capacity(total_records);
+        let mut flat_groups = Vec::with_capacity(total_groups);
+        let mut payload_len = 0usize;
+        let mut payload_crc = 0u32;
+
+        for sb in sub_batches {
+            if sb.flags & !(WAL_KNOWN_FLAGS & !FLAG_COALESCED) != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "unknown WAL sub-batch flags"));
+            }
+            let gcount = u32::try_from(sb.groups.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many groups in sub-batch"))?;
+            let mut sh = [0u8; SUB_BATCH_HEADER_LEN];
+            sh[0..4].copy_from_slice(&sb.shard_id.0.to_le_bytes());
+            sh[4..12].copy_from_slice(&sb.batch_id.to_le_bytes());
+            sh[12..14].copy_from_slice(&sb.flags.to_le_bytes());
+            sh[16..20].copy_from_slice(&gcount.to_le_bytes());
+            payload_crc = crc32c::crc32c_append(payload_crc, &sh);
+            payload_len = payload_len
+                .checked_add(SUB_BATCH_HEADER_LEN)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WAL payload size overflow"))?;
+            encode_group_refs(
+                &sb.groups,
+                &mut subheaders,
+                &mut record_lens,
+                &mut payload_len,
+                &mut payload_crc,
+            )?;
+            sub_batch_headers.push((sh, sb.groups.len()));
+            flat_groups.extend(sb.groups);
+        }
+
+        finish_commit(
+            CommitHeaderSpec {
+                shard_id: ShardId(u32::MAX),
+                batch_id: 0,
+                flags: FLAG_COALESCED,
+                count_field: sub_count,
+                payload_len,
+                payload_crc,
+            },
+            CommitParts { sub_batch_headers, subheaders, record_lens, groups: flat_groups },
+        )
+    }
+
+    /// Encodes a slice of shard [`PersistBatch`]es as one physical WAL commit (single-shard or
+    /// `FLAG_COALESCED`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::ErrorKind::InvalidInput`] if `batches` is empty or exceeds `u32` limits.
+    pub fn encode_persist_batches(batches: &'a [(ShardId, PersistBatch)]) -> io::Result<Self> {
+        let to_refs = |b: &'a PersistBatch| -> Vec<BatchGroupRef<'a>> {
+            b.groups
+                .iter()
+                .map(|g| BatchGroupRef {
+                    group: g.group,
+                    persist_id: g.persist_id,
+                    replace: g.mode.is_replace(),
+                    removed: false,
+                    records: &g.records,
+                })
+                .collect()
+        };
+        if let [(shard_id, batch)] = batches {
+            return Self::encode(*shard_id, batch.id.0, 0, to_refs(batch));
+        }
+        let subs = batches
+            .iter()
+            .map(|(shard_id, batch)| CoalescedSubBatch {
+                shard_id: *shard_id,
+                batch_id: batch.id.0,
+                flags: 0,
+                groups: to_refs(batch),
+            })
+            .collect();
+        Self::encode_coalesced(subs)
+    }
+
+    /// Returns the total aligned on-disk byte footprint of this physical commit (multiple of 512 B).
     #[must_use]
     pub fn aligned_len(&self) -> usize {
         self.total_aligned_len
     }
 
-    /// Collects zero-copy [`IoSlice`] references over the header, subheaders, lengths, frame
-    /// payloads, and trailing sector padding.
+    /// Collects zero-copy [`IoSlice`] references over sector prefixes, headers, subheaders,
+    /// lengths, frame payloads, trailer, and trailing sector padding.
     #[must_use]
-    pub fn io_slices(&self) -> Vec<IoSlice<'_>> {
-        let cap = 3 + self.subheaders.len() + self.record_lens.len() * 3;
+    pub fn io_slices<'b>(&'b self) -> Vec<IoSlice<'b>> {
+        let cap = self.sector_headers.len() * 2 + 4 + self.subheaders.len() + self.record_lens.len() * 3;
         let mut out = Vec::with_capacity(cap);
-        out.push(IoSlice::new(&self.header));
-        let mut len_idx = 0usize;
-        for (sub, g) in self.subheaders.iter().zip(&self.groups) {
-            out.push(IoSlice::new(sub));
-            for rec in g.records {
-                out.push(IoSlice::new(&self.record_lens[len_idx]));
-                len_idx += 1;
-                if !rec.head().is_empty() {
-                    out.push(IoSlice::new(rec.head()));
+        let mut sec_idx = 0usize;
+        let mut sec_rem = 0usize;
+        let sector_headers = &self.sector_headers;
+        let mut push_stream = |mut slice: &'b [u8]| {
+            while !slice.is_empty() {
+                if sec_rem == 0 {
+                    out.push(IoSlice::new(&sector_headers[sec_idx]));
+                    sec_idx += 1;
+                    sec_rem = SECTOR_PAYLOAD_LEN;
                 }
-                if !rec.tail().is_empty() {
-                    out.push(IoSlice::new(rec.tail()));
+                let take = slice.len().min(sec_rem);
+                out.push(IoSlice::new(&slice[..take]));
+                slice = &slice[take..];
+                sec_rem -= take;
+            }
+        };
+
+        push_stream(&self.header);
+        let mut g_idx = 0usize;
+        let mut len_idx = 0usize;
+        let mut push_groups = |count: usize, push: &mut dyn FnMut(&'b [u8])| {
+            for _ in 0..count {
+                push(&self.subheaders[g_idx]);
+                let g = &self.groups[g_idx];
+                g_idx += 1;
+                for rec in g.records {
+                    push(&self.record_lens[len_idx]);
+                    len_idx += 1;
+                    if !rec.head().is_empty() {
+                        push(rec.head());
+                    }
+                    if !rec.tail().is_empty() {
+                        push(rec.tail());
+                    }
                 }
             }
+        };
+
+        if self.sub_batch_headers.is_empty() {
+            push_groups(self.groups.len(), &mut push_stream);
+        } else {
+            for (sh, gcount) in &self.sub_batch_headers {
+                push_stream(sh);
+                push_groups(*gcount, &mut push_stream);
+            }
         }
-        out.push(IoSlice::new(&WAL_TRAILER));
+        push_stream(&WAL_TRAILER);
         if self.padding_len > 0 {
-            out.push(IoSlice::new(&ZERO_SECTOR[..self.padding_len]));
+            push_stream(&ZERO_SECTOR[..self.padding_len]);
         }
+        debug_assert_eq!(sec_idx, self.sector_headers.len());
+        debug_assert_eq!(sec_rem, 0);
         out
     }
 }
@@ -239,199 +463,7 @@ pub(crate) struct ScannedGroup {
     pub records: Vec<Bytes>,
 }
 
-fn u16_at(b: &[u8], at: usize) -> u16 {
-    let mut arr = [0u8; 2];
-    arr.copy_from_slice(&b[at..at + 2]);
-    u16::from_le_bytes(arr)
-}
-
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    let mut arr = [0u8; 4];
-    arr.copy_from_slice(&b[at..at + 4]);
-    u32::from_le_bytes(arr)
-}
-
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(&b[at..at + 8]);
-    u64::from_le_bytes(arr)
-}
-
 #[cfg(all(test, not(feature = "shuttle")))]
 pub(crate) fn scan_segment_bytes(bytes: &[u8]) -> io::Result<(Vec<ScannedBatch>, usize, usize)> {
     scan_segment_bytes_with_tail(bytes, true)
-}
-
-fn has_zero_sector(bytes: &[u8], start: usize, end: usize) -> bool {
-    let end = end.min(bytes.len());
-    let mut sec = start.next_multiple_of(SECTOR_SIZE);
-    while sec + SECTOR_SIZE <= end {
-        if bytes[sec..sec + SECTOR_SIZE] == ZERO_SECTOR {
-            return true;
-        }
-        sec += SECTOR_SIZE;
-    }
-    false
-}
-
-fn has_valid_batch_after(bytes: &[u8], after: usize) -> bool {
-    let mut probe = after.next_multiple_of(SECTOR_SIZE);
-    while probe + BATCH_HEADER_LEN <= bytes.len() {
-        let rest = &bytes[probe..];
-        let magic_ok = rest[0..4] == WAL_MAGIC;
-        let version_ok = u16_at(rest, 4) == WAL_VERSION;
-        let hdr_crc_ok = crc32c::crc32c(&rest[0..32]) == u32_at(rest, 32);
-        if magic_ok && version_ok && hdr_crc_ok {
-            let flags = u16_at(rest, 6);
-            let reserved = u32_at(rest, 28);
-            let group_count = u32_at(rest, 20) as usize;
-            let payload_len = u32_at(rest, 24) as usize;
-            let payload_crc = u32_at(rest, 36);
-            if flags & !WAL_KNOWN_FLAGS == 0
-                && reserved == 0
-                && let Some(end) = BATCH_HEADER_LEN.checked_add(payload_len)
-                && let Some(trailer_end) = end.checked_add(BATCH_TRAILER_LEN)
-                && let Some(payload) = rest.get(BATCH_HEADER_LEN..end)
-                && rest.get(end..trailer_end) == Some(&WAL_TRAILER[..])
-                && crc32c::crc32c(payload) == payload_crc
-                && decode_payload(payload, group_count).is_some()
-            {
-                return true;
-            }
-        }
-        probe += SECTOR_SIZE;
-    }
-    false
-}
-
-/// Scans a single WAL segment buffer, stopping cleanly at pre-allocated zero space or a
-/// sector-512 torn tail in the active tail segment, and failing with
-/// [`io::ErrorKind::InvalidData`] on mid-log corruption or corruption in sealed non-tail segments.
-pub(crate) fn scan_segment_bytes_with_tail(
-    bytes: &[u8],
-    is_tail: bool,
-) -> io::Result<(Vec<ScannedBatch>, usize, usize)> {
-    let zero_run = bytes.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
-    let mut batches = Vec::new();
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let rest = &bytes[pos..];
-        let corrupt =
-            || io::Error::new(io::ErrorKind::InvalidData, format!("WAL segment corrupt at byte {pos}"));
-        if rest.len() < BATCH_HEADER_LEN {
-            if is_tail || rest.iter().all(|&b| b == 0) {
-                break;
-            }
-            return Err(corrupt());
-        }
-        if rest[0..4] == [0; 4] && zero_run <= pos {
-            break;
-        }
-
-        let magic_ok = rest[0..4] == WAL_MAGIC;
-        let version_ok = u16_at(rest, 4) == WAL_VERSION;
-        let hdr_crc_ok = crc32c::crc32c(&rest[0..32]) == u32_at(rest, 32);
-        if !magic_ok || !version_ok || !hdr_crc_ok {
-            if !is_tail {
-                return Err(corrupt());
-            }
-            let first_sector_zero = rest.get(..SECTOR_SIZE).is_some_and(|s| s == ZERO_SECTOR);
-            if zero_run < pos + BATCH_HEADER_LEN
-                || (first_sector_zero && !has_valid_batch_after(bytes, pos + SECTOR_SIZE))
-            {
-                break;
-            }
-            return Err(corrupt());
-        }
-
-        let flags = u16_at(rest, 6);
-        let reserved = u32_at(rest, 28);
-        if flags & !WAL_KNOWN_FLAGS != 0 || reserved != 0 {
-            return Err(corrupt());
-        }
-        let shard_id = ShardId(u32_at(rest, 8));
-        let batch_id = u64_at(rest, 12);
-        let group_count = u32_at(rest, 20) as usize;
-        let payload_len = u32_at(rest, 24) as usize;
-        let payload_crc = u32_at(rest, 36);
-
-        let Some(end) = BATCH_HEADER_LEN.checked_add(payload_len) else {
-            return Err(corrupt());
-        };
-        let Some(trailer_end) = end.checked_add(BATCH_TRAILER_LEN) else {
-            return Err(corrupt());
-        };
-        let (Some(payload), Some(trailer)) = (rest.get(BATCH_HEADER_LEN..end), rest.get(end..trailer_end))
-        else {
-            if is_tail && !has_valid_batch_after(bytes, pos + SECTOR_SIZE) {
-                break;
-            }
-            return Err(corrupt());
-        };
-        let aligned_end = trailer_end.next_multiple_of(SECTOR_SIZE);
-        if trailer != WAL_TRAILER || crc32c::crc32c(payload) != payload_crc {
-            if !is_tail {
-                return Err(corrupt());
-            }
-            let sector_hole = has_zero_sector(bytes, pos + SECTOR_SIZE, pos + aligned_end);
-            if zero_run < pos + trailer_end
-                || (sector_hole && !has_valid_batch_after(bytes, pos + aligned_end))
-            {
-                break;
-            }
-            return Err(corrupt());
-        }
-
-        let Some(groups) = decode_payload(payload, group_count) else {
-            return Err(corrupt());
-        };
-        batches.push(ScannedBatch { flags, shard_id, batch_id, groups });
-
-        if pos.saturating_add(aligned_end) >= bytes.len() {
-            pos = bytes.len().min(pos + aligned_end);
-            break;
-        }
-        pos += aligned_end;
-    }
-
-    Ok((batches, pos, zero_run))
-}
-
-fn decode_payload(payload: &[u8], group_count: usize) -> Option<Vec<ScannedGroup>> {
-    let mut pos = 0usize;
-    let mut groups = Vec::with_capacity(group_count.min(1024));
-    for _ in 0..group_count {
-        let sub = payload.get(pos..pos.checked_add(GROUP_SUBHEADER_LEN)?)?;
-        pos += GROUP_SUBHEADER_LEN;
-        let group = GroupId(u64_at(sub, 0));
-        let replace = match sub[16] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let removed = match sub[17] {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        if u16_at(sub, 18) != 0 {
-            return None;
-        }
-        let rec_count = u32_at(sub, 20) as usize;
-        let mut records = Vec::with_capacity(rec_count.min(4096));
-        for _ in 0..rec_count {
-            let len_bytes = payload.get(pos..pos.checked_add(4)?)?;
-            pos += 4;
-            let rlen = u32_at(len_bytes, 0) as usize;
-            let rec = payload.get(pos..pos.checked_add(rlen)?)?;
-            pos += rlen;
-            records.push(Bytes::copy_from_slice(rec));
-        }
-        groups.push(ScannedGroup { group, replace, removed, records });
-    }
-    if pos != payload.len() {
-        return None;
-    }
-    Some(groups)
 }

@@ -149,8 +149,10 @@ impl<B: WalBackend> WalWriter<B> {
             let target_len = cfg.segment_size.max(aligned_off);
             if cur_len < target_len {
                 preallocate_zeros(&file, cur_len, target_len)?;
-                file.sync_all()?;
             }
+            // Durability barrier: ensure every recovered batch in the tail segment is durable
+            // on disk before returning recovered pins or allowing segment rotation / GC.
+            file.sync_all()?;
             (last_seq, file, aligned_off)
         } else {
             let seq = 0u64;
@@ -218,32 +220,14 @@ impl<B: WalBackend> WalWriter<B> {
         if batches.iter().any(|(_, b)| self.batch_has_tombstone(b)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "tombstoned group in WAL batch"));
         }
-        let mut encoded = Vec::with_capacity(batches.len());
-        let mut total_aligned = 0usize;
-        for (shard_id, batch) in batches {
-            let refs: Vec<BatchGroupRef<'_>> = batch
-                .groups
-                .iter()
-                .map(|g| BatchGroupRef {
-                    group: g.group,
-                    persist_id: g.persist_id,
-                    replace: g.mode.is_replace(),
-                    removed: false,
-                    records: &g.records,
-                })
-                .collect();
-            let enc = EncodedBatch::encode(*shard_id, batch.id.0, 0, refs)?;
-            total_aligned = total_aligned
-                .checked_add(enc.aligned_len())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "coalesced WAL batch overflow"))?;
-            encoded.push(enc);
-        }
+        let enc = EncodedBatch::encode_persist_batches(batches)?;
+        let total_aligned = enc.aligned_len();
 
         if self.head_offset > 0 && self.head_offset + (total_aligned as u64) > self.cfg.segment_size {
             self.rotate_segment(self.cfg.segment_size.max(total_aligned as u64))?;
         }
 
-        let slices: Vec<IoSlice<'_>> = encoded.iter().flat_map(EncodedBatch::io_slices).collect();
+        let slices = enc.io_slices();
         let written = self.write_slices_and_sync(&slices)?;
         self.head_offset += written as u64;
         self.batches_submitted += batches.len() as u64;
@@ -339,8 +323,8 @@ impl<B: WalBackend> WalWriter<B> {
                 }
                 self.relocate_pinned_groups(&pinned)?;
             }
-            let _ = self.segments.pop_front();
             fs::remove_file(self.cfg.dir.join(segment_file_name(oldest_seq)))?;
+            let _ = self.segments.pop_front();
             sync_dir(&self.cfg.dir)?;
             self.segments_deleted += 1;
         }
