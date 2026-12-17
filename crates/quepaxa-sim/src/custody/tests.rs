@@ -103,6 +103,7 @@ fn decided_record(slot: u64, value: Bytes) -> Bytes {
 fn compacted_record(through: u64) -> Bytes {
     let mut body = Vec::new();
     body.put_u64_le(through);
+    body.put_u8(1); // was_member
     put_value(&mut body, &[]);
     seal(5, &body)
 }

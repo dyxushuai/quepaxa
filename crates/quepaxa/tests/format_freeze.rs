@@ -324,13 +324,14 @@ fn wire_v5_critical_sub_flag_accepted_on_known_kind_rejected_on_unknown() {
 
 #[test]
 fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
-    // Golden Incarnation(1) matches startup Action::Persist byte-for-byte.
+    // Bootstrap persists Genesis + golden Incarnation(1) byte-for-byte.
     let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let startup = drain(&mut r);
     let Action::Persist { id, records, .. } = &startup[0] else { panic!("expected Persist") };
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].to_bytes().as_ref(), durable_record(4, 0, 1, &1u64.to_le_bytes(), None).as_slice());
-    let mut disk = vec![records[0].to_bytes()];
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].head()[8], 8, "KIND_GENESIS");
+    assert_eq!(records[1].to_bytes().as_ref(), durable_record(4, 0, 1, &1u64.to_le_bytes(), None).as_slice());
+    let mut disk = vec![records[0].to_bytes(), records[1].to_bytes()];
     r.handle(T0, Input::Persisted(*id)).unwrap();
     drain(&mut r);
 
@@ -365,7 +366,7 @@ fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
     }
     assert!(two_seg_decided.is_some(), "expected 2-segment Record::Decided");
 
-    // Compact emits 2-segment Record::Compacted (head=25 B, tail == core_state).
+    // Compact emits 2-segment Record::Compacted (head=26 B, tail == core_state).
     let cs = r.core_state();
     assert_eq!(cs[0], 7, "CoreState v7");
     assert_eq!(cs[1], 0);
@@ -378,7 +379,7 @@ fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
         panic!("expected replace Persist")
     };
     let compacted_frame = compact_recs.last().unwrap();
-    assert_eq!(compacted_frame.head().len(), 25, "Record::Compacted head must be 25 B");
+    assert_eq!(compacted_frame.head().len(), 26, "Record::Compacted head must be 26 B");
     assert_eq!(compacted_frame.head()[8], 5, "KIND_COMPACTED");
     assert_eq!(compacted_frame.tail(), cs.as_ref());
 
@@ -415,11 +416,12 @@ fn durable_v4_golden_fixtures_two_segment_frames_and_rejections() {
     let mut ext_inc_body = 1u64.to_le_bytes().to_vec();
     ext_inc_body.extend_from_slice(b"minor-trailing");
     let ext_inc = Bytes::from(durable_record(4, DURABLE_FLAG_HAS_EXT, 1, &ext_inc_body, Some(b"ext")));
-    let restarted = Replica::new(config(&[0]), [ext_inc], T0).unwrap();
+    let restarted = Replica::new(config(&[0]), [disk[0].clone(), ext_inc], T0).unwrap();
     assert_eq!(restarted.incarnation(), 2);
 
     // Replay golden Durable v4 Compacted record.
     let mut comp_body = 0u64.to_le_bytes().to_vec();
+    comp_body.push(1); // was_member
     comp_body.extend_from_slice(&(cs.len() as u32).to_le_bytes());
     comp_body.extend_from_slice(&cs);
     let golden_comp = Bytes::from(durable_record(4, 0, 5, &comp_body, None));
@@ -471,17 +473,17 @@ fn core_state_v7_and_frozen_golden_binary_fixtures() {
 
     let dur_inc = durable_record(4, 0, 1, &1u64.to_le_bytes(), None);
     assert_eq!(dur_inc.as_slice(), golden_durable, "Durable v4 golden bytes drifted");
-    let restarted = Replica::new(
-        config(&[0]),
-        [Bytes::from_static(include_bytes!("golden/durable_v4_incarnation.bin"))],
-        T0,
-    )
-    .unwrap();
-    assert_eq!(restarted.incarnation(), 2);
 
     let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let mut disk = Vec::new();
     settle(&mut r, &mut disk);
+    let restarted = Replica::new(
+        config(&[0]),
+        [disk[0].clone(), Bytes::from_static(include_bytes!("golden/durable_v4_incarnation.bin"))],
+        T0,
+    )
+    .unwrap();
+    assert_eq!(restarted.incarnation(), 2);
     r.propose(T0, Bytes::from_static(b"golden-core-state")).unwrap();
     settle(&mut r, &mut disk);
     let cs = r.core_state();

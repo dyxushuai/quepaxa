@@ -13,17 +13,29 @@ use crate::batch::DataId;
 use crate::content::{PinError, Store};
 use crate::core_state::CoreState;
 use crate::dedup::Dedup;
-use crate::durable::Record;
+use crate::durable::{GenesisMeta, Record};
 use crate::frame::Frame;
 use crate::replica::reservation::Reservation;
 use crate::schedule::Schedule;
-use crate::types::{MAX_SLOT, MAX_STEP, NodeId, Slot};
+use crate::types::{MAX_NEXT_SLOT, MAX_SLOT, MAX_STEP, NodeId, Slot};
+
+/// Builds the canonical immutable [`GenesisMeta`] for `cfg`.
+pub(in crate::replica) fn genesis_meta(cfg: &Config) -> GenesisMeta {
+    GenesisMeta {
+        replica_id: cfg.id,
+        cluster_id: cfg.cluster_id,
+        max_batch_bytes: cfg.max_batch_bytes,
+        max_message_bytes: cfg.max_message_bytes,
+        leaders: cfg.leaders(),
+    }
+}
 
 /// Durable state recovered by [`LogState::recover`], ready for [`Replica`](crate::Replica) startup.
 pub(in crate::replica) struct RecoveredLog {
     pub(in crate::replica) log_state: LogState,
     pub(in crate::replica) content: Store,
     pub(in crate::replica) incarnation: u64,
+    pub(in crate::replica) saw_genesis: bool,
     pub(in crate::replica) reservation: Reservation,
     pub(in crate::replica) missing_decided: Vec<Slot>,
     pub(in crate::replica) started_slots: Vec<Slot>,
@@ -32,7 +44,7 @@ pub(in crate::replica) struct RecoveredLog {
 /// Core state covering every slot through `through`, if `bytes` is valid.
 fn decode_state(through: Slot, bytes: &Bytes, members: &[NodeId], cluster_id: [u8; 16]) -> Option<CoreState> {
     let state = CoreState::decode(bytes, members, cluster_id).ok()?;
-    (through.0.checked_add(1) == Some(state.next) && state.next <= MAX_SLOT).then_some(state)
+    (through.0.checked_add(1) == Some(state.next) && state.next <= MAX_NEXT_SLOT).then_some(state)
 }
 
 fn check_state(
@@ -54,6 +66,10 @@ impl LogState {
         cfg: &Config,
         durable: impl IntoIterator<Item = Bytes>,
     ) -> Result<RecoveredLog, Error> {
+        let expected_genesis = genesis_meta(cfg);
+        let mut saw_any = false;
+        let mut genesis: Option<GenesisMeta> = None;
+        let mut persisted_was_member = false;
         let mut incarnation = 1u64;
         let mut registers = BTreeMap::new();
         let mut log = BTreeMap::new();
@@ -63,6 +79,7 @@ impl LogState {
         let mut content = Store::new(cfg.content_cache_cap());
 
         for (index, bytes) in durable.into_iter().enumerate() {
+            saw_any = true;
             match Record::decode(&bytes).map_err(|_| Error::CorruptRecord { index })? {
                 Record::Incarnation(n) => {
                     let next = n.checked_add(1).ok_or(Error::CorruptRecord { index })?;
@@ -77,6 +94,7 @@ impl LogState {
                     for p in [&reg.first, &reg.agg, &reg.prev_agg].into_iter().flatten() {
                         content.pin_refs(&p.value, slot).map_err(|_| Error::CorruptRecord { index })?;
                     }
+                    persisted_was_member = true;
                     registers.insert(slot, reg);
                 }
                 Record::Reservation { through } => reservation = reservation.max(Some((through.0, index))),
@@ -92,15 +110,34 @@ impl LogState {
                     log.insert(slot, Decision::new(proposal));
                     decided_at.insert(slot, index);
                 }
-                Record::Compacted { through, core_state } => {
+                Record::Compacted { through, was_member, core_state } => {
                     let state = decode_state(through, &core_state, &cfg.members, cfg.cluster_id)
                         .ok_or(Error::CorruptRecord { index })?;
+                    persisted_was_member |= was_member;
                     if snapshot.as_ref().is_none_or(|(s, _)| s.next < state.next) {
                         snapshot = Some((state, core_state));
                     }
                 }
                 Record::Data { id, bytes } => content.restore(id, bytes),
+                Record::Genesis(meta) => {
+                    if genesis.as_ref().is_some_and(|prev| prev != &meta) {
+                        return Err(Error::CorruptRecord { index });
+                    }
+                    if meta != expected_genesis {
+                        let err = if meta.differs_only_in_leader_order(&expected_genesis) {
+                            ConfigError::LeaderOrderMismatch
+                        } else {
+                            ConfigError::GenesisConfigMismatch
+                        };
+                        return Err(Error::InvalidConfig(err));
+                    }
+                    genesis = Some(meta);
+                }
             }
+        }
+
+        if saw_any && genesis.is_none() {
+            return Err(Error::CorruptRecord { index: 0 });
         }
 
         // A checkpoint built under another leader order would disagree on who leads.
@@ -140,7 +177,10 @@ impl LogState {
         let schedule = snapshot
             .as_ref()
             .map_or_else(|| Schedule::with_order(cfg.leaders()), |(s, _)| s.schedule.clone());
-        let was_member = cfg.members.contains(&cfg.id) || schedule.knows(cfg.id) || !registers.is_empty();
+        let was_member = persisted_was_member
+            || cfg.members.contains(&cfg.id)
+            || schedule.knows(cfg.id)
+            || !registers.is_empty();
         let dedup = snapshot.map_or_else(Dedup::default, |(s, _)| s.dedup);
         let started_slots = registers.keys().copied().collect();
 
@@ -155,7 +195,15 @@ impl LogState {
             decided_steps: Default::default(),
         };
 
-        Ok(RecoveredLog { log_state, content, incarnation, reservation, missing_decided, started_slots })
+        Ok(RecoveredLog {
+            log_state,
+            content,
+            incarnation,
+            saw_genesis: genesis.is_some(),
+            reservation,
+            missing_decided,
+            started_slots,
+        })
     }
 
     pub(in crate::replica) fn core_state(&self, cluster_id: [u8; 16], leaders: Vec<NodeId>) -> Bytes {
@@ -255,16 +303,21 @@ impl LogState {
     /// Encodes a full checkpoint replacing every record below the snapshot floor.
     pub(in crate::replica) fn checkpoint_records<'a>(
         &self,
+        genesis: GenesisMeta,
         incarnation: u64,
         reservation: Option<u64>,
         referenced: impl Iterator<Item = (DataId, &'a Bytes)>,
     ) -> Vec<Frame> {
-        let mut records = alloc::vec![Record::Incarnation(incarnation).encode()];
+        let mut records =
+            alloc::vec![Record::Genesis(genesis).encode(), Record::Incarnation(incarnation).encode(),];
         if let Some(t) = reservation {
             records.push(Record::Reservation { through: Slot(t) }.encode());
         }
         if let Some((through, state)) = self.watermarks.floor.compacted_record() {
-            records.push(Record::Compacted { through, core_state: state.clone() }.encode());
+            records.push(
+                Record::Compacted { through, was_member: self.was_member, core_state: state.clone() }
+                    .encode(),
+            );
         }
         // Content ahead of the registers and decisions that reference it (promise 1).
         records.extend(referenced.map(|(id, bytes)| Record::Data { id, bytes: bytes.clone() }.encode()));

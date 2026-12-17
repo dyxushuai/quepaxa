@@ -51,11 +51,12 @@ fn recover_new_cluster_resets_schedule_preserves_dedup_and_persists_replace() {
     let persisted = match actions.pop().unwrap() {
         Action::Persist { id: PersistId(0), records, then, mode } if mode.is_replace() => {
             assert!(then.is_empty());
-            assert_eq!(records.len(), 2);
-            assert_eq!(Record::decode(&records[0].to_bytes()).unwrap(), Record::Incarnation(1));
+            assert_eq!(records.len(), 3);
+            assert_eq!(Record::decode(&records[0].to_bytes()).unwrap(), Record::Genesis(genesis_meta(&cfg)));
+            assert_eq!(Record::decode(&records[1].to_bytes()).unwrap(), Record::Incarnation(1));
             assert!(matches!(
-                Record::decode(&records[1].to_bytes()).unwrap(),
-                Record::Compacted { through: Slot(4), .. }
+                Record::decode(&records[2].to_bytes()).unwrap(),
+                Record::Compacted { through: Slot(4), was_member: true, .. }
             ));
             records.into_iter().map(Frame::into_bytes).collect::<Vec<_>>()
         }
@@ -97,7 +98,7 @@ fn recover_new_cluster_rejects_invalid_inputs() {
         Error::InvalidCoreState
     );
     assert_eq!(
-        Replica::recover_new_cluster(good_cfg.clone(), Slot(MAX_SLOT), old_cs, Timestamp(0)).unwrap_err(),
+        Replica::recover_new_cluster(good_cfg.clone(), Slot(MAX_SLOT + 1), old_cs, Timestamp(0)).unwrap_err(),
         Error::InvalidCoreState
     );
     assert_eq!(
@@ -190,7 +191,8 @@ fn recover_new_cluster_reused_node_id_advances_incarnation_past_old_dedup() {
         panic!("expected Persist");
     };
     assert!(then.is_empty());
-    assert_eq!(Record::decode(&records[0].to_bytes()).unwrap(), Record::Incarnation(6));
+    assert!(matches!(Record::decode(&records[0].to_bytes()).unwrap(), Record::Genesis(_)));
+    assert_eq!(Record::decode(&records[1].to_bytes()).unwrap(), Record::Incarnation(6));
     r.handle_timeout(Timestamp(10)).unwrap();
     r.poll_actions(&mut actions);
     assert!(actions.is_empty());
@@ -240,6 +242,7 @@ fn from_parts_seeds_peer_incarnations_and_initial_in_flight_slots_metric() {
         log_state,
         Store::new(cfg.content_cache_cap()),
         1,
+        false,
         Reservation::recovered(None).unwrap(),
         1,
         StartupKind::Fresh,

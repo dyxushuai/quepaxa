@@ -62,17 +62,21 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
     let mut cfg = Config::new([3; 16], NodeId(0), members.clone(), [9; 32]);
     let base_reg = Register { step: MAX_STEP, first: None, agg: None, prev_agg: None };
 
+    let genesis = |c: &Config| Record::Genesis(super::log_state::genesis_meta(c)).encode().into_bytes();
     assert!(
         LogState::recover(
             &cfg,
-            [Record::Recorder { slot: Slot(0), reg: base_reg.clone() }.encode().into_bytes()]
+            [genesis(&cfg), Record::Recorder { slot: Slot(0), reg: base_reg.clone() }.encode().into_bytes()]
         )
         .is_ok()
     );
     assert!(
         LogState::recover(
             &cfg,
-            [Record::Recorder { slot: Slot(MAX_SLOT), reg: Register::default() }.encode().into_bytes()]
+            [
+                genesis(&cfg),
+                Record::Recorder { slot: Slot(MAX_SLOT), reg: Register::default() }.encode().into_bytes()
+            ]
         )
         .is_ok()
     );
@@ -84,12 +88,15 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
         Record::Decided { slot: Slot(MAX_SLOT + 1), proposal: proposal(1, 0, 1) },
         Record::Decided { slot: Slot(MAX_SLOT + 2), proposal: proposal(1, 0, 1) },
     ] {
-        assert!(LogState::recover(&cfg, [bad.encode().into_bytes()]).is_err());
+        assert!(LogState::recover(&cfg, [genesis(&cfg), bad.encode().into_bytes()]).is_err());
     }
     assert!(
         LogState::recover(
             &cfg,
-            [Record::Decided { slot: Slot(MAX_SLOT), proposal: proposal(1, 0, 1) }.encode().into_bytes()]
+            [
+                genesis(&cfg),
+                Record::Decided { slot: Slot(MAX_SLOT), proposal: proposal(1, 0, 1) }.encode().into_bytes()
+            ]
         )
         .is_ok()
     );
@@ -105,11 +112,12 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
             dedup: Dedup::default(),
         }
         .encode();
-        Record::Compacted { through: Slot(next - 1), core_state: cs }.encode().into_bytes()
+        Record::Compacted { through: Slot(next - 1), was_member: false, core_state: cs }.encode().into_bytes()
     };
     let rec_desc = LogState::recover(
         &cfg,
         [
+            genesis(&cfg),
             snap(10, good_leaders.clone(), members.clone()),
             snap(5, bad_leaders.clone(), members.clone()),
             snap(10, bad_leaders.clone(), members.clone()),
@@ -120,7 +128,11 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
 
     let rec_asc = LogState::recover(
         &cfg,
-        [snap(5, bad_leaders, members.clone()), snap(10, good_leaders.clone(), members.clone())],
+        [
+            genesis(&cfg),
+            snap(5, bad_leaders, members.clone()),
+            snap(10, good_leaders.clone(), members.clone()),
+        ],
     )
     .expect("strictly newer snapshot replaces older one");
     assert_eq!(rec_asc.log_state.floor(), 10);
@@ -133,6 +145,7 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
     joined_sched.reconfigure(Slot(0), 0, vec![NodeId(0), NodeId(1), NodeId(9)]);
     let joined_snap = Record::Compacted {
         through: Slot(69),
+        was_member: false,
         core_state: CoreState {
             cluster_id: cfg.cluster_id,
             next: 70,
@@ -144,11 +157,11 @@ fn replay_recover_validates_bounds_snapshot_order_and_was_member() {
     }
     .encode()
     .into_bytes();
-    let outside_in_sched = LogState::recover(&cfg, [joined_snap]).unwrap();
+    let outside_in_sched = LogState::recover(&cfg, [genesis(&cfg), joined_snap]).unwrap();
     assert!(outside_in_sched.log_state.was_member());
 
     let reg_rec = Record::Recorder { slot: Slot(0), reg: Register::default() }.encode().into_bytes();
-    let outside_with_reg = LogState::recover(&cfg, [reg_rec]).unwrap();
+    let outside_with_reg = LogState::recover(&cfg, [genesis(&cfg), reg_rec]).unwrap();
     assert!(outside_with_reg.log_state.was_member());
 }
 

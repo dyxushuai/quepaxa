@@ -10,6 +10,9 @@ use crate::types::NodeId;
 
 /// Envelope and proposal framing budget on top of the values a message carries.
 const MESSAGE_OVERHEAD: u64 = 1024;
+/// Maximum `max_batch_bytes` so a 3-value `Record::Recorder` body (`12 + 3 * (33 + v)`)
+/// always fits in Durable v4's `u32` `body_len`.
+const MAX_BATCH_BYTES: u32 = (u32::MAX - 111) / 3;
 
 #[inline]
 fn fits_u64_ns(d: Duration) -> bool {
@@ -366,6 +369,7 @@ impl Config {
         let checks = [
             // Room for at least one entry's framing (an empty barrier entry is 29 bytes).
             (self.max_batch_bytes >= 64, ConfigError::BatchTooSmall),
+            (self.max_batch_bytes <= MAX_BATCH_BYTES, ConfigError::BatchTooLarge),
             (
                 u64::from(self.max_message_bytes) >= 2 * u64::from(self.max_batch_bytes) + MESSAGE_OVERHEAD,
                 ConfigError::MessageTooSmall,

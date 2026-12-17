@@ -176,36 +176,31 @@ fn decisions_are_learned_up_to_the_last_valid_slot() {
 }
 
 #[test]
-fn restart_rejects_a_decision_beyond_the_last_valid_slot() {
-    let cfg = || Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+fn restart_rejects_out_of_range_slot_reservation_and_incarnation() {
+    let c = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+    let g = Record::Genesis(super::log_state::genesis_meta(&c)).encode().into_bytes();
     let decided =
         |slot| Record::Decided { slot: Slot(slot), proposal: proposal(1, 1, 0) }.encode().into_bytes();
-    assert!(Replica::new(cfg(), [decided(MAX_SLOT)], Timestamp(0)).is_ok());
-    assert_eq!(
-        Replica::new(cfg(), [decided(MAX_SLOT + 1)], Timestamp(0)).err(),
-        Some(Error::CorruptRecord { index: 0 })
-    );
-}
-
-#[test]
-fn restart_rejects_a_reservation_through_the_last_slot() {
-    let cfg = || Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     let reserved = |through| Record::Reservation { through: Slot(through) }.encode().into_bytes();
-    assert!(Replica::new(cfg(), [reserved(u64::MAX - 1)], Timestamp(0)).is_ok());
+    let inc = |n| Record::Incarnation(n).encode().into_bytes();
+    assert!(Replica::new(c.clone(), [g.clone(), decided(MAX_SLOT)], Timestamp(0)).is_ok());
     assert_eq!(
-        Replica::new(cfg(), [reserved(40), reserved(u64::MAX), reserved(41)], Timestamp(0)).err(),
+        Replica::new(c.clone(), [g.clone(), decided(MAX_SLOT + 1)], Timestamp(0)).err(),
         Some(Error::CorruptRecord { index: 1 })
     );
-}
-
-#[test]
-fn restart_rejects_the_last_incarnation() {
-    let cfg = || Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
-    let inc = |n| Record::Incarnation(n).encode().into_bytes();
-    assert_eq!(Replica::new(cfg(), [inc(u64::MAX - 1)], Timestamp(0)).map(|r| r.incarnation()), Ok(u64::MAX));
+    assert!(Replica::new(c.clone(), [g.clone(), reserved(u64::MAX - 1)], Timestamp(0)).is_ok());
     assert_eq!(
-        Replica::new(cfg(), [inc(4), inc(u64::MAX), inc(5)], Timestamp(0)).err(),
-        Some(Error::CorruptRecord { index: 1 })
+        Replica::new(c.clone(), [g.clone(), reserved(40), reserved(u64::MAX), reserved(41)], Timestamp(0))
+            .err(),
+        Some(Error::CorruptRecord { index: 2 })
+    );
+    assert_eq!(
+        Replica::new(c.clone(), [g.clone(), inc(u64::MAX - 1)], Timestamp(0)).map(|r| r.incarnation()),
+        Ok(u64::MAX)
+    );
+    assert_eq!(
+        Replica::new(c, [g, inc(4), inc(u64::MAX), inc(5)], Timestamp(0)).err(),
+        Some(Error::CorruptRecord { index: 2 })
     );
 }
 
@@ -222,9 +217,9 @@ fn snapshots_may_cover_slots_up_to_the_last_valid_one() {
         }
         .encode()
     };
-    assert_eq!(replica().install_snapshot(Timestamp(1), Slot(MAX_SLOT - 1), state(MAX_SLOT)), Ok(true));
+    assert_eq!(replica().install_snapshot(Timestamp(1), Slot(MAX_SLOT), state(MAX_SLOT + 1)), Ok(true));
     assert_eq!(
-        replica().install_snapshot(Timestamp(1), Slot(MAX_SLOT), state(MAX_SLOT + 1)),
+        replica().install_snapshot(Timestamp(1), Slot(MAX_SLOT + 1), state(MAX_SLOT + 2)),
         Err(Error::InvalidCoreState)
     );
 }
@@ -960,7 +955,8 @@ fn a_recorded_slot_raises_the_mark_before_its_register_is_durable() {
 
 #[test]
 fn the_mark_survives_register_removal_compaction_and_restart() {
-    let mut r = replica();
+    let cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
+    let mut r = Replica::bootstrap(cfg.clone(), Timestamp(0)).unwrap();
     let mut records = Vec::new();
     persist_all(&mut r, &mut records);
     for slot in 0..3 {
@@ -980,7 +976,6 @@ fn the_mark_survives_register_removal_compaction_and_restart() {
     assert_eq!(r.log_state.register_count(), 0, "registers go once their decisions are durable");
     assert_eq!(mark(&mut r), 3);
     // Restarted from what was durable.
-    let cfg = Config::new([3; 16], NodeId(0), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     let mut restarted = Replica::new(cfg, records.clone(), Timestamp(2)).unwrap();
     // Nothing is sent before the new incarnation is durable.
     persist_all(&mut restarted, &mut Vec::new());

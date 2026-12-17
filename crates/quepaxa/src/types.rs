@@ -19,6 +19,10 @@ pub(crate) const MAX_STEP: Step = u32::MAX - 16;
 /// Slots past this are rejected so slot arithmetic (window, reservations) cannot overflow.
 pub(crate) const MAX_SLOT: u64 = u64::MAX - (1 << 32);
 
+/// First exclusive slot index past [`MAX_SLOT`]: a snapshot covering `0..=MAX_SLOT` has
+/// `next == MAX_NEXT_SLOT`.
+pub(crate) const MAX_NEXT_SLOT: u64 = MAX_SLOT + 1;
+
 /// Reads use the upper half of the id space so logged entries stay contiguous for dedup.
 pub(crate) const READ_ID_BASE: u64 = 1 << 63;
 

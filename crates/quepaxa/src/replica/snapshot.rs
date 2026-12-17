@@ -189,6 +189,7 @@ impl Replica {
     /// Rewrites the durable state from scratch: everything recovery needs, nothing below the floor.
     fn checkpoint(&mut self) {
         let records = self.log_state.checkpoint_records(
+            super::log_state::genesis_meta(self.cfg.as_config()),
             self.incarnation,
             self.reservation.checkpoint(),
             self.custody.referenced(),
