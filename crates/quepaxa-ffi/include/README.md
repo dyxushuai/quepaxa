@@ -1,10 +1,10 @@
 # include
 
 ## Overview
-Generated C/C++ header (`QUEPAXA_H`) declaring the stable QuePaxa C ABI v1.2 surface (43 exported symbols) produced by `cbindgen` from `crates/quepaxa-ffi` (configured by `../cbindgen.toml`).
+Generated C/C++ header (`QUEPAXA_H`) declaring the stable QuePaxa C ABI v2.0 surface (43 exported symbols) produced by `cbindgen` from `crates/quepaxa-ffi` (configured by `../cbindgen.toml`).
 
 ## Interface
-- Versioning & status macros: `[quepaxa.h:QPX_ABI_VERSION_MAJOR]` (`1`), `[quepaxa.h:QPX_ABI_VERSION_MINOR]` (`2`), `[quepaxa.h:QPX_OK]`..`[quepaxa.h:QPX_IGNORED]` (`0..3`), and `[quepaxa.h:QPX_ERR_INVALID_ARGUMENT]`..`[quepaxa.h:QPX_ERR_POISONED]` (`-1..-12`, `-100`, `-101`).
+- Versioning & status macros: `[quepaxa.h:QPX_ABI_VERSION_MAJOR]` (`2`), `[quepaxa.h:QPX_ABI_VERSION_MINOR]` (`0`), `[quepaxa.h:QPX_OK]`..`[quepaxa.h:QPX_IGNORED]` (`0..3`), and `[quepaxa.h:QPX_ERR_INVALID_ARGUMENT]`..`[quepaxa.h:QPX_ERR_POISONED]` (`-1..-12`, `-100`, `-101`).
 - Action, flag, & outbound class macros: `[quepaxa.h:QPX_ACTION_PERSIST]`..`[quepaxa.h:QPX_ACTION_UNKNOWN]` (`1..10`), `[quepaxa.h:QPX_PERSIST_REPLACE]` (`1`), `[quepaxa.h:QPX_DROP_FENCED]`..`[quepaxa.h:QPX_DROP_UNRESOLVED]` (`1..3`), `[quepaxa.h:QPX_OUTBOUND_CONTROL]`..`[quepaxa.h:QPX_OUTBOUND_BULK]` (`1..3`).
 - Configuration & metric macros: `[quepaxa.h:QPX_CONFIG_MAX_BATCH_BYTES]`..`[quepaxa.h:QPX_CONFIG_MAX_OUTSTANDING_BYTES]` (`1..15`, `17`) and `[quepaxa.h:QPX_METRIC_MESSAGES_REJECTED]`..`[quepaxa.h:QPX_METRIC_FORWARD_RESENT_BYTES]` (`1..25`).
 - Opaque handles & C structs: `[quepaxa.h:qpx_config]`, `[quepaxa.h:qpx_replica]`, `[quepaxa.h:qpx_bytes]`, `[quepaxa.h:qpx_action]`, `[quepaxa.h:qpx_entry]`, `[quepaxa.h:qpx_packet_header]`, `[quepaxa.h:qpx_member_view]`.

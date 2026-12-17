@@ -122,7 +122,7 @@ pub(crate) use status::code;
 
 /// ABI major version: incompatible changes bump it. Starting at 1, minor bumps are
 /// strictly additive and backwards-compatible.
-pub const QPX_ABI_VERSION_MAJOR: u32 = 1;
+pub const QPX_ABI_VERSION_MAJOR: u32 = 2;
 /// ABI minor version: additive, backwards-compatible changes bump it.
 /// 0.2: `qpx_install_snapshot` may return `QPX_IGNORED`.
 /// 0.3: size-aware `qpx_config_init`, `qpx_get_metrics`, `qpx_last_error`, strict draining.
@@ -156,7 +156,11 @@ pub const QPX_ABI_VERSION_MAJOR: u32 = 1;
 /// `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_MAX_OUTSTANDING_BYTES`,
 /// `qpx_packet_header.from_incarnation`, `QPX_ACTION_UNKNOWN`, `QPX_ERR_CONCURRENT_CALL`;
 /// `qpx_storage_failed` drops dead `id` parameter.
-pub const QPX_ABI_VERSION_MINOR: u32 = 2;
+/// 2.0: C ABI 2.0 freeze — breaks 1.x binary layout (`qpx_packet_header` expanded to 48 bytes
+/// with `from_incarnation`; `qpx_storage_failed` drops `id`; `qpx_emitted_index` and
+/// `qpx_core_state` require `qpx_poll` to be drained to `QPX_EMPTY` or return
+/// `QPX_ERR_NOT_DRAINED`; `Error::OutOfRange` maps to `QPX_ERR_INVALID_ARGUMENT`).
+pub const QPX_ABI_VERSION_MINOR: u32 = 0;
 
 /// Success.
 pub const QPX_OK: i32 = 0;
@@ -222,7 +226,13 @@ pub const QPX_ACTION_RETIRED: u32 = 9;
 /// An unknown [`quepaxa::Action`] variant from a newer core release (ABI 1.2).
 pub const QPX_ACTION_UNKNOWN: u32 = 10;
 
-/// `flags` bit of `QPX_ACTION_PERSIST`: replace all earlier records.
+/// `flags` bit of `QPX_ACTION_PERSIST`: atomically replace all earlier durable records.
+///
+/// Ordering contract: the host MUST durably persist its own application snapshot (covering
+/// `through`) BEFORE executing a `QPX_PERSIST_REPLACE` record replacement. Replacing durable
+/// log records first and crashing before the application snapshot is durable loses the prefix
+/// `0..=through`. If replacing records fails, call `qpx_storage_failed` (fencing the replica)
+/// and recover from durable storage without emitting `then` sends.
 pub const QPX_PERSIST_REPLACE: u32 = 1;
 /// `flags` of `QPX_ACTION_DROPPED`: the replica is fenced (outcome unknown).
 pub const QPX_DROP_FENCED: u32 = 1;

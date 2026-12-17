@@ -13,9 +13,8 @@ use crate::{
 pub(crate) fn code(e: Error) -> i32 {
     set_last_error(&e.to_string());
     match e {
-        Error::InvalidConfig(_) | Error::InvalidMembership(_) | Error::OutOfRange(_) => {
-            QPX_ERR_INVALID_CONFIG
-        }
+        Error::InvalidConfig(_) | Error::InvalidMembership(_) => QPX_ERR_INVALID_CONFIG,
+        Error::OutOfRange(_) => QPX_ERR_INVALID_ARGUMENT,
         Error::CorruptRecord { .. } => QPX_ERR_CORRUPT_RECORD,
         Error::Busy => QPX_ERR_BUSY,
         Error::PayloadTooLarge => QPX_ERR_PAYLOAD_TOO_LARGE,

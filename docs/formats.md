@@ -1,12 +1,12 @@
 # QuePaxa 1.0 binary formats
 
-All multi-byte integer fields in **Wire v5**, **Durable v4**, **CoreState v7**, **C ABI 1.2**, and **QWAL v1** are little-endian.
+All multi-byte integer fields in **Wire v5**, **Durable v4**, **CoreState v7**, **C ABI 2.0**, and **QWAL v1** are little-endian.
 This reference describes the exact layouts implemented in the workspace:
 
 - Wire v5 and batch framing: [`crates/quepaxa/src/wire.rs`](../crates/quepaxa/src/wire.rs), [`crates/quepaxa/src/codec.rs`](../crates/quepaxa/src/codec.rs), [`crates/quepaxa/src/codec/io.rs`](../crates/quepaxa/src/codec/io.rs), [`crates/quepaxa/src/batch.rs`](../crates/quepaxa/src/batch.rs), [`crates/quepaxa/src/batch/wire.rs`](../crates/quepaxa/src/batch/wire.rs)
 - Durable v4: [`crates/quepaxa/src/durable.rs`](../crates/quepaxa/src/durable.rs)
 - CoreState v7: [`crates/quepaxa/src/core_state.rs`](../crates/quepaxa/src/core_state.rs), [`crates/quepaxa/src/schedule.rs`](../crates/quepaxa/src/schedule.rs), [`crates/quepaxa/src/dedup.rs`](../crates/quepaxa/src/dedup.rs)
-- C ABI 1.2 header: [`crates/quepaxa-ffi/include/quepaxa.h`](../crates/quepaxa-ffi/include/quepaxa.h)
+- C ABI 2.0 header: [`crates/quepaxa-ffi/include/quepaxa.h`](../crates/quepaxa-ffi/include/quepaxa.h)
 - Golden compatibility fixtures: [`crates/quepaxa/tests/format_freeze.rs`](../crates/quepaxa/tests/format_freeze.rs)
 - Host WAL (`QWAL` v1 and `tombstones.bin`): [`examples/kv-tokio/src/wal/format.rs`](../examples/kv-tokio/src/wal/format.rs), [`examples/kv-tokio/src/wal/tombstones.rs`](../examples/kv-tokio/src/wal/tombstones.rs)
 - Host multi-group snapshots (`QMSN` / `QRNG` v3) & genesis manifest (`QGEN` v1): [`examples/kv-tokio/src/multi_apply.rs`](../examples/kv-tokio/src/multi_apply.rs), [`examples/kv-tokio/src/multi_node/io_offload.rs`](../examples/kv-tokio/src/multi_node/io_offload.rs), [`examples/kv-tokio/src/multi_node/recovery.rs`](../examples/kv-tokio/src/multi_node/recovery.rs), [`examples/kv-tokio/src/storage.rs`](../examples/kv-tokio/src/storage.rs)

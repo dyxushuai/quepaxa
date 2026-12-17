@@ -114,9 +114,9 @@ static void drain(qpx_replica **r, int i, uint64_t now_ns) {
 }
 
 int main(void) {
-  assert(QPX_ABI_VERSION_MAJOR == 1 && QPX_ABI_VERSION_MINOR == 2);
+  assert(QPX_ABI_VERSION_MAJOR == 2 && QPX_ABI_VERSION_MINOR == 0);
   uint32_t abi = qpx_abi_version();
-  assert(abi == 0x00010002u);
+  assert(abi == 0x00020000u);
   assert(abi == ((QPX_ABI_VERSION_MAJOR << 16) | QPX_ABI_VERSION_MINOR));
   (void)abi;
   uint32_t members[N] = {0, 1, 2};

@@ -123,7 +123,7 @@ for full tables, multi-shard `io_uring` WAL scaling (`165k–169k commits/s`), a
 | Failover | No lease or elections; quorum hedging | Leader lease (`election_timeout_max`) + elections |
 | Write path | Adaptive slot pipeline; indirect `Data` above 1 KiB | Single-leader `StreamAppend`; inline log values |
 | Linearizable reads | Any replica, 1 quorum round, clock-free | Leader `ReadIndex` / `LeaseRead` |
-| Runtime and FFI | Sans-IO `#![no_std]` (`bytes` only), C ABI 1.2 | `std` async (`AsyncRuntime`, Tokio default) |
+| Runtime and FFI | Sans-IO `#![no_std]` (`bytes` only), C ABI 2.0 | `std` async (`AsyncRuntime`, Tokio default) |
 | Multi-group | Built-in `quepaxa-multi` (0 idle wakeups, shared WAL) | Single group per `Raft` instance |
 | Verification | TLAPS, Verus, Kani, model checker, DST | Integration and sim tests, production ecosystem |
 
@@ -163,7 +163,7 @@ flowchart LR
 
 | Directory | Role |
 |---|---|
-| [`crates`](https://github.com/dyxushuai/quepaxa/blob/main/crates/README.md) | Core `#![no_std]` consensus (`quepaxa`), multi-group scheduler (`quepaxa-multi`), C ABI 1.2 (`quepaxa-ffi`), and simulator (`quepaxa-sim`) |
+| [`crates`](https://github.com/dyxushuai/quepaxa/blob/main/crates/README.md) | Core `#![no_std]` consensus (`quepaxa`), multi-group scheduler (`quepaxa-multi`), C ABI 2.0 (`quepaxa-ffi`), and simulator (`quepaxa-sim`) |
 | [`examples`](https://github.com/dyxushuai/quepaxa/blob/main/examples/README.md) | Reference `kv-tokio` store with TCP/mTLS/QUIC transport, `fsync` / `io_uring` WAL, etcd v3 gRPC API, and LAN/WAN benchmarks |
 | [`verification`](https://github.com/dyxushuai/quepaxa/blob/main/verification/README.md) | TLA+/TLAPS specs and traces, Verus proofs, seeded-bug canaries, and `cargo-mutants` baselines |
 | [`scripts`](https://github.com/dyxushuai/quepaxa/blob/main/scripts/README.md) | Local fast-lane gate (`check.sh`), release automation, and exclusive lock wrapper (`heavy`) |
