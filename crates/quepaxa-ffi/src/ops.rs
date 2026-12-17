@@ -7,8 +7,9 @@ use quepaxa::{NodeId, PersistId, Replica, Slot, Timestamp};
 
 use crate::handle::{mutate_out, write_out};
 use crate::{
-    QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_IGNORED, QPX_OK, byte_slice, bytes_from, code, init_replica,
-    invalid, max_slice_len, mutate, mutate_with, qpx_config, qpx_replica, valid_const, valid_mut, with,
+    QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_ERR_NOT_DRAINED, QPX_IGNORED, QPX_OK, byte_slice, bytes_from, code,
+    init_replica, invalid, max_slice_len, mutate, mutate_with, qpx_config, qpx_replica, set_last_error,
+    valid_const, valid_mut, with,
 };
 
 /// Queues a write; its id is written to `out_id`.
@@ -145,7 +146,12 @@ pub unsafe extern "C" fn qpx_persisted(h: *mut qpx_replica, now_ns: u64, id: u64
     mutate(h, |r| r.handle(Timestamp(now_ns), quepaxa::Input::Persisted(PersistId(id))))
 }
 
-/// Reports that a storage operation failed; the replica fences itself.
+/// Reports that a storage operation failed; the replica permanently fences itself and stops
+/// accepting proposals or emitting network sends.
+///
+/// Recovery: after calling `qpx_storage_failed`, drain remaining actions (which emit
+/// `QPX_ACTION_DROPPED` with `QPX_DROP_FENCED` for in-flight proposals), drop the handle, and
+/// restart from the last durable records and application snapshot.
 ///
 /// # Safety
 /// `h` must be a live handle.
@@ -199,6 +205,10 @@ pub unsafe extern "C" fn qpx_commit_index(h: *mut qpx_replica, out: *mut u64) ->
 /// Copies the replica's core state into `buf`. Two-call pattern: with too small a `cap`
 /// it returns `QPX_BUFFER_TOO_SMALL` after writing the needed size to `out_len`.
 ///
+/// Requires `qpx_poll` to be drained to `QPX_EMPTY` first (returns `QPX_ERR_NOT_DRAINED`
+/// otherwise) so the captured core state cannot run ahead of un-polled `QPX_ACTION_COMMIT`
+/// actions buffered inside the handle.
+///
 /// # Safety
 /// `h` must be a live handle; `buf` writable for `cap` bytes (or null with `cap` 0);
 /// `out_len` writable.
@@ -213,6 +223,10 @@ pub unsafe extern "C" fn qpx_core_state(
         return invalid();
     }
     with(h, |h| {
+        if !h.drained {
+            set_last_error("actions not drained; drain qpx_poll to QPX_EMPTY before qpx_core_state");
+            return QPX_ERR_NOT_DRAINED;
+        }
         let state = h.replica.core_state();
         // SAFETY: validated `out_len` and `buf`/`cap` above.
         unsafe { copy_out_bytes(&state, buf, cap, out_len, false) }
@@ -220,6 +234,11 @@ pub unsafe extern "C" fn qpx_core_state(
 }
 
 /// Discards log state up to `through`, snapshotted by the application with `state`.
+///
+/// Durability ordering: the host MUST durably persist its application snapshot covering
+/// `0..=through` (and `state`) BEFORE calling `qpx_compact` and executing the resulting
+/// `QPX_ACTION_PERSIST` (`QPX_PERSIST_REPLACE`) action. If replacing the log fails, call
+/// `qpx_storage_failed` instead of `qpx_persisted`.
 ///
 /// # Safety
 /// `h` must be a live handle; `state` must point to `len` bytes.
@@ -265,6 +284,10 @@ pub unsafe extern "C" fn qpx_can_install_snapshot(
 
 /// Adopts a snapshot covering slots up to `through`; `QPX_IGNORED` if the replica already
 /// emitted past it (do not rewind the application state in that case).
+///
+/// Durability ordering: durably persist the received application snapshot BEFORE executing the
+/// resulting `QPX_ACTION_PERSIST` (`QPX_PERSIST_REPLACE`) action. On storage failure, call
+/// `qpx_storage_failed` and recover without sending `then` messages.
 ///
 /// # Safety
 /// `h` must be a live handle; `state` must point to `len` bytes.

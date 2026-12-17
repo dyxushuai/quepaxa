@@ -5,8 +5,8 @@ use std::ptr;
 use crate::actions::outbound_class;
 use crate::handle::write_out;
 use crate::{
-    QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_OK, byte_slice, ffi_guard, invalid, qpx_replica, set_last_error,
-    valid_mut, with,
+    QPX_EMPTY, QPX_ERR_INVALID_ARGUMENT, QPX_ERR_NOT_DRAINED, QPX_OK, byte_slice, ffi_guard, invalid,
+    qpx_replica, set_last_error, valid_mut, with,
 };
 
 /// Decoded fixed Wire v5 packet header, for multi-group routing without decoding the body.
@@ -70,14 +70,25 @@ pub unsafe extern "C" fn qpx_incarnation(h: *mut qpx_replica, out: *mut u64) -> 
 }
 
 /// Number of slots already emitted as `QPX_ACTION_COMMIT` or covered by an installed snapshot
-/// (ABI 0.14).
+/// (ABI 0.14; requires drained queue since ABI 2.0).
+///
+/// Returns `QPX_ERR_NOT_DRAINED` if `qpx_poll` has not been drained to `QPX_EMPTY`, so the
+/// caller cannot snapshot an emitted watermark ahead of un-polled `QPX_ACTION_COMMIT` actions.
 ///
 /// # Safety
 /// `h` must be a live handle; `out` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_emitted_index(h: *mut qpx_replica, out: *mut u64) -> i32 {
     // SAFETY: caller guarantees `out` is writable.
-    unsafe { write_out(h, out, |h| Ok(h.replica.emitted_index())) }
+    unsafe {
+        write_out(h, out, |h| {
+            if !h.drained {
+                set_last_error("actions not drained; drain qpx_poll to QPX_EMPTY before qpx_emitted_index");
+                return Err(QPX_ERR_NOT_DRAINED);
+            }
+            Ok(h.replica.emitted_index())
+        })
+    }
 }
 
 /// Copies this replica's 16-byte wire `cluster_id` (including any custom `leader_order`) into

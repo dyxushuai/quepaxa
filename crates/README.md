@@ -6,5 +6,5 @@ Workspace library and verification crates implementing the sans-IO `quepaxa` con
 ## Subdirectories & Boundaries
 - `quepaxa`: [./quepaxa/README.md](./quepaxa/README.md) - Core `#![no_std]` (`alloc`) sans-IO QuePaxa consensus engine (`Replica`, `Config`, `Action`, `Input`), Wire v5 and Durable v4 framing, runnable in-memory examples, and Criterion hot-path benchmarks.
 - `quepaxa-multi`: [./quepaxa-multi/README.md](./quepaxa-multi/README.md) - `#![no_std]` multi-group coordinator (`MultiShard`) providing zero-copy header routing, cross-group `PersistBatch` and priority-ordered `OutboundBatch` coalescing, `SnapshotBudget`, and online Split/Merge lifecycles.
-- `quepaxa-ffi`: [./quepaxa-ffi/README.md](./quepaxa-ffi/README.md) - Stable C ABI 1.2 crate (`cdylib`, `staticlib`, `rlib`) exporting `qpx_*` handles and operations, generated `quepaxa.h`, and a C smoke example.
+- `quepaxa-ffi`: [./quepaxa-ffi/README.md](./quepaxa-ffi/README.md) - Stable C ABI 2.0 crate (`cdylib`, `staticlib`, `rlib`) exporting `qpx_*` handles and operations, generated `quepaxa.h`, and a C smoke example.
 - `quepaxa-sim`: [./quepaxa-sim/README.md](./quepaxa-sim/README.md) - Internal (`publish = false`) deterministic simulators (`Sim`, `MultiSim`), delay-bounded model checker (`model::check`), and protocol/custody/linearizability oracles.

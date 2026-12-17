@@ -47,9 +47,9 @@ fn last_error() -> String {
 }
 
 #[test]
-fn rust_abi_1_2_layout_and_constants_are_frozen() {
-    assert_eq!((QPX_ABI_VERSION_MAJOR, QPX_ABI_VERSION_MINOR), (1, 2));
-    assert_eq!(qpx_abi_version(), 0x0001_0002);
+fn rust_abi_2_0_layout_and_constants_are_frozen() {
+    assert_eq!((QPX_ABI_VERSION_MAJOR, QPX_ABI_VERSION_MINOR), (2, 0));
+    assert_eq!(qpx_abi_version(), 0x0002_0000);
     assert_eq!(QPX_ACTION_UNKNOWN, 10);
     assert_eq!(QPX_ERR_CONCURRENT_CALL, -12);
     assert_eq!(QPX_CONFIG_FOLLOW_INTERVAL_NS, 14);
@@ -121,8 +121,8 @@ fn c11_static_asserts_freeze_structs_and_constants() {
 #include <stdint.h>
 #include "quepaxa.h"
 
-_Static_assert(QPX_ABI_VERSION_MAJOR == 1, "major");
-_Static_assert(QPX_ABI_VERSION_MINOR == 2, "minor");
+_Static_assert(QPX_ABI_VERSION_MAJOR == 2, "major");
+_Static_assert(QPX_ABI_VERSION_MINOR == 0, "minor");
 
 _Static_assert(QPX_OK == 0, "QPX_OK");
 _Static_assert(QPX_EMPTY == 1, "QPX_EMPTY");

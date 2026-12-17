@@ -28,5 +28,5 @@ Multi-group hosts persist coalesced `PersistBatch` writes in `wal-<seq:016>.seg`
 ## 1.0 format compatibility policy
 
 Pre-1.0 versions (`<= 1.0.0-rc.2`) broke binary formats directly during audit hardening. Starting at `1.0.0`:
-- **Wire v5**, **Durable v4**, **CoreState v7**, **QWAL v1**, and **C ABI 1.2** are frozen.
+- **Wire v5**, **Durable v4**, **CoreState v7**, **QWAL v1**, and **C ABI 2.0** are frozen.
 - Additive, backwards-compatible extensions use header extension blocks (`FLAG_HAS_EXT`), non-critical sub-message flags, or minor ABI increments.

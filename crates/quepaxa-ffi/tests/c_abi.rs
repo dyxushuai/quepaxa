@@ -701,10 +701,9 @@ fn misaligned_pointers_and_overflowing_lengths_are_rejected_without_ub() {
 }
 
 #[test]
-fn abi_version_reflects_v1_2() {
-    assert_eq!(QPX_ABI_VERSION_MAJOR, 1);
-    assert_eq!(QPX_ABI_VERSION_MINOR, 2);
-    assert_eq!(qpx_abi_version(), 0x0001_0002);
+fn abi_version_reflects_v2_0() {
+    assert_eq!((QPX_ABI_VERSION_MAJOR, QPX_ABI_VERSION_MINOR), (2, 0));
+    assert_eq!(qpx_abi_version(), 0x0002_0000);
 }
 
 #[test]
@@ -731,8 +730,8 @@ fn content_cache_bytes_and_in_flight_slots_take_effect_over_abi() {
     assert_eq!(unsafe { qpx_set_in_flight_slots(h, 4) }, QPX_OK);
     assert_eq!(unsafe { qpx_metric(h, QPX_METRIC_IN_FLIGHT_SLOTS, &mut slots) }, QPX_OK);
     assert_eq!(slots, 4);
-    assert_eq!(unsafe { qpx_set_in_flight_slots(h, 0) }, QPX_ERR_INVALID_CONFIG);
-    assert_eq!(unsafe { qpx_set_in_flight_slots(h, 9) }, QPX_ERR_INVALID_CONFIG);
+    assert_eq!(unsafe { qpx_set_in_flight_slots(h, 0) }, QPX_ERR_INVALID_ARGUMENT);
+    assert_eq!(unsafe { qpx_set_in_flight_slots(h, 9) }, QPX_ERR_INVALID_ARGUMENT);
     assert_eq!(unsafe { qpx_set_in_flight_slots(ptr::null_mut(), 4) }, QPX_ERR_INVALID_ARGUMENT);
     unsafe { qpx_replica_free(h) };
 }
@@ -943,6 +942,7 @@ fn abi_v0_14_parity_queries_headers_leader_order_and_recovery() {
     );
     unsafe { qpx_config_free(new_cfg) };
     let mut rec_emitted = 0u64;
+    while unsafe { qpx_poll(rec_h, &mut empty_action()) } == QPX_OK {}
     assert_eq!(unsafe { qpx_emitted_index(rec_h, &mut rec_emitted) }, QPX_OK);
     assert_eq!(rec_emitted, emitted);
 

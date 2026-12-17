@@ -22,7 +22,7 @@
 
 // ABI major version: incompatible changes bump it. Starting at 1, minor bumps are
 // strictly additive and backwards-compatible.
-#define QPX_ABI_VERSION_MAJOR 1
+#define QPX_ABI_VERSION_MAJOR 2
 
 // ABI minor version: additive, backwards-compatible changes bump it.
 // 0.2: `qpx_install_snapshot` may return `QPX_IGNORED`.
@@ -57,7 +57,11 @@
 // `QPX_CONFIG_FOLLOW_INTERVAL_NS`, `QPX_CONFIG_PROBE_PEER_RTT`, `QPX_CONFIG_MAX_OUTSTANDING_BYTES`,
 // `qpx_packet_header.from_incarnation`, `QPX_ACTION_UNKNOWN`, `QPX_ERR_CONCURRENT_CALL`;
 // `qpx_storage_failed` drops dead `id` parameter.
-#define QPX_ABI_VERSION_MINOR 2
+// 2.0: C ABI 2.0 freeze — breaks 1.x binary layout (`qpx_packet_header` expanded to 48 bytes
+// with `from_incarnation`; `qpx_storage_failed` drops `id`; `qpx_emitted_index` and
+// `qpx_core_state` require `qpx_poll` to be drained to `QPX_EMPTY` or return
+// `QPX_ERR_NOT_DRAINED`; `Error::OutOfRange` maps to `QPX_ERR_INVALID_ARGUMENT`).
+#define QPX_ABI_VERSION_MINOR 0
 
 // Success.
 #define QPX_OK 0
@@ -149,7 +153,13 @@
 // An unknown [`quepaxa::Action`] variant from a newer core release (ABI 1.2).
 #define QPX_ACTION_UNKNOWN 10
 
-// `flags` bit of `QPX_ACTION_PERSIST`: replace all earlier records.
+// `flags` bit of `QPX_ACTION_PERSIST`: atomically replace all earlier durable records.
+//
+// Ordering contract: the host MUST durably persist its own application snapshot (covering
+// `through`) BEFORE executing a `QPX_PERSIST_REPLACE` record replacement. Replacing durable
+// log records first and crashing before the application snapshot is durable loses the prefix
+// `0..=through`. If replacing records fails, call `qpx_storage_failed` (fencing the replica)
+// and recover from durable storage without emitting `then` sends.
 #define QPX_PERSIST_REPLACE 1
 
 // `flags` of `QPX_ACTION_DROPPED`: the replica is fenced (outcome unknown).
@@ -601,7 +611,12 @@ int32_t qpx_handle_message(qpx_replica *h, uint64_t now_ns, const uint8_t *msg, 
 // `h` must be a live handle.
 int32_t qpx_persisted(qpx_replica *h, uint64_t now_ns, uint64_t id);
 
-// Reports that a storage operation failed; the replica fences itself.
+// Reports that a storage operation failed; the replica permanently fences itself and stops
+// accepting proposals or emitting network sends.
+//
+// Recovery: after calling `qpx_storage_failed`, drain remaining actions (which emit
+// `QPX_ACTION_DROPPED` with `QPX_DROP_FENCED` for in-flight proposals), drop the handle, and
+// restart from the last durable records and application snapshot.
 //
 // # Safety
 // `h` must be a live handle.
@@ -635,12 +650,21 @@ int32_t qpx_commit_index(qpx_replica *h, uint64_t *out);
 // Copies the replica's core state into `buf`. Two-call pattern: with too small a `cap`
 // it returns `QPX_BUFFER_TOO_SMALL` after writing the needed size to `out_len`.
 //
+// Requires `qpx_poll` to be drained to `QPX_EMPTY` first (returns `QPX_ERR_NOT_DRAINED`
+// otherwise) so the captured core state cannot run ahead of un-polled `QPX_ACTION_COMMIT`
+// actions buffered inside the handle.
+//
 // # Safety
 // `h` must be a live handle; `buf` writable for `cap` bytes (or null with `cap` 0);
 // `out_len` writable.
 int32_t qpx_core_state(qpx_replica *h, uint8_t *buf, size_t cap, size_t *out_len);
 
 // Discards log state up to `through`, snapshotted by the application with `state`.
+//
+// Durability ordering: the host MUST durably persist its application snapshot covering
+// `0..=through` (and `state`) BEFORE calling `qpx_compact` and executing the resulting
+// `QPX_ACTION_PERSIST` (`QPX_PERSIST_REPLACE`) action. If replacing the log fails, call
+// `qpx_storage_failed` instead of `qpx_persisted`.
 //
 // # Safety
 // `h` must be a live handle; `state` must point to `len` bytes.
@@ -665,6 +689,10 @@ int32_t qpx_can_install_snapshot(qpx_replica *h,
 
 // Adopts a snapshot covering slots up to `through`; `QPX_IGNORED` if the replica already
 // emitted past it (do not rewind the application state in that case).
+//
+// Durability ordering: durably persist the received application snapshot BEFORE executing the
+// resulting `QPX_ACTION_PERSIST` (`QPX_PERSIST_REPLACE`) action. On storage failure, call
+// `qpx_storage_failed` and recover without sending `then` messages.
 //
 // # Safety
 // `h` must be a live handle; `state` must point to `len` bytes.
@@ -713,7 +741,10 @@ int32_t qpx_note_peer_rtt(qpx_replica *h, uint64_t now_ns, uint32_t peer, uint64
 int32_t qpx_incarnation(qpx_replica *h, uint64_t *out);
 
 // Number of slots already emitted as `QPX_ACTION_COMMIT` or covered by an installed snapshot
-// (ABI 0.14).
+// (ABI 0.14; requires drained queue since ABI 2.0).
+//
+// Returns `QPX_ERR_NOT_DRAINED` if `qpx_poll` has not been drained to `QPX_EMPTY`, so the
+// caller cannot snapshot an emitted watermark ahead of un-polled `QPX_ACTION_COMMIT` actions.
 //
 // # Safety
 // `h` must be a live handle; `out` writable.

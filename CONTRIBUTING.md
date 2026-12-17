@@ -49,4 +49,4 @@ See [`verification/README.md`](verification/README.md) for detailed tooling setu
 
 - Write commit messages in Conventional Commits format (`type(scope): summary`), imperative English, at or below 72 characters.
 - Structure pull request descriptions with `Why`, `How`, and `Tests` sections listing exact commands and observed results.
-- Preserve Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI 1.2 backwards compatibility ([`docs/formats.md`](docs/formats.md), [`docs/durability.md`](docs/durability.md), [`docs/operations.md`](docs/operations.md)). Additive, backwards-compatible changes bump minor versions.
+- Preserve Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI 2.0 backwards compatibility ([`docs/formats.md`](docs/formats.md), [`docs/durability.md`](docs/durability.md), [`docs/operations.md`](docs/operations.md)). Additive, backwards-compatible changes bump minor versions.
