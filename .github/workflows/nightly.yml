@@ -63,7 +63,7 @@ jobs:
       max-parallel: 8
       matrix:
         shard: ${{ fromJSON(github.event_name == 'schedule' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]' || '[0,1,2,3,4,5,6,7]') }}
-    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && matrix.shard < 2) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -179,7 +179,7 @@ jobs:
       fail-fast: false
       matrix:
         part: [quepaxa, membership-core, membership-quorum, membership-order, reads, entries, content, bugs, traces]
-    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && matrix.part == 'entries') && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && (github.event_name == 'schedule' || github.actor == 'dyxushuai') && (matrix.part == 'entries' || matrix.part == 'content')) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
