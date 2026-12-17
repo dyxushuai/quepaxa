@@ -82,6 +82,7 @@ fn aborted_multi_chunk_absorb_does_not_resurrect_deleted_keys() {
     // Attempt 1: chunk 0 (is_last = false) carries key "z" (later deleted before retry).
     let chunk0_v1 = Request::AbsorbChunk {
         source: 2,
+        attempt: 1,
         part: 0,
         is_last: false,
         source_start: b"m".to_vec(),
@@ -96,6 +97,7 @@ fn aborted_multi_chunk_absorb_does_not_resurrect_deleted_keys() {
     // Out-of-order chunk part=2 (skipping part=1) must be ignored.
     let bad_part = Request::AbsorbChunk {
         source: 2,
+        attempt: 1,
         part: 2,
         is_last: true,
         source_start: b"m".to_vec(),
@@ -108,6 +110,7 @@ fn aborted_multi_chunk_absorb_does_not_resurrect_deleted_keys() {
     // Retry after abort: source deleted "z" and kept only "p" and "q" across part 0 and part 1.
     let retry0 = Request::AbsorbChunk {
         source: 2,
+        attempt: 2,
         part: 0,
         is_last: false,
         source_start: b"m".to_vec(),
@@ -116,6 +119,7 @@ fn aborted_multi_chunk_absorb_does_not_resurrect_deleted_keys() {
     };
     let retry1 = Request::AbsorbChunk {
         source: 2,
+        attempt: 2,
         part: 1,
         is_last: true,
         source_start: b"m".to_vec(),
@@ -191,7 +195,7 @@ fn peer_snapshot_saved_syncs_frozen_groups() {
     assert_eq!(donor.emitted_index(), 2);
     let core1 = donor.core_state();
 
-    let meta = GroupMeta { frozen_for_merge: Some(2), ..Default::default() };
+    let meta = GroupMeta { frozen_for_merge: Some((2, 0)), ..Default::default() };
     worker.step(ShardEv::PeerSnapshotSaved {
         group: GroupId(1),
         through: Slot(0),
@@ -228,6 +232,7 @@ fn staged_absorb_survives_snapshot_compaction_and_follower_install() {
 
     let chunk0 = Request::AbsorbChunk {
         source: 2,
+        attempt: 1,
         part: 0,
         is_last: false,
         source_start: b"m".to_vec(),
@@ -249,6 +254,7 @@ fn staged_absorb_survives_snapshot_compaction_and_follower_install() {
 
     let chunk1 = Request::AbsorbChunk {
         source: 2,
+        attempt: 1,
         part: 1,
         is_last: true,
         source_start: b"m".to_vec(),

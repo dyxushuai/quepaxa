@@ -1,9 +1,9 @@
-//! Disk recovery helpers for per-group snapshots and pre-compaction split seeds.
+//! Disk recovery helpers for per-group snapshots, pre-compaction split seeds, and genesis manifest.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use quepaxa_multi::GroupId;
@@ -11,6 +11,11 @@ use quepaxa_multi::GroupId;
 use super::io_offload::{group_dir, seed_kv_path};
 use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, decode_group_snapshot};
+use crate::wal::fsutil::{create_dir_durably, write_file_atomic};
+
+const GENESIS_MANIFEST_MAGIC: [u8; 4] = *b"QGEN";
+const GENESIS_MANIFEST_VERSION: u16 = 1;
+const GENESIS_MANIFEST_FILE: &str = "genesis_manifest.bin";
 
 /// Restored per-group application state loaded from `snapshot.bin` or `seed_kv.bin`.
 pub enum RestoredGroupState {
@@ -29,9 +34,54 @@ impl RestoredGroupState {
     }
 }
 
-/// Returns whether `data_dir/groups` contains any persisted snapshot or split seed state.
+pub(super) fn genesis_manifest_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(GENESIS_MANIFEST_FILE)
+}
+
+/// Durably persists the `--bootstrap` initial group count (`QGEN` v1 + CRC32C) so a crash
+/// mid-bootstrap recovers all `1..=initial_groups` instead of silently dropping unpersisted groups.
+pub(super) fn save_genesis_manifest(data_dir: &Path, initial_groups: u64) -> io::Result<()> {
+    create_dir_durably(data_dir)?;
+    let mut buf = Vec::with_capacity(20);
+    buf.extend_from_slice(&GENESIS_MANIFEST_MAGIC);
+    buf.extend_from_slice(&GENESIS_MANIFEST_VERSION.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&initial_groups.to_le_bytes());
+    let crc = crc32c::crc32c(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+    write_file_atomic(data_dir, "genesis_manifest.tmp", GENESIS_MANIFEST_FILE, &buf)
+}
+
+/// Loads and verifies `genesis_manifest.bin`, returning `Ok(None)` if absent or `InvalidData` if corrupt.
+pub(super) fn load_genesis_manifest(data_dir: &Path) -> io::Result<Option<u64>> {
+    let path = genesis_manifest_path(data_dir);
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if bytes.len() != 20 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt genesis_manifest.bin length"));
+    }
+    let (body, crc_bytes) = bytes.split_at(16);
+    let expected = u32::from_le_bytes(crc_bytes.try_into().expect("4 bytes"));
+    if crc32c::crc32c(body) != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt genesis_manifest.bin crc"));
+    }
+    let version = u16::from_le_bytes(body[4..6].try_into().expect("2 bytes"));
+    let reserved = u16::from_le_bytes(body[6..8].try_into().expect("2 bytes"));
+    if body[0..4] != GENESIS_MANIFEST_MAGIC || version != GENESIS_MANIFEST_VERSION || reserved != 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt genesis_manifest.bin header"));
+    }
+    Ok(Some(u64::from_le_bytes(body[8..16].try_into().expect("8 bytes"))))
+}
+
+/// Returns whether `data_dir` contains any persisted genesis manifest, snapshot, or split seed state.
 #[must_use]
 pub fn has_any_group_state(data_dir: &Path) -> bool {
+    if genesis_manifest_path(data_dir).exists() {
+        return true;
+    }
     let groups_dir = data_dir.join("groups");
     let Ok(entries) = fs::read_dir(groups_dir) else {
         return false;

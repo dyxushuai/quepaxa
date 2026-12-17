@@ -217,12 +217,13 @@ fn c4_merge_freeze_rejects_post_freeze_writes_and_absorb_retires_follower_source
         Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange("group frozen for merge")))
     ));
 
-    let meta = GroupMeta { frozen_for_merge: Some(target.0), ..Default::default() };
+    let meta = GroupMeta { frozen_for_merge: Some((target.0, 0)), ..Default::default() };
     assert_eq!(decode_group_meta(&encode_group_meta(&meta)), Some(meta));
 
     // Follower applies Request::AbsorbChunk on target without pending_merges -> retires & tombstones source.
     let absorb = Request::AbsorbChunk {
         source: source.0,
+        attempt: 0,
         part: 0,
         is_last: true,
         source_start: b"m".to_vec(),
@@ -276,6 +277,7 @@ fn h6_concurrent_out_of_range_split_rejected_and_multisplit_absorb_preserves_sib
     // g1 absorbs g2 (["m", "z")): must widen to ["", "z"), NOT None (g3 owns ["z", None))!
     let absorb = Request::AbsorbChunk {
         source: g2.0,
+        attempt: 0,
         part: 0,
         is_last: true,
         source_start: b"m".to_vec(),
@@ -309,6 +311,7 @@ fn h6_concurrent_out_of_range_split_rejected_and_multisplit_absorb_preserves_sib
     );
     let absorb_non_adj = Request::AbsorbChunk {
         source: 6,
+        attempt: 0,
         part: 0,
         is_last: true,
         source_start: b"m".to_vec(),
@@ -470,19 +473,27 @@ fn opus_h1_hrw_route_key_preserves_surviving_groups_and_rejects_cross_group_txn(
 fn group_meta_encodes_members_with_frozen_flag_and_rejects_unknown_flags() {
     let mut meta = GroupMeta {
         range: KeyRange { start: b"a".to_vec(), end: Some(b"z".to_vec()) },
-        frozen_for_merge: Some(7),
+        frozen_for_merge: Some((7, 11)),
         members: vec![NodeId(2), NodeId(0), NodeId(1)],
         ..Default::default()
     };
-    meta.completed_splits.insert(2, 10);
+    meta.completed_splits.insert(
+        2,
+        crate::multi_apply::CompletedSplit {
+            slot: 10,
+            range: KeyRange { start: b"m".to_vec(), end: Some(b"z".to_vec()) },
+            members: vec![NodeId(0), NodeId(1)],
+        },
+    );
     meta.absorbed_sources.insert(3, 20);
+    meta.aborted_merges.insert((4, 9));
 
     let mut encoded = encode_group_meta(&meta);
     assert_eq!(decode_group_meta(&encoded), Some(meta.clone()));
 
     // Flip an unknown flag bit in body[7] and recompute trailing CRC32C: decoder must reject it.
     let crc_off = encoded.len() - 4;
-    encoded[7] |= 1 << 2;
+    encoded[7] |= 1 << 4;
     let new_crc = crc32c::crc32c(&encoded[..crc_off]);
     encoded[crc_off..].copy_from_slice(&new_crc.to_le_bytes());
     assert_eq!(decode_group_meta(&encoded), None);

@@ -74,7 +74,7 @@ fn lines_keep_the_old_protocol() {
     let two_lines = Entry { value: b"a\nOK".as_slice().into(), create: 1, modified: 1, version: 1 };
     assert!(line(range(vec![(b"k".as_slice().into(), two_lines)])).starts_with("ERR "));
     assert_eq!(line(Reply::Done(put_result(1))), "OK");
-    assert_eq!(line(Reply::Unknown { revision: 1 }), "OK");
+    assert_eq!(line(Reply::Unknown { revision: 1 }), "ERR outcome unknown (resolved by snapshot at rev 1)");
     assert_eq!(
         line(Reply::Failed(Failure::Refused(quepaxa::Error::Busy))),
         format!("ERR {}", quepaxa::Error::Busy)

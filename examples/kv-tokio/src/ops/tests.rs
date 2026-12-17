@@ -121,9 +121,11 @@ fn requests_round_trip_with_any_bytes_and_reject_nested_transactions() {
         },
         Request::Split { key: b"m".to_vec(), child: 10, members: vec![0, 1, 2] },
         Request::MergeFreeze { target: 1, source_start: b"m".to_vec(), source_end: None },
-        Request::MergeUnfreeze { target: 1 },
+        Request::MergeUnfreeze { target: 1, attempt: 7 },
+        Request::MergeAbort { source: 10, attempt: 7 },
         Request::AbsorbChunk {
             source: 10,
+            attempt: 7,
             part: 0,
             is_last: false,
             source_start: b"m".to_vec(),
@@ -132,6 +134,7 @@ fn requests_round_trip_with_any_bytes_and_reject_nested_transactions() {
         },
         Request::AbsorbChunk {
             source: 11,
+            attempt: 8,
             part: 1,
             is_last: true,
             source_start: b"m".to_vec(),
@@ -161,11 +164,17 @@ fn requests_round_trip_with_any_bytes_and_reject_nested_transactions() {
     assert_eq!(Request::decode(&nested_freeze.encode()), None);
     let nested_unfreeze = Request::Txn {
         compares: Vec::new(),
-        success: vec![Request::MergeUnfreeze { target: 1 }],
+        success: vec![Request::MergeUnfreeze { target: 1, attempt: 1 }],
         failure: Vec::new(),
     };
     assert_eq!(Request::decode(&nested_unfreeze.encode()), None);
-    assert_eq!(Request::decode(&[9]), None);
+    let nested_abort = Request::Txn {
+        compares: Vec::new(),
+        success: vec![Request::MergeAbort { source: 2, attempt: 1 }],
+        failure: Vec::new(),
+    };
+    assert_eq!(Request::decode(&nested_abort.encode()), None);
+    assert_eq!(Request::decode(&[10]), None);
 }
 
 #[test]

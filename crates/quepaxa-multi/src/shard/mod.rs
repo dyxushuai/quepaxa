@@ -233,6 +233,7 @@ pub struct MultiShard {
     pub(crate) fenced: bool,
     pub(crate) now: Timestamp,
     pub(crate) active_groups: usize,
+    pub(crate) observer_poll_cursor: GroupId,
     pub(crate) shard_outstanding_proposals: usize,
     pub(crate) shard_outstanding_bytes: u64,
 }
@@ -277,6 +278,7 @@ impl MultiShard {
             fenced: false,
             now: Timestamp(0),
             active_groups: 0,
+            observer_poll_cursor: GroupId(0),
             shard_outstanding_proposals: 0,
             shard_outstanding_bytes: 0,
         })

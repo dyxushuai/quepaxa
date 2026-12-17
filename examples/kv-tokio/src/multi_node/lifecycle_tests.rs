@@ -13,10 +13,10 @@ use super::inbox::WalMailbox;
 use super::snapshot_coord::SnapshotCoordinator;
 use super::worker::ShardWorker;
 use super::{MultiNodeConfig, ShardRouter, start_multi_node};
-use crate::client::{Cmd, Reply};
+use crate::client::{Cmd, Failure, Reply};
 use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, KeyRange, MultiApplier};
-use crate::ops::{Applied, Request, Response};
+use crate::ops::Request;
 use crate::peer_io::{PeerFrame, Peers};
 use crate::sync::Arc;
 use crate::wal::{WalConfig, WalEngine};
@@ -164,11 +164,11 @@ fn h1_m1_non_adjacent_and_unbounded_merge_rejected_without_freezing_and_abort_un
     }
     worker.set_group_ranges(ranges3);
     worker.set_frozen_groups(frozen3.clone());
-    // Fence target GroupId(1) so AbsorbChunk proposal fails and triggers natural abort_merge -> MergeUnfreeze!
+    // Fence target GroupId(1) so AbsorbChunk AND MergeAbort cannot commit on target:
+    // source MUST remain safely frozen (preventing split-brain if another coordinator absorbed).
     worker.shard.fence_group(Timestamp(1), GroupId(1)).unwrap();
     let (m_tx, mut m_rx) = oneshot::channel();
     worker.step(super::ShardEv::MergeGroup { source: GroupId(3), target: GroupId(1), reply: m_tx });
-    // Wait for MergeFreeze -> begin_merge_drain(Fenced) -> abort_merge -> MergeUnfreeze to finish.
     let mut got_err = None;
     for _ in 0..80 {
         std::thread::sleep(Duration::from_millis(5));
@@ -179,28 +179,17 @@ fn h1_m1_non_adjacent_and_unbounded_merge_rejected_without_freezing_and_abort_un
         }
     }
     assert_eq!(got_err, Some(Err(MultiError::Fenced)));
-    assert_eq!(worker.applier.frozen_merge_target(GroupId(3)), None);
-    assert!(!frozen3.lock().unwrap().contains(&GroupId(3)));
+    assert_eq!(worker.applier.frozen_merge_target(GroupId(3)), Some(GroupId(1)));
+    assert!(frozen3.lock().unwrap().contains(&GroupId(3)));
 
     let (w_tx, mut w_rx) = oneshot::channel();
     worker.step(super::ShardEv::Client {
         group: GroupId(3),
-        cmd: Cmd::Write(Request::Put { key: b"h".to_vec(), value: b"ok".to_vec(), prev_kv: false }),
+        cmd: Cmd::Write(Request::Put { key: b"h".to_vec(), value: b"blocked".to_vec(), prev_kv: false }),
         reply: w_tx,
     });
-    for _ in 0..40 {
-        std::thread::sleep(Duration::from_millis(5));
-        worker.drain_wal_and_actions();
-        if let Ok(r) = w_rx.try_recv() {
-            assert!(
-                matches!(r, Reply::Done(Applied { response: Response::Put { .. }, .. })),
-                "expected Put Done after MergeUnfreeze, got {r:?}"
-            );
-            wal3.shutdown();
-            return;
-        }
-    }
-    panic!("post-abort write did not commit after MergeUnfreeze");
+    assert!(matches!(w_rx.try_recv(), Ok(Reply::Failed(Failure::Refused(quepaxa::Error::OutOfRange(_))))));
+    wal3.shutdown();
 }
 
 #[test]
@@ -359,7 +348,7 @@ fn l3_retire_local_group_drains_pending_splits_and_pending_merges() {
 fn split_group_validates_known_child_and_members_before_begin_split() {
     let dir = TempDir::new("split-validation");
     let (mut worker, wal, _rx) = make_worker(&dir.0, &[1]);
-    worker.known_groups.insert(GroupId(99));
+    worker.insert_known_group(GroupId(99));
 
     let mut send_split = |child: GroupId, members: Vec<NodeId>| {
         let (tx, mut rx) = oneshot::channel();

@@ -1,5 +1,6 @@
 //! Shared global [`SnapshotBudget`] coordinating concurrent neighbor snapshot transfers across shards.
 
+use quepaxa::Slot;
 use quepaxa_multi::{
     SnapshotBudget, SnapshotBudgetConfig, SnapshotPermit, SnapshotPermitId, SnapshotRequest, shard_for_group,
 };
@@ -31,14 +32,43 @@ impl SnapshotCoordinator {
     /// If a destination shard channel is full, closed, or out-of-range, the undelivered permit is
     /// immediately released back into the budget so no waiter slot is ever leaked.
     pub fn release_and_notify(&self, id: SnapshotPermitId, shard_txs: &[tmpsc::Sender<ShardEv>]) {
+        self.dispatch_woken(vec![id], Vec::new(), shard_txs);
+    }
+
+    /// Revalidates an active permit against the current snapshot's `(actual_through, actual_bytes)`.
+    ///
+    /// Returns `true` if the permit stays active (possibly updated in place), or `false` if the
+    /// snapshot outgrew remaining budget and was atomically released and re-queued.
+    pub fn revalidate_or_requeue(
+        &self,
+        id: SnapshotPermitId,
+        actual_through: Slot,
+        actual_bytes: u64,
+        shard_txs: &[tmpsc::Sender<ShardEv>],
+    ) -> bool {
+        let (ok, woken) = self.budget.lock().expect("snapshot budget lock poisoned").revalidate_or_requeue(
+            id,
+            actual_through,
+            actual_bytes,
+        );
+        if !woken.is_empty() {
+            self.dispatch_woken(Vec::new(), woken, shard_txs);
+        }
+        ok
+    }
+
+    fn dispatch_woken(
+        &self,
+        mut to_release: Vec<SnapshotPermitId>,
+        initial_woken: Vec<SnapshotPermit>,
+        shard_txs: &[tmpsc::Sender<ShardEv>],
+    ) {
         let num_shards = shard_txs.len();
-        let mut to_release = vec![id];
-        while let Some(next_id) = to_release.pop() {
-            let woken = self.budget.lock().expect("snapshot budget lock poisoned").release(next_id);
+        let send_batch = |woken: Vec<SnapshotPermit>, release_queue: &mut Vec<SnapshotPermitId>| {
             for permit in woken {
                 let idx = shard_for_group(permit.group, num_shards);
                 let Some(tx) = shard_txs.get(idx) else {
-                    to_release.push(permit.id);
+                    release_queue.push(permit.id);
                     continue;
                 };
                 if let Err(err) = tx.try_send(ShardEv::SnapshotPermitReady { permit }) {
@@ -49,9 +79,14 @@ impl SnapshotCoordinator {
                         }
                         _ => continue,
                     };
-                    to_release.push(recovered.id);
+                    release_queue.push(recovered.id);
                 }
             }
+        };
+        send_batch(initial_woken, &mut to_release);
+        while let Some(next_id) = to_release.pop() {
+            let woken = self.budget.lock().expect("snapshot budget lock poisoned").release(next_id);
+            send_batch(woken, &mut to_release);
         }
     }
 

@@ -85,29 +85,37 @@ impl ShardWorker {
     }
 
     pub(super) fn serve_snapshot_with_permit(&mut self, permit: SnapshotPermit) {
+        let Some(&(through, ref data)) = self.own_snapshots.get(&permit.group) else {
+            self.snap_coord.release_and_notify(permit.id, &self.shard_txs);
+            return;
+        };
+        if !self.snap_coord.revalidate_or_requeue(
+            permit.id,
+            Slot(through),
+            data.len() as u64,
+            &self.shard_txs,
+        ) {
+            return;
+        }
         let guard: Arc<dyn Send + Sync> =
             Arc::new(PermitReleaseGuard::new(permit.id, self.snap_coord.clone(), self.shard_txs.clone()));
-        if let Some(&(through, ref data)) = self.own_snapshots.get(&permit.group) {
-            let cid = self
-                .shard
-                .group_wire_cluster_id(permit.group)
-                .unwrap_or_else(|| permit.group.to_cluster_id());
-            if data.len() + 17 <= MAX_FRAME && data.len() <= SNAPSHOT_CHUNK_BYTES {
-                self.peers.send_bulk_tracked(
-                    permit.peer.0,
-                    PeerFrame::GroupSnapshot { cluster_id: cid, data: data.clone() },
-                    Some(guard),
-                );
-            } else {
-                self.peers.send_bulk_chunks_tracked(
-                    permit.peer.0,
-                    cid,
-                    through,
-                    data.clone(),
-                    SNAPSHOT_CHUNK_BYTES,
-                    Some(guard),
-                );
-            }
+        let cid =
+            self.shard.group_wire_cluster_id(permit.group).unwrap_or_else(|| permit.group.to_cluster_id());
+        if data.len() + 17 <= MAX_FRAME && data.len() <= SNAPSHOT_CHUNK_BYTES {
+            self.peers.send_bulk_tracked(
+                permit.peer.0,
+                PeerFrame::GroupSnapshot { cluster_id: cid, data: data.clone() },
+                Some(guard),
+            );
+        } else {
+            self.peers.send_bulk_chunks_tracked(
+                permit.peer.0,
+                cid,
+                through,
+                data.clone(),
+                SNAPSHOT_CHUNK_BYTES,
+                Some(guard),
+            );
         }
     }
 

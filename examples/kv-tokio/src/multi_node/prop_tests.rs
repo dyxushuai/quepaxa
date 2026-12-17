@@ -44,9 +44,11 @@ proptest! {
             }),
             Request::Split { key: key.clone(), child: id, members },
             Request::MergeFreeze { target: id, source_start: key.clone(), source_end: flag.then(|| end.clone()) },
-            Request::MergeUnfreeze { target: id },
+            Request::MergeUnfreeze { target: id, attempt: u64::from(part) },
+            Request::MergeAbort { source: id, attempt: u64::from(part) },
             Request::AbsorbChunk {
                 source: id,
+                attempt: u64::from(part),
                 part,
                 is_last: flag,
                 source_start: key.clone(),
@@ -67,15 +69,30 @@ proptest! {
         end in proptest::option::of(proptest::collection::vec(any::<u8>(), 0..16)),
         splits in proptest::collection::btree_map(any::<u64>(), any::<u64>(), 0..4),
         absorbs in proptest::collection::btree_map(any::<u64>(), any::<u64>(), 0..4),
-        frozen in proptest::option::of(any::<u64>()),
+        frozen in proptest::option::of((any::<u64>(), any::<u64>())),
+        aborted in proptest::collection::btree_set((any::<u64>(), any::<u64>()), 0..4),
         members in proptest::collection::vec(any::<u32>(), 0..4),
         bit_seed in any::<usize>(),
     ) {
+        let completed_splits = splits
+            .into_iter()
+            .map(|(child, slot)| {
+                (
+                    child,
+                    crate::multi_apply::CompletedSplit {
+                        slot,
+                        range: KeyRange { start: start.clone(), end: end.clone() },
+                        members: members.iter().copied().map(NodeId).collect(),
+                    },
+                )
+            })
+            .collect();
         let meta = GroupMeta {
             range: KeyRange { start, end },
-            completed_splits: splits,
+            completed_splits,
             absorbed_sources: absorbs,
             frozen_for_merge: frozen,
+            aborted_merges: aborted,
             members: members.into_iter().map(NodeId).collect(),
             staged_absorbs: BTreeMap::new(),
         };
@@ -147,6 +164,7 @@ proptest! {
         let (p0, p1) = exported.split_at(mid);
         let c0 = Request::AbsorbChunk {
             source: 2,
+            attempt: 0,
             part: 0,
             is_last: false,
             source_start: split_key.clone(),
@@ -155,6 +173,7 @@ proptest! {
         };
         let c1 = Request::AbsorbChunk {
             source: 2,
+            attempt: 0,
             part: 1,
             is_last: true,
             source_start: split_key,

@@ -1,4 +1,5 @@
-//! Merge freeze, unfreeze, and chunked `AbsorbChunk` lifecycle handlers for [`ShardWorker`].
+//! Merge freeze, replicated target-side abort, unfreeze, and chunked `AbsorbChunk` lifecycle
+//! handlers for [`ShardWorker`].
 
 use std::collections::VecDeque;
 
@@ -15,6 +16,7 @@ use crate::ops::Request;
 pub(super) struct PendingAbsorbStream {
     pub(super) ack_shard: ShardId,
     pub(super) source: GroupId,
+    pub(super) attempt: u64,
     pub(super) source_start: Vec<u8>,
     pub(super) source_end: Option<Vec<u8>>,
     pub(super) next_part: u32,
@@ -28,7 +30,7 @@ fn chunk_absorb_entries(
     max_batch_bytes: u32,
 ) -> VecDeque<Vec<(Vec<u8>, Vec<u8>)>> {
     let budget = (max_batch_bytes as usize / 2).max(256);
-    let header_bytes = 23 + source_start.len() + source_end.map_or(0, |e| 4 + e.len());
+    let header_bytes = 31 + source_start.len() + source_end.map_or(0, |e| 4 + e.len());
     let mut chunks = VecDeque::new();
     let mut cur = Vec::new();
     let mut cur_bytes = header_bytes;
@@ -90,7 +92,10 @@ impl ShardWorker {
         }
         if self.pending_merge_freezes.contains_key(&source)
             || self.pending_merges.contains_key(&source)
+            || self.pending_merge_aborts.contains_key(&source)
             || self.pending_merge_unfreezes.contains_key(&source)
+            || self.pending_splits.contains_key(&source)
+            || self.in_flight_child_splits.iter().any(|&(p, _)| p == source)
         {
             let _ = reply.send(Err(MultiError::LifecycleConflict(source)));
             return;
@@ -114,8 +119,8 @@ impl ShardWorker {
             ))));
             return;
         }
-        if let Some(frozen_target) = self.applier.frozen_merge_target(source) {
-            self.start_merge_drain_after_freeze(now, source, frozen_target, target, reply);
+        if let Some((frozen_target, attempt)) = self.applier.frozen_merge_info(source) {
+            self.start_merge_drain_after_freeze(now, source, frozen_target, attempt, target, reply);
             return;
         }
         let payload = Bytes::from(
@@ -137,6 +142,7 @@ impl ShardWorker {
         now: Timestamp,
         source: GroupId,
         frozen_target: GroupId,
+        _attempt: u64,
         requested_target: GroupId,
         reply: oneshot::Sender<Result<(), MultiError>>,
     ) {
@@ -156,8 +162,10 @@ impl ShardWorker {
     pub(super) fn handle_merge_freeze_committed(&mut self, now: Timestamp, group: GroupId, id: ProposalId) {
         if self.pending_merge_freezes.get(&group).is_some_and(|(fid, _, _)| *fid == id) {
             let (_, target, reply) = self.pending_merge_freezes.remove(&group).expect("checked present");
-            match self.applier.frozen_merge_target(group) {
-                Some(frozen) => self.start_merge_drain_after_freeze(now, group, frozen, target, reply),
+            match self.applier.frozen_merge_info(group) {
+                Some((frozen, attempt)) => {
+                    self.start_merge_drain_after_freeze(now, group, frozen, attempt, target, reply);
+                }
                 None => drop(reply.send(Err(MultiError::InvalidLifecycleState(group)))),
             }
         }
@@ -209,6 +217,7 @@ impl ShardWorker {
     pub(super) fn handle_retire_absorbed_source(&mut self, now: Timestamp, source: GroupId) {
         let freeze_reply = self.pending_merge_freezes.remove(&source).map(|(_, _, r)| r);
         let merge_reply = self.pending_merges.remove(&source);
+        let abort_reply = self.pending_merge_aborts.remove(&source).and_then(|(_, r)| r);
         let had_group = self.shard.contains_group(source) || self.applier.contains_group(source);
         let res = if !had_group {
             Ok(())
@@ -226,10 +235,7 @@ impl ShardWorker {
             }
             r
         };
-        if let Some(tx) = merge_reply {
-            let _ = tx.send(res);
-        }
-        if let Some(tx) = freeze_reply {
+        for tx in [merge_reply, freeze_reply, abort_reply].into_iter().flatten() {
             let _ = tx.send(res);
         }
     }
@@ -249,6 +255,14 @@ impl ShardWorker {
     }
 
     pub(super) fn handle_merge_drain_ready(&mut self, now: Timestamp, source: GroupId, target: GroupId) {
+        let Some((frozen_target, attempt)) = self.applier.frozen_merge_info(source) else {
+            self.abort_merge(now, source, MultiError::InvalidLifecycleState(source));
+            return;
+        };
+        if frozen_target != target {
+            self.abort_merge(now, source, MultiError::LifecycleConflict(source));
+            return;
+        }
         let entries = self.applier.export_kv_pairs(source);
         let source_range = self.applier.group_range(source).unwrap_or_default();
         let target_shard = shard_for_group(target, self.num_shards);
@@ -257,6 +271,7 @@ impl ShardWorker {
                 now,
                 target,
                 source,
+                attempt,
                 source_range.start,
                 source_range.end,
                 entries,
@@ -268,6 +283,7 @@ impl ShardWorker {
                 ShardEv::ProposeAbsorb {
                     target,
                     source,
+                    attempt,
                     source_start: source_range.start,
                     source_end: source_range.end,
                     entries,
@@ -288,6 +304,7 @@ impl ShardWorker {
         let payload = Bytes::from(
             Request::AbsorbChunk {
                 source: stream.source.0,
+                attempt: stream.attempt,
                 part: stream.next_part,
                 is_last,
                 source_start: stream.source_start.clone(),
@@ -308,6 +325,7 @@ impl ShardWorker {
         now: Timestamp,
         target: GroupId,
         source: GroupId,
+        attempt: u64,
         source_start: Vec<u8>,
         source_end: Option<Vec<u8>>,
         entries: Vec<(Vec<u8>, Vec<u8>)>,
@@ -327,6 +345,7 @@ impl ShardWorker {
         let stream = PendingAbsorbStream {
             ack_shard,
             source,
+            attempt,
             source_start,
             source_end,
             next_part: 0,
@@ -339,9 +358,29 @@ impl ShardWorker {
         let Some(mut stream) = self.pending_absorbs.remove(&(group, id)) else {
             return;
         };
-        if self.applier.frozen_merge_target(group).is_some()
-            && !self.applier.has_absorbed_source(group, stream.source)
-        {
+        if self.applier.has_absorbed_source(group, stream.source) {
+            if stream.ack_shard == self.shard_id {
+                if self.pending_merges.contains_key(&stream.source) {
+                    self.complete_merge_remove(now, stream.source);
+                }
+            } else {
+                self.send_ctrl_or_tx(
+                    stream.ack_shard.0 as usize,
+                    ShardEv::CompleteMergeRemove { source: stream.source },
+                );
+            }
+            return;
+        }
+        if self.applier.is_merge_aborted(group, stream.source, stream.attempt) {
+            self.notify_merge_abort(
+                now,
+                stream.ack_shard,
+                stream.source,
+                MultiError::InvalidLifecycleState(group),
+            );
+            return;
+        }
+        if self.applier.frozen_merge_target(group).is_some() {
             self.notify_merge_abort(now, stream.ack_shard, stream.source, MultiError::GroupMerging(group));
             return;
         }
@@ -350,23 +389,12 @@ impl ShardWorker {
             self.propose_next_absorb_chunk(now, group, stream, next_entries);
             return;
         }
-        if !self.applier.has_absorbed_source(group, stream.source) {
-            self.notify_merge_abort(
-                now,
-                stream.ack_shard,
-                stream.source,
-                MultiError::InvalidLifecycleState(group),
-            );
-        } else if stream.ack_shard == self.shard_id {
-            if self.pending_merges.contains_key(&stream.source) {
-                self.complete_merge_remove(now, stream.source);
-            }
-        } else {
-            self.send_ctrl_or_tx(
-                stream.ack_shard.0 as usize,
-                ShardEv::CompleteMergeRemove { source: stream.source },
-            );
-        }
+        self.notify_merge_abort(
+            now,
+            stream.ack_shard,
+            stream.source,
+            MultiError::InvalidLifecycleState(group),
+        );
     }
 
     pub(super) fn handle_absorb_dropped(&mut self, now: Timestamp, group: GroupId, id: ProposalId) {
@@ -383,24 +411,6 @@ impl ShardWorker {
         }
         if let Some(reply) = reply {
             let _ = reply.send(res);
-        }
-    }
-
-    pub(super) fn abort_merge(&mut self, now: Timestamp, source: GroupId, err: MultiError) {
-        let _ = self.shard.cancel_merge(source);
-        let reply = self.pending_merges.remove(&source);
-        if let Some(target) = self.applier.frozen_merge_target(source) {
-            let payload = Bytes::from(Request::MergeUnfreeze { target: target.0 }.encode());
-            match self.shard.propose(now, source, payload) {
-                Ok(id) => drop(self.pending_merge_unfreezes.insert(source, (id, err, reply))),
-                Err(_) => {
-                    if let Some(tx) = reply {
-                        let _ = tx.send(Err(err));
-                    }
-                }
-            }
-        } else if let Some(tx) = reply {
-            let _ = tx.send(Err(err));
         }
     }
 }

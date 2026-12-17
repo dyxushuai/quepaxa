@@ -130,6 +130,43 @@ impl SnapshotBudget {
         self.drain_waiters()
     }
 
+    /// Revalidates an active permit against the actual snapshot size about to be transmitted.
+    ///
+    /// If the updated size fits within `max_inflight_bytes` (or this is the sole active transfer),
+    /// updates the reservation in place and returns `(true, woken_waiters)`. Otherwise releases
+    /// the undercharged permit, re-enqueues a request with `(actual_through, actual_bytes)`, and
+    /// returns `(false, woken_waiters)` so the caller skips sending until re-admitted.
+    pub fn revalidate_or_requeue(
+        &mut self,
+        id: SnapshotPermitId,
+        actual_through: Slot,
+        actual_bytes: u64,
+    ) -> (bool, Vec<SnapshotPermit>) {
+        let Some(permit) = self.active.get(&id).copied() else {
+            return (false, Vec::new());
+        };
+        let without_old = self.inflight_bytes.saturating_sub(permit.reserved_bytes);
+        let fits = self.active.len() == 1
+            || without_old.checked_add(actual_bytes).is_some_and(|sum| sum <= self.cfg.max_inflight_bytes);
+        if fits {
+            self.inflight_bytes = without_old.saturating_add(actual_bytes);
+            if let Some(p) = self.active.get_mut(&id) {
+                p.through = actual_through;
+                p.reserved_bytes = actual_bytes;
+            }
+            return (true, self.drain_waiters());
+        }
+        let _ = self.active.remove(&id);
+        self.inflight_bytes = without_old;
+        self.enqueue_waiter(SnapshotRequest {
+            group: permit.group,
+            peer: permit.peer,
+            through: actual_through,
+            estimated_bytes: actual_bytes,
+        });
+        (false, self.drain_waiters())
+    }
+
     /// Cancels any queued (not yet active) waiter requests for `group` and returns any
     /// remaining queued waiters that can now be admitted in FIFO order.
     pub fn cancel_group_waiters(&mut self, group: GroupId) -> Vec<SnapshotPermit> {

@@ -82,13 +82,20 @@ pub enum Request {
         source_start: Vec<u8>,
         source_end: Option<Vec<u8>>,
     },
-    /// Replicated merge unfreeze barrier: clears `frozen_for_merge` when matching `target`.
+    /// Replicated merge unfreeze barrier: clears `frozen_for_merge` when matching `(target, attempt)`.
     MergeUnfreeze {
         target: u64,
+        attempt: u64,
+    },
+    /// Replicated merge abort barrier committed on `target` before unfreezing `source`.
+    MergeAbort {
+        source: u64,
+        attempt: u64,
     },
     /// Replicated chunked merge absorption: commits a chunk of `source`'s exported KV entries into `target`'s log.
     AbsorbChunk {
         source: u64,
+        attempt: u64,
         part: u32,
         is_last: bool,
         source_start: Vec<u8>,
@@ -108,6 +115,7 @@ pub enum Response {
     Split,
     MergeFreeze,
     MergeUnfreeze,
+    MergeAbort,
     Absorb,
 }
 
@@ -126,6 +134,7 @@ const SPLIT: u8 = 5;
 const ABSORB_CHUNK: u8 = 6;
 const MERGE_FREEZE: u8 = 7;
 const MERGE_UNFREEZE: u8 = 8;
+const MERGE_ABORT: u8 = 9;
 
 fn put_bytes(b: &mut Vec<u8>, s: &[u8]) {
     b.extend_from_slice(&(s.len() as u32).to_le_bytes());
@@ -211,13 +220,20 @@ impl Request {
                 put_bytes(b, source_start);
                 put_opt_bytes(b, source_end.as_deref());
             }
-            Request::MergeUnfreeze { target } => {
+            Request::MergeUnfreeze { target, attempt } => {
                 b.push(MERGE_UNFREEZE);
                 b.extend_from_slice(&target.to_le_bytes());
+                b.extend_from_slice(&attempt.to_le_bytes());
             }
-            Request::AbsorbChunk { source, part, is_last, source_start, source_end, entries } => {
+            Request::MergeAbort { source, attempt } => {
+                b.push(MERGE_ABORT);
+                b.extend_from_slice(&source.to_le_bytes());
+                b.extend_from_slice(&attempt.to_le_bytes());
+            }
+            Request::AbsorbChunk { source, attempt, part, is_last, source_start, source_end, entries } => {
                 b.push(ABSORB_CHUNK);
                 b.extend_from_slice(&source.to_le_bytes());
+                b.extend_from_slice(&attempt.to_le_bytes());
                 b.extend_from_slice(&part.to_le_bytes());
                 b.push(u8::from(*is_last));
                 put_bytes(b, source_start);
@@ -340,9 +356,13 @@ impl Reader<'_> {
                 source_start: self.bytes()?,
                 source_end: if self.flag()? { Some(self.bytes()?) } else { None },
             },
-            MERGE_UNFREEZE if txn_allowed => Request::MergeUnfreeze { target: self.u64()? },
+            MERGE_UNFREEZE if txn_allowed => {
+                Request::MergeUnfreeze { target: self.u64()?, attempt: self.u64()? }
+            }
+            MERGE_ABORT if txn_allowed => Request::MergeAbort { source: self.u64()?, attempt: self.u64()? },
             ABSORB_CHUNK if txn_allowed => {
                 let source = self.u64()?;
+                let attempt = self.u64()?;
                 let part = self.u32()?;
                 let is_last = self.flag()?;
                 let source_start = self.bytes()?;
@@ -355,7 +375,7 @@ impl Reader<'_> {
                 for _ in 0..n {
                     entries.push((self.bytes()?, self.bytes()?));
                 }
-                Request::AbsorbChunk { source, part, is_last, source_start, source_end, entries }
+                Request::AbsorbChunk { source, attempt, part, is_last, source_start, source_end, entries }
             }
             _ => return None,
         })
@@ -448,6 +468,7 @@ fn run(kv: &mut Kv, req: &Request, rev: &mut Option<u64>) -> Response {
         Request::Split { .. } => Response::Split,
         Request::MergeFreeze { .. } => Response::MergeFreeze,
         Request::MergeUnfreeze { .. } => Response::MergeUnfreeze,
+        Request::MergeAbort { .. } => Response::MergeAbort,
         Request::AbsorbChunk { entries, .. } => {
             for (k, v) in entries {
                 let at = revision(kv);
