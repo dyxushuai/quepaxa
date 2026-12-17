@@ -134,6 +134,7 @@ pub(super) struct TickInput<'a> {
     pub(super) committed_order: &'a [NodeId],
     pub(super) may_move: bool,
     pub(super) probe_peers: bool,
+    pub(super) max_table_entries: usize,
 }
 
 /// Incoming `Body::RttProbe` fields delivered to [`Placement::on_rtt_probe`].
@@ -171,6 +172,7 @@ pub(super) struct Placement {
     /// Smoothed writes per probe round, per origin, times eight.
     rates: BTreeMap<NodeId, u64>,
     probing: ProbeSchedule,
+    probe_cursor: usize,
     policy: policy::Policy,
 }
 
@@ -190,6 +192,7 @@ impl Placement {
             writes: BTreeMap::new(),
             rates: BTreeMap::new(),
             probing: ProbeSchedule::Idle,
+            probe_cursor: 0,
             policy: policy::Policy::new(now, leader),
         }
     }
@@ -350,11 +353,21 @@ impl Placement {
         }
         let mut probes = Vec::new();
         if input.probe_peers {
-            let table: Vec<(NodeId, u64)> = input
+            let full_table: Vec<(NodeId, u64)> = input
                 .committed_order
                 .iter()
                 .filter_map(|&m| Some((m, self.fresh_rtt(input.now, m)?)))
                 .collect();
+            let table = if full_table.len() <= input.max_table_entries {
+                full_table
+            } else if input.max_table_entries == 0 {
+                Vec::new()
+            } else {
+                let len = full_table.len();
+                let start = self.probe_cursor % len;
+                self.probe_cursor = (start + input.max_table_entries) % len;
+                (0..input.max_table_entries).map(|i| full_table[(start + i) % len]).collect()
+            };
             let commit = tail.unwrap_or(0);
             for &to in input.committed_order.iter().filter(|&&m| m != input.me) {
                 let sent = self.awaiting.entry(to).or_default();

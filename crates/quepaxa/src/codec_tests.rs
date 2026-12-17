@@ -59,9 +59,16 @@ fn record_request_and_reply_match_golden_bytes_v4() {
     };
     let reply = Message {
         env: env(),
-        body: Body::RecordReply { slot: Slot(6), req_step: 4, step: 5, first: Some(first), prev_agg: None },
+        body: Body::RecordReply {
+            slot: Slot(6),
+            req_incarnation: 9,
+            req_step: 4,
+            step: 5,
+            first: Some(first),
+            prev_agg: None,
+        },
     };
-    let reply_body = "0600000000000000 04000000 05000000 02 0100000000000000 03000000 0400000000000000 0500000000000000 00";
+    let reply_body = "0600000000000000 0900000000000000 04000000 05000000 02 0100000000000000 03000000 0400000000000000 0500000000000000 00";
     assert_eq!(reply.encode().to_vec(), golden("00", "02", reply_body));
 }
 

@@ -457,8 +457,8 @@ proptest! {
             key: ValueKey { origin: NodeId(2), incarnation: 1, seq },
             value: batch::encode_pieces(&[Piece::Ref(ref_live)]),
         };
-        r2.park_request(Slot(stale_slot), NodeId(2), 4, p_live.clone(), &[ref_live]);
-        r2.park_request(Slot(live_slot), NodeId(1), 4, p_live, &[ref_live]);
+        r2.park_request(Slot(stale_slot), NodeId(2), 1, 4, p_live.clone(), &[ref_live]);
+        r2.park_request(Slot(live_slot), NodeId(1), 1, 4, p_live, &[ref_live]);
         r2.custody.clear_parked_slot(Slot(stale_slot), |id| r2.entries.contains_ref(id));
         r2.raise_floor_content(floor);
         prop_assert_eq!(r2.custody.fetch_slot(id_live), Some(Slot(live_slot)));
@@ -467,7 +467,7 @@ proptest! {
             key: ValueKey { origin: NodeId(2), incarnation: 1, seq: seq + 200 },
             value: batch::encode_pieces(&[Piece::Ref(ref_pf)]),
         };
-        r2.park_request(Slot(live_slot), NodeId(2), 4, p_pf, &[]);
+        r2.park_request(Slot(live_slot), NodeId(2), 1, 4, p_pf, &[]);
         r2.fetch_refs_after(Slot(live_slot), NodeId(2), &[ref_pf], 10_000_000);
         r2.poll_actions(&mut out);
         out.clear();
@@ -519,6 +519,7 @@ proptest! {
                 0,
                 Body::RecordReply {
                     slot,
+                    req_incarnation: 1,
                     req_step: 4,
                     step: 6,
                     first: Some(reply_proposal(&bad, own_key)),

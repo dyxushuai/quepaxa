@@ -32,6 +32,16 @@ fn leading() -> (Replica, Slot, Proposal) {
     (r, slot, request)
 }
 
+fn rep(
+    slot: Slot,
+    req_step: u32,
+    step: u32,
+    first: Option<crate::codec::WireProposal>,
+    prev_agg: Option<crate::codec::WireProposal>,
+) -> Body {
+    Body::RecordReply { slot, req_incarnation: 1, req_step, step, first, prev_agg }
+}
+
 #[test]
 fn a_reply_whose_value_does_not_resolve_is_rejected() {
     let (mut r, slot, _) = leading();
@@ -39,8 +49,7 @@ fn a_reply_whose_value_does_not_resolve_is_rejected() {
     // A value sent by reference to a key the request did not carry.
     let foreign = proposal(1, 2, 0);
     let first = Some(reply_proposal(&foreign, foreign.key));
-    r.handle(r.now, from_peer(1, 0, Body::RecordReply { slot, req_step: step, step, first, prev_agg: None }))
-        .unwrap();
+    r.handle(r.now, from_peer(1, 0, rep(slot, step, step, first, None))).unwrap();
     assert_eq!(r.metrics().messages_rejected, 1);
 }
 
@@ -51,17 +60,12 @@ fn the_leaders_value_decided_after_the_first_step_is_not_a_fast_path_decision() 
     assert_eq!(own.priority, LEADER_PRIORITY);
     let wire = || Some(reply_proposal(&own, own.key));
     // Recorder 1 is already at step 6 with the leader's value first: the proposer adopts it.
-    r.handle(
-        r.now,
-        from_peer(1, 0, Body::RecordReply { slot, req_step: 4, step: 6, first: wire(), prev_agg: None }),
-    )
-    .unwrap();
+    r.handle(r.now, from_peer(1, 0, rep(slot, 4, 6, wire(), None))).unwrap();
     r.poll_actions(&mut out);
     assert_eq!(r.proposers[&slot].prop.step(), 6);
     // Both remote recorders report it as the aggregate of step 5: decided at step 6.
     for from in [1, 2] {
-        let reply = Body::RecordReply { slot, req_step: 6, step: 6, first: wire(), prev_agg: wire() };
-        r.handle(r.now, from_peer(from, 0, reply)).unwrap();
+        r.handle(r.now, from_peer(from, 0, rep(slot, 6, 6, wire(), wire()))).unwrap();
         r.poll_actions(&mut out);
     }
     assert!(r.log_state.decision_proposal(slot).is_some_and(|p| p.key == own.key), "decided at step 6");
@@ -220,8 +224,7 @@ fn decide_at_the_first_step(r: &mut Replica, at: Timestamp, slot: Slot, own: &Pr
     let mut out = Vec::new();
     for from in [1, 2] {
         let first = Some(reply_proposal(own, own.key));
-        let reply = Body::RecordReply { slot, req_step: 4, step: 4, first, prev_agg: None };
-        r.handle(at, from_peer(from, 0, reply)).unwrap();
+        r.handle(at, from_peer(from, 0, rep(slot, 4, 4, first, None))).unwrap();
         r.poll_actions(&mut out);
     }
     assert!(r.log_state.contains_decided(slot), "decided at the first step");
@@ -253,8 +256,7 @@ fn resends_of_a_step_back_off_up_to_hedge_max() {
     // Recorder 1 is at step 6 already: the new step starts from the floor again.
     let first = Some(reply_proposal(&own, own.key));
     let now = r.now;
-    let reply = Body::RecordReply { slot, req_step: 4, step: 6, first, prev_agg: None };
-    r.handle(now, from_peer(1, 0, reply)).unwrap();
+    r.handle(now, from_peer(1, 0, rep(slot, 4, 6, first, None))).unwrap();
     r.poll_actions(&mut Vec::new());
     assert_eq!(r.proposers[&slot].prop.step(), 6);
     assert_eq!(r.proposers[&slot].resend_at(), Some(now.after(50 * MS)), "a new step is not backed off");
@@ -326,21 +328,7 @@ fn pin_mismatch_releases_local_batch_and_keeps_e6() {
         value: crate::batch::encode_pieces(&[crate::batch::Piece::Ref(mismatch)]),
     };
     // Adopt `bad` referencing mismatched content while `r` holds an active LocalBatch in `slot`.
-    r.handle(
-        r.now,
-        from_peer(
-            1,
-            0,
-            Body::RecordReply {
-                slot,
-                req_step: 4,
-                step: 6,
-                first: Some(reply_proposal(&bad, own.key)),
-                prev_agg: None,
-            },
-        ),
-    )
-    .unwrap();
+    r.handle(r.now, from_peer(1, 0, rep(slot, 4, 6, Some(reply_proposal(&bad, own.key)), None))).unwrap();
     r.poll_actions(&mut Vec::new());
     assert!(!r.proposers.contains_key(&slot), "mismatched proposer must be removed");
     assert_eq!(r.check_entries(), Ok(()), "entries invariant E6 must remain intact");

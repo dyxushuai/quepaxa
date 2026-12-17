@@ -79,7 +79,7 @@ Offset  Size     Field      Notes
 | `sub_kind` | Variant | Class | `sub_body` layout |
 |---|---|---|---|
 | `1` | `RecordRequest` | `Consensus` | `slot: u64`, `step: u32`, `proposal: Proposal` |
-| `2` | `RecordReply` | `Consensus` | `slot: u64`, `req_step: u32`, `step: u32`, `first: WireProposal`, `prev_agg: WireProposal` |
+| `2` | `RecordReply` | `Consensus` | `slot: u64`, `req_incarnation: u64`, `req_step: u32`, `step: u32`, `first: WireProposal`, `prev_agg: WireProposal` |
 | `3` | `Decided` | `Consensus` | `slot: u64`, `priority: u64`, `key: ValueKey` (36 bytes) |
 | `4` | `CatchUp` | `Consensus` | `from: u64` (8 bytes) |
 | `5` | `Entries` | `Bulk` | `first: u64`, `np: u32`, `proposals: [Proposal; np]`, `nc: u32`, `content: [(DataId, val_len: u32, bytes); nc]` |

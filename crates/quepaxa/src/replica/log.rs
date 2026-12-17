@@ -17,13 +17,17 @@ use crate::proposal::{Proposal, ValueKey};
 use crate::types::{NodeId, ProposalId, Slot, Timestamp};
 
 impl Replica {
-    pub(super) fn on_request(&mut self, from: NodeId, slot: Slot, step: u32, proposal: Proposal) {
-        let target = match self.log_state.classify_request(slot, step, self.window()) {
-            Ok(t) => t,
-            Err(()) => {
-                self.metrics.messages_rejected += 1;
-                return;
-            }
+    pub(super) fn on_request(
+        &mut self,
+        from: NodeId,
+        req_incarnation: u64,
+        slot: Slot,
+        step: u32,
+        proposal: Proposal,
+    ) {
+        let Ok(target) = self.log_state.classify_request(slot, step, self.window()) else {
+            self.metrics.messages_rejected += 1;
+            return;
         };
         match target {
             RequestTarget::Compacted { through } => {
@@ -46,7 +50,7 @@ impl Replica {
                             return;
                         }
                         RuleRState::Park(missing) => {
-                            self.park_request(slot, from, step, proposal, &missing);
+                            self.park_request(slot, from, req_incarnation, step, proposal, &missing);
                             return;
                         }
                         RuleRState::Ready => {}
@@ -67,6 +71,7 @@ impl Replica {
         let s = recorded.summary;
         let body = Body::RecordReply {
             slot,
+            req_incarnation,
             req_step: step,
             step: s.step,
             first: s.first.as_ref().map(|p| reply_proposal(p, key)),

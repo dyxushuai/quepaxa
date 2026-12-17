@@ -81,10 +81,10 @@ fn custody_leases_rule_p_parked_and_fetch_phase_transitions() {
         key: ValueKey { origin: NodeId(2), incarnation: 1, seq: 2 },
         value: batch::encode_pieces(&[Piece::Ref(ref_p2)]),
     };
-    assert!(custody.park_request(Slot(4), NodeId(1), 6, p_old.clone(), |_| false));
+    assert!(custody.park_request(Slot(4), NodeId(1), 1, 6, p_old.clone(), |_| false));
     let _ = custody.fetch_refs_after(Slot(4), NodeId(1), &[ref_p1], 0, timing, ring_of);
-    assert!(!custody.park_request(Slot(4), NodeId(1), 4, p_old, |_| false));
-    assert!(custody.park_request(Slot(4), NodeId(1), 8, p_new, |_| false));
+    assert!(!custody.park_request(Slot(4), NodeId(1), 1, 4, p_old, |_| false));
+    assert!(custody.park_request(Slot(4), NodeId(1), 1, 8, p_new, |_| false));
     let _ = custody.fetch_refs_after(Slot(4), NodeId(1), &[ref_p2], 0, timing, ring_of);
     assert_eq!(custody.active_waiter_slot(id_p1), None);
     assert_eq!(custody.active_waiter_slot(id_p2), Some(Slot(4)));
@@ -161,7 +161,7 @@ fn waiter_retention_compaction_and_fencing_invariants() {
     assert_eq!(r.custody.active_waiter_slot(other_id), None);
     r.raise_floor_content(6);
 
-    r.park_request(Slot(3), NodeId(2), 4, prop_ab.clone(), &[ref_a, ref_b]);
+    r.park_request(Slot(3), NodeId(2), 1, 4, prop_ab.clone(), &[ref_a, ref_b]);
     out.clear();
     r.poll_actions(&mut out);
     assert_eq!(r.custody.active_waiter_slot(id_a), Some(Slot(3)));
@@ -177,6 +177,7 @@ fn waiter_retention_compaction_and_fencing_invariants() {
     }
     let reply = Body::RecordReply {
         slot: Slot(0),
+        req_incarnation: 1,
         req_step: 4,
         step: 5,
         first: Some(crate::codec::WireProposal {
@@ -312,7 +313,7 @@ fn custody_missing_hint_ready_own_release_and_internal_retention() {
 
     custody.stage_entry_batch(id_p, bytes_p, ref_p.crc);
     custody.stage_entry_batch(id_other, bytes_other.clone(), ref_other.crc);
-    assert!(custody.park_request(Slot(9), NodeId(1), 4, prop_p, |_| false));
+    assert!(custody.park_request(Slot(9), NodeId(1), 1, 4, prop_p, |_| false));
     custody.reconcile_refs([id_p, id_other], |_| false);
     assert!(custody.get(&id_p).is_some(), "parked retains id_p");
     assert!(custody.get(&id_other).is_none(), "unrelated batch must be released");
@@ -415,14 +416,14 @@ fn custody_has_unready_log_park_step_boundary_and_partial_wake() {
     };
     let p_a = prop_with(10, &[ref1, ref2]);
     let p_b = prop_with(11, &[ref1, ref2]);
-    assert!(c.park_request(Slot(10), NodeId(1), 2, p_a, |_| false));
-    assert!(!c.park_request(Slot(10), NodeId(1), 1, p_b.clone(), |_| false));
-    assert!(c.park_request(Slot(10), NodeId(1), 2, p_b.clone(), |_| false));
+    assert!(c.park_request(Slot(10), NodeId(1), 1, 2, p_a, |_| false));
+    assert!(!c.park_request(Slot(10), NodeId(1), 1, 1, p_b.clone(), |_| false));
+    assert!(c.park_request(Slot(10), NodeId(1), 1, 2, p_b.clone(), |_| false));
     assert_eq!(c.parked_value(Slot(10), p_b.key), Some(&p_b.value));
 
     assert!(c.on_data(id4, bytes4, None, &Dedup::default()).unwrap().ready_parked.is_empty());
     let p_cached = prop_with(12, &[ref4]);
-    assert!(c.park_request(Slot(11), NodeId(2), 1, p_cached, |_| false));
+    assert!(c.park_request(Slot(11), NodeId(2), 1, 1, p_cached, |_| false));
     assert_eq!(c.pin_for_proposer(Slot(12), &[ref1, ref2], |_| false).unwrap().len(), 2);
 
     // Partial ref id1 alone must not wake Slot(10)/Slot(12), and unrelated id3 must not wake Slot(11).
@@ -469,6 +470,6 @@ fn custody_has_pending_work_checks_every_branch_independently() {
         key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 202 },
         value: batch::encode_pieces(&[Piece::Ref(ref1)]),
     };
-    assert!(c_park.park_request(Slot(5), NodeId(1), 1, prop, |_| false));
+    assert!(c_park.park_request(Slot(5), NodeId(1), 1, 1, prop, |_| false));
     assert!(c_park.has_pending_work());
 }

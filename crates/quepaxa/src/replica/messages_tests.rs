@@ -176,7 +176,14 @@ fn on_message_handles_broadcast_empty_bodies_and_per_packet_accounting() {
         },
         bodies: alloc::vec![
             Body::CatchUp { from: Slot(0) },
-            Body::RecordReply { slot: Slot(0), req_step: 4, step: 4, first: None, prev_agg: None },
+            Body::RecordReply {
+                slot: Slot(0),
+                req_incarnation: 1,
+                req_step: 4,
+                step: 4,
+                first: None,
+                prev_agg: None,
+            },
         ],
     }
     .encode_frame()

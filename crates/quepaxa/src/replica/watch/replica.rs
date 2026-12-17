@@ -131,12 +131,23 @@ impl Replica {
         self.cfg.retransmit_interval_ns() / 8
     }
 
+    fn send_forward_acks(&mut self, to: NodeId, seqs: Vec<u64>) {
+        let cap = crate::codec::max_forward_ack_seqs(self.cfg.as_config().max_message_bytes).max(1);
+        if seqs.len() <= cap {
+            self.send(to, Body::ForwardAck { seqs });
+            return;
+        }
+        for chunk in seqs.chunks(cap) {
+            self.send(to, Body::ForwardAck { seqs: chunk.to_vec() });
+        }
+    }
+
     /// Acknowledges any taken forwards from `from` (or schedules coalescing) without waiting
     /// on the disk.
     pub(in crate::replica) fn ack_forward(&mut self, from: NodeId) {
         let aside = self.current_step_aside();
         if let Some(seqs) = self.watch.ack_forward(from, None, self.now, self.ack_every(), aside) {
-            self.send(from, Body::ForwardAck { seqs });
+            self.send_forward_acks(from, seqs);
         }
     }
 
@@ -144,7 +155,7 @@ impl Replica {
     pub(in crate::replica) fn took_forward(&mut self, from: NodeId, seq: u64) {
         let aside = self.current_step_aside();
         if let Some(seqs) = self.watch.ack_forward(from, Some(seq), self.now, self.ack_every(), aside) {
-            self.send(from, Body::ForwardAck { seqs });
+            self.send_forward_acks(from, seqs);
         }
     }
 
@@ -152,7 +163,7 @@ impl Replica {
     pub(in crate::replica) fn flush_due_forward_acks(&mut self) {
         let aside = self.current_step_aside();
         for (node, seqs) in self.watch.flush_due_acks(self.now, aside) {
-            self.send(node, Body::ForwardAck { seqs });
+            self.send_forward_acks(node, seqs);
         }
     }
 

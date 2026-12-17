@@ -29,8 +29,42 @@ proptest::proptest! {
         let env = Envelope { from: NodeId(from), to: NodeId(to), commit_index: ci, ..env() };
         let req = Message { env, body: Body::RecordRequest { slot: Slot(slot), step, proposal: p } };
         proptest::prop_assert_eq!(Message::decode(&req.encode(), &CTX).unwrap(), req);
-        let rep = Message { env, body: Body::RecordReply { slot: Slot(slot), req_step: rs, step, first: f, prev_agg: a } };
+        let rep = Message {
+            env,
+            body: Body::RecordReply {
+                slot: Slot(slot),
+                req_incarnation: env.from_incarnation,
+                req_step: rs,
+                step,
+                first: f,
+                prev_agg: a,
+            },
+        };
         proptest::prop_assert_eq!(Message::decode(&rep.encode(), &CTX).unwrap(), rep);
+    }
+
+    #[test]
+    fn control_wire_budget_helpers_never_exceed_max_message_bytes(
+        max_msg in 128u32..16384u32,
+        n_extra in 0usize..8usize,
+    ) {
+        let ctx = WireCtx { cluster_id: CTX.cluster_id, max_message_bytes: max_msg, max_value_bytes: 64 };
+        let ack_cap = super::super::max_forward_ack_seqs(max_msg);
+        let ack = Message { env: env(), body: Body::ForwardAck { seqs: (0..ack_cap as u64).collect() } };
+        let ack_bytes = ack.encode();
+        proptest::prop_assert!(ack_bytes.len() <= max_msg as usize);
+        proptest::prop_assert_eq!(Message::decode(&ack_bytes, &ctx).unwrap(), ack);
+
+        let rtt_cap = super::super::max_rtt_probe_entries(max_msg);
+        let table: alloc::vec::Vec<_> = (0..rtt_cap as u32).map(|i| (NodeId(i), u64::from(i) * 100)).collect();
+        let probe = Message {
+            env: env(),
+            body: Body::RttProbe { incarnation: 1, sent: 10, commit: 5, table },
+        };
+        let probe_bytes = probe.encode();
+        proptest::prop_assert!(probe_bytes.len() <= max_msg as usize);
+        proptest::prop_assert_eq!(Message::decode(&probe_bytes, &ctx).unwrap(), probe);
+        let _ = n_extra;
     }
 
     #[test]

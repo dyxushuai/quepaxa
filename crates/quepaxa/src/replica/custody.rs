@@ -51,6 +51,7 @@ pub(super) enum FetchServe {
 
 #[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 struct Parked {
+    req_incarnation: u64,
     step: u32,
     proposal: Proposal,
 }

@@ -115,6 +115,7 @@ impl Replica {
         &mut self,
         slot: Slot,
         from: NodeId,
+        req_incarnation: u64,
         step: u32,
         proposal: Proposal,
         missing: &[Ref],
@@ -125,7 +126,8 @@ impl Replica {
         }
         let kept = {
             let entries = &self.entries;
-            self.custody.park_request(slot, from, step, proposal, |id| entries.contains_ref(id))
+            self.custody
+                .park_request(slot, from, req_incarnation, step, proposal, |id| entries.contains_ref(id))
         };
         if kept {
             self.metrics.parked_requests += 1;
@@ -230,8 +232,8 @@ impl Replica {
             }
             self.emit_commits();
         }
-        for (slot, from, step, proposal) in wakeups.ready_parked {
-            self.on_request(from, slot, step, proposal);
+        for (slot, from, req_incarnation, step, proposal) in wakeups.ready_parked {
+            self.on_request(from, req_incarnation, slot, step, proposal);
         }
         for slot in wakeups.ready_proposers {
             self.send_requests(slot, false);
