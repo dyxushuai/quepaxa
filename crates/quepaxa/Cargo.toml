@@ -7,7 +7,13 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"
-exclude = ["benches/**/README.md", "examples/**/README.md", "src/**/README.md"]
+exclude = [
+    "benches/**/README.md",
+    "examples/**/README.md",
+    "src/**/README.md",
+    "tests/architecture.rs",
+    "tests/verification_invariants.rs",
+]
 documentation = "https://docs.rs/quepaxa"
 categories = ["algorithms", "database-implementations", "no-std"]
 keywords = ["consensus", "paxos", "raft", "replication", "low-latency"]

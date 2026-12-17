@@ -3,24 +3,27 @@
 All notable changes to this project are documented here. The project follows
 [Semantic Versioning](https://semver.org/).
 
-## 1.0.0-rc.3 (2026-12-16)
+## 1.0.0-rc.3 (2026-12-17)
 
-1.0 release candidate 3 freezes the 1.0 Rust APIs, binary formats, and C ABI 1.2; simplifies
-and speeds up the core, multi-group coordinator, and WAL/CRC32C hot paths; expands formal
-proofs and property-test coverage; and hardens the release and nightly assurance gates.
+1.0 release candidate 3 freezes the 1.0 Rust APIs, binary formats (Wire v5, Durable v4, CoreState v7, QWAL v1), and C ABI 2.0; closes all whole-project adversarial audit findings across consensus core, durability, QWAL, multi-group lifecycle, FFI, and release packaging; optimizes CI and nightly assurance pipelines; and expands formal proofs and regression coverage.
 
-- `quepaxa` (#341, #342, #343):
+- `quepaxa` (#341, #342, #343, #349, #350):
   - Freeze 1.0 public API types, config sub-models, error variants, and golden Wire v5 / Durable v4 / CoreState v7 compatibility fixtures.
+  - Echo `req_incarnation` in Wire v5 `RecordReply`, fix observer inline forwarding above `inline_batch_bytes`, bound `ForwardAck` / `RttProbe` wire sizes, and fix singleton shrink recovery probe loop (#349).
+  - Add Durable v4 `Record::Genesis` (`KIND_GENESIS = 8`) validated fail-closed on recovery (`LeaderOrderMismatch` / `GenesisConfigMismatch`), persist replica-local `was_member` in `Record::Compacted`, enforce `MAX_BATCH_BYTES` without narrowing casts, and clamp `MAX_NEXT_SLOT` (#350).
   - Parallelize SSE4.2 CRC-32C with GF(2) CRC combination (`crc32c_combine`) and precomputed payload CRCs, trim hot-path allocations, and simplify codec, batch, durable, and message dispatch paths.
-  - Add 5 `#[cfg(kani)]` formal proofs (`recorder`, `watermarks`, `reservation`, and `pipeline_tuner::scoring`) and historical bug-to-proptest regression suites.
-- `quepaxa-multi` 0.1.0 (#341, #342, #343):
-  - Simplify shard state, errors, and lifecycle APIs; batch proposals; close implicit-invariant counterexamples in apply and lifecycle transitions; and add lifecycle property tests.
-- `quepaxa-ffi` (ABI 1.2, #341, #342, #343):
-  - Complete the C ABI 1.2 freeze (`QPX_ERR_CONCURRENT_CALL` and macro tables) and factor out-pointer wrappers across action, query, metrics, and ops modules.
-- `examples/kv-tokio` (#341, #342):
-  - Enforce QWAL v1 and QTMB v1 freeze checks, pre-zero WAL segments with direct `fdatasync`, avoid quadratic GC relocation churn, unify atomic writes and replay, unify `peer_io` lanes and slab reading, harden merge/split/routing and auth boundaries, and bound gRPC request timeouts in `tests/etcd_api.rs`.
-- `verification`, CI, docs, and release (#341, #342, #343):
-  - Harden `quepaxa-sim` invariants, expand module acyclicity and LOC guards, sync Verus `sources.tsv` and canary patches, fix `nightly.yml` codec fuzz target paths, exclude `kani_proofs::` and `kv-tokio` process tests in `.cargo/mutants.toml`, patch workspace `quepaxa` during `release.yml` packaging/dry-run, mark prerelease tags with `--prerelease` in GitHub Releases, and add QuePaxa vs OpenRaft benchmarks and updated documentation across `README.md`, crates, and `docs/benchmarks.md`.
+  - Exclude workspace-wide tests (`tests/architecture.rs`, `tests/verification_invariants.rs`) from the published crates.io tarball so standalone tarball builds and tests pass cleanly.
+- `quepaxa-multi` 1.0.0-rc.3 (#341, #342, #343, #352):
+  - Align `quepaxa-multi` to workspace version `1.0.0-rc.3` with an exact `quepaxa = "=1.0.0-rc.3"` prerelease pin.
+  - Emit `SplitAborted` on fence/remove from `SplitState::Ready`, unify per-group and shard backpressure across all proposal paths, add `SnapshotBudget::revalidate_or_requeue`, and eliminate idle observer poll starvation via round-robin cursor rotation (#352).
+- `quepaxa-ffi` (C ABI 2.0, #341, #342, #343, #353):
+  - Bump and freeze **C ABI 2.0** (`0x0002_0000`), require `qpx_poll` to be drained to `QPX_EMPTY` before `qpx_emitted_index` / `qpx_core_state` (`QPX_ERR_NOT_DRAINED`), document `QPX_PERSIST_REPLACE` durability ordering and `qpx_storage_failed` recovery in `quepaxa.h`, and map `Error::OutOfRange` to `QPX_ERR_INVALID_ARGUMENT` (#353).
+  - Pin `quepaxa = "=1.0.0-rc.3"` for prerelease consistency.
+- `examples/kv-tokio` (#341, #342, #351, #352):
+  - Harden QWAL v1 crash safety: unconditionally `sync_all()` recovered active tail segments, coalesce multi-batch writes into one atomic WAL commit (`FLAG_COALESCED`), add non-zero 8-byte per-sector prefixes (`QWS1` + `sector_idx`) to distinguish unwritten sectors from all-zero payloads, and remove old GC segments before mutating `segments` (#351).
+  - Harden multi-group split/merge/bootstrap/snapshot safety: add replicated target-side `Request::MergeAbort` attempt fence before `MergeUnfreeze`, share node-wide `known_groups` with `save_fresh_seed` overwrite guards, block parent merge while child split seeds are in flight, map `Reply::Unknown` to an explicit `ERR outcome unknown` line reply, persist atomic `QGEN` v1 `genesis_manifest.bin` on `--bootstrap`, reconcile `absorbed_sources` and `completed_splits` (`QRNG` v3) on peer snapshots and startup, validate child `Config` (including `MAX_MEMBERS`) before committing splits, and cap compaction snapshots to `MAX_SNAPSHOT_REASSEMBLY_BYTES` (#352).
+- `verification`, CI, docs, and release (#341–#348):
+  - Optimize CI (~20m) and nightly (~28m) pipelines and `cargo-mutants` (`[profile.mutants-fast]` + staged `verification/mutants-run.sh`), tighten `release.yml` to verify the latest `workflow_dispatch` on `release/<version>`, verify exact per-target static+shared FFI artifacts without `|| true`, and sanitize archive names for branch dispatches.
 
 ## 1.0.0-rc.2 (2026-12-10)
 

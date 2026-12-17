@@ -46,15 +46,30 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name=quepaxa-ffi-${GITHUB_REF_NAME#v}-${{ matrix.target }}
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          ver="${ver//\//-}"
+          name="quepaxa-ffi-${ver}-${{ matrix.target }}"
           mkdir -p "$name/include" "$name/lib"
           cp crates/quepaxa-ffi/include/quepaxa.h "$name/include/"
           cp LICENSE-MIT LICENSE-APACHE README.md "$name/"
-          out=target/${{ matrix.target }}/release
-          cp "$out"/libquepaxa_ffi.a "$out"/libquepaxa_ffi.so "$out"/libquepaxa_ffi.dylib \
-             "$out"/quepaxa_ffi.dll "$out"/quepaxa_ffi.dll.lib "$out"/quepaxa_ffi.lib "$name/lib/" 2>/dev/null || true
-          ls "$name/lib"
-          test -n "$(ls "$name/lib")"
+          out="target/${{ matrix.target }}/release"
+          case "${{ matrix.target }}" in
+            *-linux-*)
+              cp "$out/libquepaxa_ffi.a" "$out/libquepaxa_ffi.so" "$name/lib/"
+              ;;
+            *-apple-darwin)
+              cp "$out/libquepaxa_ffi.a" "$out/libquepaxa_ffi.dylib" "$name/lib/"
+              ;;
+            *-windows-msvc)
+              cp "$out/quepaxa_ffi.dll" "$out/quepaxa_ffi.dll.lib" "$out/quepaxa_ffi.lib" "$name/lib/"
+              ;;
+            *)
+              echo "::error::unexpected target ${{ matrix.target }}" >&2
+              exit 1
+              ;;
+          esac
+          ls -la "$name/lib"
           tar czf "$name.tar.gz" "$name"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -79,7 +94,10 @@ jobs:
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -t x86 --platform 24 -o jniLibs build --release -p quepaxa-ffi
       - name: Package
         run: |
-          name=quepaxa-ffi-${GITHUB_REF_NAME#v}-android
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          ver="${ver//\//-}"
+          name="quepaxa-ffi-${ver}-android"
           mkdir -p "$name/include"
           cp -r jniLibs "$name/"
           cp crates/quepaxa-ffi/include/quepaxa.h "$name/include/"
@@ -106,7 +124,9 @@ jobs:
           lipo -create target/aarch64-apple-ios-sim/release/libquepaxa_ffi.a \
                        target/x86_64-apple-ios/release/libquepaxa_ffi.a -output sim/libquepaxa_ffi.a
           cp crates/quepaxa-ffi/include/quepaxa.h headers/
-          name=quepaxa-ffi-${GITHUB_REF_NAME#v}-ios
+          ver="${GITHUB_REF_NAME#v}"
+          ver="${ver//\//-}"
+          name="quepaxa-ffi-${ver}-ios"
           xcodebuild -create-xcframework \
             -library target/aarch64-apple-ios/release/libquepaxa_ffi.a -headers headers \
             -library sim/libquepaxa_ffi.a -headers headers \
@@ -135,14 +155,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          rel_branch="release/${GITHUB_REF_NAME#v}"
           for w in ci.yml nightly.yml; do
-            ok=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${w}/runs?head_sha=${GITHUB_SHA}&status=completed&event=workflow_dispatch&per_page=100" \
-              --jq '[.workflow_runs[] | select(.conclusion == "success")] | length')
-            if [ "$ok" -lt 1 ]; then
-              echo "::error::${w} has no successful completed run for commit ${GITHUB_SHA}" >&2
+            latest=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${w}/runs?branch=${rel_branch}&event=workflow_dispatch&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.status // "none") \(.conclusion // "none") \(.head_sha // "none")"')
+            if [ "$latest" != "completed success ${GITHUB_SHA}" ]; then
+              echo "::error::latest ${w} workflow_dispatch run on ${rel_branch} is '${latest}', expected 'completed success ${GITHUB_SHA}'" >&2
               exit 1
             fi
-            echo "Verified ${w} passed on ${GITHUB_SHA}"
+            echo "Verified latest ${w} on ${rel_branch} passed at ${GITHUB_SHA}"
           done
       - name: Verify workspace packaging and publish dry-run
         run: |

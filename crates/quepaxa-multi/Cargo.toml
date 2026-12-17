@@ -1,7 +1,7 @@
 [package]
 name = "quepaxa-multi"
 description = "High-throughput multi-group sans-IO QuePaxa coordinator with zero-copy routing, cross-group WAL batching, 0 idle wakeups, and online split and merge support."
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,7 +17,7 @@ workspace = true
 
 [dependencies]
 bytes = { version = "1.12", default-features = false }
-quepaxa = { path = "../quepaxa", version = "1.0.0-rc.3" }
+quepaxa = { path = "../quepaxa", version = "=1.0.0-rc.3" }
 
 [dev-dependencies]
 proptest = "1.12"
