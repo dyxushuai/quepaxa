@@ -434,7 +434,7 @@ impl Replica {
     fn free_slot(&self) -> Option<Slot> {
         let as_leader = self.leads_now() && self.proposes_directly();
         let committed = self.log_state.committed();
-        let end = committed + self.driving_window(as_leader);
+        let end = (committed + self.driving_window(as_leader)).min(crate::types::MAX_NEXT_SLOT);
         // Skip slots already decided by a peer: proposing there loses the slot, re-queues the
         // batch, and blasts RecordRequests across the whole handover window during catch-up.
         let mut s = self.next_alloc.max(committed).max(self.catch_up.ahead());

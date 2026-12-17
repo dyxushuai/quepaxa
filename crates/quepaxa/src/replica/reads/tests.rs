@@ -104,8 +104,11 @@ fn legacy_snapshot_holes_and_high_write_ids_remain_valid_after_recovery_and_inst
     }
     .encode();
     let mut disk = vec![
+        Record::Genesis(crate::replica::log_state::genesis_meta(&config())).encode().into_bytes(),
         Record::Incarnation(1).encode().into_bytes(),
-        Record::Compacted { through: Slot(0), core_state: state.clone() }.encode().into_bytes(),
+        Record::Compacted { through: Slot(0), was_member: true, core_state: state.clone() }
+            .encode()
+            .into_bytes(),
     ];
     let mut recovered = Replica::new(config(), disk.clone(), NOW).unwrap();
     settle(&mut recovered, &mut disk);

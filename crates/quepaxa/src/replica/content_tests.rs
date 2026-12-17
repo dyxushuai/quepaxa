@@ -95,24 +95,37 @@ fn data() -> Record {
     Record::Data { id: data_id(1, 0), bytes: content() }
 }
 
+fn start_with(c: Config, records: &[Record]) -> Result<Replica, Error> {
+    let g = Record::Genesis(super::log_state::genesis_meta(&c));
+    Replica::new(c, core::iter::once(&g).chain(records).map(|r| r.encode().into_bytes()), Timestamp(0))
+}
+
+fn empty_p0() -> Proposal {
+    Proposal {
+        priority: crate::proposal::LEADER_PRIORITY,
+        key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 0 },
+        value: batch::encode(&[]),
+    }
+}
+
 fn start(records: &[Record]) -> Result<Replica, Error> {
-    Replica::new(cfg(), records.iter().map(|r| r.encode().into_bytes()), Timestamp(0))
+    start_with(cfg(), records)
 }
 
 #[test]
 fn a_register_needs_its_content_on_disk_before_it() {
     assert!(start(&[Record::Incarnation(1), data(), register(referencing())]).is_ok());
     let missing = start(&[Record::Incarnation(1), register(referencing())]);
-    assert_eq!(missing.err(), Some(Error::CorruptRecord { index: 1 }));
+    assert_eq!(missing.err(), Some(Error::CorruptRecord { index: 2 }));
     let late = start(&[Record::Incarnation(1), register(referencing()), data()]);
-    assert_eq!(late.err(), Some(Error::CorruptRecord { index: 1 }));
+    assert_eq!(late.err(), Some(Error::CorruptRecord { index: 2 }));
 }
 
 #[test]
 fn a_register_whose_content_disagrees_is_corrupt() {
     let other = Record::Data { id: data_id(1, 0), bytes: Bytes::from_static(b"other bytes") };
     let r = start(&[Record::Incarnation(1), other, register(referencing())]);
-    assert_eq!(r.err(), Some(Error::CorruptRecord { index: 2 }));
+    assert_eq!(r.err(), Some(Error::CorruptRecord { index: 3 }));
 }
 
 #[test]
@@ -400,8 +413,7 @@ fn catch_up_and_envelope_progress_use_held_prefix_not_committed() {
     let mut c = Config::new([3; 16], NodeId(1), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     c.inline_batch_bytes = 64;
     let decided = Record::Decided { slot: Slot(0), proposal: referencing() };
-    let recs = [Record::Incarnation(1).encode().into_bytes(), decided.encode().into_bytes()];
-    let mut r = Replica::new(c, recs, Timestamp(0)).unwrap();
+    let mut r = start_with(c, &[Record::Incarnation(1), decided]).unwrap();
     let mut out = Vec::new();
     r.poll_actions(&mut out);
     drain_persists(&mut r, &mut out, Timestamp(1));
@@ -655,21 +667,9 @@ fn ref_forwards_track_ack_resend_compactly_and_ack_after_staging_wakes() {
 fn waking_missing_log_broadcasts_the_newly_held_tip() {
     let mut c = Config::new([3; 16], NodeId(1), alloc::vec![NodeId(0), NodeId(1), NodeId(2)], [9; 32]);
     c.inline_batch_bytes = 64;
-    let p0 = Proposal {
-        priority: crate::proposal::LEADER_PRIORITY,
-        key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 0 },
-        value: batch::encode(&[]),
-    };
-    let data_bytes = content();
-    let data_id = data_id(1, 0);
-    let p1 = referencing();
-    let records = [
-        Record::Incarnation(1),
-        Record::Decided { slot: Slot(0), proposal: p0 },
-        Record::Decided { slot: Slot(1), proposal: p1 },
-    ]
-    .map(|r| r.encode().into_bytes());
-    let mut rep = Replica::new(c, records, Timestamp(0)).unwrap();
+    let d0 = Record::Decided { slot: Slot(0), proposal: empty_p0() };
+    let d1 = Record::Decided { slot: Slot(1), proposal: referencing() };
+    let mut rep = start_with(c, &[Record::Incarnation(1), d0, d1]).unwrap();
     let mut out = Vec::new();
     rep.poll_actions(&mut out);
     drain_persists(&mut rep, &mut out, Timestamp(1));
@@ -677,11 +677,11 @@ fn waking_missing_log_broadcasts_the_newly_held_tip() {
     assert_eq!(rep.log_state.held(), 1);
 
     // Delivering the missing data for slot 1 advances held to 2 and advertises slot 1 to peers.
-    rep.handle(Timestamp(2), from_peer(2, 1, Body::Data { id: data_id, bytes: data_bytes })).unwrap();
+    rep.handle(Timestamp(2), from_peer(2, 1, Body::Data { id: data_id(1, 0), bytes: content() })).unwrap();
     out.clear();
     rep.poll_actions(&mut out);
     assert_eq!(rep.log_state.held(), 2);
-    assert_eq!(rep.custody.active_waiter_slot(data_id), None);
+    assert_eq!(rep.custody.active_waiter_slot(data_id(1, 0)), None);
     let decided: Vec<(NodeId, u64, Slot)> = sent(&out)
         .into_iter()
         .filter_map(|o| {
@@ -1209,18 +1209,9 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     let ((id_a, bytes_a, ref_a), (id_b, _, _), two_prop) = make_two_refs(10, 11);
     let mut c0 = cfg();
     c0.inline_batch_bytes = 64;
-    let p0 = Proposal {
-        priority: crate::proposal::LEADER_PRIORITY,
-        key: ValueKey { origin: NodeId(0), incarnation: 1, seq: 0 },
-        value: batch::encode(&[]),
-    };
-    let records = [
-        Record::Incarnation(1),
-        Record::Decided { slot: Slot(0), proposal: p0 },
-        Record::Decided { slot: Slot(1), proposal: two_prop.clone() },
-    ]
-    .map(|r| r.encode().into_bytes());
-    let mut r_log = Replica::new(c0, records, Timestamp(0)).unwrap();
+    let d0 = Record::Decided { slot: Slot(0), proposal: empty_p0() };
+    let d1 = Record::Decided { slot: Slot(1), proposal: two_prop.clone() };
+    let mut r_log = start_with(c0, &[Record::Incarnation(1), d0, d1]).unwrap();
     let mut out = Vec::new();
     r_log.poll_actions(&mut out);
     drain_persists(&mut r_log, &mut out, Timestamp(1));

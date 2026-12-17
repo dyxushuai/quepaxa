@@ -7,7 +7,7 @@ use bytes::Bytes;
 use core::num::NonZeroU64;
 
 use super::gate::Gate;
-use super::log_state::{LogState, RecoveredLog};
+use super::log_state::{LogState, RecoveredLog, genesis_meta};
 use super::reservation::Reservation;
 use super::{
     Replica, WindowPolicy, custody, entries, follow, pacing, placement, reads, recovery, retire, watch,
@@ -20,7 +20,7 @@ use crate::core_state::CoreState;
 use crate::durable::Record;
 use crate::rng::ChaCha20;
 use crate::schedule::Schedule;
-use crate::types::{MAX_SLOT, Slot, Timestamp};
+use crate::types::{MAX_NEXT_SLOT, Slot, Timestamp};
 
 enum StartupKind {
     Fresh,
@@ -117,11 +117,28 @@ impl Replica {
         now: Timestamp,
     ) -> Result<Self, Error> {
         let cfg = cfg.into_validated()?;
-        let RecoveredLog { log_state, content, incarnation, reservation, missing_decided, started_slots } =
-            LogState::recover(cfg.as_config(), durable)?;
+        let RecoveredLog {
+            log_state,
+            content,
+            incarnation,
+            saw_genesis,
+            reservation,
+            missing_decided,
+            started_slots,
+        } = LogState::recover(cfg.as_config(), durable)?;
 
         let startup = if incarnation > 1 { StartupKind::Restarted } else { StartupKind::Fresh };
-        let mut r = Self::from_parts(cfg, log_state, content, incarnation, reservation, 0, startup, now);
+        let mut r = Self::from_parts(
+            cfg,
+            log_state,
+            content,
+            incarnation,
+            !saw_genesis,
+            reservation,
+            0,
+            startup,
+            now,
+        );
 
         r.advance_committed();
         for slot in missing_decided {
@@ -180,7 +197,7 @@ impl Replica {
     ///
     /// - [`Error::InvalidConfig`] if `new_cfg` fails validation or `new_cfg.cluster_id` matches
     ///   the recovered `old_core_state.cluster_id`.
-    /// - [`Error::InvalidCoreState`] if `through` overflows or exceeds `MAX_SLOT - 1`, or
+    /// - [`Error::InvalidCoreState`] if `through` overflows or exceeds `MAX_SLOT`, or
     ///   `old_core_state` fails recovery decoding or does not cover exactly `0..=through`.
     pub fn recover_new_cluster(
         new_cfg: Config,
@@ -193,7 +210,7 @@ impl Replica {
             .0
             .checked_add(1)
             .and_then(NonZeroU64::new)
-            .filter(|n| n.get() <= MAX_SLOT)
+            .filter(|n| n.get() <= MAX_NEXT_SLOT)
             .ok_or(Error::InvalidCoreState)?;
         let old_state =
             CoreState::decode_for_recovery(&old_core_state).map_err(|_| Error::InvalidCoreState)?;
@@ -226,6 +243,7 @@ impl Replica {
             log_state,
             content,
             incarnation,
+            false,
             reservation,
             next.get(),
             StartupKind::Fresh,
@@ -235,8 +253,9 @@ impl Replica {
             r.restart_placement_hold();
         }
         r.gate.checkpoint(alloc::vec![
+            Record::Genesis(genesis_meta(r.cfg.as_config())).encode(),
             Record::Incarnation(incarnation).encode(),
-            Record::Compacted { through, core_state: new_core_state }.encode(),
+            Record::Compacted { through, was_member, core_state: new_core_state }.encode(),
         ]);
         if r.outside() && r.cfg.follow_interval_ns().is_some() {
             r.start_follow(false);
@@ -254,6 +273,7 @@ impl Replica {
         log_state: LogState,
         content: Store,
         incarnation: u64,
+        emit_genesis: bool,
         reservation: Reservation,
         next_alloc: u64,
         startup: StartupKind,
@@ -278,6 +298,14 @@ impl Replica {
         let seeded: BTreeMap<_, _> = log_state.dedup().max_incarnations().collect();
         let peer_incarnations = (!seeded.is_empty()).then(|| Box::new(super::PeerIncarnations(seeded)));
         let metrics = Metrics { in_flight_slots: u64::from(window.active()), ..Metrics::default() };
+        let gate = if emit_genesis {
+            let mut g =
+                Gate::new(Record::Genesis(genesis_meta(raw_cfg)).encode(), wire.max_message_bytes as usize);
+            g.write(Record::Incarnation(incarnation).encode());
+            g
+        } else {
+            Gate::new(Record::Incarnation(incarnation).encode(), wire.max_message_bytes as usize)
+        };
 
         Self {
             me: raw_cfg.id,
@@ -288,7 +316,7 @@ impl Replica {
             now,
             phase: recovery::Phase::start(matches!(startup, StartupKind::Restarted), now),
             metrics,
-            gate: Gate::new(Record::Incarnation(incarnation).encode(), wire.max_message_bytes as usize),
+            gate,
             actions: Vec::new(),
             inbox: VecDeque::new(),
             log_state,

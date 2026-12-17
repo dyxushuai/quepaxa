@@ -253,7 +253,7 @@ fn cross_topology_recovery_resets_schedule_preserves_dedup_commits_at_next_and_r
         match actions.pop().unwrap() {
             Action::Persist { id: PersistId(0), records, then, mode: PersistMode::Replace } => {
                 assert!(then.is_empty());
-                assert_eq!(records.len(), 2, "must emit Incarnation + Compacted");
+                assert_eq!(records.len(), 3, "must emit Genesis + Incarnation + Compacted");
                 disks[pos].extend(records.into_iter().map(Frame::into_bytes));
                 r.handle(T1, Input::Persisted(PersistId(0))).unwrap();
                 assert!(drain(r).is_empty());
@@ -399,7 +399,7 @@ fn disjoint_topology_recovery_commits_and_restarts_from_replace_checkpoint() {
     let init_actions = drain(&mut replicas[4]);
     let checkpoint_disk = match init_actions.into_iter().next().unwrap() {
         Action::Persist { id: PersistId(0), records, mode, .. } if mode.is_replace() => {
-            assert_eq!(records.len(), 2);
+            assert_eq!(records.len(), 3);
             records.into_iter().map(Frame::into_bytes).collect::<Vec<_>>()
         }
         other => panic!("unexpected action: {other:?}"),

@@ -258,7 +258,8 @@ fn wire_cluster_id_and_core_state_cluster_id_are_enforced() {
     assert_eq!(r2.install_snapshot(Timestamp(1), Slot(0), wrong_cs.clone()), Err(Error::InvalidCoreState));
 
     // Mismatched cluster_id in Record::Compacted during Replica::new -> Error::CorruptRecord { index }.
-    let bad_compacted = Record::Compacted { through: Slot(0), core_state: wrong_cs }.encode().into_bytes();
+    let bad_compacted =
+        Record::Compacted { through: Slot(0), was_member: true, core_state: wrong_cs }.encode().into_bytes();
     let cfg3 = Config::new([3; 16], NodeId(0), members, [1; 32]);
     assert_eq!(
         Replica::new(cfg3, [bad_compacted], Timestamp(0)).err(),

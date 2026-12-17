@@ -25,7 +25,7 @@ use crate::recorder::{Register, Summary};
 use crate::schedule::{BatchKind, Schedule};
 use crate::types::{MAX_SLOT, MAX_STEP, NodeId, ProposalId, Slot};
 
-pub(super) use replay::RecoveredLog;
+pub(super) use replay::{RecoveredLog, genesis_meta};
 
 #[cfg_attr(quepaxa_model, derive(Clone, Hash))]
 struct Decision {
@@ -348,7 +348,10 @@ impl LogState {
             self.schedule.observe(slot, d.proposal.key.origin, batch);
             for (_, payload) in batch::changes(&d.proposal.value) {
                 if let Some((base, order)) = crate::schedule::decode_change(&payload) {
-                    self.schedule.reconfigure(slot, base, order);
+                    let includes_me = order.contains(&me);
+                    if self.schedule.reconfigure(slot, base, order).is_some() && includes_me {
+                        self.was_member = true;
+                    }
                 }
             }
             self.watermarks.advance_committed();

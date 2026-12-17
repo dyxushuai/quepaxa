@@ -119,8 +119,9 @@ fn watermark_invariants_hold_across_learn_emit_compact_and_snapshot() {
 fn snapshot_floor_compacted_record_tracks_zero_vs_non_zero() {
     let mut ls = fresh_state(NodeId(0));
     let cluster = [3; 16];
+    let genesis = genesis_meta(&cfg());
     assert!(
-        ls.checkpoint_records(1, None, core::iter::empty())
+        ls.checkpoint_records(genesis.clone(), 1, None, core::iter::empty())
             .iter()
             .all(|f| { !matches!(Record::decode(&f.to_bytes()).unwrap(), Record::Compacted { .. }) })
     );
@@ -133,13 +134,12 @@ fn snapshot_floor_compacted_record_tracks_zero_vs_non_zero() {
     let core = ls.core_state(cluster, members());
     ls.compact(Slot(0), core.clone(), &members(), &members(), cluster).unwrap();
 
-    let records = ls.checkpoint_records(2, Some(7), core::iter::empty());
+    let records = ls.checkpoint_records(genesis, 2, Some(7), core::iter::empty());
     let decoded: Vec<Record> = records.iter().map(|f| Record::decode(&f.to_bytes()).unwrap()).collect();
-    assert!(
-        decoded
-            .iter()
-            .any(|r| matches!(r, Record::Compacted { through: Slot(0), core_state } if *core_state == core))
-    );
+    assert!(decoded.iter().any(|r| matches!(
+        r,
+        Record::Compacted { through: Slot(0), was_member: true, core_state } if *core_state == core
+    )));
     assert!(decoded.iter().any(|r| matches!(r, Record::Reservation { through: Slot(7) })));
 }
 

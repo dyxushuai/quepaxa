@@ -127,7 +127,7 @@ Offset    Size      Field       Notes
                                 bits 4..7: CRITICAL_MASK (0xF0; must be 0)
 4         4         crc32c      u32 Castagnoli CRC-32C over [0..4] ++ [8..]
                                 (for flags == 0, [0..4] has precomputed CRC 0x61C2_C127)
-8         1         kind        1, 3, 4, 5, 6, 7 (kind 2 is rejected)
+8         1         kind        1, 3, 4, 5, 6, 7, 8 (kind 2 is rejected)
 9         4         body_len    u32 byte length of body
 13        body_len  body        Kind-specific body
 13+body   opt       ext         Present when FLAG_HAS_EXT is set: ext_len: u16 + [u8; ext_len]
@@ -142,9 +142,10 @@ Offset    Size      Field       Notes
 | `1` | `Incarnation` | `incarnation: u64` (8 bytes) | single segment |
 | `3` | `Reservation` | `through: u64` (8 bytes) | single segment |
 | `4` | `Decided` | `slot: u64`, `priority: u64`, `key: ValueKey` (20 bytes), `val_len: u32`, `value: [u8; val_len]` | 53-byte head + `value` tail |
-| `5` | `Compacted` | `through: u64`, `state_len: u32`, `core_state: [u8; state_len]` | 25-byte head + `core_state` tail |
+| `5` | `Compacted` | `through: u64`, `was_member: u8` (`0`/`1`), `state_len: u32`, `core_state: [u8; state_len]` | 26-byte head + `core_state` tail |
 | `6` | `Recorder` | `slot: u64`, `step: u32`, `first: OptProposal`, `agg: SharedProposal`, `prev_agg: SharedProposal` | single segment |
 | `7` | `Data` | `id: DataId` (20 bytes), `len: u32`, `bytes: [u8; len]` | 37-byte head + `bytes` tail |
+| `8` | `Genesis` | `replica_id: u32`, `cluster_id: [u8; 16]`, `max_batch_bytes: u32`, `max_message_bytes: u32`, `leaders_len: u32`, `leaders: [u32; leaders_len]` | single segment |
 
 In `KIND_RECORDER`:
 - `OptProposal` uses `tag: u8` (`0 = NIL`, `1 = PRESENT` followed by `Proposal`).

@@ -328,7 +328,7 @@ impl DiskCustody {
                 Record::Compacted { through, .. } => {
                     self.floor = self.floor.max(through.0.saturating_add(1));
                 }
-                Record::Incarnation(_) | Record::Reservation { .. } => {}
+                Record::Incarnation(_) | Record::Reservation { .. } | Record::Genesis(_) => {}
             }
         }
         Ok(())

@@ -109,8 +109,9 @@ pub(crate) fn put_data_id(out: &mut Vec<u8>, id: DataId) {
 
 #[inline]
 pub(crate) fn put_value(out: &mut Vec<u8>, value: &Bytes) {
-    // Lengths beyond u32 are rejected earlier by `max_batch_bytes`.
-    out.put_u32_le(value.len() as u32);
+    // Lengths beyond u32 are rejected at config validation (`MAX_BATCH_BYTES`).
+    debug_assert!(u32::try_from(value.len()).is_ok(), "encoded value length exceeds u32::MAX");
+    out.put_u32_le(u32::try_from(value.len()).unwrap_or(u32::MAX));
     out.put_slice(value);
 }
 

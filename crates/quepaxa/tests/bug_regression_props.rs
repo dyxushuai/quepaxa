@@ -57,32 +57,43 @@ proptest! {
         prefix_inc in 1u64..100,
         tail in proptest::collection::vec(any::<u8>(), 0..32),
     ) {
+        let cfg = base_cfg(0);
+        let mut gen_body = Vec::new();
+        gen_body.extend_from_slice(&cfg.id.0.to_le_bytes());
+        gen_body.extend_from_slice(&cfg.cluster_id);
+        gen_body.extend_from_slice(&cfg.max_batch_bytes.to_le_bytes());
+        gen_body.extend_from_slice(&cfg.max_message_bytes.to_le_bytes());
+        gen_body.extend_from_slice(&(cfg.members.len() as u32).to_le_bytes());
+        for m in &cfg.members {
+            gen_body.extend_from_slice(&m.0.to_le_bytes());
+        }
+        let valid_gen = make_durable_v4(8, &gen_body);
         let valid_inc = make_durable_v4(1, &prefix_inc.to_le_bytes());
         match mode {
             0 => {
                 // KIND_INCARNATION = 1 with u64::MAX -> exhausted incarnation counter.
                 let max_inc = make_durable_v4(1, &u64::MAX.to_le_bytes());
-                let err = Replica::new(base_cfg(0), [valid_inc, max_inc], Timestamp(0));
-                let ok = matches!(err, Err(Error::CorruptRecord { index: 1 }));
+                let err = Replica::new(cfg, [valid_gen, valid_inc, max_inc], Timestamp(0));
+                let ok = matches!(err, Err(Error::CorruptRecord { index: 2 }));
                 prop_assert!(ok);
             }
             1 => {
                 // KIND_RESERVATION = 3 with Slot(u64::MAX) -> no slot lies past it.
                 let max_res = make_durable_v4(3, &u64::MAX.to_le_bytes());
-                let err = Replica::new(base_cfg(0), [valid_inc, max_res], Timestamp(0));
-                let ok = matches!(err, Err(Error::CorruptRecord { index: 1 }));
+                let err = Replica::new(cfg, [valid_gen, valid_inc, max_res], Timestamp(0));
+                let ok = matches!(err, Err(Error::CorruptRecord { index: 2 }));
                 prop_assert!(ok);
             }
             2 => {
                 let mut garbage = tail;
                 garbage.extend_from_slice(&[0u8; 4]);
-                let err = Replica::new(base_cfg(0), [valid_inc, Bytes::from(garbage)], Timestamp(0));
-                let ok = matches!(err, Err(Error::CorruptRecord { index: 1 }));
+                let err = Replica::new(cfg, [valid_gen, valid_inc, Bytes::from(garbage)], Timestamp(0));
+                let ok = matches!(err, Err(Error::CorruptRecord { index: 2 }));
                 prop_assert!(ok);
             }
             _ => {
                 let truncated = valid_inc.slice(..valid_inc.len() - 1);
-                let err = Replica::new(base_cfg(0), [truncated], Timestamp(0));
+                let err = Replica::new(cfg, [truncated], Timestamp(0));
                 let ok = matches!(err, Err(Error::CorruptRecord { index: 0 }));
                 prop_assert!(ok);
             }

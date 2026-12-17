@@ -14,7 +14,7 @@ fn fresh_replica_first_persists_its_incarnation() {
     let mut r = Replica::bootstrap(config(&[0]), T0).unwrap();
     let actions = drain(&mut r);
     assert!(
-        matches!(&actions[..], [Action::Persist { id: PersistId(0), records, then, mode: PersistMode::Append }] if records.len() == 1 && then.is_empty())
+        matches!(&actions[..], [Action::Persist { id: PersistId(0), records, then, mode: PersistMode::Append }] if records.len() == 2 && then.is_empty())
     );
     assert!(!PersistMode::Append.is_replace() && PersistMode::Replace.is_replace());
 }

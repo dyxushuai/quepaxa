@@ -425,3 +425,5 @@ mod tla_traces;
 mod watch_tests;
 #[cfg(test)]
 mod wave1_regression_tests;
+#[cfg(test)]
+mod wave2_regression_tests;
