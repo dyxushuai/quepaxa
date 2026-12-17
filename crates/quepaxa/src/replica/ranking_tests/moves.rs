@@ -116,6 +116,7 @@ fn only_the_leader_in_force_evaluates() {
         committed_order: &u.order,
         may_move: false,
         probe_peers: true,
+        max_table_entries: usize::MAX,
     });
     assert_eq!((out.move_order, u.placement.target()), (None, None));
     // Also end-to-end on `Replica`: a leader that has stepped aside proposes no move.

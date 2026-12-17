@@ -57,6 +57,7 @@ fn tick_at(p: &mut Placement, now: u64) -> Vec<(NodeId, Body)> {
         committed_order: &MEMBERS,
         may_move: true,
         probe_peers: true,
+        max_table_entries: usize::MAX,
     })
     .probes
 }

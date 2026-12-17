@@ -251,6 +251,7 @@ impl Replica {
             committed_order: self.log_state.committed_members(),
             may_move,
             probe_peers: self.cfg.probe_peer_rtt(),
+            max_table_entries: crate::codec::max_rtt_probe_entries(self.cfg.as_config().max_message_bytes),
         });
         for (to, body) in out.probes {
             self.send(to, body);

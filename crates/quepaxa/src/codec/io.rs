@@ -58,6 +58,18 @@ pub(crate) fn seal_wire_crc_with_tail_crc(head: &mut [u8], tail_len: usize, tail
     head[4..8].copy_from_slice(&crc.to_le_bytes());
 }
 
+const SUB_HEADER_LEN: usize = 6;
+
+/// Maximum `ForwardAck` sequence numbers that fit in a single `max_message_bytes` packet.
+pub(crate) fn max_forward_ack_seqs(max_message_bytes: u32) -> usize {
+    (max_message_bytes as usize).saturating_sub(HEADER_LEN + SUB_HEADER_LEN + 4) / 8
+}
+
+/// Maximum `RttProbe` table entries that fit in a single `max_message_bytes` packet.
+pub(crate) fn max_rtt_probe_entries(max_message_bytes: u32) -> usize {
+    (max_message_bytes as usize).saturating_sub(HEADER_LEN + SUB_HEADER_LEN + 28) / 12
+}
+
 const KIND_RECORD_REQUEST: u8 = 1;
 const KIND_RECORD_REPLY: u8 = 2;
 const KIND_DECIDED: u8 = 3;
@@ -184,8 +196,9 @@ pub(super) fn write_sub_message(out: &mut Vec<u8>, body: &Body, split: bool) -> 
             tail = put_maybe_split(out, &proposal.value, split);
             KIND_RECORD_REQUEST
         }
-        Body::RecordReply { slot, req_step, step, first, prev_agg } => {
+        Body::RecordReply { slot, req_incarnation, req_step, step, first, prev_agg } => {
             out.put_u64_le(slot.0);
+            out.put_u64_le(*req_incarnation);
             out.put_u32_le(*req_step);
             out.put_u32_le(*step);
             put_wire_proposal(out, first.as_ref());
@@ -291,6 +304,7 @@ pub(super) fn decode_body(sub_kind: u8, r: &mut Reader<'_>, ctx: &WireCtx) -> Re
         }
         KIND_RECORD_REPLY => Ok(Body::RecordReply {
             slot: Slot(r.u64()?),
+            req_incarnation: r.u64()?,
             req_step: r.u32()?,
             step: r.u32()?,
             first: r.wire_proposal(max_val)?,

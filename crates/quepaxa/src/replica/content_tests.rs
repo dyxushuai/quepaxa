@@ -308,6 +308,7 @@ fn rule_p_holds_proposer_requests_until_adopted_content_arrives() {
     let adopted = referencing();
     let reply = Body::RecordReply {
         slot: Slot(0),
+        req_incarnation: 1,
         req_step: 4,
         step: 5,
         first: Some(crate::codec::WireProposal {
@@ -545,6 +546,7 @@ fn kept_refs_are_released_when_proposers_forwards_or_staged_items_drop() {
     let adopted = Proposal { value: adopted_val, ..proposal(9, 1, 9) };
     let reply = Body::RecordReply {
         slot: Slot(0),
+        req_incarnation: 1,
         req_step: 4,
         step: 5,
         first: Some(crate::codec::WireProposal {
@@ -1256,6 +1258,7 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     drain_persists(&mut r, &mut out, Timestamp(3));
     let reply_ab = Body::RecordReply {
         slot: Slot(0),
+        req_incarnation: 1,
         req_step: 4,
         step: 5,
         first: Some(crate::codec::WireProposal {
@@ -1292,6 +1295,7 @@ fn partial_data_keeps_multi_ref_waiters_and_idle_proposers_asleep() {
     let single_val = batch::encode_pieces(&[Piece::Ref(ref_a)]);
     let reply_a = Body::RecordReply {
         slot: Slot(0),
+        req_incarnation: 1,
         req_step: 4,
         step: 5,
         first: Some(crate::codec::WireProposal {

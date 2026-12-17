@@ -50,6 +50,7 @@ fn arb_body() -> impl Strategy<Value = Body> {
                 let key = ValueKey { origin: NodeId(0), incarnation: 1, seq: 0 };
                 Body::RecordReply {
                     slot,
+                    req_incarnation: 1,
                     req_step,
                     step,
                     first: f.map(|f| reply_proposal(&f, key)),
@@ -106,8 +107,10 @@ fn lost_catch_up_request_is_retried_on_the_timer() {
 #[test]
 fn misaddressed_and_out_of_range_messages_are_rejected_at_the_exact_bounds() {
     let req = |slot: u64, step| Body::RecordRequest { slot: Slot(slot), step, proposal: proposal(1, 1, 0) };
-    let reply =
-        |req_step, step| Body::RecordReply { slot: Slot(0), req_step, step, first: None, prev_agg: None };
+    let reply = |req_step, step| {
+        let (first, prev_agg) = (None, None);
+        Body::RecordReply { slot: Slot(0), req_incarnation: 1, req_step, step, first, prev_agg }
+    };
     // The documented limits, spelled out so a changed constant fails here.
     let (max_step, max_slot) = (u32::MAX - 16, u64::MAX - (1 << 32));
     let cases = [

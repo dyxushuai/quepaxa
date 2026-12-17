@@ -405,13 +405,13 @@ fn submit_exact_outstanding_bytes_cap_and_park_request_window_and_prune() {
         )
     };
     let (p_far, ref_far) = mk_ref_prop(d1, &b1, 10);
-    r2.park_request(Slot(4 * r2.window()), NodeId(0), 4, p_far.clone(), &[ref_far]);
+    r2.park_request(Slot(4 * r2.window()), NodeId(0), 1, 4, p_far.clone(), &[ref_far]);
     assert_eq!(r2.metrics().parked_requests, 0);
 
     // prune_parked_below drops slots strictly below committed and retains slots >= committed.
     let (p_keep, ref_keep) = mk_ref_prop(d2, &b2, 11);
-    r2.park_request(Slot(1), NodeId(0), 4, p_far.clone(), &[ref_far]);
-    r2.park_request(Slot(2), NodeId(0), 4, p_keep.clone(), &[ref_keep]);
+    r2.park_request(Slot(1), NodeId(0), 1, 4, p_far.clone(), &[ref_far]);
+    r2.park_request(Slot(2), NodeId(0), 1, 4, p_keep.clone(), &[ref_keep]);
     assert!(r2.custody.parked_value(Slot(1), p_far.key).is_some());
     assert!(r2.custody.parked_value(Slot(2), p_keep.key).is_some());
     r2.custody.prune_parked_below(2, |_| false);

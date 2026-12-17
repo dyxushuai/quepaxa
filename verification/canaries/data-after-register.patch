@@ -3,7 +3,7 @@ diff --git a/crates/quepaxa/src/replica/log.rs b/crates/quepaxa/src/replica/log.
 +++ b/crates/quepaxa/src/replica/log.rs
 @@ -48,17 +48,21 @@ impl Replica {
                          RuleRState::Park(missing) => {
-                             self.park_request(slot, from, step, proposal, &missing);
+                             self.park_request(slot, from, req_incarnation, step, proposal, &missing);
                              return;
                          }
                          RuleRState::Ready => {}

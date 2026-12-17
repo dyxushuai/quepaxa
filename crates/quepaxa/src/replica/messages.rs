@@ -78,14 +78,14 @@ impl Replica {
         let body = Body::Data { id, bytes };
         let deliver_self = self.fanout_remote_opt_crc(peers, &body, BroadcastDelivery::Immediate, Some(crc));
         if deliver_self {
-            self.inbox.push_back((self.me, body, Some(crc)));
+            self.inbox.push_back((self.me, self.incarnation, body, Some(crc)));
         }
     }
 
     /// A send that does not depend on durable state.
     pub(super) fn send(&mut self, to: NodeId, body: Body) {
         if to == self.me {
-            self.inbox.push_back((to, body, None));
+            self.inbox.push_back((to, self.incarnation, body, None));
             return;
         }
         let out = self.encode(to, body);
@@ -120,7 +120,7 @@ impl Replica {
         let deliver_self = self.fanout_remote_opt_crc(peers, &body, mode, None);
         if deliver_self {
             match mode {
-                BroadcastDelivery::Immediate => self.inbox.push_back((self.me, body, None)),
+                BroadcastDelivery::Immediate => self.inbox.push_back((self.me, self.incarnation, body, None)),
                 #[cfg(test)]
                 BroadcastDelivery::Gated => self.after_durable(super::Effect::LocalReply(body)),
                 BroadcastDelivery::Hold => unreachable!("hold_broadcast never targets self"),
@@ -258,13 +258,13 @@ impl Replica {
     #[inline]
     fn dispatch_body(
         &mut self,
-        from: NodeId,
-        commit_index: u64,
+        env: &Envelope,
         committed: u64,
         outside: bool,
         body: Body,
         data_crc: Option<u32>,
     ) {
+        let (from, commit_index) = (env.from, env.commit_index);
         let (is_entries, non_empty_entries) = match &body {
             Body::Entries { proposals, .. } => (true, !proposals.is_empty()),
             _ => (false, false),
@@ -299,7 +299,7 @@ impl Replica {
             self.phase.answered(from);
             self.note_progress(from, commit_index);
         }
-        self.inbox.push_back((from, body, data_crc));
+        self.inbox.push_back((from, env.from_incarnation, body, data_crc));
     }
 
     #[inline]
@@ -321,7 +321,7 @@ impl Replica {
             // these with members it may not know yet.
             for (body, data_crc) in bodies {
                 if is_request(&body) {
-                    self.inbox.push_back((from, body, data_crc));
+                    self.inbox.push_back((from, env.from_incarnation, body, data_crc));
                 } else {
                     self.metrics.messages_rejected += 1;
                 }
@@ -335,7 +335,7 @@ impl Replica {
         let committed = self.log_state.committed();
         self.note_packet_heard(from, env.commit_index, committed, tune);
         for (body, data_crc) in bodies {
-            self.dispatch_body(from, env.commit_index, committed, outside, body, data_crc);
+            self.dispatch_body(&env, committed, outside, body, data_crc);
         }
     }
 
@@ -392,14 +392,23 @@ impl Replica {
             return;
         }
         loop {
-            while let Some((from, body, data_crc)) = self.inbox.pop_front() {
+            while let Some((from, from_inc, body, data_crc)) = self.inbox.pop_front() {
                 match body {
                     Body::RecordRequest { slot, step, proposal } => {
-                        self.on_request(from, slot, step, proposal)
+                        self.on_request(from, from_inc, slot, step, proposal)
                     }
-                    Body::RecordReply { slot, req_step, step, first, prev_agg } => {
-                        self.on_reply(from, slot, req_step, step, first, prev_agg)
-                    }
+                    Body::RecordReply { slot, req_incarnation, req_step, step, first, prev_agg } => self
+                        .on_reply(
+                            from,
+                            super::proposing::RecordReplyMsg {
+                                slot,
+                                req_incarnation,
+                                req_step,
+                                step,
+                                first,
+                                prev_agg,
+                            },
+                        ),
                     Body::Decided { slot, priority, key } => self.on_decided(from, slot, priority, key),
                     Body::CatchUp { from: start } => self.on_catch_up(from, start),
                     Body::Entries { first, proposals, content } => {

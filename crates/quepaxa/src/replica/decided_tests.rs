@@ -115,6 +115,7 @@ fn a_decision_resolves_from_a_value_a_recorder_reported() {
     let other = with_value(proposal(3, 2, 0), b"theirs");
     let reply = Body::RecordReply {
         slot: Slot(0),
+        req_incarnation: 1,
         req_step: 4,
         step: 4,
         first: Some(reply_proposal(&other, own.key)),

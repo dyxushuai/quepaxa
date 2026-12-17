@@ -119,7 +119,7 @@ pub struct Replica {
 
     gate: Gate<Effect>,
     actions: Vec<Action>,
-    inbox: VecDeque<(NodeId, Body, Option<u32>)>,
+    inbox: VecDeque<(NodeId, u64, Body, Option<u32>)>,
 
     // Recorder, decided log, schedules, dedup, and watermarks (`log_state.rs`).
     log_state: log_state::LogState,
@@ -255,7 +255,7 @@ impl Replica {
             Effect::DecidedDurable(slot) => {
                 self.log_state.retire_register(slot);
             }
-            Effect::LocalReply(body) => self.inbox.push_back((self.me, body, None)),
+            Effect::LocalReply(body) => self.inbox.push_back((self.me, self.incarnation, body, None)),
         }
     }
 
@@ -423,3 +423,5 @@ mod tests;
 mod tla_traces;
 #[cfg(test)]
 mod watch_tests;
+#[cfg(test)]
+mod wave1_regression_tests;

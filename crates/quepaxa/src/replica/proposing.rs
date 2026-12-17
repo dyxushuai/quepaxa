@@ -25,16 +25,21 @@ use crate::proposal::{LEADER_PRIORITY, Proposal};
 use crate::proposer::{Progress, Reply, SlotProposer};
 use crate::types::{MAX_STEP, NodeId, Slot, Timestamp};
 
+pub(super) struct RecordReplyMsg {
+    pub slot: Slot,
+    pub req_incarnation: u64,
+    pub req_step: u32,
+    pub step: u32,
+    pub first: Option<WireProposal>,
+    pub prev_agg: Option<WireProposal>,
+}
+
 impl Replica {
-    pub(super) fn on_reply(
-        &mut self,
-        from: NodeId,
-        slot: Slot,
-        req_step: u32,
-        step: u32,
-        first: Option<WireProposal>,
-        prev_agg: Option<WireProposal>,
-    ) {
+    pub(super) fn on_reply(&mut self, from: NodeId, msg: RecordReplyMsg) {
+        let RecordReplyMsg { slot, req_incarnation, req_step, step, first, prev_agg } = msg;
+        if req_incarnation != self.incarnation {
+            return;
+        }
         // A recorder never reports a step below the request's; huge steps are malformed.
         if step < req_step || step > MAX_STEP {
             self.metrics.messages_rejected += 1;
@@ -334,7 +339,7 @@ impl Replica {
                 this.send_forward(leader, &ps, ids, Vec::new());
             }
         };
-        if inline_bytes as usize >= max {
+        if inline_bytes as usize >= max || !self.is_member() {
             for p in pieces {
                 if !chunk.fits(&p) {
                     flush_inline(self, &mut chunk);

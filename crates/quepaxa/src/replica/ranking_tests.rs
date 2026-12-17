@@ -67,6 +67,7 @@ impl Unit {
             committed_order: &self.order,
             may_move: self.order[0] == self.me,
             probe_peers: true,
+            max_table_entries: usize::MAX,
         });
         if let Some(order) = out.move_order {
             let id = ProposalId(self.next_id);

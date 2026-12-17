@@ -6,7 +6,10 @@
 
 mod io;
 
-pub(crate) use io::{coalesce_outbound, prefix_crc_v5, put_data_id, put_head, put_opt_proposal, put_value};
+pub(crate) use io::{
+    coalesce_outbound, max_forward_ack_seqs, max_rtt_probe_entries, prefix_crc_v5, put_data_id, put_head,
+    put_opt_proposal, put_value,
+};
 #[cfg(test)]
 pub(crate) use io::{has_coalesce_pair, seal_wire_crc};
 
@@ -32,7 +35,7 @@ pub(crate) const MAX_BATCH_MESSAGES: usize = 256;
 pub(crate) const COALESCE_MAX_FRAME_BYTES: usize = 1024;
 pub(crate) const COALESCE_MAX_PACKET_BYTES: usize = 64 * 1024;
 
-/// Decoded fixed Wire v5 packet header, for multi-group routing without decoding the body.
+/// A decoded Wire v5 packet header, for multi-group routing without decoding the body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct PacketHeader {
@@ -144,6 +147,7 @@ pub(crate) enum Body {
     },
     RecordReply {
         slot: Slot,
+        req_incarnation: u64,
         req_step: Step,
         step: Step,
         first: Option<WireProposal>,
@@ -183,8 +187,7 @@ pub(crate) enum Body {
     Compacted {
         through: Slot,
     },
-    /// Asks a recorder for its high-water mark, for read round `round` of the asker's
-    /// `incarnation`.
+    /// Asks a recorder for its high-water mark, for read round `round` of the asker's `incarnation`.
     ReadQuery {
         incarnation: u64,
         round: u64,
@@ -244,7 +247,6 @@ pub(crate) enum DecodedPacket {
 }
 
 impl Body {
-    /// The announcement of `p` decided in `slot`.
     #[cfg(test)]
     pub fn decided(slot: Slot, p: Proposal) -> Self {
         Body::Decided { slot, priority: p.priority, key: p.key }
@@ -257,14 +259,13 @@ impl Body {
             _ => OutboundClass::Consensus,
         }
     }
-
     fn framing_len(&self) -> usize {
         let wire_len = |p: &Option<WireProposal>| {
             p.as_ref().map_or(1, |w| w.value.as_ref().map_or(29, |v| 33 + v.len()))
         };
         match self {
             Body::RecordRequest { proposal, .. } => 44 + proposal.value.len(),
-            Body::RecordReply { first, prev_agg, .. } => 16 + wire_len(first) + wire_len(prev_agg),
+            Body::RecordReply { first, prev_agg, .. } => 24 + wire_len(first) + wire_len(prev_agg),
             Body::Decided { .. } => 36,
             Body::CatchUp { .. } | Body::Compacted { .. } => 8,
             Body::ReadQuery { .. } | Body::RttReply { .. } => 16,

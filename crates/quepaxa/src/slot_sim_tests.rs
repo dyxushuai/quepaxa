@@ -231,7 +231,14 @@ impl Sim {
                 self.send(
                     to,
                     from,
-                    Body::RecordReply { slot: SLOT, req_step: step, step: s.step, first, prev_agg },
+                    Body::RecordReply {
+                        slot: SLOT,
+                        req_incarnation: 1,
+                        req_step: step,
+                        step: s.step,
+                        first,
+                        prev_agg,
+                    },
                 );
             }
             Body::RecordReply { req_step, step, first, prev_agg, .. } => {

@@ -47,6 +47,10 @@ impl Phase {
         *self == Self::Fenced
     }
 
+    pub(super) fn recovering(&self) -> bool {
+        self.probe_at().is_some()
+    }
+
     /// When to ask the replicas that have not answered again, while recovering.
     pub(super) fn probe_at(&self) -> Option<Timestamp> {
         match self {
@@ -301,6 +305,10 @@ impl Replica {
     /// Asks every known replica where the log is (again on the retransmit timer, until a
     /// majority of the members answered; see `check_probe_answers`).
     pub(super) fn probe_peers(&mut self) {
+        self.check_probe_answers();
+        if !self.phase.recovering() {
+            return;
+        }
         let peers: BTreeSet<NodeId> = self
             .cfg
             .as_config()

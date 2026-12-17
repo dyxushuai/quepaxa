@@ -57,7 +57,7 @@ pub(in crate::replica) struct DataWakeups {
     pub(in crate::replica) ready_forwards: Vec<ReadyForward>,
     pub(in crate::replica) unwritten_data: Vec<(DataId, Bytes, u32)>,
     pub(in crate::replica) log_woken: bool,
-    pub(in crate::replica) ready_parked: Vec<(Slot, NodeId, u32, Proposal)>,
+    pub(in crate::replica) ready_parked: Vec<(Slot, NodeId, u64, u32, Proposal)>,
     pub(in crate::replica) ready_proposers: Vec<Slot>,
     pub(in crate::replica) release_candidates: Vec<DataId>,
 }
@@ -122,17 +122,22 @@ impl Custody {
         &mut self,
         slot: Slot,
         from: NodeId,
+        req_incarnation: u64,
         step: u32,
         proposal: Proposal,
         entries_has: impl Fn(DataId) -> bool,
     ) -> bool {
-        if self.parked.get(&(slot, from)).is_some_and(|old| step < old.step) {
+        if self
+            .parked
+            .get(&(slot, from))
+            .is_some_and(|old| (req_incarnation, step) < (old.req_incarnation, old.step))
+        {
             return false;
         }
         for r in batch::refs(&proposal.value) {
             self.store.keep(r.id);
         }
-        if let Some(old) = self.parked.insert((slot, from), Parked { step, proposal }) {
+        if let Some(old) = self.parked.insert((slot, from), Parked { req_incarnation, step, proposal }) {
             for r in batch::refs(&old.proposal.value) {
                 self.reconcile_kept(r.id, &entries_has);
             }
@@ -235,7 +240,7 @@ impl Custody {
             for key in ready {
                 if let Some(p) = self.parked.remove(&key) {
                     release_candidates.extend(batch::refs(&p.proposal.value).into_iter().map(|r| r.id));
-                    ready_parked.push((key.0, key.1, p.step, p.proposal));
+                    ready_parked.push((key.0, key.1, p.req_incarnation, p.step, p.proposal));
                 }
             }
         }
