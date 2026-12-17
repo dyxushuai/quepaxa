@@ -53,7 +53,7 @@ route-forgets-the-place	-	cargo nextest run --no-fail-fast -p quepaxa proposing_
 lost-slot-reproposes-handed-entries	-	cargo nextest run --no-fail-fast -p quepaxa proposing_tests	nothing proposed here while stepped aside
 decided-resolves-any-key	QPX_SIM_SEEDS=300 RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test replica_sim hostile	G1 agreement|agreement broken
 evict-referenced	-	cargo nextest run --no-fail-fast -p quepaxa content::tests	evicted while pinned|a_pinned_batch_is_never_evicted
-replay-register-without-data	-	cargo nextest run --no-fail-fast -p quepaxa content_tests	CorruptRecord \{ index: 1 \}
+replay-register-without-data	-	cargo nextest run --no-fail-fast -p quepaxa content_tests	CorruptRecord \{ index: 2 \}
 resend-at-a-fixed-period	-	cargo nextest run --no-fail-fast -p quepaxa resends_of_a_step_back_off_up_to_hedge_max	doubling to hedge_max
 hedge-without-a-hard-bound	-	cargo nextest run --no-fail-fast -p quepaxa an_acknowledged_entry_is_hedged_by_4_hedge_max	not hedged by the hard bound
 record-without-content	RUSTFLAGS=--cfg=quepaxa_model	cargo nextest run --release -p quepaxa-sim --test model_check	G6a content custody
