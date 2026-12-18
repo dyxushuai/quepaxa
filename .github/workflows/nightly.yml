@@ -277,6 +277,8 @@ jobs:
           fi
 
   coverage:
+    # Reported, not gated; run on weekly schedule so release dispatches stay under 15 minutes.
+    if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: --cfg=quepaxa_model
