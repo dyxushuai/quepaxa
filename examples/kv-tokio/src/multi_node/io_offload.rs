@@ -213,6 +213,11 @@ fn run_worker(
                 let bytes = Bytes::from(encode_group_snapshot_from_kv(through.0, &core, &kv, &meta));
                 drop(kv);
                 let saved = if bytes.len() > max_snap_bytes {
+                    eprintln!(
+                        "kv-tokio: skipping compaction snapshot for group {group:?} at slot {}: {} bytes exceeds max_snapshot_bytes ({max_snap_bytes})",
+                        through.0,
+                        bytes.len()
+                    );
                     Ok(false)
                 } else {
                     save_snapshot_file(&mut writers, &data_dir, group, through.0, &bytes)

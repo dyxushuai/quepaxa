@@ -150,6 +150,127 @@ fn top_level_module_dependencies_are_acyclic() {
     }
 }
 
+fn collect_replica_sibling_refs(
+    prod: &str,
+    siblings: &BTreeSet<String>,
+    current: &str,
+    rel_depth: usize,
+    deps: &mut BTreeSet<String>,
+) {
+    let bytes = prod.as_bytes();
+    let record_braced = |mut k: usize, deps: &mut BTreeSet<String>| {
+        if bytes.get(k) == Some(&b'{') {
+            k += 1;
+            while k < bytes.len() && bytes[k] != b'}' {
+                k = skip_ws(bytes, k);
+                if let Some((name, end)) = read_ident(bytes, k) {
+                    if name != current && siblings.contains(&name) {
+                        deps.insert(name);
+                    }
+                    k = end;
+                } else {
+                    k += 1;
+                }
+            }
+        } else if let Some((name, _)) = read_ident(bytes, k)
+            && name != current
+            && siblings.contains(&name)
+        {
+            deps.insert(name);
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if prev_ok && bytes[i..].starts_with(b"crate") && !bytes.get(i + 5).is_some_and(|&b| is_ident_byte(b))
+        {
+            let j = skip_ws(bytes, i + 5);
+            if bytes[j..].starts_with(b"::")
+                && let Some((name, end)) = read_ident(bytes, skip_ws(bytes, j + 2))
+                && name == "replica"
+            {
+                let k = skip_ws(bytes, end);
+                if bytes[k..].starts_with(b"::") {
+                    record_braced(skip_ws(bytes, k + 2), deps);
+                }
+            }
+        } else if prev_ok
+            && rel_depth > 0
+            && bytes[i..].starts_with(b"super")
+            && !bytes.get(i + 5).is_some_and(|&b| is_ident_byte(b))
+        {
+            let mut k = i;
+            let mut rem = rel_depth;
+            while rem > 0
+                && bytes[k..].starts_with(b"super")
+                && !bytes.get(k + 5).is_some_and(|&b| is_ident_byte(b))
+            {
+                let j = skip_ws(bytes, k + 5);
+                if !bytes[j..].starts_with(b"::") {
+                    break;
+                }
+                k = skip_ws(bytes, j + 2);
+                rem -= 1;
+            }
+            if rem == 0 {
+                record_braced(k, deps);
+            }
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn replica_submodule_scc_respects_ratchet() {
+    // Enforces acyclic direct imports (`super::` / `crate::replica::`) between
+    // `crates/quepaxa/src/replica/` submodules. `impl Replica` method-call coupling
+    // across files is tracked separately.
+
+    let replica_dir = repo_root().join("crates/quepaxa/src/replica");
+    let mod_rs = fs::read_to_string(replica_dir.join("mod.rs")).expect("read replica/mod.rs");
+    let siblings = parse_declared_top_modules(&strip_non_prod_tokens(&mod_rs));
+    assert!(!siblings.is_empty(), "no submodules declared in replica/mod.rs");
+
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for m in &siblings {
+        let mut files = Vec::new();
+        let file_mod = replica_dir.join(format!("{m}.rs"));
+        if file_mod.is_file() {
+            files.push(file_mod);
+        }
+        let dir_mod = replica_dir.join(m);
+        if dir_mod.is_dir() {
+            collect_files(&dir_mod, "rs", &mut files);
+        }
+        let mut deps = BTreeSet::new();
+        for path in files {
+            if is_test_only_file(&path) {
+                continue;
+            }
+            let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let prod = strip_non_prod_tokens(&src);
+            let rel_depth = module_path_of(&replica_dir, &path).len();
+            collect_replica_sibling_refs(&prod, &siblings, m, rel_depth, &mut deps);
+        }
+        graph.insert(m.clone(), deps);
+    }
+
+    let mut state = TarjanState {
+        next_index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        on_stack: BTreeSet::new(),
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for m in graph.keys() {
+        if !state.indices.contains_key(m) {
+            tarjan_scc(m, &graph, &mut state);
+        }
+    }
+    assert!(state.sccs.is_empty(), "replica submodule import cycles detected: {:?}", state.sccs);
+}
+
 #[test]
 fn canaries_tsv_and_patches_match_bidirectionally() {
     let root = repo_root();

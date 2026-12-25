@@ -214,7 +214,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
-      - name: Verus proofs of the durability gate, dedup and the leader schedule (Verus pinned), and their seeded bugs
+      - name: Verus proofs across all 10 verified modules (Verus pinned, --strict-drift), and their seeded bugs
         run: verification/verus/prove.sh --strict-drift
 
   bench:
