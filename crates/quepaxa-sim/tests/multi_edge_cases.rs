@@ -82,7 +82,7 @@ fn compact_group_resets_durable_bytes_cooldown_and_replays_replace_wal() {
             _ => None,
         })
         .expect("compact_group must emit replace:true PersistBatch");
-    assert_eq!(shard.group_stats(gid).unwrap().durable_bytes_since_compact, checkpoint_bytes);
+    assert_eq!(shard.group_stats(gid).unwrap().durable_bytes_since_compact, 0);
     assert!(checkpoint_bytes < stats_before.durable_bytes_since_compact);
     assert_eq!(shard.group_stats(gid).unwrap().retained_slots, 0);
 

@@ -80,7 +80,14 @@ proptest::proptest! {
             Body::ForwardAck { seqs: alloc::vec![from, round] },
             Body::RttProbe { incarnation: 2, sent: from, commit: round, table: alloc::vec![(NodeId(round as u32), from)] },
             Body::RttReply { incarnation: 2, sent: round },
-            Body::Data { id: DataId { origin: NodeId(round as u32), incarnation: from, seq: round }, bytes: ps.first().map(|p| p.value.clone()).unwrap_or_default() },
+            Body::Data {
+                id: DataId { origin: NodeId(round as u32), incarnation: from, seq: round },
+                bytes: ps
+                    .first()
+                    .map(|p| p.value.clone())
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or_else(|| Bytes::from_static(b"d")),
+            },
             Body::Fetch { slot: Slot(from), ids: ps.iter().map(|p| DataId { origin: p.key.origin, incarnation: p.key.incarnation, seq: p.key.seq }).collect() },
             Body::Entries { first: Slot(from), proposals: ps.clone(), content: ps.iter().map(|p| (DataId { origin: p.key.origin, incarnation: p.key.incarnation, seq: p.key.seq }, p.value.clone())).collect() },
         ] {

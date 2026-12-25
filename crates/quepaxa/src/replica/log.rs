@@ -29,6 +29,12 @@ impl Replica {
             self.metrics.messages_rejected += 1;
             return;
         };
+        if !self.log_state.schedule().members(slot).contains(&from)
+            || !self.log_state.schedule().members(slot).contains(&self.me)
+        {
+            self.metrics.messages_rejected += 1;
+            return;
+        }
         match target {
             RequestTarget::Compacted { through } => {
                 self.send(from, Body::Compacted { through });
@@ -46,6 +52,10 @@ impl Replica {
                     // data batch, writing its `Data` record ahead of `Recorder`.
                     match rules::check_rule_r(&self.custody, &refs) {
                         RuleRState::Reject => {
+                            if let Ok(missing) = self.custody.try_evict_mismatched_refs(&refs) {
+                                self.park_request(slot, from, req_incarnation, step, proposal, &missing);
+                                return;
+                            }
                             self.metrics.messages_rejected += 1;
                             return;
                         }
@@ -267,26 +277,6 @@ impl Replica {
         }
     }
 
-    /// Announces `slot` decided to every known replica in the current or pending epoch.
-    pub(super) fn broadcast_decided(&mut self, slot: Slot, priority: u64, key: ValueKey) {
-        let body = Body::Decided { slot, priority, key };
-        let mut shared: Option<crate::frame::Frame> = None;
-        let mut pending: Option<NodeId> = None;
-        for i in 0..self.log_state.schedule().everyone().len() {
-            let peer = self.log_state.schedule().everyone()[i];
-            if peer != self.me
-                && let Some(prev) = pending.replace(peer)
-            {
-                let frame = shared.get_or_insert_with(|| self.encode_broadcast(&body)).clone();
-                self.gate.send(crate::api::Outbound { to: prev, frame }, &mut self.actions);
-            }
-        }
-        if let Some(last) = pending {
-            let frame = shared.unwrap_or_else(|| self.encode_broadcast(&body));
-            self.gate.send(crate::api::Outbound { to: last, frame }, &mut self.actions);
-        }
-    }
-
     /// Extends the contiguous decided prefix, feeding each newly decided slot to the leader
     /// schedule in order.
     pub(super) fn advance_committed(&mut self) {
@@ -307,7 +297,6 @@ impl Replica {
             }
             let entries = &self.entries;
             self.custody.prune_parked_below(committed, |id| entries.contains_ref(id));
-            self.prune_peer_incarnations();
         }
         if !outside {
             self.follow.stop();
@@ -328,7 +317,7 @@ impl Replica {
             // driven so a quiet cluster cannot strand us behind.
             let ahead =
                 self.catch_up.ahead_of(committed) || self.log_state.has_decided_at_or_above(committed);
-            if ahead {
+            if ahead && self.log_state.schedule().members(Slot(committed)).contains(&me) {
                 self.seen.entry(Slot(committed)).or_insert(now);
             }
         }
@@ -380,6 +369,7 @@ impl Replica {
             }
             if reconfigured {
                 self.retain_watch_peers();
+                self.prune_peer_incarnations();
             }
             self.entries.dedup_grew();
             {

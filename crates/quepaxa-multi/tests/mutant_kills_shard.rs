@@ -138,21 +138,25 @@ fn outbound_queue_orders_priority_and_traffic_classes_and_reports_non_idle() {
     assert!(shard.metrics().outbound_batches >= 3);
     assert!(shard.metrics().outbound_frames_coalesced >= 3);
 
-    // OutboundQueue::is_empty -> true kill: stage ONLY an outbound send, remove the group, assert !is_idle().
+    // OutboundQueue::is_empty -> true kill: stage ONLY an outbound ReadReply on a live idle group.
     let mut s_out = MultiShard::new(MultiShardConfig::new(ShardId(0), 1)).unwrap();
     let mut s_p = MultiShard::new(MultiShardConfig::new(ShardId(0), 1)).unwrap();
-    let mut ps = spec(6, vec![NodeId(0), NodeId(1), NodeId(2)], NodeId(0));
-    let mut pl2 = PlacementConfig::default();
-    pl2.rtt_source = RttSource::Probe;
-    ps.config.placement = Some(pl2);
-    s_out.create_group(Timestamp(0), ps).unwrap();
+    s_out.create_group(Timestamp(0), spec(6, vec![NodeId(0), NodeId(1), NodeId(2)], NodeId(0))).unwrap();
     s_p.create_group(Timestamp(0), spec(6, vec![NodeId(0), NodeId(1), NodeId(2)], NodeId(1))).unwrap();
-    s_out.propose(Timestamp(1), GroupId(6), Bytes::from_static(b"w")).unwrap();
-    drive_pair(&mut s_out, NodeId(0), &mut s_p, NodeId(1), GroupId(6));
-    let _ = persist_all(&mut s_out, Timestamp(30 * MS));
-    let dl = s_out.next_deadline().expect("probe dl");
-    s_out.handle_timeout(dl).unwrap(); // stages Control RttProbe in outbound, 0 props/reads/persists
-    s_out.remove_group(GroupId(6)).unwrap(); // detached_actions is empty; ONLY outbound is non-empty!
+    let _ = persist_all(&mut s_out, Timestamp(0));
+    let _ = persist_all(&mut s_p, Timestamp(0));
+    s_p.read_barrier(Timestamp(1), GroupId(6)).unwrap();
+    for a in persist_all(&mut s_p, Timestamp(1)) {
+        if let MultiAction::SendBatch(ob) = a
+            && ob.to == NodeId(0)
+        {
+            for f in ob.frames {
+                s_out.handle_message(Timestamp(1), f.into_bytes()).unwrap();
+            }
+        }
+    }
+    assert!(s_out.group_stats(GroupId(6)).unwrap().is_idle);
+    assert!(s_out.next_deadline().is_none());
     assert!(!s_out.is_idle(), "staged outbound batch must keep shard non-idle");
     acts.clear();
     s_out.poll_actions(&mut acts);

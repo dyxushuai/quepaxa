@@ -6,7 +6,8 @@
 // (a) `loose_total` equals the exact sum of `len` over unpinned entries (`!kept && slot < floor`)
 //     and stays `<= cap` after every `insert`, `keep`, `release`, `evict_mismatched`, and
 //     `raise_floor`;
-// (b) no pinned entry (`kept || slot >= floor`) is ever evicted by `insert`, `release`, or `raise_floor`;
+// (b) no pinned entry (`kept || slot >= floor`) is ever evicted by `insert`, `release`,
+//     `evict_mismatched`, or `raise_floor`;
 // (c) `mark_checkpointed` marks `written` true iff `slot >= floor` without evicting pinned batches;
 // (d) `raise_floor_fetches` syncs every fetch slot to its lowest active waiter (`waiter_slot >= floor`),
 //     never dropping an active waiter whose previous stale slot fell below `floor` (#Bug Q1).
@@ -58,6 +59,35 @@ proof fn lemma_sum_loose_nonneg(s: Seq<Held>, floor: u64)
 {
     if s.len() > 0 {
         lemma_sum_loose_nonneg(s.drop_last(), floor);
+    }
+}
+
+proof fn lemma_sum_loose_take_le(s: Seq<Held>, k: int, floor: u64)
+    requires 0 <= k <= s.len(),
+    ensures sum_loose(s.take(k), floor) <= sum_loose(s, floor),
+    decreases s.len() - k,
+{
+    if k < s.len() {
+        lemma_sum_loose_take_le(s, k + 1, floor);
+        assert(s.take(k + 1).drop_last() =~= s.take(k));
+    } else {
+        assert(s.take(k) =~= s);
+    }
+}
+
+proof fn lemma_sum_loose_all_pinned_or_zero(s: Seq<Held>, floor: u64)
+    requires forall|k: int| 0 <= k < s.len() ==> (s[k].pinned(floor) || s[k].len == 0),
+    ensures sum_loose(s, floor) == 0,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        let d = s.drop_last();
+        assert forall|k: int| 0 <= k < d.len() implies (d[k].pinned(floor) || d[k].len == 0) by {
+            assert(d[k] == s[k]);
+        }
+        lemma_sum_loose_all_pinned_or_zero(d, floor);
+        let last = s[s.len() - 1];
+        assert(last.pinned(floor) || last.len == 0);
     }
 }
 
@@ -197,18 +227,15 @@ impl Store {
                 sum_loose(self.batches@.take(i as int), floor) <= u64::MAX as int,
             decreases self.batches.len() - i,
         {
+            let h = self.batches[i];
+            let add = if h.pinned_exec(floor) { 0u64 } else { h.len };
             proof {
                 lemma_sum_loose_nonneg(self.batches@.take(i as int), floor);
                 assert(self.batches@.take((i + 1) as int).drop_last() =~= self.batches@.take(i as int));
+                assert(self.batches@.take((i + 1) as int).last() == h);
+                lemma_sum_loose_take_le(self.batches@, (i + 1) as int, floor);
             }
-            let h = self.batches[i];
-            let add = if h.pinned_exec(floor) { 0u64 } else { h.len };
-            if sum <= u64::MAX - add {
-                sum = sum + add;
-            } else {
-                // Unreachable under precondition once proved for total; guard for Verus.
-                proof { assume(false); }
-            }
+            sum = sum + add;
             i += 1;
         }
         proof { assert(self.batches@.take(self.batches.len() as int) =~= self.batches@); }
@@ -231,6 +258,8 @@ impl Store {
                 0 <= i <= self.batches.len(),
                 unique_ids(self.batches@),
                 self.loose as int == sum_loose(self.batches@, self.floor),
+                forall|k: int| 0 <= k < i as int
+                    ==> (self.batches@[k].pinned(self.floor) || self.batches@[k].len == 0),
                 forall|id: u64| has_pinned(old(self).batches@, id, self.floor)
                     ==> has_pinned(self.batches@, id, self.floor),
             decreases self.batches.len() - i,
@@ -244,21 +273,27 @@ impl Store {
                     lemma_sum_loose_entry_le(old_seq, i as int, self.floor);
                     lemma_sum_loose_remove(old_seq, i as int, self.floor);
                     lemma_has_pinned_remove_unpinned(old_seq, i as int, self.floor);
+                    assert forall|k: int| 0 <= k < i as int
+                        implies (self.batches@[k].pinned(self.floor) || self.batches@[k].len == 0) by {
+                        assert(self.batches@[k] == old_seq[k]);
+                    }
                 }
                 self.loose = self.loose - h.len;
             } else {
                 i += 1;
             }
         }
-        if self.loose > self.cap {
-            // Only unpinned 0-byte entries remain: sum_loose == 0 <= cap.
-            proof { assume(false); }
+        proof {
+            if i == self.batches.len() {
+                lemma_sum_loose_all_pinned_or_zero(self.batches@, self.floor);
+            }
         }
     }
 
     pub fn insert(&mut self, id: u64, len: u64)
         requires
             old(self).inv(),
+            len > 0,
             len <= old(self).cap,
             sum_loose(old(self).batches@, old(self).floor) + (len as int) <= u64::MAX as int,
         ensures
@@ -288,7 +323,7 @@ impl Store {
     /// Adds a received batch already kept (`insert_kept_with_crc`), without inflating
     /// `loose` or evicting anything. Returns `true` when newly inserted.
     pub fn insert_kept(&mut self, id: u64, len: u64) -> (r: bool)
-        requires old(self).inv(),
+        requires old(self).inv(), len > 0,
         ensures
             final(self).inv(),
             final(self).floor == old(self).floor,
@@ -397,35 +432,35 @@ impl Store {
         }
     }
 
-    pub fn evict_mismatched(&mut self, id: u64)
+    pub fn evict_mismatched(&mut self, id: u64) -> (r: bool)
         requires old(self).inv(),
         ensures
             final(self).inv(),
             final(self).floor == old(self).floor,
-            forall|pid: u64| pid != id && has_pinned(old(self).batches@, pid, old(self).floor)
+            r ==> !has_pinned(old(self).batches@, id, old(self).floor),
+            forall|pid: u64| has_pinned(old(self).batches@, pid, old(self).floor)
                 ==> has_pinned(final(self).batches@, pid, final(self).floor),
     {
-        let Some(idx) = self.find(id) else { return };
+        let Some(idx) = self.find(id) else { return false };
         let h = self.batches[idx];
-        let ghost old_seq = self.batches@;
-        if !h.pinned_exec(self.floor) {
-            proof { lemma_sum_loose_entry_le(old_seq, idx as int, self.floor); }
-            self.loose = self.loose - h.len;
+        if h.pinned_exec(self.floor) {
+            return false;
         }
+        let ghost old_seq = self.batches@;
+        proof {
+            lemma_sum_loose_entry_le(old_seq, idx as int, self.floor);
+            if has_pinned(old_seq, id, self.floor) {
+                let k = choose|k: int| 0 <= k < old_seq.len() && old_seq[k].id == id && old_seq[k].pinned(self.floor);
+                assert(k == idx as int);
+            }
+        }
+        self.loose = self.loose - h.len;
         self.batches.remove(idx);
         proof {
             lemma_sum_loose_remove(old_seq, idx as int, self.floor);
-            assert forall|pid: u64| pid != id && has_pinned(old_seq, pid, self.floor)
-                implies has_pinned(self.batches@, pid, self.floor) by {
-                let k = choose|k: int| 0 <= k < old_seq.len() && old_seq[k].id == pid && old_seq[k].pinned(self.floor);
-                assert(k != idx as int);
-                if k < idx as int {
-                    assert(self.batches@[k] == old_seq[k]);
-                } else {
-                    assert(self.batches@[k - 1] == old_seq[k]);
-                }
-            }
+            lemma_has_pinned_remove_unpinned(old_seq, idx as int, self.floor);
         }
+        true
     }
 
     pub fn mark_checkpointed(&mut self)

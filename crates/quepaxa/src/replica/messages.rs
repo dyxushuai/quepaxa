@@ -170,6 +170,26 @@ impl Replica {
         }
     }
 
+    /// Announces `slot` decided to every known replica in the current or pending epoch.
+    pub(super) fn broadcast_decided(&mut self, slot: Slot, priority: u64, key: crate::proposal::ValueKey) {
+        let body = Body::Decided { slot, priority, key };
+        let mut shared: Option<Frame> = None;
+        let mut pending: Option<NodeId> = None;
+        for i in 0..self.log_state.schedule().everyone().len() {
+            let peer = self.log_state.schedule().everyone()[i];
+            if peer != self.me
+                && let Some(prev) = pending.replace(peer)
+            {
+                let frame = shared.get_or_insert_with(|| self.encode_broadcast(&body)).clone();
+                self.gate.send(Outbound { to: prev, frame }, &mut self.actions);
+            }
+        }
+        if let Some(last) = pending {
+            let frame = shared.unwrap_or_else(|| self.encode_broadcast(&body));
+            self.gate.send(Outbound { to: last, frame }, &mut self.actions);
+        }
+    }
+
     /// Holds a `FLAG_BROADCAST` send behind pending writes for all non-self targets.
     pub(super) fn hold_broadcast(&mut self, peers: impl IntoIterator<Item = NodeId>, body: &Body) {
         self.fanout_remote_opt_crc(peers, body, BroadcastDelivery::Hold, None);
@@ -215,6 +235,7 @@ impl Replica {
         self.outside()
             || self.cfg.as_config().members.contains(&from)
             || self.log_state.schedule().knows(from)
+            || self.log_state.applied_knows(from)
     }
 
     #[inline]
@@ -278,7 +299,10 @@ impl Replica {
         let control = matches!(body, Body::ForwardAck { .. } | Body::RttProbe { .. } | Body::RttReply { .. });
         if outside || !control {
             self.catch_up.heard(from, commit_index);
-            if !outside && self.catch_up.ahead_of(committed) {
+            if !outside
+                && self.catch_up.ahead_of(committed)
+                && self.log_state.schedule().members(Slot(committed)).contains(&self.me)
+            {
                 self.seen.entry(Slot(committed)).or_insert(self.now);
             }
             let lag = self.catch_up_lag();

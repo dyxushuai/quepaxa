@@ -1,7 +1,7 @@
 //! Durable storage for one replica: an append-only record log plus an application
 //! snapshot, both on local disk with fsync.
 //!
-//! Log format: `[len u32][crc32 of len u32][crc32 of record u32][record]` frames, little
+//! Log format: `[len u32][crc32 of len u32][crc32 of record u32][record][QREC]` frames, little
 //! endian. On load, a torn tail (a crash mid-append: a frame cut short, or a write that
 //! never reached disk and reads back as zeros from where the append or a sector began) is
 //! truncated, as any write-ahead log does.
@@ -70,6 +70,7 @@ impl SnapshotWriter {
 }
 
 const HEADER: usize = 12;
+const TRAILER: [u8; 4] = *b"QREC";
 /// The unit a crash loses data in: a lost write leaves whole sectors of zeros.
 const SECTOR: usize = 512;
 
@@ -91,13 +92,29 @@ fn has_zero_sector_overlapping(bytes: &[u8], start: usize, end: usize) -> bool {
 }
 
 fn has_valid_frame_after(bytes: &[u8], after: usize) -> bool {
-    for j in after..bytes.len().saturating_sub(HEADER) {
+    let min_frame = HEADER + TRAILER.len();
+    let Some(last_start) = bytes.len().checked_sub(min_frame) else {
+        return false;
+    };
+    let budget = bytes.len().saturating_sub(after);
+    let mut hashed = 0usize;
+    for j in after..=last_start {
         let rest = &bytes[j..];
-        if crc32fast::hash(&rest[..4]) == u32_at(rest, 4)
-            && let Some(end) = HEADER.checked_add(u32_at(rest, 0) as usize)
-            && let Some(rec) = rest.get(HEADER..end)
-            && crc32fast::hash(rec) == u32_at(rest, 8)
-        {
+        let Some(end) = HEADER.checked_add(u32_at(rest, 0) as usize) else { continue };
+        let Some(frame_end) = end.checked_add(TRAILER.len()) else { continue };
+        let Some(frame_bytes) = rest.get(..frame_end) else { continue };
+        if frame_bytes[end..frame_end] != TRAILER {
+            continue;
+        }
+        if crc32fast::hash(&rest[..4]) != u32_at(rest, 4) {
+            continue;
+        }
+        let rec = &frame_bytes[HEADER..end];
+        hashed = hashed.saturating_add(rec.len());
+        if hashed > budget {
+            return true;
+        }
+        if crc32fast::hash(rec) == u32_at(rest, 8) {
             return true;
         }
     }
@@ -125,7 +142,8 @@ fn read_frames(bytes: &[u8]) -> io::Result<(Vec<Bytes>, usize)> {
         if crc32fast::hash(&rest[..4]) != u32_at(rest, 4) {
             if zero_run <= pos
                 || zeros < pos + HEADER
-                || (has_zero_sector_overlapping(bytes, pos, pos + HEADER)
+                || (rest[..HEADER] == [0u8; HEADER]
+                    && has_zero_sector_overlapping(bytes, pos, pos + HEADER)
                     && !has_valid_frame_after(bytes, pos + HEADER))
             {
                 break;
@@ -135,18 +153,24 @@ fn read_frames(bytes: &[u8]) -> io::Result<(Vec<Bytes>, usize)> {
         let Some(end) = HEADER.checked_add(u32_at(rest, 0) as usize) else {
             return Err(corrupt());
         };
-        let Some(record) = rest.get(HEADER..end) else { break };
-        if crc32fast::hash(record) != u32_at(rest, 8) {
-            if zeros < pos + end
-                || (has_zero_sector_overlapping(bytes, pos, pos + end)
-                    && !has_valid_frame_after(bytes, pos + end))
+        let Some(frame_end) = end.checked_add(TRAILER.len()) else {
+            return Err(corrupt());
+        };
+        let Some(frame_bytes) = rest.get(..frame_end) else { break };
+        let record = &frame_bytes[HEADER..end];
+        let trailer = &frame_bytes[end..frame_end];
+        if crc32fast::hash(record) != u32_at(rest, 8) || trailer != TRAILER {
+            if trailer == [0u8; TRAILER.len()]
+                && (zeros < pos + frame_end
+                    || (has_zero_sector_overlapping(bytes, pos, pos + frame_end)
+                        && !has_valid_frame_after(bytes, pos + frame_end)))
             {
                 break;
             }
             return Err(corrupt());
         }
         out.push(Bytes::copy_from_slice(record));
-        pos += end;
+        pos += frame_end;
     }
     Ok((out, pos))
 }
@@ -192,7 +216,7 @@ fn write_records(w: &mut impl Write, records: &[Frame]) -> io::Result<()> {
         return Ok(());
     }
     let headers: Vec<[u8; HEADER]> = records.iter().map(record_header).collect();
-    let mut slices = Vec::with_capacity(records.len() * 3);
+    let mut slices = Vec::with_capacity(records.len() * 4);
     for (hdr, r) in headers.iter().zip(records) {
         slices.push(IoSlice::new(hdr));
         if !r.head().is_empty() {
@@ -201,6 +225,7 @@ fn write_records(w: &mut impl Write, records: &[Frame]) -> io::Result<()> {
         if !r.tail().is_empty() {
             slices.push(IoSlice::new(r.tail()));
         }
+        slices.push(IoSlice::new(&TRAILER));
     }
     write_all_vectored(w, &mut slices)
 }
@@ -325,5 +350,7 @@ pub fn decode_snapshot(b: &Bytes) -> Option<Snapshot> {
     Some(Snapshot { through, core, kv })
 }
 
+#[cfg(all(test, not(feature = "shuttle")))]
+mod p0_tests;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests;

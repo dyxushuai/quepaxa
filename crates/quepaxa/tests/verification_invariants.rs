@@ -1,251 +1,16 @@
 //! Executable verification invariants for module acyclicity, canaries, and accepted mutants.
 
+#[path = "common/arch_guards.rs"]
+mod arch_guards;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates dir")
-        .parent()
-        .expect("repo root")
-        .to_path_buf()
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
-        .map(|r| r.expect("dir entry").path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            if path.file_name().is_some_and(|n| n == "target" || n == ".git") {
-                continue;
-            }
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
-fn is_test_only_file(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    name.ends_with("tests.rs")
-        || name.ends_with("_tests.rs")
-        || name.ends_with("proofs.rs")
-        || matches!(name, "bug_props.rs" | "test_hooks.rs")
-        || path.components().any(|c| {
-            let s = c.as_os_str().to_string_lossy();
-            s == "tests" || s == "tla_traces" || s.ends_with("_tests")
-        })
-}
-
-/// Strips comments, string literals, and `#[cfg(test)]` blocks so dependency
-/// inspection examines production executable Rust tokens only.
-fn strip_non_prod_tokens(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut line_comment = false;
-    let mut block_depth = 0usize;
-    let mut in_string = false;
-    let mut raw_hashes: Option<usize> = None;
-
-    while i < bytes.len() {
-        if line_comment {
-            if bytes[i] == b'\n' {
-                line_comment = false;
-                out.push(b'\n');
-            }
-            i += 1;
-            continue;
-        }
-        if block_depth > 0 {
-            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                if bytes[i] == b'\n' {
-                    out.push(b'\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(hashes) = raw_hashes {
-            if bytes[i] == b'"'
-                && i + hashes < bytes.len()
-                && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
-            {
-                raw_hashes = None;
-                i += 1 + hashes;
-            } else {
-                if bytes[i] == b'\n' {
-                    out.push(b'\n');
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if in_string {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                in_string = false;
-            } else if bytes[i] == b'\n' {
-                out.push(b'\n');
-            }
-            i += 1;
-            continue;
-        }
-
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            line_comment = true;
-            i += 2;
-            continue;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'r' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j] == b'#' {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'"' && j > i + 1 {
-                raw_hashes = Some(j - (i + 1));
-                out.push(b' ');
-                i = j + 1;
-                continue;
-            }
-        }
-        if bytes[i] == b'"' {
-            in_string = true;
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-
-    strip_cfg_test_blocks(&String::from_utf8_lossy(&out))
-}
-
-fn balanced_end(s: &str, open: char, close: char) -> Option<usize> {
-    let mut depth = 0usize;
-    for (idx, ch) in s.char_indices() {
-        if ch == open {
-            depth += 1;
-        } else if ch == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(idx);
-            }
-        }
-    }
-    None
-}
-
-fn is_test_only_cfg_pred(pred: &str) -> bool {
-    let p = pred.trim();
-    if p == "test" || p == "doctest" {
-        return true;
-    }
-    let Some(inner) = p.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) else {
-        return false;
-    };
-    let (mut depth, mut start) = (0usize, 0usize);
-    for (idx, ch) in inner.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                if inner[start..idx].trim() == "test" {
-                    return true;
-                }
-                start = idx + 1;
-            }
-            _ => {}
-        }
-    }
-    inner[start..].trim() == "test"
-}
-
-fn find_next_test_cfg(src: &str) -> Option<(usize, usize)> {
-    let mut cursor = 0usize;
-    while let Some(rel) = src[cursor..].find("#[cfg(") {
-        let attr_start = cursor + rel;
-        let pe = attr_start + 5 + balanced_end(&src[attr_start + 5..], '(', ')')?;
-        let after_paren = src[pe + 1..].trim_start();
-        let ws = src[pe + 1..].len() - after_paren.len();
-        if after_paren.starts_with(']') && is_test_only_cfg_pred(&src[attr_start + 6..pe]) {
-            return Some((attr_start, pe + 1 + ws + 1));
-        }
-        cursor = attr_start + 6;
-    }
-    None
-}
-
-fn skip_cfg_item(trimmed: &str) -> &str {
-    let (mut paren_depth, mut bracket_depth) = (0usize, 0usize);
-    for (idx, ch) in trimmed.char_indices() {
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '[' => bracket_depth += 1,
-            ']' => bracket_depth = bracket_depth.saturating_sub(1),
-            ';' if paren_depth == 0 && bracket_depth == 0 => return &trimmed[idx + 1..],
-            '{' if paren_depth == 0 && bracket_depth == 0 => {
-                return balanced_end(&trimmed[idx..], '{', '}').map_or("", |end| &trimmed[idx + end + 1..]);
-            }
-            _ => {}
-        }
-    }
-    ""
-}
-
-fn strip_cfg_test_blocks(src: &str) -> String {
-    let mut result = String::with_capacity(src.len());
-    let mut rest = src;
-    while let Some((attr_start, attr_end)) = find_next_test_cfg(rest) {
-        result.push_str(&rest[..attr_start]);
-        rest = skip_cfg_item(rest[attr_end..].trim_start());
-    }
-    result.push_str(rest);
-    result
-}
-
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    i
-}
-
-fn read_ident(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    let mut end = start;
-    while end < bytes.len() && is_ident_byte(bytes[end]) {
-        end += 1;
-    }
-    (end > start).then(|| (String::from_utf8_lossy(&bytes[start..end]).into_owned(), end))
-}
+use arch_guards::{
+    collect_crate_module_refs, collect_files, is_ident_byte, is_test_only_file, module_path_of, read_ident,
+    repo_root, skip_ws, strip_non_prod_tokens,
+};
 
 fn parse_declared_top_modules(lib_rs_prod: &str) -> BTreeSet<String> {
     let mut mods = BTreeSet::new();
@@ -275,34 +40,6 @@ fn parse_declared_top_modules(lib_rs_prod: &str) -> BTreeSet<String> {
         i += 1;
     }
     mods
-}
-
-fn collect_crate_module_refs(
-    prod: &str,
-    mods: &BTreeSet<String>,
-    current: &str,
-    deps: &mut BTreeSet<String>,
-) {
-    let bytes = prod.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"crate")
-            && (i == 0 || !is_ident_byte(bytes[i - 1]))
-            && (i + 5 == bytes.len() || !is_ident_byte(bytes[i + 5]))
-        {
-            let j = skip_ws(bytes, i + 5);
-            if bytes[j..].starts_with(b"::")
-                && let Some((name, end)) = read_ident(bytes, skip_ws(bytes, j + 2))
-            {
-                if name != current && mods.contains(&name) {
-                    deps.insert(name);
-                }
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
 }
 
 struct TarjanState {
@@ -366,7 +103,7 @@ fn non_trivial_sccs(crate_src: &Path, entry_file: &str, label: &str) -> Vec<Vec<
         }
         let dir_mod = crate_src.join(m);
         if dir_mod.is_dir() {
-            collect_rs_files(&dir_mod, &mut files);
+            collect_files(&dir_mod, "rs", &mut files);
         }
         let mut deps = BTreeSet::new();
         for path in files {
@@ -375,7 +112,8 @@ fn non_trivial_sccs(crate_src: &Path, entry_file: &str, label: &str) -> Vec<Vec<
             }
             let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
             let prod = strip_non_prod_tokens(&src);
-            collect_crate_module_refs(&prod, &mods, m, &mut deps);
+            let depth = module_path_of(crate_src, &path).len();
+            collect_crate_module_refs(&prod, &mods, m, depth, &mut deps);
         }
         graph.insert(m.clone(), deps);
     }
@@ -410,6 +148,127 @@ fn top_level_module_dependencies_are_acyclic() {
         let sccs = non_trivial_sccs(&root.join(rel_src), entry_file, rel_src);
         assert!(sccs.is_empty(), "{rel_src}: top-level module dependency cycles: {sccs:?}");
     }
+}
+
+fn collect_replica_sibling_refs(
+    prod: &str,
+    siblings: &BTreeSet<String>,
+    current: &str,
+    rel_depth: usize,
+    deps: &mut BTreeSet<String>,
+) {
+    let bytes = prod.as_bytes();
+    let record_braced = |mut k: usize, deps: &mut BTreeSet<String>| {
+        if bytes.get(k) == Some(&b'{') {
+            k += 1;
+            while k < bytes.len() && bytes[k] != b'}' {
+                k = skip_ws(bytes, k);
+                if let Some((name, end)) = read_ident(bytes, k) {
+                    if name != current && siblings.contains(&name) {
+                        deps.insert(name);
+                    }
+                    k = end;
+                } else {
+                    k += 1;
+                }
+            }
+        } else if let Some((name, _)) = read_ident(bytes, k)
+            && name != current
+            && siblings.contains(&name)
+        {
+            deps.insert(name);
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if prev_ok && bytes[i..].starts_with(b"crate") && !bytes.get(i + 5).is_some_and(|&b| is_ident_byte(b))
+        {
+            let j = skip_ws(bytes, i + 5);
+            if bytes[j..].starts_with(b"::")
+                && let Some((name, end)) = read_ident(bytes, skip_ws(bytes, j + 2))
+                && name == "replica"
+            {
+                let k = skip_ws(bytes, end);
+                if bytes[k..].starts_with(b"::") {
+                    record_braced(skip_ws(bytes, k + 2), deps);
+                }
+            }
+        } else if prev_ok
+            && rel_depth > 0
+            && bytes[i..].starts_with(b"super")
+            && !bytes.get(i + 5).is_some_and(|&b| is_ident_byte(b))
+        {
+            let mut k = i;
+            let mut rem = rel_depth;
+            while rem > 0
+                && bytes[k..].starts_with(b"super")
+                && !bytes.get(k + 5).is_some_and(|&b| is_ident_byte(b))
+            {
+                let j = skip_ws(bytes, k + 5);
+                if !bytes[j..].starts_with(b"::") {
+                    break;
+                }
+                k = skip_ws(bytes, j + 2);
+                rem -= 1;
+            }
+            if rem == 0 {
+                record_braced(k, deps);
+            }
+        }
+        i += 1;
+    }
+}
+
+#[test]
+fn replica_submodule_scc_respects_ratchet() {
+    // Enforces acyclic direct imports (`super::` / `crate::replica::`) between
+    // `crates/quepaxa/src/replica/` submodules. `impl Replica` method-call coupling
+    // across files is tracked separately.
+
+    let replica_dir = repo_root().join("crates/quepaxa/src/replica");
+    let mod_rs = fs::read_to_string(replica_dir.join("mod.rs")).expect("read replica/mod.rs");
+    let siblings = parse_declared_top_modules(&strip_non_prod_tokens(&mod_rs));
+    assert!(!siblings.is_empty(), "no submodules declared in replica/mod.rs");
+
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for m in &siblings {
+        let mut files = Vec::new();
+        let file_mod = replica_dir.join(format!("{m}.rs"));
+        if file_mod.is_file() {
+            files.push(file_mod);
+        }
+        let dir_mod = replica_dir.join(m);
+        if dir_mod.is_dir() {
+            collect_files(&dir_mod, "rs", &mut files);
+        }
+        let mut deps = BTreeSet::new();
+        for path in files {
+            if is_test_only_file(&path) {
+                continue;
+            }
+            let src = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            let prod = strip_non_prod_tokens(&src);
+            let rel_depth = module_path_of(&replica_dir, &path).len();
+            collect_replica_sibling_refs(&prod, &siblings, m, rel_depth, &mut deps);
+        }
+        graph.insert(m.clone(), deps);
+    }
+
+    let mut state = TarjanState {
+        next_index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        on_stack: BTreeSet::new(),
+        stack: Vec::new(),
+        sccs: Vec::new(),
+    };
+    for m in graph.keys() {
+        if !state.indices.contains_key(m) {
+            tarjan_scc(m, &graph, &mut state);
+        }
+    }
+    assert!(state.sccs.is_empty(), "replica submodule import cycles detected: {:?}", state.sccs);
 }
 
 #[test]

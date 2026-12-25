@@ -14,13 +14,14 @@ mod actions;
 mod state;
 mod steps;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use quepaxa::inspect::EntryProbes;
 use quepaxa::{Config, NodeId, PersistId, ProposalId, Replica, Timestamp};
 
+pub use self::state::ModelProbe;
 use self::state::State;
 use self::steps::{SETTLE_STEPS, replay, settle};
 pub use crate::config::{ModelConfig, ModelReport};
@@ -130,6 +131,8 @@ impl MNode {
             &self.proposed,
             &self.acked,
             &self.reads,
+            &self.snapshot,
+            self.installed_snapshot,
         )
             .hash(&mut h);
         self.node_fp = h.finish();
@@ -245,12 +248,15 @@ impl std::hash::Hasher for IdHasher {
     }
 }
 
-struct TrailNode {
+/// Trail node recording the parent index and step taken in [`explore_dfs`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct TrailNode<S> {
     parent: usize,
-    step: Option<Step>,
+    step: Option<S>,
 }
 
-fn unwind_path(trail: &[TrailNode], mut idx: usize) -> Vec<Step> {
+fn unwind_path<S: Copy>(trail: &[TrailNode<S>], mut idx: usize) -> Vec<S> {
     let mut path = Vec::new();
     while let Some(step) = trail[idx].step {
         path.push(step);
@@ -260,77 +266,159 @@ fn unwind_path(trail: &[TrailNode], mut idx: usize) -> Vec<Step> {
     path
 }
 
+/// Visit decision for [`explore_dfs`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum DfsStep<N> {
+    /// Expand children from this state.
+    Expand(N),
+    /// Depth bound reached; do not expand children.
+    DepthLimited,
+    /// Stop exploration early.
+    Stop,
+}
+
+fn should_visit(
+    best_depth: &mut HashMap<u64, usize, std::hash::BuildHasherDefault<IdHasher>>,
+    fp: u64,
+    depth: usize,
+) -> bool {
+    match best_depth.get_mut(&fp) {
+        Some(&mut d) if d <= depth => false,
+        Some(d) => {
+            *d = depth;
+            true
+        }
+        None => {
+            best_depth.insert(fp, depth);
+            true
+        }
+    }
+}
+
+/// Depth-bounded DFS with best-depth deduplication (`best_depth[fp] <= depth` prunes, shallower
+/// arrivals re-explore).
+///
+/// # Errors
+///
+/// Propagates errors returned by `on_visit` or `expand`.
+#[doc(hidden)]
+pub fn explore_dfs<N, S: Copy>(
+    init: N,
+    init_fp: u64,
+    init_depth: usize,
+    mut on_visit: impl FnMut(N, usize, &[TrailNode<S>]) -> Result<DfsStep<N>, String>,
+    mut expand: impl FnMut(&N, usize, &[TrailNode<S>], &mut dyn FnMut(N, u64, usize, S)) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut best_depth: HashMap<u64, usize, std::hash::BuildHasherDefault<IdHasher>> = HashMap::default();
+    best_depth.insert(init_fp, init_depth);
+    let mut trail = vec![TrailNode { parent: 0, step: None }];
+    let mut stack: Vec<(N, usize)> = vec![(init, 0)];
+    while let Some((node, path_idx)) = stack.pop() {
+        let node = match on_visit(node, path_idx, &trail)? {
+            DfsStep::Stop => break,
+            DfsStep::DepthLimited => continue,
+            DfsStep::Expand(n) => n,
+        };
+        let mut children = Vec::new();
+        expand(&node, path_idx, &trail, &mut |next, fp, depth, step| {
+            if should_visit(&mut best_depth, fp, depth) {
+                children.push((next, step));
+            }
+        })?;
+        for (next, step) in children {
+            let child_idx = trail.len();
+            trail.push(TrailNode { parent: path_idx, step: Some(step) });
+            stack.push((next, child_idx));
+        }
+    }
+    Ok(())
+}
+
 /// Explores the bounded schedule space; `Err` carries the violating schedule.
+///
+/// # Errors
+///
+/// Returns an error describing the violated invariant and the violating schedule path.
 pub fn check(cfg: &ModelConfig) -> Result<ModelReport, String> {
     let init = initial(cfg)?;
+    let init_fp = init.fingerprint();
+    let init_depth = init.depth;
     let mut report = ModelReport { exhausted: true, ..ModelReport::default() };
-    let mut visited: HashSet<u64, std::hash::BuildHasherDefault<IdHasher>> = HashSet::default();
-    visited.insert(init.fingerprint());
-    let mut trail = vec![TrailNode { parent: 0, step: None }];
-    let mut stack: Vec<(State, usize)> = vec![(init, 0)];
-    while let Some((state, path_idx)) = stack.pop() {
-        report.states += 1;
-        let metrics = || state.nodes.iter().map(|n| n.replica.metrics());
-        report.hedged += usize::from(metrics().any(|m| m.hedged > 0));
-        report.stepped_aside += usize::from(metrics().any(|m| m.stepped_aside > 0));
-        report.deputy += usize::from(state.deputy);
-        report.reconfigured += usize::from(!state.epochs.applied.is_empty());
-        report.parked += usize::from(metrics().any(|m| m.parked_requests > 0));
-        report.fetches += usize::from(metrics().any(|m| m.fetches > 0));
-        report.fetch_retries += usize::from(metrics().any(|m| m.fetch_retries > 0));
-        report.snapshots_installed += usize::from(state.nodes.iter().any(|n| n.installed_snapshot));
-        report.asymmetric_cuts += usize::from(!state.directed_cuts.is_empty());
-        if report.states >= cfg.max_states {
-            report.exhausted = false;
-            break;
-        }
-        if state.complete() {
-            report.complete += 1;
-        }
-        report.served += usize::from(state.served());
-        if state.depth >= cfg.max_depth {
-            // Liveness under the fair default schedule: a long path must still settle.
-            if let Err(e) = settle(state, SETTLE_STEPS) {
-                let path = unwind_path(&trail, path_idx);
-                if std::env::var("QPX_MODEL_REPLAY").is_ok() {
-                    replay(cfg, &path);
+    explore_dfs(
+        init,
+        init_fp,
+        init_depth,
+        |state, path_idx, trail| {
+            report.states += 1;
+            let metrics = || state.nodes.iter().map(|n| n.replica.metrics());
+            report.hedged += usize::from(metrics().any(|m| m.hedged > 0));
+            report.stepped_aside += usize::from(metrics().any(|m| m.stepped_aside > 0));
+            report.deputy += usize::from(state.deputy);
+            report.reconfigured += usize::from(!state.epochs.applied.is_empty());
+            report.parked += usize::from(metrics().any(|m| m.parked_requests > 0));
+            report.fetches += usize::from(metrics().any(|m| m.fetches > 0));
+            report.fetch_retries += usize::from(metrics().any(|m| m.fetch_retries > 0));
+            report.snapshots_installed += usize::from(state.nodes.iter().any(|n| n.installed_snapshot));
+            report.asymmetric_cuts += usize::from(!state.directed_cuts.is_empty());
+            if report.states >= cfg.max_states {
+                report.exhausted = false;
+                return Ok(DfsStep::Stop);
+            }
+            if state.complete() {
+                report.complete += 1;
+            }
+            report.served += usize::from(state.served());
+            if state.depth >= cfg.max_depth {
+                // Liveness under the fair default schedule: a long path must still settle.
+                if let Err(e) = settle(state, SETTLE_STEPS) {
+                    let path = unwind_path(trail, path_idx);
+                    if std::env::var("QPX_MODEL_REPLAY").is_ok() {
+                        replay(cfg, &path);
+                    }
+                    return Err(format!("{e}\nschedule ({} steps): {path:?}", path.len()));
                 }
-                return Err(format!("{e}\nschedule ({} steps): {path:?}", path.len()));
+                report.depth_limited += 1;
+                report.exhausted = false;
+                return Ok(DfsStep::DepthLimited);
             }
-            report.depth_limited += 1;
-            continue;
-        }
-        let steps = state.steps();
-        // With nothing left to run, every client write must have committed somewhere and
-        // every read finished. A replica that missed a decision may stay behind: it learns
-        // it from the next message, and an idle cluster sends none.
-        let idle = steps.first().is_none_or(|(s, d)| *d || matches!(s, Step::Crash { .. }));
-        if idle && !state.served() {
-            let path = unwind_path(&trail, path_idx);
-            return Err(format!(
-                "liveness: nothing left to run with client operations unfinished (log {} slots)\nschedule ({} steps): {path:?}",
-                state.ledger.slots(),
-                path.len()
-            ));
-        }
-        for (step, deviation) in steps {
-            let mut next = state.clone();
-            if deviation {
-                next.deviations -= 1;
+            Ok(DfsStep::Expand(state))
+        },
+        |state, path_idx, trail, emit| {
+            let steps = state.steps();
+            // With nothing left to run, every client write must have committed somewhere and
+            // every read finished. A replica that missed a decision may stay behind: it learns
+            // it from the next message, and an idle cluster sends none.
+            let idle = steps.first().is_none_or(|(s, d)| *d || matches!(s, Step::Crash { .. }));
+            if idle && !state.served() {
+                let path = unwind_path(trail, path_idx);
+                return Err(format!(
+                    "liveness: nothing left to run with client operations unfinished (log {} slots)\nschedule ({} steps): {path:?}",
+                    state.ledger.slots(),
+                    path.len()
+                ));
             }
-            let checked = next.apply(step).and_then(|()| next.observe());
-            if let Err(e) = checked {
-                let mut path = unwind_path(&trail, path_idx);
-                path.push(step);
-                return Err(format!("{e}\nschedule ({} steps): {path:?}", path.len()));
+            for (step, deviation) in steps {
+                let mut next = state.clone();
+                if deviation {
+                    next.deviations -= 1;
+                }
+                let checked = next.apply(step).and_then(|()| next.observe());
+                if let Err(e) = checked {
+                    let mut path = unwind_path(trail, path_idx);
+                    path.push(step);
+                    return Err(format!("{e}\nschedule ({} steps): {path:?}", path.len()));
+                }
+                report.entry_probes += probes_added(state, &next);
+                let fp = next.fingerprint();
+                let depth = next.depth;
+                emit(next, fp, depth, step);
             }
-            report.entry_probes += probes_added(&state, &next);
-            if visited.insert(next.fingerprint()) {
-                let child_idx = trail.len();
-                trail.push(TrailNode { parent: path_idx, step: Some(step) });
-                stack.push((next, child_idx));
-            }
-        }
+            Ok(())
+        },
+    )?;
+    if report.depth_limited > 0 || report.states >= cfg.max_states {
+        report.exhausted = false;
     }
     Ok(report)
 }

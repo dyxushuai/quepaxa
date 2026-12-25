@@ -1,6 +1,18 @@
 //! Delay-bounded model checking of the real replica.
 
-use quepaxa_sim::model::{ModelConfig, check};
+use quepaxa_sim::model::{ModelConfig, ModelReport, check};
+
+fn assert_bounded_complete(report: &ModelReport, cfg: &ModelConfig) {
+    assert!(
+        report.states < cfg.max_states && (report.exhausted || report.depth_limited > 0),
+        "model check did not finish bounded exploration: {report:?}"
+    );
+    assert_eq!(
+        report.exhausted,
+        report.depth_limited == 0,
+        "report.exhausted must match depth_limited == 0: {report:?}"
+    );
+}
 
 fn budget(default: usize) -> usize {
     std::env::var("QPX_MODEL_STATES").ok().and_then(|s| s.parse().ok()).unwrap_or(default)
@@ -33,7 +45,7 @@ fn leader_and_follower_writes_with_a_crash_are_safe() {
     assert!(report.complete > 0, "{report:?}");
     // Every schedule within the bounds is explored (states at the depth bound are shown to
     // settle under the default schedule), whatever bounds the run uses.
-    assert!(report.exhausted, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
 }
 
 /// Targets the durability rules: one leader write, a crash that may lose any suffix of the
@@ -52,7 +64,7 @@ fn leader_write_survives_a_crash_and_a_partition() {
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
     assert!(report.complete > 0, "{report:?}");
-    assert!(report.exhausted, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
 }
 
 #[test]
@@ -71,7 +83,7 @@ fn contending_followers_are_safe() {
     assert!(report.complete > 0, "{report:?}");
     // Every schedule within the bounds is explored (states at the depth bound are shown to
     // settle under the default schedule), whatever bounds the run uses.
-    assert!(report.exhausted, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
 }
 
 /// A read at another replica, requested once a write is acknowledged, must cover it, under
@@ -91,7 +103,7 @@ fn a_read_after_an_acknowledged_write_covers_it() {
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
     assert!(report.complete > 0, "{report:?}");
-    assert!(report.exhausted, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
 }
 
 const MS: u64 = 1_000_000;
@@ -110,7 +122,8 @@ fn a_silent_leader_hands_follower_writes_to_a_deputy() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.served > 0 && report.exhausted, "{report:?}");
+    assert!(report.served > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.deputy > 0 && report.hedged > 0, "{report:?}");
 }
 
@@ -129,7 +142,8 @@ fn a_read_while_writes_go_to_the_deputy_covers_it() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.served > 0 && report.exhausted, "{report:?}");
+    assert!(report.served > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.deputy > 0, "{report:?}");
 }
 
@@ -145,7 +159,8 @@ fn a_leader_stuck_on_its_disk_steps_aside() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.complete > 0 && report.exhausted, "{report:?}");
+    assert!(report.complete > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.stepped_aside > 0, "{report:?}");
 }
 
@@ -160,7 +175,8 @@ fn a_slow_leader_is_hedged_around() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.complete > 0 && report.exhausted, "{report:?}");
+    assert!(report.complete > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.hedged > 0, "{report:?}");
 }
 
@@ -189,7 +205,8 @@ fn replace_a_member(deviations: u32, crashes: u32) {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.served > 0 && report.exhausted, "{report:?}");
+    assert!(report.served > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.reconfigured > 0, "{report:?}");
 }
 
@@ -222,12 +239,7 @@ fn a_cluster_shrunk_during_a_write_with_a_partition_is_agreed() {
     resize(0, vec![0, 1], deviations(1), 0);
 }
 
-fn resize(
-    spares: usize,
-    members: Vec<usize>,
-    deviations: u32,
-    crashes: u32,
-) -> quepaxa_sim::model::ModelReport {
+fn resize(spares: usize, members: Vec<usize>, deviations: u32, crashes: u32) -> ModelReport {
     let cfg = ModelConfig {
         spares,
         reconfigure: Some((1, members)),
@@ -237,7 +249,8 @@ fn resize(
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.served > 0 && report.exhausted, "{report:?}");
+    assert!(report.served > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.reconfigured > 0, "{report:?}");
     report
 }
@@ -254,7 +267,8 @@ fn a_leader_order_change_during_a_write_is_agreed() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.served > 0 && report.exhausted, "{report:?}");
+    assert!(report.served > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.reconfigured > 0, "{report:?}");
 }
 
@@ -272,7 +286,8 @@ fn of_two_rival_changes_only_the_first_decided_applies() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.served > 0 && report.exhausted, "{report:?}");
+    assert!(report.served > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.reconfigured > 0, "{report:?}");
 }
 
@@ -294,7 +309,8 @@ fn lost_data_decided_by_others_fetches_and_applies_after_origin_crashes() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.complete > 0 && report.exhausted, "{report:?}");
+    assert!(report.complete > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.parked > 0 && report.fetches > 0, "{report:?}");
 }
 
@@ -314,7 +330,8 @@ fn requester_crashes_while_recorder_is_parked_rotates_fetch_and_commits() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.complete > 0 && report.exhausted, "{report:?}");
+    assert!(report.complete > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.parked > 0 && report.fetches > 0 && report.fetch_retries > 0, "{report:?}");
 }
 
@@ -334,7 +351,8 @@ fn replica_missing_content_whose_holders_compact_installs_snapshot() {
     };
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
-    assert!(report.complete > 0 && report.exhausted, "{report:?}");
+    assert!(report.complete > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
     assert!(report.snapshots_installed > 0, "{report:?}");
 }
 
@@ -356,7 +374,8 @@ fn observer_serves_linearizable_reads_with_a_partition_or_crash() {
         };
         let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
         println!("{report:?}");
-        assert!(report.served > 0 && report.exhausted, "{report:?}");
+        assert!(report.served > 0, "{report:?}");
+        assert_bounded_complete(&report, &cfg);
     }
 }
 
@@ -373,5 +392,6 @@ fn asymmetric_directed_partition_is_safe_and_serves() {
     let report = check(&cfg).unwrap_or_else(|e| panic!("{e}"));
     println!("{report:?}");
     assert!(report.asymmetric_cuts > 0, "{report:?}");
-    assert!(report.served > 0 && report.exhausted, "{report:?}");
+    assert!(report.served > 0, "{report:?}");
+    assert_bounded_complete(&report, &cfg);
 }

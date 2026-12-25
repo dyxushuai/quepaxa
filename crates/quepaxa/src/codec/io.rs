@@ -349,7 +349,14 @@ pub(super) fn decode_body(sub_kind: u8, r: &mut Reader<'_>, ctx: &WireCtx) -> Re
             Ok(Body::RttProbe { incarnation, sent, commit, table })
         }
         KIND_RTT_REPLY => Ok(Body::RttReply { incarnation: r.u64()?, sent: r.u64()? }),
-        KIND_DATA => Ok(Body::Data { id: r.data_id()?, bytes: r.value_bounded(max_val)? }),
+        KIND_DATA => {
+            let id = r.data_id()?;
+            let bytes = r.value_bounded(max_val)?;
+            if bytes.is_empty() {
+                return Err(DecodeError::BadTag);
+            }
+            Ok(Body::Data { id, bytes })
+        }
         KIND_FETCH => {
             let slot = Slot(r.u64()?);
             let n = r.checked_u32_count(DATA_ID_LEN)?;

@@ -502,6 +502,7 @@ proptest! {
         let id = data_id(1, seq);
         let stored = Bytes::from_static(b"held-bytes");
         r.custody.insert_test_batch(id, stored.clone());
+        prop_assert!(r.custody.keep_test_batch(id));
         let bad_ref = Ref {
             id,
             len: if wrong_len { stored.len() as u32 + 1 } else { stored.len() as u32 },

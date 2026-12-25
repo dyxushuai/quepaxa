@@ -270,6 +270,78 @@ impl Forwards {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "bounded forward-ack coalescing helper")]
+    pub(super) fn ack_forward_capped(
+        &mut self,
+        from: NodeId,
+        take_seq: Option<u64>,
+        now: Timestamp,
+        every: u64,
+        aside: StepAside,
+        max_seqs: usize,
+        mut is_known: impl FnMut(NodeId) -> bool,
+    ) -> Option<Vec<u64>> {
+        if aside.is_aside() {
+            if let Some(PeerAck::Coalescing { last_acked, .. }) = self.peer_acks.get(&from) {
+                let last_acked = *last_acked;
+                self.peer_acks.insert(from, PeerAck::Idle { last_acked });
+            }
+            return None;
+        }
+        if !self.peer_acks.contains_key(&from) {
+            let from_known = is_known(from);
+            if self.peer_acks.len() >= crate::schedule::MAX_MEMBERS {
+                let oldest_idle_unknown = self
+                    .peer_acks
+                    .iter()
+                    .filter_map(|(&id, st)| match st {
+                        PeerAck::Idle { last_acked } if !is_known(id) => Some((id, *last_acked)),
+                        _ => None,
+                    })
+                    .min_by_key(|&(id, ts)| (ts, id))
+                    .map(|(id, _)| id);
+                if let Some(evict) = oldest_idle_unknown {
+                    self.peer_acks.remove(&evict);
+                } else if !from_known {
+                    return None;
+                }
+            }
+            self.peer_acks.insert(from, PeerAck::Idle { last_acked: now });
+            return Some(take_seq.into_iter().take(max_seqs).collect());
+        }
+        let state = self.peer_acks.get_mut(&from)?;
+        match state {
+            PeerAck::Idle { last_acked } => {
+                let due = last_acked.after(every);
+                if now < due {
+                    *state = PeerAck::Coalescing {
+                        last_acked: *last_acked,
+                        due,
+                        seqs: take_seq.into_iter().take(max_seqs).collect(),
+                    };
+                    None
+                } else {
+                    *last_acked = now;
+                    Some(take_seq.into_iter().take(max_seqs).collect())
+                }
+            }
+            PeerAck::Coalescing { due, seqs, .. } => {
+                if let Some(s) = take_seq
+                    && seqs.len() < max_seqs
+                {
+                    seqs.push(s);
+                }
+                if now < *due {
+                    None
+                } else {
+                    let out = core::mem::take(seqs);
+                    *state = PeerAck::Idle { last_acked: now };
+                    Some(out)
+                }
+            }
+        }
+    }
+
     /// Flushes all coalesced acknowledgements whose cooldown expired by `now`.
     pub(super) fn flush_due_acks(&mut self, now: Timestamp, aside: StepAside) -> Vec<(NodeId, Vec<u64>)> {
         let due_nodes: Vec<NodeId> = self

@@ -5,7 +5,7 @@ use std::slice;
 
 use quepaxa::{NodeId, PersistId, Replica, Slot, Timestamp};
 
-use crate::handle::{mutate_out, write_out};
+use crate::handle::{fence_mutate, mutate_out, write_out};
 use crate::{
     QPX_BUFFER_TOO_SMALL, QPX_EMPTY, QPX_ERR_NOT_DRAINED, QPX_IGNORED, QPX_OK, byte_slice, bytes_from, code,
     init_replica, invalid, max_slice_len, mutate, mutate_with, qpx_config, qpx_replica, set_last_error,
@@ -157,7 +157,7 @@ pub unsafe extern "C" fn qpx_persisted(h: *mut qpx_replica, now_ns: u64, id: u64
 /// `h` must be a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_storage_failed(h: *mut qpx_replica, now_ns: u64) -> i32 {
-    mutate(h, |r| r.handle(Timestamp(now_ns), quepaxa::Input::StorageFailed))
+    fence_mutate(h, |r| r.handle(Timestamp(now_ns), quepaxa::Input::StorageFailed))
 }
 
 /// Permanently fences the replica, dropping pending proposals and reads and queuing any
@@ -167,7 +167,7 @@ pub unsafe extern "C" fn qpx_storage_failed(h: *mut qpx_replica, now_ns: u64) ->
 /// `h` must be a live handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qpx_fence(h: *mut qpx_replica) -> i32 {
-    mutate(h, |r| {
+    fence_mutate(h, |r| {
         r.fence();
         Ok(())
     })

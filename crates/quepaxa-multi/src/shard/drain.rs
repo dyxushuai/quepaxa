@@ -1,16 +1,26 @@
 //! Action draining, staging buffers, dirty-queue round-robin flushing, and straggler detection.
 
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 use quepaxa::{Action, Slot};
 
 use super::{GroupSlot, MultiAction, MultiShard};
-use crate::types::{CompactReason, GroupId};
+use crate::types::{CompactReason, GroupId, GroupRole};
 
 impl MultiShard {
     /// Drains 100% of `replica.poll_actions` into staging buffers so `Replica::actions` is always
     /// empty between calls (`Error::NotDrained` cannot occur).
     pub(crate) fn drain_group_actions(&mut self, group: GroupId) {
+        self.drain_group_actions_with(group, None);
+    }
+
+    pub(crate) fn drain_group_actions_with(
+        &mut self,
+        group: GroupId,
+        resolving_snapshot_through: Option<Slot>,
+    ) {
         let mut raw = Vec::new();
+        let mut emitted_commit_slots: BTreeSet<Slot> = BTreeSet::new();
         loop {
             raw.clear();
             let Some(slot) = self.slots.get_mut(&group) else {
@@ -28,7 +38,7 @@ impl MultiShard {
                             records.iter().fold(0u64, |acc, f| acc.saturating_add(f.len() as u64));
                         if let Some(s) = self.slots.get_mut(&group) {
                             if mode.is_replace() {
-                                s.durable_bytes_since_compact = rec_bytes;
+                                s.durable_bytes_since_compact = 0;
                             } else {
                                 s.durable_bytes_since_compact =
                                     s.durable_bytes_since_compact.saturating_add(rec_bytes);
@@ -37,15 +47,18 @@ impl MultiShard {
                         self.persist_table.push(group, id, records, then, mode);
                     }
                     Action::Send(out) => {
-                        self.outbound.push(out, priority);
+                        self.outbound.push(group, out, priority);
                     }
                     Action::Commit { slot: commit_slot, entries } => {
+                        emitted_commit_slots.insert(commit_slot);
                         self.push_staged(group, MultiAction::Commit { group, slot: commit_slot, entries });
                     }
                     Action::Committed { id, slot: commit_slot } => {
                         self.release_in_flight_prop(group, id);
                         self.push_staged(group, MultiAction::Committed { group, id, slot: commit_slot });
-                        self.on_group_committed(group, id, commit_slot);
+                        let from_snapshot = resolving_snapshot_through.is_some_and(|t| commit_slot <= t)
+                            && !emitted_commit_slots.contains(&commit_slot);
+                        self.on_group_committed(group, id, commit_slot, from_snapshot);
                     }
                     Action::ReadReady { id, slot: read_slot } => {
                         if let Some(s) = self.slots.get_mut(&group) {
@@ -59,6 +72,9 @@ impl MultiShard {
                     }
                     Action::Reconfigured { epoch, from, members } => {
                         if let Some(s) = self.slots.get_mut(&group) {
+                            let is_member = s.replica.is_member();
+                            s.role = if is_member { GroupRole::Voter } else { GroupRole::Observer };
+                            s.was_member = is_member;
                             let new_wire = s.replica.wire_cluster_id();
                             if new_wire != s.wire_cluster_id {
                                 self.router.update_route(group, s.wire_cluster_id, new_wire);
@@ -169,6 +185,11 @@ impl MultiShard {
         let Some(slot) = self.slots.get_mut(&group) else {
             return;
         };
+        let is_member = slot.replica.is_member();
+        if !slot.was_member && is_member {
+            slot.role = GroupRole::Voter;
+        }
+        slot.was_member = is_member;
         let new_active = !slot.replica.is_idle();
         if new_active != slot.active {
             slot.active = new_active;
@@ -238,6 +259,9 @@ impl MultiShard {
                 let Some(action) = slot.staged_actions.pop_front() else {
                     break;
                 };
+                if let MultiAction::Commit { slot: commit_slot, .. } = &action {
+                    slot.delivered_emitted = slot.delivered_emitted.max(commit_slot.0 + 1);
+                }
                 out.push(action);
                 drained += 1;
             }

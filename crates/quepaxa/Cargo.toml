@@ -12,6 +12,8 @@ exclude = [
     "examples/**/README.md",
     "src/**/README.md",
     "tests/architecture.rs",
+    "tests/common/arch_guards.rs",
+    "tests/p2_guard_tests.rs",
     "tests/verification_invariants.rs",
 ]
 documentation = "https://docs.rs/quepaxa"

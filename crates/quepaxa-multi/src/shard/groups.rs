@@ -100,17 +100,21 @@ impl MultiShard {
             replica.note_peer_rtt(ts, peer, rtt_ns);
         }
 
+        let delivered_emitted = replica.emitted_index();
+        let was_member = replica.is_member();
         let slot = GroupSlot {
             id: spec.id,
             wire_cluster_id,
             replica,
             role: spec.role,
+            was_member,
             priority: spec.priority,
             max_in_flight_slots,
             active: false,
             scheduled_deadline: None,
             deferred_poll_at: None,
             staged_actions: VecDeque::new(),
+            delivered_emitted,
             next_persist_id: 0,
             in_flight_props: BTreeMap::new(),
             outstanding_bytes: 0,
@@ -140,6 +144,12 @@ impl MultiShard {
         }
     }
 
+    /// Returns whether `group` has been tombstoned on this shard.
+    #[must_use]
+    pub fn is_group_tombstoned(&self, group: GroupId) -> bool {
+        self.router.is_tombstoned(group, group.to_cluster_id())
+    }
+
     /// Removes `group` from this shard and records permanent tombstones preventing resurrection.
     ///
     /// # Errors
@@ -151,6 +161,7 @@ impl MultiShard {
         };
         self.router.retire(group, slot.wire_cluster_id);
         self.persist_table.remove_pending_for(group);
+        self.outbound.remove_group(group);
 
         if slot.active {
             self.active_groups = self.active_groups.saturating_sub(1);
@@ -170,7 +181,7 @@ impl MultiShard {
             self.dirty.retain(|&g| g != group);
         }
         for action in slot.staged_actions.drain(..) {
-            if action.is_terminal_report() {
+            if action.is_terminal_report() || matches!(action, MultiAction::Commit { .. }) {
                 self.detached_actions.push_back(action);
             }
         }
@@ -218,7 +229,6 @@ impl MultiShard {
     ) -> Result<(), MultiError> {
         let slot = self.admit(now, group, Gate::Any)?;
         slot.replica.compact(now, through, core_state)?;
-        slot.durable_bytes_since_compact = 0;
         self.settle(group);
         Ok(())
     }
@@ -259,10 +269,17 @@ impl MultiShard {
     ) -> Result<bool, MultiError> {
         let slot = self.admit(now, group, Gate::Any)?;
         let adopted = slot.replica.install_snapshot(now, through, core_state)?;
+        slot.deferred_poll_at = None;
         if adopted {
-            slot.durable_bytes_since_compact = 0;
+            slot.delivered_emitted = slot.delivered_emitted.max(through.0 + 1);
+            let was_non_empty = !slot.staged_actions.is_empty();
+            slot.staged_actions
+                .retain(|a| !matches!(a, MultiAction::Commit { slot: s, .. } if *s <= through));
+            if was_non_empty && slot.staged_actions.is_empty() {
+                self.dirty.retain(|&g| g != group);
+            }
         }
-        self.settle(group);
+        self.drain_group_actions_with(group, adopted.then_some(through));
         Ok(adopted)
     }
 
@@ -270,6 +287,7 @@ impl MultiShard {
     /// calling `Replica::fence`, draining actions, and aborting lifecycles.
     pub(crate) fn fence_slot(&mut self, group: GroupId) {
         self.persist_table.remove_pending_for(group);
+        self.outbound.remove_group(group);
         let Some(slot) = self.slots.get_mut(&group) else {
             return;
         };

@@ -77,7 +77,7 @@ impl WalBackend for AutoWalBackend {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::IoUring(b) => match b.register_segment(file) {
                 Ok(()) => Ok(()),
-                Err(e) if is_uring_unavailable(&e) => {
+                Err(e) if !b.is_poisoned() && is_uring_unavailable(&e) => {
                     let mut fallback = VectoredSyncBackend::new();
                     fallback.register_segment(file)?;
                     *self = Self::Vectored(fallback);
@@ -99,7 +99,7 @@ impl WalBackend for AutoWalBackend {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
             Self::IoUring(b) => match b.write_batch_and_sync(file, offset, slices) {
                 Ok(n) => Ok(n),
-                Err(e) if is_uring_unavailable(&e) => {
+                Err(e) if !b.is_poisoned() && is_uring_unavailable(&e) => {
                     let mut fallback = VectoredSyncBackend::new();
                     let n = fallback.write_batch_and_sync(file, offset, slices)?;
                     *self = Self::Vectored(fallback);
@@ -120,7 +120,7 @@ impl WalBackend for AutoWalBackend {
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-fn is_uring_unavailable(err: &io::Error) -> bool {
+pub(super) fn is_uring_unavailable(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::EPERM | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL))
 }
 
@@ -130,6 +130,11 @@ mod linux_uring {
     use std::fs::File;
     use std::io::{self, IoSlice};
     use std::os::unix::io::AsRawFd;
+    #[cfg(test)]
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use io_uring::{IoUring, Probe, opcode, squeue, types};
 
@@ -138,6 +143,44 @@ mod linux_uring {
     const SQ_DEPTH: u32 = 64;
     const POOL_SLOTS: usize = 8;
     const BUF_SIZE: usize = 64 * 1024;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct PendingWrite {
+        pub(crate) buf_idx: u16,
+        pub(crate) file_offset: u64,
+        pub(crate) buf_offset: usize,
+        pub(crate) len: usize,
+    }
+
+    pub(crate) fn record_first_err(first_err: &mut Option<io::Error>, err: io::Error) {
+        if first_err.as_ref().is_none_or(|e| {
+            e.raw_os_error() == Some(libc::ECANCELED) && err.raw_os_error() != Some(libc::ECANCELED)
+        }) {
+            *first_err = Some(err);
+        }
+    }
+
+    pub(crate) fn classify_write_cqe(w: PendingWrite, res: i32) -> Result<Option<PendingWrite>, io::Error> {
+        if res < 0 {
+            return Err(io::Error::from_raw_os_error(-res));
+        }
+        if res == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "WriteFixed wrote zero bytes"));
+        }
+        let n = res as usize;
+        if n > w.len {
+            return Err(io::Error::other("WriteFixed completion exceeded submitted length"));
+        }
+        if n < w.len {
+            return Ok(Some(PendingWrite {
+                buf_idx: w.buf_idx,
+                file_offset: w.file_offset + n as u64,
+                buf_offset: w.buf_offset + n,
+                len: w.len - n,
+            }));
+        }
+        Ok(None)
+    }
 
     /// Linux `io_uring` backend using registered fixed file descriptor, registered fixed buffer
     /// pool, `IOSQE_IO_LINK`-chained `WriteFixed` submissions, and direct `sync_data` durability.
@@ -148,6 +191,8 @@ mod linux_uring {
         has_registered_fd: bool,
         poisoned: bool,
         stats: BackendStats,
+        #[cfg(test)]
+        leaked_on_drop: Option<Arc<AtomicBool>>,
     }
 
     impl fmt::Debug for IoUringBackend {
@@ -156,6 +201,7 @@ mod linux_uring {
                 .field("pool_slots", &self.buffers.len())
                 .field("buf_size", &BUF_SIZE)
                 .field("has_registered_fd", &self.has_registered_fd)
+                .field("poisoned", &self.poisoned)
                 .field("stats", &self.stats)
                 .finish_non_exhaustive()
         }
@@ -166,14 +212,39 @@ mod linux_uring {
             if self.has_registered_fd {
                 let _ = self.ring.submitter().unregister_files();
             }
-            let _ = self.ring.submitter().unregister_buffers();
-            if self.poisoned {
+            // Do not free registered fixed buffers if submissions were poisoned or kernel
+            // unregistration failed, as DMA/in-flight SQEs may still reference them.
+            let unreg_err = !self.poisoned && self.ring.submitter().unregister_buffers().is_err();
+            if self.poisoned || unreg_err {
+                #[cfg(test)]
+                if let Some(flag) = &self.leaked_on_drop {
+                    flag.store(true, Ordering::Release);
+                }
                 std::mem::forget(std::mem::take(&mut self.buffers));
             }
         }
     }
 
     impl IoUringBackend {
+        pub(crate) fn is_poisoned(&self) -> bool {
+            self.poisoned
+        }
+
+        #[cfg(test)]
+        pub(crate) fn set_poisoned_for_test(&mut self, poisoned: bool) {
+            self.poisoned = poisoned;
+        }
+
+        #[cfg(test)]
+        pub(crate) fn track_drop_leak_for_test(&mut self, leaked: Arc<AtomicBool>) {
+            self.leaked_on_drop = Some(leaked);
+        }
+
+        #[cfg(test)]
+        pub(crate) fn unregister_buffers_for_test(&self) -> io::Result<()> {
+            self.ring.submitter().unregister_buffers()
+        }
+
         /// Like [`IoUringBackend::new_with_probe_error`], injecting `injected_errno` when `Some` to test fallback handling.
         ///
         /// # Errors
@@ -201,7 +272,7 @@ mod linux_uring {
                 .collect();
             // SAFETY: Each `Box<[u8]>` in `buffers` is heap-allocated with stable address and
             // size `BUF_SIZE`, lives inside `Self` after `ring`, and `Drop` unregisters the
-            // buffers before `buffers` is deallocated.
+            // buffers before `buffers` is deallocated (or forgets them if unregistration fails).
             unsafe { ring.submitter().register_buffers(&iovecs)? };
 
             Ok(Self {
@@ -210,82 +281,88 @@ mod linux_uring {
                 has_registered_fd: false,
                 poisoned: false,
                 stats: BackendStats::default(),
+                #[cfg(test)]
+                leaked_on_drop: None,
             })
         }
 
         fn submit_writes(&mut self, offset: u64, filled: &[usize]) -> io::Result<()> {
-            let sqe_count = filled.len();
+            let mut pending =
+                [PendingWrite { buf_idx: 0, file_offset: 0, buf_offset: 0, len: 0 }; POOL_SLOTS];
+            let mut pending_len = filled.len();
             let mut cur_off = offset;
-            let mut sq = self.ring.submission();
-            if sq.capacity().saturating_sub(sq.len()) < sqe_count {
-                return Err(io::Error::other("io_uring submission queue full"));
-            }
             for (idx, &len) in filled.iter().enumerate() {
-                let mut entry = opcode::WriteFixed::new(
-                    types::Fixed(0),
-                    self.buffers[idx].as_ptr(),
-                    u32::try_from(len).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "WriteFixed chunk exceeds u32")
-                    })?,
-                    idx as u16,
-                )
-                .offset(cur_off)
-                .build()
-                .user_data(idx as u64 + 1);
-                if idx + 1 < sqe_count {
-                    entry = entry.flags(squeue::Flags::IO_LINK);
-                }
-                // SAFETY: `self.buffers[idx]` is a registered fixed buffer whose slice remains
-                // immutable and live until all `sqe_count` CQEs are reaped below (or `self.poisoned`
-                // prevents further reuse of `self.buffers` if reaping ever fails).
-                unsafe {
-                    sq.push(&entry).map_err(|_| io::Error::other("io_uring submission queue full"))?;
-                }
+                let _ = u32::try_from(len).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "WriteFixed chunk exceeds u32")
+                })?;
+                pending[idx] = PendingWrite { buf_idx: idx as u16, file_offset: cur_off, buf_offset: 0, len };
                 cur_off += len as u64;
             }
-            drop(sq);
 
-            let mut first_err: Option<io::Error> = None;
-            let mut reaped = 0usize;
-            while reaped < sqe_count {
-                match self.ring.submit_and_wait(sqe_count - reaped) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        for _ in self.ring.completion() {
-                            reaped += 1;
+            while pending_len > 0 {
+                let sqe_count = pending_len;
+                let mut sq = self.ring.submission();
+                if sq.capacity().saturating_sub(sq.len()) < sqe_count {
+                    return Err(io::Error::other("io_uring submission queue full"));
+                }
+                for (slot, w) in pending[..sqe_count].iter().enumerate() {
+                    let slice = &self.buffers[w.buf_idx as usize][w.buf_offset..w.buf_offset + w.len];
+                    let mut entry =
+                        opcode::WriteFixed::new(types::Fixed(0), slice.as_ptr(), w.len as u32, w.buf_idx)
+                            .offset(w.file_offset)
+                            .build()
+                            .user_data(slot as u64 + 1);
+                    if slot + 1 < sqe_count {
+                        entry = entry.flags(squeue::Flags::IO_LINK);
+                    }
+                    // SAFETY: `self.buffers[w.buf_idx]` is a registered fixed buffer whose slice
+                    // remains immutable and live until all `sqe_count` CQEs are reaped below (or
+                    // `self.poisoned` prevents buffer reuse and leaks `self.buffers` on drop).
+                    unsafe {
+                        sq.push(&entry).map_err(|_| io::Error::other("io_uring submission queue full"))?;
+                    }
+                }
+                drop(sq);
+
+                let mut first_err: Option<io::Error> = None;
+                let mut next_pending: [Option<PendingWrite>; POOL_SLOTS] = [None; POOL_SLOTS];
+                let mut reaped = 0usize;
+                while reaped < sqe_count {
+                    match self.ring.submit_and_wait(sqe_count - reaped) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            for _ in self.ring.completion() {
+                                reaped += 1;
+                            }
+                            if reaped < sqe_count {
+                                self.poisoned = true;
+                            }
+                            return Err(e);
                         }
-                        if reaped < sqe_count {
+                    }
+                    for cqe in self.ring.completion() {
+                        reaped += 1;
+                        let slot = cqe.user_data().saturating_sub(1) as usize;
+                        let Some(&w) = pending[..sqe_count].get(slot) else {
                             self.poisoned = true;
-                        }
-                        return Err(e);
-                    }
-                }
-                for cqe in self.ring.completion() {
-                    reaped += 1;
-                    let res = cqe.result();
-                    if res < 0 {
-                        if first_err.as_ref().is_none_or(|e| {
-                            e.raw_os_error() == Some(libc::ECANCELED) && -res != libc::ECANCELED
-                        }) {
-                            first_err = Some(io::Error::from_raw_os_error(-res));
-                        }
-                    } else {
-                        let idx = (cqe.user_data() - 1) as usize;
-                        if let Some(&expected) = filled.get(idx)
-                            && (res as usize) != expected
-                            && first_err.is_none()
-                        {
-                            first_err = Some(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "short WriteFixed completion on WAL segment",
-                            ));
+                            return Err(io::Error::other("unexpected io_uring CQE user_data"));
+                        };
+                        match classify_write_cqe(w, cqe.result()) {
+                            Ok(Some(rem)) => next_pending[slot] = Some(rem),
+                            Ok(None) => {}
+                            Err(err) => record_first_err(&mut first_err, err),
                         }
                     }
                 }
-            }
-            if let Some(err) = first_err {
-                return Err(err);
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                pending_len = 0;
+                for rem in next_pending.into_iter().flatten() {
+                    pending[pending_len] = rem;
+                    pending_len += 1;
+                }
             }
             Ok(())
         }
@@ -297,6 +374,9 @@ mod linux_uring {
         }
 
         fn register_segment(&mut self, file: &File) -> io::Result<()> {
+            if self.poisoned {
+                return Err(io::Error::other("io_uring backend poisoned after incomplete submission"));
+            }
             let fd = file.as_raw_fd();
             if self.has_registered_fd {
                 self.ring.submitter().register_files_update(0, &[fd])?;
@@ -381,3 +461,5 @@ mod linux_uring {
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 pub use linux_uring::IoUringBackend;
+#[cfg(all(test, target_os = "linux", feature = "io-uring"))]
+pub(super) use linux_uring::{PendingWrite, classify_write_cqe, record_first_err};

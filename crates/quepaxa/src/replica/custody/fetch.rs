@@ -16,9 +16,17 @@ use crate::types::{NodeId, Slot, Timestamp};
 pub(super) struct PendingForward {
     pub(super) from: NodeId,
     pub(super) seq: u64,
+    #[cfg_attr(
+        not(quepaxa_model),
+        expect(dead_code, reason = "retained for stage_forward callers; deliver_data re-evaluates target")
+    )]
     pub(super) target: ForwardTarget,
     pub(super) pieces: Vec<Piece>,
     pub(super) expires_at: Timestamp,
+}
+
+fn pieces_bytes(pieces: &[Piece]) -> usize {
+    pieces.iter().map(batch::piece_weight).fold(0usize, usize::saturating_add)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +55,6 @@ pub(in crate::replica) struct FetchTiming {
 pub(in crate::replica) struct ReadyForward {
     pub(in crate::replica) from: NodeId,
     pub(in crate::replica) seq: u64,
-    pub(in crate::replica) target: ForwardTarget,
     pub(in crate::replica) live_pieces: Vec<Piece>,
     pub(in crate::replica) live_refs: Vec<DataId>,
 }
@@ -118,6 +125,7 @@ impl Custody {
         by_target.into_iter().map(|((s, target), ids)| (s, target, ids)).collect()
     }
 
+    #[cfg(test)]
     pub(super) fn park_request(
         &mut self,
         slot: Slot,
@@ -127,6 +135,23 @@ impl Custody {
         proposal: Proposal,
         entries_has: impl Fn(DataId) -> bool,
     ) -> bool {
+        self.park_request_capped(slot, from, req_incarnation, step, proposal, usize::MAX, entries_has)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "bounded rule-R request parking helper")]
+    pub(super) fn park_request_capped(
+        &mut self,
+        slot: Slot,
+        from: NodeId,
+        req_incarnation: u64,
+        step: u32,
+        proposal: Proposal,
+        max_parked: usize,
+        entries_has: impl Fn(DataId) -> bool,
+    ) -> bool {
+        if !self.parked.contains_key(&(slot, from)) && self.parked.len() >= max_parked {
+            return false;
+        }
         if self
             .parked
             .get(&(slot, from))
@@ -145,6 +170,7 @@ impl Custody {
         true
     }
 
+    #[cfg(test)]
     pub(super) fn stage_forward(
         &mut self,
         from: NodeId,
@@ -154,6 +180,20 @@ impl Custody {
         cap: usize,
         timing: FetchTiming,
     ) -> ForwardStage {
+        self.stage_forward_capped(from, seq, target, pieces, cap, usize::MAX, timing)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "bounded staged-forward helper")]
+    pub(super) fn stage_forward_capped(
+        &mut self,
+        from: NodeId,
+        seq: u64,
+        target: ForwardTarget,
+        pieces: Vec<Piece>,
+        cap: usize,
+        bcap: usize,
+        timing: FetchTiming,
+    ) -> ForwardStage {
         let ttl =
             timing.interval.saturating_mul(4).min(timing.hedge_max.max(timing.interval.saturating_mul(2)));
         let expires_at = timing.now.after(ttl);
@@ -161,7 +201,8 @@ impl Custody {
             existing.expires_at = expires_at;
             return ForwardStage::Refreshed;
         }
-        if self.pending_forwards.len() >= cap {
+        let pf_bytes = pieces_bytes(&pieces);
+        if self.pending_forwards.len() >= cap || self.pending_forwards_bytes.saturating_add(pf_bytes) > bcap {
             return ForwardStage::Dropped;
         }
         for p in &pieces {
@@ -169,6 +210,7 @@ impl Custody {
                 self.store.keep(r.id);
             }
         }
+        self.pending_forwards_bytes = self.pending_forwards_bytes.saturating_add(pf_bytes);
         self.pending_forwards.push(PendingForward { from, seq, target, pieces, expires_at });
         ForwardStage::New
     }
@@ -180,7 +222,7 @@ impl Custody {
         precomputed_crc: Option<u32>,
         dedup: &Dedup,
     ) -> Result<DataWakeups, ()> {
-        if id.seq == u64::MAX {
+        if id.seq == u64::MAX || bytes.is_empty() {
             return Err(());
         }
         let crc = precomputed_crc.unwrap_or_else(|| crc32c(&bytes));
@@ -270,6 +312,7 @@ impl Custody {
             return (0, Vec::new());
         }
         let staged = core::mem::take(&mut self.pending_forwards);
+        self.pending_forwards_bytes = 0;
         let mut keep_staged = Vec::new();
         let mut ready = Vec::new();
         let mut rejected = 0u64;
@@ -299,6 +342,8 @@ impl Custody {
                 continue;
             }
             if missing {
+                self.pending_forwards_bytes =
+                    self.pending_forwards_bytes.saturating_add(pieces_bytes(&pf.pieces));
                 keep_staged.push(pf);
                 continue;
             }
@@ -323,13 +368,7 @@ impl Custody {
                 }
             }
             released.extend(live_refs.iter().copied());
-            ready.push(ReadyForward {
-                from: pf.from,
-                seq: pf.seq,
-                target: pf.target,
-                live_pieces,
-                live_refs,
-            });
+            ready.push(ReadyForward { from: pf.from, seq: pf.seq, live_pieces, live_refs });
         }
         self.pending_forwards = keep_staged;
         (rejected, ready)
@@ -354,10 +393,12 @@ impl Custody {
     ) -> RetryOutcome {
         let now = timing.now;
         let mut dropped_refs = Vec::new();
+        let mut bytes_removed = 0usize;
         self.pending_forwards.retain(|pf| {
             if pf.expires_at > now {
                 true
             } else {
+                bytes_removed = bytes_removed.saturating_add(pieces_bytes(&pf.pieces));
                 for p in &pf.pieces {
                     if let Piece::Ref(r) = *p {
                         dropped_refs.push(r.id);
@@ -366,6 +407,7 @@ impl Custody {
                 false
             }
         });
+        self.pending_forwards_bytes = self.pending_forwards_bytes.saturating_sub(bytes_removed);
         self.reconcile_refs(dropped_refs, entries_has);
         if self.fetches.is_empty() {
             return RetryOutcome { initial: Vec::new(), retries: Vec::new() };
@@ -433,39 +475,5 @@ impl Custody {
         });
         let staged = self.pending_forwards.iter().map(|pf| pf.expires_at);
         fetches.chain(staged).min()
-    }
-
-    #[cfg(any(test, quepaxa_model))]
-    pub(in crate::replica) fn check_fetch_slots(&self) -> Result<(), alloc::string::String> {
-        for (&id, f) in &self.fetches {
-            if f.slot.0 > crate::types::MAX_SLOT {
-                return Err(alloc::format!("Q1: fetch {id:?} has out-of-range slot {}", f.slot.0));
-            }
-        }
-        if !self.pending_forwards.is_empty() {
-            let needed = self.needed_data_slots();
-            for pf in &self.pending_forwards {
-                for p in &pf.pieces {
-                    if let Piece::Ref(r) = *p {
-                        let expected = self.active_waiter_slot(r.id);
-                        if needed.get(&r.id).copied() != expected {
-                            return Err(alloc::format!(
-                                "Q1: needed_data_slots {:?} disagrees with active_waiter_slot {:?} for {:?}",
-                                needed.get(&r.id),
-                                expected,
-                                r.id
-                            ));
-                        }
-                        if expected.is_none() {
-                            return Err(alloc::format!(
-                                "Q1: pending_forwards ref {:?} missing from active_waiter_slot",
-                                r.id
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }

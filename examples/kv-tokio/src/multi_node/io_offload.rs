@@ -15,6 +15,7 @@ use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use super::ShardEv;
 use super::inbox::CtrlMailbox;
+use super::recovery::{RestoredGroupState, complete_genesis_manifest, load_group_state};
 use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, encode_group_snapshot_from_kv};
 use crate::peer_io::MAX_SNAPSHOT_REASSEMBLY_BYTES;
@@ -30,6 +31,7 @@ pub(super) struct SplitSeedJob {
     pub(super) meta: GroupMeta,
     pub(super) marker: Option<SplitMarker>,
     pub(super) parent_group: GroupId,
+    pub(super) fence_parent_on_err: bool,
     pub(super) reply: Option<oneshot::Sender<Result<(), MultiError>>>,
 }
 
@@ -52,6 +54,9 @@ pub(super) enum IoJob {
         bytes: Bytes,
     },
     SaveSplitSeed(Box<SplitSeedJob>),
+    CompleteGenesisManifest {
+        initial_groups: u64,
+    },
     RemoveGroupFiles {
         group: GroupId,
     },
@@ -208,6 +213,11 @@ fn run_worker(
                 let bytes = Bytes::from(encode_group_snapshot_from_kv(through.0, &core, &kv, &meta));
                 drop(kv);
                 let saved = if bytes.len() > max_snap_bytes {
+                    eprintln!(
+                        "kv-tokio: skipping compaction snapshot for group {group:?} at slot {}: {} bytes exceeds max_snapshot_bytes ({max_snap_bytes})",
+                        through.0,
+                        bytes.len()
+                    );
                     Ok(false)
                 } else {
                     save_snapshot_file(&mut writers, &data_dir, group, through.0, &bytes)
@@ -237,8 +247,22 @@ fn run_worker(
                 );
             }
             IoJob::SaveSplitSeed(job) => {
-                let SplitSeedJob { target_shard, now, spec, kv, meta, marker, parent_group, reply } = *job;
-                let save_res = save_fresh_seed(&data_dir, spec.id, &kv, &meta);
+                let SplitSeedJob {
+                    target_shard,
+                    now,
+                    spec,
+                    kv,
+                    meta,
+                    marker,
+                    parent_group,
+                    fence_parent_on_err,
+                    reply,
+                } = *job;
+                let save_res = if fence_parent_on_err {
+                    save_fresh_seed(&data_dir, spec.id, &kv, &meta)
+                } else {
+                    save_catchup_seed(&data_dir, spec.id, &kv, &meta)
+                };
                 let ok = save_res.is_ok();
                 if let Err(ref e) = save_res
                     && e.kind() != io::ErrorKind::AlreadyExists
@@ -256,16 +280,18 @@ fn run_worker(
                         meta,
                         marker,
                         parent_group,
+                        fence_parent_on_err,
                         ok,
                         reply,
                     },
                 );
             }
+            IoJob::CompleteGenesisManifest { initial_groups } => {
+                let _ = complete_genesis_manifest(&data_dir, initial_groups);
+            }
             IoJob::RemoveGroupFiles { group } => {
                 writers.remove(&group);
-                remove_fresh_seed(&data_dir, group);
-                let _ = fs::remove_file(group_dir(&data_dir, group).join("range.bin"));
-                let _ = fs::remove_file(group_dir(&data_dir, group).join("snapshot.bin"));
+                remove_group_files(&data_dir, group);
             }
         }
     }
@@ -290,6 +316,33 @@ pub(super) fn save_fresh_seed(data_dir: &Path, gid: GroupId, kv: &Kv, meta: &Gro
     create_dir_durably(&dir)?;
     let bytes = encode_group_snapshot_from_kv(0, &[], kv, meta);
     write_file_atomic(&dir, "seed_kv.tmp", "seed_kv.bin", &bytes)
+}
+
+/// Idempotently persists a catch-up split child's `seed_kv.bin` if absent; fails closed if
+/// `snapshot.bin` exists without WAL or an existing `seed_kv.bin` is corrupt.
+pub(super) fn save_catchup_seed(data_dir: &Path, gid: GroupId, kv: &Kv, meta: &GroupMeta) -> io::Result<()> {
+    let dir = group_dir(data_dir, gid);
+    if dir.join("snapshot.bin").exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to overwrite existing group snapshot",
+        ));
+    }
+    if dir.join("seed_kv.bin").exists() {
+        return match load_group_state(data_dir, gid)? {
+            Some(RestoredGroupState::FreshSeed { .. }) => Ok(()),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected group seed state")),
+        };
+    }
+    create_dir_durably(&dir)?;
+    let bytes = encode_group_snapshot_from_kv(0, &[], kv, meta);
+    write_file_atomic(&dir, "seed_kv.tmp", "seed_kv.bin", &bytes)
+}
+
+pub(super) fn remove_group_files(data_dir: &Path, gid: GroupId) {
+    remove_fresh_seed(data_dir, gid);
+    let _ = fs::remove_file(group_dir(data_dir, gid).join("range.bin"));
+    let _ = fs::remove_file(group_dir(data_dir, gid).join("snapshot.bin"));
 }
 
 pub(super) fn remove_fresh_seed(data_dir: &Path, gid: GroupId) {

@@ -230,15 +230,20 @@ fn remove_group_preserves_staged_terminal_actions_in_detached_actions() {
     assert!(!shard.is_idle());
     out.clear();
     shard.poll_actions(&mut out);
-    assert!(out.contains(&MultiAction::Committed { group: g1, id: p1, slot: Slot(0) }));
-    assert!(out.contains(&MultiAction::ReadReady { group: g1, id: r1, slot: Slot(0) }));
+    let commit_pos = out.iter().position(
+        |a| matches!(a, MultiAction::Commit { group, slot, .. } if *group == g1 && *slot == Slot(0)),
+    );
+    let committed_pos =
+        out.iter().position(|a| *a == MultiAction::Committed { group: g1, id: p1, slot: Slot(0) });
+    let read_pos = out.iter().position(|a| *a == MultiAction::ReadReady { group: g1, id: r1, slot: Slot(0) });
+    assert!(commit_pos.is_some() && commit_pos < committed_pos && commit_pos < read_pos, "{out:?}");
     assert!(out.contains(&MultiAction::Dropped { group: g1, id: p2, reason: DropReason::Fenced }));
     assert!(out.contains(&MultiAction::SplitAborted {
         parent: g2,
         child: GroupId(13),
         reason: DropReason::Fenced,
     }));
-    assert!(!out.iter().any(|a| matches!(a, MultiAction::Commit { .. })));
+    assert!(out.iter().all(|a| a.is_terminal_report() || matches!(a, MultiAction::Commit { .. })));
     assert!(shard.is_idle());
 }
 

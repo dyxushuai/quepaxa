@@ -282,7 +282,7 @@ Offset  Size        Field             Notes
 0       4           magic             b"QRNG" (0x51, 0x52, 0x4E, 0x47)
 4       2           version           3 (RANGE_VERSION)
 6       1           has_end           0 = unbounded upper end (None), non-zero = bounded end key
-7       1           flags             bit 0 = FROZEN, bit 1 = MEMBERS, bit 2 = ABORTED_MERGES, bit 3 = STAGED_ABSORBS (other bits rejected)
+7       1           flags             bit 0 = FROZEN, bit 1 = MEMBERS, bit 2 = ABORTED_MERGES, bit 3 = STAGED_ABSORBS, bit 4 = SPLIT_SEEDS (other bits rejected)
 8       4           start_len         u32 byte length of range.start
 12      start_len   start             [u8; start_len] inclusive range lower bound
 ...     4           end_len           u32 byte length of range.end (0 when has_end == 0)
@@ -295,10 +295,26 @@ Offset  Size        Field             Notes
 ...     4+4*m       members           [member_count: u32, [u32 NodeId; member_count]] (present iff flags & 0x02 != 0)
 ...     4+16*k      aborted_merges    [count: u32, [(source_id: u64, attempt_slot: u64); count]] (present iff flags & 0x04 != 0)
 ...     var         staged_absorbs    [count: u32, [(source: u64, attempt: u64, next_part: u32, range, entries); count]] (present iff flags & 0x08 != 0)
+...     var         split_seeds       [count: u32, [(child_id: u64, seed_len: u32, seed_snapshot: [u8; seed_len]); count]] (present iff flags & 0x10 != 0; seed_snapshot uses `encode_snapshot(0, &[], &seed_kv)`)
 len-4   4           crc32c            u32 Castagnoli CRC-32C over [0..len - 4]
 ```
 
 ### `QGEN` v1 genesis manifest (`genesis_manifest.bin`)
 
-Written atomically on `--bootstrap` before creating initial groups so partial bootstrap crashes recover all `1..=initial_groups` cleanly:
-`[magic = b"QGEN": 4B][version = 1: u16][reserved = 0: u16][initial_groups: u64][crc32c: u32]` (20 bytes total).
+Written atomically on `--bootstrap` with `flags = 0` (`GENESIS_FLAG_IN_PROGRESS`) before creating initial groups so partial bootstrap crashes recover all `1..=initial_groups` cleanly, then atomically rewritten with `flags = 1` (`GENESIS_FLAG_COMPLETE`) once every initial group has persisted at least one WAL batch (unknown flag values are rejected with `InvalidData`):
+`[magic = b"QGEN": 4B][version = 1: u16][flags: u16 (0=in_progress, 1=complete)][initial_groups: u64][crc32c: u32]` (20 bytes total).
+
+## Single-group `records.log` (`QREC` trailer in `examples/kv-tokio`)
+
+Single-group durable storage ([`examples/kv-tokio/src/storage.rs`](../examples/kv-tokio/src/storage.rs)) stores append-only length-prefixed frames ending in a 4-byte non-zero trailer `b"QREC"`:
+
+```text
+Offset   Size  Field         Notes
+0        4     len           u32 little-endian record length
+4        4     len_crc32     CRC-32 over len bytes [0..4]
+8        4     record_crc32  CRC-32 over record bytes [12..12 + len]
+12       len   record        Durable v4 frame bytes
+12+len   4     trailer       b"QREC" (0x51, 0x52, 0x45, 0x43)
+```
+
+On load, `read_frames` distinguishes genuine corruption from a crash-induced torn tail: a frame failing `record_crc32` or missing `b"QREC"` is truncated as a torn tail only when its trailer bytes are all zero (`[0u8; 4]`) and either the file's non-zero extent stops before the end of the frame or an overlapping 512-byte zero sector has no valid `b"QREC"`-terminated frame after it. Any other mismatch fails startup with `io::ErrorKind::InvalidData`.

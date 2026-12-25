@@ -368,15 +368,18 @@ impl Watch {
         self.fwd.unacked_count(to)
     }
 
-    pub(super) fn ack_forward(
+    #[expect(clippy::too_many_arguments, reason = "bounded forward-ack coalescing forwarder")]
+    pub(super) fn ack_forward_capped(
         &mut self,
         from: NodeId,
         take_seq: Option<u64>,
         now: Timestamp,
         every: u64,
         aside: StepAside,
+        max_seqs: usize,
+        is_known: impl FnMut(NodeId) -> bool,
     ) -> Option<Vec<u64>> {
-        self.fwd.ack_forward(from, take_seq, now, every, aside)
+        self.fwd.ack_forward_capped(from, take_seq, now, every, aside, max_seqs, is_known)
     }
 
     pub(super) fn flush_due_acks(&mut self, now: Timestamp, aside: StepAside) -> Vec<(NodeId, Vec<u64>)> {

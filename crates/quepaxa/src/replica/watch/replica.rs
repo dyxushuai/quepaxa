@@ -145,16 +145,23 @@ impl Replica {
     /// Acknowledges any taken forwards from `from` (or schedules coalescing) without waiting
     /// on the disk.
     pub(in crate::replica) fn ack_forward(&mut self, from: NodeId) {
-        let aside = self.current_step_aside();
-        if let Some(seqs) = self.watch.ack_forward(from, None, self.now, self.ack_every(), aside) {
-            self.send_forward_acks(from, seqs);
-        }
+        self.ack_forward_seq(from, None);
     }
 
     /// Marks forward `seq` from `from` taken and acknowledges it according to cooldown.
     pub(in crate::replica) fn took_forward(&mut self, from: NodeId, seq: u64) {
+        self.ack_forward_seq(from, Some(seq));
+    }
+
+    fn ack_forward_seq(&mut self, from: NodeId, take_seq: Option<u64>) {
         let aside = self.current_step_aside();
-        if let Some(seqs) = self.watch.ack_forward(from, Some(seq), self.now, self.ack_every(), aside) {
+        let max_seqs = crate::codec::max_forward_ack_seqs(self.cfg.as_config().max_message_bytes).max(1);
+        let log_state = &self.log_state;
+        if let Some(seqs) =
+            self.watch.ack_forward_capped(from, take_seq, self.now, self.ack_every(), aside, max_seqs, |id| {
+                log_state.schedule().knows(id) || log_state.applied_knows(id)
+            })
+        {
             self.send_forward_acks(from, seqs);
         }
     }

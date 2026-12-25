@@ -171,10 +171,20 @@ fn spawn_admin_op(
     });
 }
 
+pub(crate) fn configure_placement_rtt(cfg: &mut Config, probe_tcp: bool) {
+    if let Some(p) = cfg.placement.as_mut() {
+        p.rtt_source = if probe_tcp { quepaxa::RttSource::Injected } else { quepaxa::RttSource::Probe };
+    }
+}
+
 /// Runs the `kv-tokio` CLI in multi-shard / multi-group mode (`--shards` / `--groups`).
 pub async fn run_cli(cli: MultiCliArgs) {
     let me = cli.cfg.id.0;
-    let mut node_cfg = MultiNodeConfig::new(cli.shards, cli.groups.max(1), cli.data_dir, cli.cfg);
+    let probe_tcp = cli.transport == peer_io::TransportKind::Tcp
+        && matches!(cli.tls_mode, peer_io::tls::TlsMode::Disabled);
+    let mut base_cfg = cli.cfg;
+    configure_placement_rtt(&mut base_cfg, probe_tcp);
+    let mut node_cfg = MultiNodeConfig::new(cli.shards, cli.groups.max(1), cli.data_dir, base_cfg);
     node_cfg.bootstrap = cli.bootstrap;
     node_cfg.wal.prefer_io_uring = cli.prefer_io_uring;
 
@@ -216,10 +226,8 @@ pub async fn run_cli(cli: MultiCliArgs) {
     if let Some((listener, tls)) = tcp_listener {
         peer_io::tcp::spawn_tcp_inbound_sink(listener, router, tls.as_ref(), configured_peers);
     } else if let Some(endpoint) = quic_endpoint {
-        peer_io::quic::spawn_quic_inbound_sink(endpoint, router);
+        peer_io::quic::spawn_quic_inbound_sink_with_peers(endpoint, router, configured_peers);
     }
-    let probe_tcp = cli.transport == peer_io::TransportKind::Tcp
-        && matches!(cli.tls_mode, peer_io::tls::TlsMode::Disabled);
     let rtt_task =
         spawn_rtt_and_window_task(handle.clone(), me, all_addrs, Duration::from_secs(1), probe_tcp);
 

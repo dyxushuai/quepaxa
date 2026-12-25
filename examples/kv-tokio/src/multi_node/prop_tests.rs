@@ -83,6 +83,7 @@ proptest! {
                         slot,
                         range: KeyRange { start: start.clone(), end: end.clone() },
                         members: members.iter().copied().map(NodeId).collect(),
+                        seed_kv: Kv::default(),
                     },
                 )
             })

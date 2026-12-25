@@ -72,7 +72,7 @@ fn a_corrupt_frame_before_the_tail_refuses_to_open() {
 fn a_torn_sector_may_start_inside_a_frame_header() {
     // The next frame's header straddles a sector boundary; the sector after it is lost.
     let dir = two_records("straddle");
-    let filler = Bytes::from(vec![5u8; SECTOR - 6 - frame(&ab_frames()).len() - HEADER]);
+    let filler = Bytes::from(vec![5u8; SECTOR - 6 - frame(&ab_frames()).len() - HEADER - TRAILER.len()]);
     Disk::open(&dir).unwrap().0.append(&[Frame::from_bytes(filler.clone())]).unwrap();
     let mut torn = frame(&[Frame::from_bytes(Bytes::from(vec![7u8; 600]))]);
     torn[6..].fill(0);
@@ -203,7 +203,7 @@ fn an_older_snapshot_never_replaces_a_newer_one() {
 fn k5_disk_recovers_out_of_order_sector_flush_in_tail_and_rejects_midlog_corruption() {
     let dir = temp_dir("k5-sector-tail");
     let log_path = dir.join("records.log");
-    let first_rec = vec![b'F'; SECTOR - HEADER];
+    let first_rec = vec![b'F'; SECTOR - HEADER - TRAILER.len()];
     {
         let (mut disk, _) = Disk::open(&dir).unwrap();
         disk.append(&[Frame::from_bytes(Bytes::from(first_rec.clone()))]).unwrap();

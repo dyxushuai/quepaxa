@@ -259,10 +259,10 @@ fn custody_missing_hint_ready_own_release_and_internal_retention() {
     assert!(custody.pin_and_take_unwritten(&[ref_m], Slot(5)).is_ok());
     assert!(custody.slot_ready(&val_m));
 
-    // evict_mismatched_refs evicts wrong bytes under a ref's DataId so re-fetch can replace them.
+    // evict_mismatched_refs evicts wrong unpinned bytes under a ref's DataId so re-fetch can replace them.
     let bad_id = data_id(2, 99);
-    let bad_bytes = bytes_m.clone();
-    custody.stage_entry_batch(bad_id, bad_bytes.clone(), crc32c(&bad_bytes));
+    let bad_bytes = Bytes::from_static(b"wrong-unpinned");
+    assert!(custody.insert_test_batch(bad_id, bad_bytes.clone()));
     let bad_ref = Ref { id: bad_id, len: bad_bytes.len() as u32, crc: crc32c(&bad_bytes) ^ 0xDEAD_BEEF };
     assert_eq!(custody.evict_mismatched_refs(&[bad_ref]), alloc::vec![bad_ref]);
     assert_eq!(custody.get(&bad_id), None);
@@ -379,6 +379,7 @@ fn on_request_counts_each_rejected_classification_and_mismatch_once() {
     assert_eq!(r.metrics().messages_rejected, 2);
 
     r.handle(Timestamp(4), from_peer(2, 0, Body::Data { id: ref_a.id, bytes: bytes_a })).unwrap();
+    assert!(r.custody.keep_test_batch(ref_a.id));
     assert_eq!(r.metrics().messages_rejected, 2);
     r.handle(
         Timestamp(5),

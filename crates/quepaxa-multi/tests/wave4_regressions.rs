@@ -138,7 +138,7 @@ fn p2_13_deferred_observer_polls_do_not_starve_higher_group_ids() {
 }
 
 #[test]
-fn p2_15_begin_split_and_control_proposals_respect_outstanding_limits() {
+fn p2_15_begin_split_respects_limits_while_control_proposals_are_exempt() {
     let mut scfg = MultiShardConfig::new(ShardId(0), 1);
     scfg.max_group_outstanding_proposals = 1;
     scfg.max_shard_outstanding_proposals = 1;
@@ -154,32 +154,36 @@ fn p2_15_begin_split_and_control_proposals_respect_outstanding_limits() {
     // Fill g1's single outstanding slot (which also fills the shard-wide limit of 1).
     shard.propose(Timestamp(now + 1), g1, Bytes::from_static(b"fill")).unwrap();
 
-    // Per-group limit must reject begin_split, propose_reconfiguration, and propose_leader_order on g1.
+    // Per-group and shard-wide limits still reject begin_split, while control ops are exempt.
     assert_eq!(
         shard.begin_split(Timestamp(now + 2), g1, GroupId(10), Bytes::from_static(b"split")),
         Err(MultiError::GroupBusy(g1))
     );
     assert_eq!(
-        shard.propose_reconfiguration(Timestamp(now + 3), g1, vec![NodeId(0), NodeId(1)], Vec::new()),
-        Err(MultiError::GroupBusy(g1))
+        shard.begin_split(Timestamp(now + 3), g2, GroupId(11), Bytes::from_static(b"split")),
+        Err(MultiError::ShardBusy)
     );
-    assert_eq!(
-        shard.propose_leader_order(Timestamp(now + 4), g1, vec![NodeId(1), NodeId(0), NodeId(2)]),
-        Err(MultiError::GroupBusy(g1))
+    assert!(
+        shard.propose_reconfiguration(Timestamp(now + 4), g1, vec![NodeId(0), NodeId(1)], Vec::new()).is_ok()
+    );
+    assert!(
+        shard.propose_leader_order(Timestamp(now + 5), g2, vec![NodeId(1), NodeId(0), NodeId(2)]).is_ok()
     );
 
-    // Shard-wide limit must also reject begin_split and control proposals on Normal-priority g2.
-    assert_eq!(
-        shard.begin_split(Timestamp(now + 5), g2, GroupId(11), Bytes::from_static(b"split")),
-        Err(MultiError::ShardBusy)
+    // Verify propose_leader_order on GroupBusy g1 and propose_reconfiguration on ShardBusy g2 too.
+    let mut shard2 = MultiShard::new(shard.config().clone()).unwrap();
+    shard2.create_group(Timestamp(0), GroupSpec::new(g1, cfg_for(0, &[0, 1, 2], g1))).unwrap();
+    shard2.create_group(Timestamp(0), GroupSpec::new(g2, cfg_for(0, &[0, 1, 2], g2))).unwrap();
+    let mut now2 = 1u64;
+    drive_persists(&mut shard2, &mut now2);
+    shard2.propose(Timestamp(now2 + 1), g1, Bytes::from_static(b"fill2")).unwrap();
+    assert!(
+        shard2.propose_leader_order(Timestamp(now2 + 2), g1, vec![NodeId(1), NodeId(0), NodeId(2)]).is_ok()
     );
-    assert_eq!(
-        shard.propose_reconfiguration(Timestamp(now + 6), g2, vec![NodeId(0), NodeId(1)], Vec::new()),
-        Err(MultiError::ShardBusy)
-    );
-    assert_eq!(
-        shard.propose_leader_order(Timestamp(now + 7), g2, vec![NodeId(1), NodeId(0), NodeId(2)]),
-        Err(MultiError::ShardBusy)
+    assert!(
+        shard2
+            .propose_reconfiguration(Timestamp(now2 + 3), g2, vec![NodeId(0), NodeId(1)], Vec::new())
+            .is_ok()
     );
 }
 

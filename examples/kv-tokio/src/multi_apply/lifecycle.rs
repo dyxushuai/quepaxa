@@ -175,10 +175,11 @@ fn apply_split(
         let child_members: Vec<NodeId> = members.iter().copied().map(NodeId).collect();
         let child_meta =
             GroupMeta { range: child_range.clone(), members: child_members.clone(), ..Default::default() };
-        ready_splits.insert((group, child_id), ReadySplitSeed { kv: child_kv, meta: child_meta });
-        g.meta
-            .completed_splits
-            .insert(child, CompletedSplit { slot, range: child_range, members: child_members });
+        ready_splits.insert((group, child_id), ReadySplitSeed { kv: child_kv.clone(), meta: child_meta });
+        g.meta.completed_splits.insert(
+            child,
+            CompletedSplit { slot, range: child_range, members: child_members, seed_kv: child_kv },
+        );
         events.push(CommitLifecycleEvent::Split {
             parent: group,
             child: child_id,

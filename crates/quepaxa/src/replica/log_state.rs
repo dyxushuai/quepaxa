@@ -168,6 +168,11 @@ impl LogState {
     }
 
     #[inline]
+    pub(super) fn applied_knows(&self, node: NodeId) -> bool {
+        self.applied_schedule.knows(node)
+    }
+
+    #[inline]
     pub(super) fn dedup(&self) -> &Dedup {
         &self.dedup
     }
@@ -288,7 +293,7 @@ impl LogState {
 
     #[inline]
     pub(super) fn classify_request(&self, slot: Slot, step: u32, window: u64) -> Result<RequestTarget, ()> {
-        if step > MAX_STEP || slot.0 > MAX_SLOT {
+        if !(4..=MAX_STEP).contains(&step) || slot.0 > MAX_SLOT {
             return Err(());
         }
         let floor = self.floor();

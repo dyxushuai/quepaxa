@@ -96,6 +96,10 @@ impl Replica {
     /// Round numbers restart with each incarnation: a late answer to a round asked before
     /// a restart must not count toward one asked after it.
     pub(super) fn on_read_reply(&mut self, from: NodeId, incarnation: u64, round: u64, high: Slot) {
+        if high.0 > crate::types::MAX_NEXT_SLOT {
+            self.metrics.messages_rejected += 1;
+            return;
+        }
         if incarnation != self.incarnation {
             return;
         }
@@ -207,7 +211,7 @@ impl Replica {
     /// them from here would only contend with their proposers.
     fn wait_for(&mut self, k: u64) {
         let committed = self.log_state.committed();
-        if committed < k {
+        if committed < k && self.log_state.schedule().members(Slot(committed)).contains(&self.me) {
             self.seen.entry(Slot(committed)).or_insert(self.now);
         }
     }

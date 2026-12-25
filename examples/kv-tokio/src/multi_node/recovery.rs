@@ -6,15 +6,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use quepaxa_multi::GroupId;
+use quepaxa::Timestamp;
+use quepaxa_multi::{BatchPersistId, GroupId, PersistBatch};
 
-use super::io_offload::{group_dir, seed_kv_path};
+use super::io_offload::{IoJob, group_dir, seed_kv_path};
+use super::worker::ShardWorker;
 use crate::kv::Kv;
 use crate::multi_apply::{GroupMeta, decode_group_snapshot};
+use crate::sync::Mutex;
 use crate::wal::fsutil::{create_dir_durably, write_file_atomic};
 
 const GENESIS_MANIFEST_MAGIC: [u8; 4] = *b"QGEN";
 const GENESIS_MANIFEST_VERSION: u16 = 1;
+const GENESIS_FLAG_IN_PROGRESS: u16 = 0;
+const GENESIS_FLAG_COMPLETE: u16 = 1;
 const GENESIS_MANIFEST_FILE: &str = "genesis_manifest.bin";
 
 /// Restored per-group application state loaded from `snapshot.bin` or `seed_kv.bin`.
@@ -38,21 +43,32 @@ pub(super) fn genesis_manifest_path(data_dir: &Path) -> PathBuf {
     data_dir.join(GENESIS_MANIFEST_FILE)
 }
 
-/// Durably persists the `--bootstrap` initial group count (`QGEN` v1 + CRC32C) so a crash
-/// mid-bootstrap recovers all `1..=initial_groups` instead of silently dropping unpersisted groups.
-pub(super) fn save_genesis_manifest(data_dir: &Path, initial_groups: u64) -> io::Result<()> {
+fn write_genesis_manifest(data_dir: &Path, initial_groups: u64, flags: u16) -> io::Result<()> {
     create_dir_durably(data_dir)?;
     let mut buf = Vec::with_capacity(20);
     buf.extend_from_slice(&GENESIS_MANIFEST_MAGIC);
     buf.extend_from_slice(&GENESIS_MANIFEST_VERSION.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&flags.to_le_bytes());
     buf.extend_from_slice(&initial_groups.to_le_bytes());
     let crc = crc32c::crc32c(&buf);
     buf.extend_from_slice(&crc.to_le_bytes());
     write_file_atomic(data_dir, "genesis_manifest.tmp", GENESIS_MANIFEST_FILE, &buf)
 }
 
-/// Loads and verifies `genesis_manifest.bin`, returning `Ok(None)` if absent or `InvalidData` if corrupt.
+/// Durably persists the `--bootstrap` initial group count (`QGEN` v1 + `GENESIS_FLAG_IN_PROGRESS`)
+/// so a crash mid-bootstrap recovers all `1..=initial_groups` instead of silently dropping unpersisted groups.
+pub(super) fn save_genesis_manifest(data_dir: &Path, initial_groups: u64) -> io::Result<()> {
+    write_genesis_manifest(data_dir, initial_groups, GENESIS_FLAG_IN_PROGRESS)
+}
+
+/// Atomically marks `genesis_manifest.bin` complete (`GENESIS_FLAG_COMPLETE`) once all
+/// initial groups have persisted at least one WAL batch, preventing future empty-WAL amnesia.
+pub(super) fn complete_genesis_manifest(data_dir: &Path, initial_groups: u64) -> io::Result<()> {
+    write_genesis_manifest(data_dir, initial_groups, GENESIS_FLAG_COMPLETE)
+}
+
+/// Loads and verifies `genesis_manifest.bin`, returning `Ok(Some(n))` only while bootstrap is
+/// in progress (`flags == 0`), `Ok(None)` when complete (`flags == 1`) or absent, or `InvalidData` if corrupt.
 pub(super) fn load_genesis_manifest(data_dir: &Path) -> io::Result<Option<u64>> {
     let path = genesis_manifest_path(data_dir);
     let bytes = match fs::read(&path) {
@@ -69,19 +85,21 @@ pub(super) fn load_genesis_manifest(data_dir: &Path) -> io::Result<Option<u64>> 
         return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt genesis_manifest.bin crc"));
     }
     let version = u16::from_le_bytes(body[4..6].try_into().expect("2 bytes"));
-    let reserved = u16::from_le_bytes(body[6..8].try_into().expect("2 bytes"));
-    if body[0..4] != GENESIS_MANIFEST_MAGIC || version != GENESIS_MANIFEST_VERSION || reserved != 0 {
+    let flags = u16::from_le_bytes(body[6..8].try_into().expect("2 bytes"));
+    if body[0..4] != GENESIS_MANIFEST_MAGIC || version != GENESIS_MANIFEST_VERSION {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt genesis_manifest.bin header"));
     }
-    Ok(Some(u64::from_le_bytes(body[8..16].try_into().expect("8 bytes"))))
+    let initial_groups = u64::from_le_bytes(body[8..16].try_into().expect("8 bytes"));
+    match flags {
+        GENESIS_FLAG_IN_PROGRESS => Ok(Some(initial_groups)),
+        GENESIS_FLAG_COMPLETE => Ok(None),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt genesis_manifest.bin flags")),
+    }
 }
 
-/// Returns whether `data_dir` contains any persisted genesis manifest, snapshot, or split seed state.
+/// Returns whether `data_dir/groups` contains any persisted `snapshot.bin` or `seed_kv.bin`.
 #[must_use]
-pub fn has_any_group_state(data_dir: &Path) -> bool {
-    if genesis_manifest_path(data_dir).exists() {
-        return true;
-    }
+pub(super) fn has_group_files(data_dir: &Path) -> bool {
     let groups_dir = data_dir.join("groups");
     let Ok(entries) = fs::read_dir(groups_dir) else {
         return false;
@@ -93,6 +111,83 @@ pub fn has_any_group_state(data_dir: &Path) -> bool {
         }
     }
     false
+}
+
+/// Returns whether `data_dir` contains any persisted genesis manifest, snapshot, or split seed state.
+#[must_use]
+pub fn has_any_group_state(data_dir: &Path) -> bool {
+    genesis_manifest_path(data_dir).exists() || has_group_files(data_dir)
+}
+
+/// Tracks cross-shard startup WAL persistence of `1..=initial_groups` before sealing `QGEN` (`flags = 1`).
+pub(super) struct GenesisTracker {
+    initial_groups: u64,
+    pending: Mutex<BTreeSet<GroupId>>,
+}
+
+impl GenesisTracker {
+    pub(super) fn new(initial_groups: u64, pending: BTreeSet<GroupId>) -> Self {
+        Self { initial_groups, pending: Mutex::new(pending) }
+    }
+
+    pub(super) fn filter_batch(&self, batch: &PersistBatch) -> Vec<GroupId> {
+        let gids: Vec<GroupId> =
+            batch.groups.iter().map(|g| g.group).filter(|g| g.0 >= 1 && g.0 <= self.initial_groups).collect();
+        if gids.is_empty() {
+            return gids;
+        }
+        let guard = self.pending.lock().expect("genesis lock poisoned");
+        gids.into_iter().filter(|g| guard.contains(g)).collect()
+    }
+
+    pub(super) fn mark_persisted(&self, gids: &[GroupId]) -> Option<u64> {
+        let mut guard = self.pending.lock().expect("genesis lock poisoned");
+        if guard.is_empty() {
+            return None;
+        }
+        for g in gids {
+            guard.remove(g);
+        }
+        guard.is_empty().then_some(self.initial_groups)
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        self.pending.lock().expect("genesis lock poisoned").is_empty()
+    }
+}
+
+impl ShardWorker {
+    pub(super) fn submit_wal_persist_batch(&mut self, now: Timestamp, batch: PersistBatch) {
+        let bid = batch.id;
+        let genesis_gids = match &self.genesis_tracker {
+            Some(gt) if gt.is_done() => {
+                self.genesis_tracker = None;
+                self.pending_genesis_batches.clear();
+                Vec::new()
+            }
+            Some(gt) => gt.filter_batch(&batch),
+            None => Vec::new(),
+        };
+        if self.wal.submit_batch(self.shard_id, batch).is_err() {
+            let _ = self.shard.handle_storage_failed(now, bid);
+        } else if !genesis_gids.is_empty() {
+            self.pending_genesis_batches.insert(bid, genesis_gids);
+        }
+    }
+
+    pub(super) fn note_genesis_batch_persisted(&mut self, bid: BatchPersistId) {
+        if let Some(gids) = self.pending_genesis_batches.remove(&bid)
+            && let Some(gt) = &self.genesis_tracker
+        {
+            if let Some(initial_groups) = gt.mark_persisted(&gids) {
+                self.io_offload.submit(IoJob::CompleteGenesisManifest { initial_groups });
+            }
+            if gt.is_done() {
+                self.genesis_tracker = None;
+                self.pending_genesis_batches.clear();
+            }
+        }
+    }
 }
 
 /// Loads either `snapshot.bin` or `seed_kv.bin` for `gid` on startup.

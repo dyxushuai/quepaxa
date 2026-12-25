@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use bytes::Bytes;
 use quepaxa::{Input, PersistId, ProposalId, Replica, Timestamp, peek_header};
 
-use super::{GroupSlot, MultiAction, MultiShard};
+use super::{GroupSlot, MAX_NEXT_SLOT, MAX_UNKNOWN_ACTIONS, MultiAction, MultiShard};
 use crate::routing::RouteTarget;
 use crate::types::{BatchPersistId, GroupId, GroupPriority, MultiError};
 
@@ -108,7 +108,7 @@ impl MultiShard {
         group: GroupId,
         f: impl FnOnce(&mut Replica) -> Result<ProposalId, quepaxa::Error>,
     ) -> Result<ProposalId, MultiError> {
-        let slot = self.admit_proposal(now, group, Gate::NotMerging, 0)?;
+        let slot = self.admit(now, group, Gate::NotMerging)?;
         let id = f(&mut slot.replica)?;
         self.finish_proposal(group, id, 0);
         Ok(id)
@@ -134,107 +134,24 @@ impl MultiShard {
         Ok(id)
     }
 
-    /// Submits a batch of `(GroupId, Bytes)` proposals (`FR-M13`), grouping writes per group so
-    /// each group pumps, flushes, and drains actions once per batch instead of once per entry.
-    pub fn propose_batch(
-        &mut self,
-        now: Timestamp,
-        items: impl IntoIterator<Item = (GroupId, Bytes)>,
-    ) -> Vec<Result<ProposalId, MultiError>> {
-        let items: Vec<(GroupId, Bytes)> = items.into_iter().collect();
-        if items.len() <= 1 {
-            return items.into_iter().map(|(g, p)| self.propose(now, g, p)).collect();
-        }
-        let mut results: Vec<Result<ProposalId, MultiError>> =
-            alloc::vec![Err(MultiError::Fenced); items.len()];
-        let mut by_group: BTreeMap<GroupId, Vec<(usize, Bytes)>> = BTreeMap::new();
-        for (idx, (group, payload)) in items.into_iter().enumerate() {
-            by_group.entry(group).or_default().push((idx, payload));
-        }
-        for (group, group_items) in by_group {
-            self.propose_group_batch(now, group, group_items, &mut results);
-        }
-        results
-    }
-
-    fn propose_group_batch(
+    /// Submits a proposal to `group` even while `group` is draining for a merge (`Gate::Any`),
+    /// used for cross-group control entries such as `MergeAbort`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiError::Fenced`], [`MultiError::UnknownGroup`],
+    /// [`MultiError::GroupBusy`], [`MultiError::ShardBusy`], or [`MultiError::Replica`].
+    pub fn propose_during_merge(
         &mut self,
         now: Timestamp,
         group: GroupId,
-        mut pending: Vec<(usize, Bytes)>,
-        results: &mut [Result<ProposalId, MultiError>],
-    ) {
-        let check_shard = match self.admit(now, group, Gate::NotMerging) {
-            Ok(s) => s.priority == GroupPriority::Normal,
-            Err(e) => {
-                pending.into_iter().for_each(|(idx, _)| results[idx] = Err(e));
-                return;
-            }
-        };
-        while !pending.is_empty() {
-            let Some(slot) = self.slots.get(&group) else { return };
-            let (mut g_props, mut g_bytes) = (slot.in_flight_props.len(), slot.outstanding_bytes);
-            let (mut s_props, mut s_bytes) = (self.shard_outstanding_proposals, self.shard_outstanding_bytes);
-            let n = pending.len();
-            let (mut idxs, mut payloads, mut lens) =
-                (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-            let mut deferred = Vec::new();
-            for (idx, payload) in pending {
-                let plen = payload.len();
-                if g_props >= self.cfg.max_group_outstanding_proposals
-                    || g_bytes.saturating_add(plen as u64) > self.cfg.max_group_outstanding_bytes
-                {
-                    deferred.push((idx, payload, MultiError::GroupBusy(group)));
-                } else if check_shard
-                    && (s_props >= self.cfg.max_shard_outstanding_proposals
-                        || s_bytes.saturating_add(plen as u64) > self.cfg.max_shard_outstanding_bytes)
-                {
-                    deferred.push((idx, payload, MultiError::ShardBusy));
-                } else {
-                    (g_props, g_bytes) = (g_props + 1, g_bytes.saturating_add(plen as u64));
-                    (s_props, s_bytes) = (s_props + 1, s_bytes.saturating_add(plen as u64));
-                    idxs.push(idx);
-                    lens.push(plen);
-                    payloads.push(payload);
-                }
-            }
-            if payloads.is_empty() {
-                reject_deferred(&mut self.metrics, deferred, results);
-                return;
-            }
-            let Some(slot) = self.slots.get_mut(&group) else { return };
-            let batch_res = match slot.replica.propose_batch(now, payloads) {
-                Ok(res) => res,
-                Err(e) => {
-                    idxs.into_iter().for_each(|idx| results[idx] = Err(MultiError::Replica(e)));
-                    return;
-                }
-            };
-            let (mut acc_p, mut acc_b, mut had_err) = (0usize, 0u64, false);
-            for ((idx, plen), res) in idxs.into_iter().zip(lens).zip(batch_res) {
-                results[idx] = match res {
-                    Ok(id) => {
-                        slot.in_flight_props.insert(id, plen);
-                        slot.outstanding_bytes = slot.outstanding_bytes.saturating_add(plen as u64);
-                        acc_p += 1;
-                        acc_b = acc_b.saturating_add(plen as u64);
-                        Ok(id)
-                    }
-                    Err(e) => {
-                        had_err = true;
-                        Err(MultiError::Replica(e))
-                    }
-                };
-            }
-            self.shard_outstanding_proposals += acc_p;
-            self.shard_outstanding_bytes = self.shard_outstanding_bytes.saturating_add(acc_b);
-            self.settle(group);
-            if !had_err || deferred.is_empty() {
-                reject_deferred(&mut self.metrics, deferred, results);
-                return;
-            }
-            pending = deferred.into_iter().map(|(idx, p, _)| (idx, p)).collect();
-        }
+        data: Bytes,
+    ) -> Result<ProposalId, MultiError> {
+        let payload_len = data.len();
+        let slot = self.admit_proposal(now, group, Gate::Any, payload_len)?;
+        let id = slot.replica.propose(now, data)?;
+        self.finish_proposal(group, id, payload_len);
+        Ok(id)
     }
 
     /// Requests a linearizable read barrier on `group` (`FR-M13`).
@@ -311,6 +228,9 @@ impl MultiShard {
             }
             RouteTarget::Unknown => {
                 self.metrics.unknown_group_messages += 1;
+                if self.unknown_actions.len() >= MAX_UNKNOWN_ACTIONS {
+                    let _ = self.unknown_actions.pop_front();
+                }
                 self.unknown_actions.push_back(MultiAction::UnknownGroupMessage { header, bytes });
                 Ok(())
             }
@@ -324,7 +244,11 @@ impl MultiShard {
                 let rejected_before = slot.replica.metrics().messages_rejected;
                 slot.replica.handle(now, Input::Message(bytes))?;
                 if slot.replica.metrics().messages_rejected == rejected_before {
-                    slot.max_peer_commit = slot.max_peer_commit.max(header.commit_index);
+                    if header.commit_index <= MAX_NEXT_SLOT
+                        && slot.replica.members().iter().any(|m| m.id == header.from)
+                    {
+                        slot.max_peer_commit = slot.max_peer_commit.max(header.commit_index);
+                    }
                     slot.deferred_poll_at = None;
                 }
                 self.drain_group_actions(group);
@@ -383,7 +307,7 @@ impl MultiShard {
             match slot.replica.handle(now, Input::Persisted(entry.persist_id)) {
                 Ok(()) => {
                     slot.next_persist_id = slot.next_persist_id.saturating_add(1);
-                    self.outbound.extend(entry.then, priority);
+                    self.outbound.extend(group, entry.then, priority);
                 }
                 Err(e) => {
                     if first_err.is_none() {
@@ -479,20 +403,5 @@ impl MultiShard {
             self.settle(group);
         }
         first_err.map_or(Ok(()), Err)
-    }
-}
-
-fn reject_deferred(
-    metrics: &mut crate::metrics::MultiMetrics,
-    deferred: Vec<(usize, Bytes, MultiError)>,
-    results: &mut [Result<ProposalId, MultiError>],
-) {
-    for (idx, _, err) in deferred {
-        if matches!(err, MultiError::GroupBusy(_)) {
-            metrics.group_busy_rejects += 1;
-        } else {
-            metrics.shard_busy_rejects += 1;
-        }
-        results[idx] = Err(err);
     }
 }

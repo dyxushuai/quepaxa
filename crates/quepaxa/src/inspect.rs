@@ -239,7 +239,7 @@ impl From<DataIdView> for DataId {
 }
 
 /// Durable custody view of one replica's disk, replayed in record order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DiskCustody {
     /// First slot not covered by a durable `Compacted` record (`0` if never compacted).
     pub floor: u64,

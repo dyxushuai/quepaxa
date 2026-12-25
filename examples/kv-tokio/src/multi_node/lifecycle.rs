@@ -1,8 +1,10 @@
 //! Apply-site Split lifecycle handlers, peer-snapshot lifecycle reconciliation, and local group
 //! retirement for [`ShardWorker`].
 
+use std::time::{Duration, Instant};
+
 use bytes::Bytes;
-use quepaxa::{NodeId, Replica, Timestamp};
+use quepaxa::{NodeId, Replica, Slot, Timestamp};
 use quepaxa_multi::{
     GroupId, GroupSpec, MultiError, SplitInit, SplitMarker, balanced_leader_order, shard_for_group,
 };
@@ -16,6 +18,9 @@ use crate::client::{Failure, Reply};
 use crate::kv::Kv;
 use crate::multi_apply::{CommitLifecycleEvent, GroupMeta, KeyRange, ReadySplitSeed};
 use crate::ops::Request;
+use crate::peer_io::PeerFrame;
+
+const SNAPSHOT_COOLDOWN: Duration = Duration::from_secs(2);
 
 pub(super) struct PendingSplit {
     pub(super) child: GroupId,
@@ -137,6 +142,7 @@ impl ShardWorker {
             meta: seed.meta,
             marker,
             parent_group: parent,
+            fence_parent_on_err: true,
             reply,
         })));
     }
@@ -144,6 +150,7 @@ impl ShardWorker {
     pub(super) fn finish_split(&mut self, now: Timestamp, parent: GroupId, ps: PendingSplit) {
         let Some(mut seed) = self.applier.take_ready_split(parent, ps.child) else {
             let _ = self.shard.cancel_split(parent);
+            self.release_known_group(ps.child);
             let _ = ps.reply.send(Err(MultiError::GroupAlreadyExists(ps.child)));
             return;
         };
@@ -153,10 +160,16 @@ impl ShardWorker {
         let marker = match self.shard.take_split_marker(parent, ps.child) {
             Ok(m) => Some(m),
             Err(e) => {
+                self.release_known_group(ps.child);
                 let _ = ps.reply.send(Err(e));
                 return;
             }
         };
+        if !seed.meta.members.is_empty() && !seed.meta.members.contains(&self.base_cfg.id) {
+            self.release_known_group(ps.child);
+            let _ = ps.reply.send(Ok(()));
+            return;
+        }
         self.submit_split_seed(now, parent, ps.child, seed, marker, Some(ps.reply));
     }
 
@@ -169,6 +182,10 @@ impl ShardWorker {
             self.release_known_group(child);
             return;
         };
+        if !seed.meta.members.is_empty() && !seed.meta.members.contains(&self.base_cfg.id) {
+            self.release_known_group(child);
+            return;
+        }
         self.submit_split_seed(now, parent, child, seed, None, None);
     }
 
@@ -181,6 +198,7 @@ impl ShardWorker {
         }
     }
 
+    #[cfg(all(test, not(feature = "shuttle")))]
     #[expect(clippy::too_many_arguments, reason = "offload completion carries child spec and marker")]
     pub(super) fn handle_split_seed_saved(
         &mut self,
@@ -193,16 +211,56 @@ impl ShardWorker {
         ok: bool,
         reply: Option<oneshot::Sender<Result<(), MultiError>>>,
     ) {
+        self.handle_split_seed_saved_with_mode(now, spec, kv, meta, marker, parent_group, true, ok, reply);
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "offload completion carries child spec and marker")]
+    pub(super) fn handle_split_seed_saved_with_mode(
+        &mut self,
+        now: Timestamp,
+        spec: GroupSpec,
+        kv: Kv,
+        meta: GroupMeta,
+        marker: Option<SplitMarker>,
+        parent_group: GroupId,
+        fence_parent_on_err: bool,
+        ok: bool,
+        reply: Option<oneshot::Sender<Result<(), MultiError>>>,
+    ) {
         let (gid, me) = (spec.id, spec.config.id);
         if !ok {
-            let parent_shard = shard_for_group(parent_group, self.num_shards);
-            if parent_shard == self.shard_id.0 as usize {
-                let _ = self.shard.fence_group(now, parent_group);
+            if fence_parent_on_err {
+                let parent_shard = shard_for_group(parent_group, self.num_shards);
+                if parent_shard == self.shard_id.0 as usize {
+                    let _ = self.shard.fence_group(now, parent_group);
+                } else {
+                    self.send_ctrl_or_tx(parent_shard, ShardEv::FenceGroup { group: parent_group });
+                }
             } else {
-                self.send_ctrl_or_tx(parent_shard, ShardEv::FenceGroup { group: parent_group });
+                self.release_known_group(gid);
+                if self.shard.contains_group(gid) {
+                    let _ = self.shard.fence_group(now, gid);
+                }
             }
             if let Some(tx) = reply {
                 let _ = tx.send(Err(MultiError::Fenced));
+            }
+            return;
+        }
+        if !fence_parent_on_err {
+            if self.shard.contains_group(gid) || self.applier.contains_group(gid) {
+                return;
+            }
+            match self.shard.create_group(now, spec) {
+                Ok(()) => {
+                    self.insert_known_group(gid);
+                    self.applier.register_fresh_group_with_meta(gid, me, kv, meta.clone());
+                    self.update_group_range(gid, Some(meta.range));
+                }
+                Err(MultiError::Tombstoned(_)) => {
+                    self.io_offload.submit(IoJob::RemoveGroupFiles { group: gid });
+                }
+                Err(_) => {}
             }
             return;
         }
@@ -223,12 +281,17 @@ impl ShardWorker {
     }
 
     /// Reconciles absorbed merges and completed splits carried in a peer snapshot (`PeerSnapshotSaved`).
-    pub(super) fn reconcile_snapshot_lifecycle(&mut self, now: Timestamp, meta: &GroupMeta) {
+    pub(super) fn reconcile_snapshot_lifecycle(&mut self, now: Timestamp, parent: GroupId, meta: &GroupMeta) {
         for &src_raw in meta.absorbed_sources.keys() {
-            self.dispatch_retire_source(now, GroupId(src_raw));
+            let src = GroupId(src_raw);
+            self.insert_known_group(src);
+            self.dispatch_retire_source(now, src);
         }
         let me = self.base_cfg.id;
         for (&child_raw, cs) in &meta.completed_splits {
+            if meta.absorbed_sources.contains_key(&child_raw) {
+                continue;
+            }
             let child = GroupId(child_raw);
             if !cs.members.is_empty() && !cs.members.contains(&me) {
                 continue;
@@ -238,11 +301,24 @@ impl ShardWorker {
             }
             let child_shard = shard_for_group(child, self.num_shards);
             if child_shard == self.shard_id.0 as usize {
-                self.handle_ensure_split_child(now, child, cs.range.clone(), cs.members.clone());
+                self.handle_ensure_split_child(
+                    now,
+                    parent,
+                    child,
+                    cs.range.clone(),
+                    cs.members.clone(),
+                    cs.seed_kv.clone(),
+                );
             } else {
                 self.send_ctrl_or_tx(
                     child_shard,
-                    ShardEv::EnsureSplitChild { child, range: cs.range.clone(), members: cs.members.clone() },
+                    ShardEv::EnsureSplitChild {
+                        parent,
+                        child,
+                        range: cs.range.clone(),
+                        members: cs.members.clone(),
+                        seed_kv: cs.seed_kv.clone(),
+                    },
                 );
             }
         }
@@ -251,20 +327,114 @@ impl ShardWorker {
     pub(super) fn handle_ensure_split_child(
         &mut self,
         now: Timestamp,
+        parent: GroupId,
         child: GroupId,
         range: KeyRange,
         members: Vec<NodeId>,
+        seed_kv: Kv,
     ) {
         if self.shard.contains_group(child) || self.applier.contains_group(child) {
             return;
         }
         let effective_members = if members.is_empty() { self.base_cfg.members.clone() } else { members };
         let spec = self.build_child_spec(child, &effective_members);
-        let me = spec.config.id;
-        if self.shard.create_group(now, spec).is_ok() {
-            let meta = GroupMeta { range: range.clone(), members: effective_members, ..Default::default() };
-            self.applier.register_fresh_group_with_meta(child, me, Kv::default(), meta);
-            self.update_group_range(child, Some(range));
+        let meta = GroupMeta { range, members: effective_members, ..Default::default() };
+        self.io_offload.submit(IoJob::SaveSplitSeed(Box::new(SplitSeedJob {
+            target_shard: self.shard_id.0 as usize,
+            now,
+            spec,
+            kv: seed_kv,
+            meta,
+            marker: None,
+            parent_group: parent,
+            fence_parent_on_err: false,
+            reply: None,
+        })));
+    }
+
+    pub(super) fn handle_snapshot_saved(
+        &mut self,
+        now: Timestamp,
+        group: GroupId,
+        through: Slot,
+        core: Bytes,
+        bytes: Bytes,
+        saved: Result<bool, String>,
+    ) {
+        self.compact_in_flight.remove(&group);
+        match saved {
+            Ok(true) if self.shard.compact_group(now, group, through, core).is_ok() => {
+                if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
+                    self.own_snapshots.insert(group, (through.0, bytes));
+                }
+            }
+            Ok(_) => {}
+            Err(_) => drop(self.shard.fence_group(now, group)),
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "offload completion carries decoded snapshot state")]
+    pub(super) fn handle_peer_snapshot_saved(
+        &mut self,
+        now: Timestamp,
+        group: GroupId,
+        through: Slot,
+        core: Bytes,
+        kv: Kv,
+        meta: GroupMeta,
+        bytes: Bytes,
+        saved: Result<bool, String>,
+    ) {
+        self.snap_save_in_flight.remove(&group);
+        match saved {
+            Ok(true) => {
+                if self.shard.install_snapshot(now, group, through, core) == Ok(true) {
+                    self.applier.install_snapshot(group, through.0, kv, meta.clone());
+                    self.update_group_range(group, Some(meta.range.clone()));
+                    self.set_group_frozen(group, meta.frozen_for_merge.is_some());
+                    self.reconcile_snapshot_lifecycle(now, group, &meta);
+                    self.snap_fetches.remove(&group);
+                    self.incoming_snap_chunks.remove(&group);
+                    if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
+                        self.own_snapshots.insert(group, (through.0, bytes));
+                    }
+                    if let Some(ctrl) = self.ctrl_mailboxes.get(self.shard_id.0 as usize) {
+                        ctrl.note_snapshot_installed();
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => drop(self.shard.fence_group(now, group)),
+        }
+    }
+
+    pub(super) fn handle_recommend_compact(&mut self, group: GroupId, through: Slot) {
+        if !self.compact_in_flight.contains(&group)
+            && !self.pending_splits.contains_key(&group)
+            && !self.in_flight_child_splits.iter().any(|&(p, _)| p == group)
+            && let Some((expected_through, core)) = self.shard.group_core_state(group)
+            && expected_through == through
+            && let Some((kv, meta)) = self.applier.snapshot_kv_and_meta(group)
+        {
+            self.compact_in_flight.insert(group);
+            self.io_offload.submit(IoJob::SaveCompactSnapshot {
+                shard_id: self.shard_id.0 as usize,
+                group,
+                through,
+                core,
+                kv,
+                meta,
+            });
+        }
+    }
+
+    pub(super) fn handle_snapshot_needed(&mut self, group: GroupId, peer: u32, through: Slot) {
+        let now_inst = Instant::now();
+        if self.snap_fetches.get(&group).is_none_or(|&(_, t)| now_inst.duration_since(t) >= SNAPSHOT_COOLDOWN)
+        {
+            self.snap_fetches.insert(group, (peer, now_inst));
+            let cid = self.shard.group_wire_cluster_id(group).unwrap_or_else(|| group.to_cluster_id());
+            self.peers.send(peer, PeerFrame::GroupSnapshotRequest { cluster_id: cid, slot: through.0 });
         }
     }
 

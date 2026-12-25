@@ -336,9 +336,12 @@ fn observer_read_barrier_completes_on_empty_cluster() {
     let mut c = MiniCluster::new(&[0, 1, 2], &[3], 50);
     let read = c.read_barrier(3);
     c.tick(200, 15);
+    assert!(c.read_ready[3].is_empty(), "observer must not propose empty batch in slot 0 alone");
+    let _ = c.read_barrier(0);
+    c.tick(200, 15);
     assert!(
         c.read_ready[3].iter().any(|&(id, _)| id == read),
-        "read on fresh empty cluster must still finish: {:?}",
+        "read on fresh cluster must finish once a voter drives slot 0: {:?}",
         c.read_ready[3]
     );
     // Initial CatchUp requests are gated behind the Incarnation persist.

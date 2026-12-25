@@ -19,17 +19,17 @@ or dead. QuePaxa is the protocol behind Cloudflare Research's
 - **Low latency and high throughput.** Sustains `50k PUT/s` at `6.3 ms` p50 and `12.6 ms`
   p99 on a 3-node `fsync`ed `ext4` LAN cluster with `0` errors (`1,813 ms` p50 and
   `2,896 ms` p99 on OpenRaft `0.10.1`). Core propose-to-commit takes `5.1 µs` (`332 ns`
-  pipelined), CPU-bound tmpfs hits `99.8k ops/s` at `0.58 ms` p50, and 32-group `io_uring`
-  WAL coalescing reaches `165k–169k commits/s` ([benchmarks](#performance-and-benchmarks)).
+  pipelined), CPU-bound tmpfs hits `99.8k ops/s` at `0.58 ms` p50, and single-node
+  32-group `io_uring` WAL coalescing reaches `165k–169k commits/s` ([benchmarks](#performance-and-benchmarks)).
 - **Fast failover without elections or leader leases.** Survives a LAN leader `SIGKILL` at
   `5k PUT/s` with `0` errors and a `53 ms` median gap (`519 ms` and `2,417` errors on
   OpenRaft), and hedges around `200 ms` `SIGSTOP` pauses at `22.7 ms` p99.
 - **Sans-IO and `no_std`.** Core safety depends only on `bytes` and touches no network,
   disk, or clock. Drive it from Tokio, OS threads, an event loop, or a simulator.
 - **Multi-group and C ABI ready.** Includes `quepaxa-multi` (`0` idle wakeups and `0.001%`
-  CPU across `1,024` groups) and a frozen C ABI (`1.2`) with prebuilt libraries for desktop
+  CPU across `1,024` groups) and a frozen C ABI (`2.0`) with prebuilt libraries for desktop
   and mobile.
-- **Continuously verified.** Backed by TLAPS, Verus, and Kani proofs, deterministic
+- **Continuously verified.** Backed by TLAPS and Verus proofs, deterministic
   simulation, delay-bounded model checking, fuzzing, Miri, and mutation baselines
   ([details](#guarantees-and-verification)).
 
@@ -115,17 +115,17 @@ Both `kv-tokio` (`quepaxa` / `quepaxa-auto`) and
 (Pre-Vote, pipelined `StreamAppend`, binary framing) serve the same etcd v3 KV gRPC API
 with `fsync`ed WALs on host `ext4`. See
 [docs/benchmarks.md](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md)
-for full tables, multi-shard `io_uring` WAL scaling (`165k–169k commits/s`), and
+for full tables, single-node multi-shard `io_uring` WAL scaling (`165k–169k commits/s`), and
 [etcd v3.7.2 comparisons](https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md#against-etcd).
 
-| Dimension | QuePaxa (`1.0.0-rc.2`) | OpenRaft (`0.10.1`) |
+| Dimension | QuePaxa (`1.0.0-rc.3`) | OpenRaft (`0.10.1`) |
 |---|---|---|
 | Failover | No lease or elections; quorum hedging | Leader lease (`election_timeout_max`) + elections |
 | Write path | Adaptive slot pipeline; indirect `Data` above 1 KiB | Single-leader `StreamAppend`; inline log values |
 | Linearizable reads | Any replica, 1 quorum round, clock-free | Leader `ReadIndex` / `LeaseRead` |
 | Runtime and FFI | Sans-IO `#![no_std]` (`bytes` only), C ABI 2.0 | `std` async (`AsyncRuntime`, Tokio default) |
 | Multi-group | Built-in `quepaxa-multi` (0 idle wakeups, shared WAL) | Single group per `Raft` instance |
-| Verification | TLAPS, Verus, Kani, model checker, DST | Integration and sim tests, production ecosystem |
+| Verification | TLAPS, Verus, model checker, DST | Integration and sim tests, production ecosystem |
 
 | Scenario (interleaved medians) | QuePaxa | OpenRaft `0.10.1` | Cause |
 |---|---|---|---|
@@ -158,7 +158,7 @@ flowchart LR
   WAL -->|"Persisted(id), then release then[]"| Net["Peer transport (Wire v5 TCP/mTLS or QUIC)"]
   Core -->|"Send / Commit / ReadReady"| Host
   Sim["Deterministic sim & model checker"] -.->|"faults & G1-G6 oracles"| Core
-  Formal["TLA+/TLAPS, Verus & Kani"] -.->|"machine-checked safety"| Core
+  Formal["TLA+/TLAPS & Verus"] -.->|"machine-checked safety"| Core
 ```
 
 | Directory | Role |
@@ -181,7 +181,7 @@ flowchart LR
 
 Verified by unit and property tests, deterministic simulation (packet loss, partitions,
 crash-restart with torn writes, snapshots, and reconfigurations), delay-bounded model
-checking of `Replica`, Kani and Verus proofs, a TLA+/TLAPS proof with Rust trace
+checking of `Replica`, Verus proofs, a TLA+/TLAPS proof with Rust trace
 validation, fuzzing, Miri, mutation baselines, and seeded-bug canaries.
 
 ```sh
@@ -231,7 +231,7 @@ validation, fuzzing, Miri, mutation baselines, and seeded-bug canaries.
 ## Status and platforms
 
 `1.0.0-rc.3` (1.0 release candidate). Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI
-1.2 are frozen for 1.0, and backwards-compatible additions bump minor versions. Byzantine
+2.0 are frozen for 1.0, and backwards-compatible additions bump minor versions. Byzantine
 faults and vote-only witnesses are not supported.
 
 Tested on Linux, macOS, and Windows (`x86_64`, `aarch64`), with C ABI tests on Android and

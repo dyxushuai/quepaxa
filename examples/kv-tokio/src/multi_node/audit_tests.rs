@@ -483,6 +483,7 @@ fn group_meta_encodes_members_with_frozen_flag_and_rejects_unknown_flags() {
             slot: 10,
             range: KeyRange { start: b"m".to_vec(), end: Some(b"z".to_vec()) },
             members: vec![NodeId(0), NodeId(1)],
+            seed_kv: Kv::default(),
         },
     );
     meta.absorbed_sources.insert(3, 20);
@@ -493,7 +494,7 @@ fn group_meta_encodes_members_with_frozen_flag_and_rejects_unknown_flags() {
 
     // Flip an unknown flag bit in body[7] and recompute trailing CRC32C: decoder must reject it.
     let crc_off = encoded.len() - 4;
-    encoded[7] |= 1 << 4;
+    encoded[7] |= 1 << 5;
     let new_crc = crc32c::crc32c(&encoded[..crc_off]);
     encoded[crc_off..].copy_from_slice(&new_crc.to_le_bytes());
     assert_eq!(decode_group_meta(&encoded), None);

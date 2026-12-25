@@ -81,7 +81,11 @@ impl Replica {
         let end = Slot(self.log_state.committed() + limit);
         self.seen
             .range(..end)
-            .filter(|(s, _)| !self.log_state.contains_decided(**s) && !self.proposers.contains_key(s))
+            .filter(|(s, _)| {
+                !self.log_state.contains_decided(**s)
+                    && !self.proposers.contains_key(s)
+                    && self.log_state.schedule().members(**s).contains(&self.me)
+            })
             .map(|(s, t)| (*s, self.takeover_at(*s, *t)))
     }
 

@@ -121,6 +121,13 @@ impl Replica {
         self.flush();
     }
 
+    /// Whether this replica is actively fetching missing content, resolving decided slots,
+    /// or waiting on an in-flight bulk catch-up request.
+    #[must_use]
+    pub fn has_pending_recovery(&self) -> bool {
+        self.custody.has_pending_work() || !self.unresolved.is_empty() || self.catch_up.in_flight()
+    }
+
     /// Whether this replica has no pending work, undrained actions, in-flight durability writes,
     /// active timers, or unemitted commits, and can sleep until the next external call.
     ///

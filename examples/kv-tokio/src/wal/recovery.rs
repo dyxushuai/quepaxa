@@ -290,22 +290,17 @@ pub(crate) fn max_reloc_batch_bytes(segment_size: u64) -> u64 {
 /// rather than causing `O(N^2)` relocation churn for an uncompacted large group.
 pub(crate) fn should_relocate_pinned(
     segments: &VecDeque<u64>,
-    group_pins: &BTreeMap<GroupId, u64>,
     group_live_bytes: &BTreeMap<GroupId, u64>,
     pinned: &BTreeSet<GroupId>,
     segment_size: u64,
     head_seq: u64,
 ) -> bool {
-    let max_reloc_bytes = max_reloc_batch_bytes(segment_size);
     let pinned_bytes =
         pinned.iter().fold(0u64, |acc, g| acc.saturating_add(group_live_bytes.get(g).copied().unwrap_or(0)));
-    if pinned_bytes < max_reloc_bytes {
+    if pinned_bytes < segment_size.saturating_mul(3) / 4 {
         return true;
     }
-    let next_other_pin =
-        group_pins.iter().filter(|(g, _)| !pinned.contains(g)).map(|(_, &seq)| seq).min().unwrap_or(head_seq);
-    let stop_seq = next_other_pin.min(head_seq);
-    let reclaimable = segments.iter().take_while(|&&seq| seq < stop_seq).count();
-    let reloc_segs = usize::try_from(pinned_bytes.div_ceil(max_reloc_bytes)).unwrap_or(usize::MAX);
-    reloc_segs < reclaimable
+    let reclaimable_to_head = segments.iter().take_while(|&&seq| seq < head_seq).count();
+    let reloc_segs = usize::try_from(pinned_bytes.div_ceil(segment_size)).unwrap_or(usize::MAX);
+    reloc_segs < reclaimable_to_head
 }

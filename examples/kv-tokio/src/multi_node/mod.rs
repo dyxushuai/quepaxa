@@ -14,6 +14,10 @@ pub mod lifecycle;
 mod lifecycle_tests;
 mod merge;
 mod merge_abort;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod p0_audit_tests;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod p1_merge_tests;
 mod peer_handlers;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod prop_tests;
@@ -46,10 +50,10 @@ use crate::wal::WalEngine;
 pub use cli::run_cli;
 pub use handle::{MultiNodeConfig, MultiNodeHandle, group_config_for};
 use inbox::{CtrlMailbox, WalMailbox};
-use io_offload::IoOffloader;
+use io_offload::{IoOffloader, remove_group_files, save_catchup_seed};
 use recovery::{
-    RestoredGroupState, has_any_group_state, load_genesis_manifest, load_group_state,
-    load_orphan_split_seeds, save_genesis_manifest,
+    GenesisTracker, RestoredGroupState, complete_genesis_manifest, has_any_group_state, has_group_files,
+    load_genesis_manifest, load_group_state, load_orphan_split_seeds, save_genesis_manifest,
 };
 pub use router::ShardRouter;
 pub use snapshot_coord::SnapshotCoordinator;
@@ -74,13 +78,14 @@ pub enum ShardEv {
         meta: GroupMeta,
         marker: Option<quepaxa_multi::SplitMarker>,
         parent_group: GroupId,
+        fence_parent_on_err: bool,
         ok: bool,
         reply: Option<oneshot::Sender<Result<(), MultiError>>>,
     },
     /// Clears `(parent, child)` from `parent`'s shard `in_flight_child_splits` after cross-shard split completion.
     ChildSplitSeedSaved { parent: GroupId, child: GroupId },
     /// Ensures a split child observed via a peer snapshot exists on its owning shard.
-    EnsureSplitChild { child: GroupId, range: KeyRange, members: Vec<NodeId> },
+    EnsureSplitChild { parent: GroupId, child: GroupId, range: KeyRange, members: Vec<NodeId>, seed_kv: Kv },
     /// Initiates a replicated split on `parent`.
     SplitGroup {
         parent: GroupId,
@@ -275,9 +280,10 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
             load_orphan_split_seeds(&cfg.data_dir, &recovered_wal_groups, &recovery.tombstones)?;
         if recovered_wal_groups.is_empty()
             && recovery.tombstones.is_empty()
-            && orphan_seeds.is_empty()
             && has_disk_state
-            && manifest_initial_groups.is_none()
+            && (manifest_initial_groups.is_none()
+                || has_group_files(&cfg.data_dir)
+                || !orphan_seeds.is_empty())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -322,6 +328,21 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
             &mut known_groups,
         )?;
     }
+
+    let genesis_tracker = if let Some(initial_groups) = manifest_initial_groups {
+        let pending_genesis: BTreeSet<GroupId> = (1..=initial_groups)
+            .map(GroupId)
+            .filter(|g| !recovered_wal_groups.contains(g) && !recovery.tombstones.contains(g))
+            .collect();
+        if pending_genesis.is_empty() {
+            complete_genesis_manifest(&cfg.data_dir, initial_groups)?;
+            None
+        } else {
+            Some(Arc::new(GenesisTracker::new(initial_groups, pending_genesis)))
+        }
+    } else {
+        None
+    };
 
     let mut initial_ranges = BTreeMap::new();
     let mut initial_frozen = BTreeSet::new();
@@ -368,6 +389,9 @@ pub fn start_multi_node(cfg: MultiNodeConfig, peers: Arc<Peers>) -> io::Result<M
         worker.set_frozen_groups(frozen_groups.clone());
         worker.seed_own_snapshots(snaps);
         worker.set_known_groups(shared_known_groups.clone());
+        if let Some(gt) = &genesis_tracker {
+            worker.set_genesis_tracker(gt.clone());
+        }
         handles.push(thread::spawn(move || worker.run_with_ctrl(rx, ctrl)));
     }
 
@@ -420,10 +444,15 @@ fn reconcile_recovered_lifecycles(
                 let _ = shards[idx].remove_group(src);
                 appliers[idx].remove_group(src);
                 own_snaps[idx].remove(&src);
-                wal.mark_group_removed(src)?;
+            } else {
+                shards[idx].tombstone_group(src);
             }
+            wal.mark_group_removed(src)?;
+            remove_group_files(&cfg.data_dir, src);
             known_groups.insert(src);
         }
+    }
+    for meta in &metas {
         for (&child_raw, cs) in &meta.completed_splits {
             let child = GroupId(child_raw);
             if known_groups.contains(&child) {
@@ -434,14 +463,17 @@ fn reconcile_recovered_lifecycles(
             }
             known_groups.insert(child);
             let idx = shard_for_group(child, num_shards);
-            let gcfg = group_config_with_members(&cfg.base_cfg, child, cs.members.clone());
+            let effective_members =
+                if cs.members.is_empty() { cfg.base_cfg.members.clone() } else { cs.members.clone() };
+            let gcfg = group_config_with_members(&cfg.base_cfg, child, effective_members.clone());
             let me = gcfg.id;
+            let child_meta =
+                GroupMeta { range: cs.range.clone(), members: effective_members, ..Default::default() };
+            save_catchup_seed(&cfg.data_dir, child, &cs.seed_kv, &child_meta)?;
             shards[idx]
                 .create_group(Timestamp(0), GroupSpec::new(child, gcfg))
                 .map_err(|e| io::Error::other(format!("reconcile_split_child {child:?}: {e:?}")))?;
-            let child_meta =
-                GroupMeta { range: cs.range.clone(), members: cs.members.clone(), ..Default::default() };
-            appliers[idx].register_fresh_group_with_meta(child, me, Kv::default(), child_meta);
+            appliers[idx].register_fresh_group_with_meta(child, me, cs.seed_kv.clone(), child_meta);
         }
     }
     Ok(())

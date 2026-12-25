@@ -42,8 +42,9 @@ crates/quepaxa/src/rng.rs: replace && with || in ChaCha20::priority
 # to send per page, follow/last_committed_at/tuner heuristic boundary thresholds); safety
 # never depends on them and simulations converge either way.
 crates/quepaxa/src/replica/log.rs: replace > with >= in Replica::on_catch_up
+# Equivalent cursor optimization: `next_alloc = slot.0 * 1` vs `slot.0 + 1`; `start()` marks
+# the slot occupied in `log_state` and `proposers`, so `free_slot()` skips it either way.
 crates/quepaxa/src/replica/proposing.rs: replace + with * in Replica::drive
-crates/quepaxa/src/replica/proposing.rs: replace && with || in Replica::start
 crates/quepaxa/src/replica/log_state/replay.rs: replace > with >= in LogState::install_snapshot
 crates/quepaxa/src/replica/snapshot.rs: replace > with < in Replica::install_snapshot
 crates/quepaxa/src/replica/snapshot.rs: replace > with == in Replica::install_snapshot
@@ -60,10 +61,6 @@ crates/quepaxa/src/pipeline_tuner.rs: replace > with >= in PipelineTuner::finish
 # cap changes only when followers hedge instead.
 crates/quepaxa/src/replica/proposing.rs: replace * with + in Replica::forward_cap
 crates/quepaxa/src/replica/proposing.rs: replace * with / in Replica::forward_cap
-
-# Equivalent: drive forwards every pending entry before it cuts a batch unless it proposes
-# directly, so a follower finds `pending` empty.
-crates/quepaxa/src/replica/proposing.rs: replace && with || in Replica::drive
 
 # Equivalent: a sample equal to R decays to R itself (R - R/8 + R/8 = R).
 crates/quepaxa/src/replica/watch.rs: replace < with <= in Watch::heard_from

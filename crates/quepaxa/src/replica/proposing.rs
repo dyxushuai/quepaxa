@@ -186,17 +186,7 @@ impl Replica {
     ///
     /// Every forward taken is acknowledged by its number (`forwards.rs`). Inline entries
     /// already committed are dropped: a forward sent again may carry some.
-    pub(super) fn on_forward(&mut self, from: NodeId, seq: u64, bytes: &bytes::Bytes) {
-        let Ok(raw_pieces) = batch::decode_pieces(bytes) else {
-            self.metrics.messages_rejected += 1;
-            return;
-        };
-        let Ok(FilteredForward { pieces, missing, refs }) =
-            rules::filter_forward_pieces(raw_pieces, self.log_state.dedup(), &self.custody)
-        else {
-            self.metrics.messages_rejected += 1;
-            return;
-        };
+    pub(in crate::replica) fn forward_to_pending(&self, from: NodeId) -> bool {
         // Stepped aside, this replica hands them on (`watch.rs`); so it does for a follower
         // that has not yet seen this replica stop leading, whose entries belong to the new
         // leader, not to a deputy.
@@ -204,7 +194,21 @@ impl Replica {
             .watch
             .peer_committed(from)
             .is_some_and(|c| self.log_state.schedule().routing_order(Slot(c))[0] == self.me);
-        let to_pending = self.proposes_directly() || self.watch.is_aside() || lagging || !self.is_member();
+        self.proposes_directly() || self.watch.is_aside() || lagging || !self.is_member()
+    }
+
+    pub(super) fn on_forward(&mut self, from: NodeId, seq: u64, bytes: &bytes::Bytes) {
+        let Ok(raw_pieces) = batch::decode_pieces(bytes) else {
+            self.metrics.messages_rejected += 1;
+            return;
+        };
+        let Ok(FilteredForward { pieces, missing, refs }) =
+            rules::filter_forward_pieces(raw_pieces, self.log_state.dedup(), &mut self.custody)
+        else {
+            self.metrics.messages_rejected += 1;
+            return;
+        };
+        let to_pending = self.forward_to_pending(from);
         if !missing.is_empty() {
             // Do not let a forward referencing missing data enter `entries` (if its origin
             // crashed before anyone received `Data`, it could otherwise poison a local batch

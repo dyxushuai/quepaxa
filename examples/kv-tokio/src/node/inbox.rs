@@ -8,6 +8,7 @@ use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use crate::bell::Bell;
 use crate::client::{Cmd, Reply};
+use crate::kv::Kv;
 use crate::peer_io::PeerFrame;
 use crate::peer_io::router::{InboundSink, peer_frame_matches_sender};
 
@@ -25,6 +26,14 @@ pub enum Ev {
     SnapshotSaved {
         through: u64,
         core: Bytes,
+        bytes: Bytes,
+        saved: Result<bool, String>,
+    },
+    /// A background peer snapshot write finished: `Ok(false)` if a newer snapshot won.
+    PeerSnapshotSaved {
+        through: u64,
+        core: Bytes,
+        kv: Kv,
         bytes: Bytes,
         saved: Result<bool, String>,
     },

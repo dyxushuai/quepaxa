@@ -422,7 +422,12 @@ fn with_joiners_that_never_learn(new: &[u32]) -> Vec<(usize, Action)> {
         })
         .collect();
     let wire = rs[0].wire;
-    let learns = |b: &Body| matches!(b, Body::Decided { .. } | Body::Entries { .. } | Body::CatchUp { .. });
+    let learns_past_reconfig = |b: &Body| match b {
+        Body::Decided { slot, .. } => slot.0 >= 1,
+        Body::Entries { first, proposals, .. } => first.0 >= 1 || proposals.len() > 1,
+        Body::CatchUp { from } => from.0 >= 1,
+        _ => false,
+    };
     let mut seen = Vec::new();
     let run = |rs: &mut Vec<Replica>, seen: &mut Vec<(usize, Action)>| {
         let mut queue = alloc::collections::VecDeque::new();
@@ -448,9 +453,10 @@ fn with_joiners_that_never_learn(new: &[u32]) -> Vec<(usize, Action)> {
             let Some((to, input)) = queue.pop_front() else { return };
             if to >= 3
                 && let Input::Message(b) = &input
-                && crate::codec::Packet::decode(b, &wire).is_ok_and(|p| p.bodies.iter().any(learns))
+                && crate::codec::Packet::decode(b, &wire)
+                    .is_ok_and(|p| p.bodies.iter().any(learns_past_reconfig))
             {
-                continue; // the joiners never learn a decision
+                continue; // joiners learn epoch 1 at slot 0, never slots 1..64
             }
             rs[to].handle(Timestamp(0), input).unwrap();
         }
@@ -478,7 +484,7 @@ fn with_joiners_that_never_learn(new: &[u32]) -> Vec<(usize, Action)> {
         })
         .expect("the change was applied");
     assert!(rs[2].commit_index() > from, "the new epoch commits with the joiners' votes");
-    assert_eq!((rs[3].commit_index(), rs[4].commit_index()), (0, 0), "the joiners learned nothing");
+    assert_eq!((rs[3].commit_index(), rs[4].commit_index()), (1, 1), "the joiners learned only slot 0");
     seen
 }
 

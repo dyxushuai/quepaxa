@@ -13,9 +13,13 @@
 (* 2. Batched recorder writes can persist a subset S of vreg[r].           *)
 (* 3. A late RecordRequest may reach a slow member after another majority  *)
 (*    already decided slot s, before r learns s (RecordLate).              *)
-(* 4. At the exact slot Prefix(log[r]) = Latest(r).from where a change     *)
-(*    takes effect, the implementation's read_member_sets asks st.nxt and  *)
-(*    later epochs rather than the ended epoch st.cur (ReadySettled).      *)
+(* 4. At or past Latest(r).from <= Prefix(log[r]), the old epoch st.cur    *)
+(*    ended before Prefix(log[r]), so Schedule::read_member_sets checks   *)
+(*    st.nxt and later epochs (ReadySettled). When p < N,                 *)
+(*    MembersAt(p, PrefixKnown(r)) = st.nxt already lies in p..N-1; at    *)
+(*    the trace boundary p = N, p..N-1 = {} so every slot in 0..N-1 is    *)
+(*    applied and cov = {st.nxt} checks a majority of the active epoch    *)
+(*    without requiring retired members of st.cur.                        *)
 (*                                                                         *)
 (* Unfinished is violated once the whole trace is matched; TypeOK,         *)
 (* ReadSafe, MarkOrder and ObserverNoRegisters are checked at every state. *)
@@ -72,15 +76,19 @@ CompactTo(r, k) ==
     /\ vreg' = [vreg EXCEPT ![r] = {t \in @ : t >= k}]
     /\ UNCHANGED <<decided, log, dlog, retired, rd>>
 
-\* Once Latest(r).from <= Prefix(log[r]), st.cur ended before Prefix(log[r])
+\* Once Latest(r).from <= p (p = Prefix(log[r])), st.cur ended before p
 \* and Schedule::read_member_sets checks st.nxt and later epochs.
+\* Precondition st.from <= p ensures:
+\* - For p < N: st.cur is inactive for all t >= p, and MembersAt(p, PrefixKnown(r)) = st.nxt.
+\* - For p = N: all slots 0..N-1 are applied (p..N-1 = {}) and cov = {st.nxt}
+\*   verifies a majority of the active settled epoch st.nxt (TypeOK & ReadSafe hold).
 ReadySettled(j) ==
     LET r == rd[j].at
         A == rd[j].who
         K == rd[j].k
         p == Prefix(log[r])
         st == Latest(r)
-        cov == {MembersAt(t, PrefixKnown(r)) : t \in p..N-1} \cup {st.nxt}
+        cov == IF p < N THEN {MembersAt(t, PrefixKnown(r)) : t \in p..N-1} \cup {st.nxt} ELSE {st.nxt}
     IN /\ rd[j].st = "open"
        /\ r \notin retired
        /\ p >= K
