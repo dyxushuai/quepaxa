@@ -49,6 +49,45 @@ TraceNext ==
             [] e.kind = "retire"  -> Retire(e.r)
     /\ View' = Trace[i + 1].state
 
+\* Strict single-pass evaluation via singleton-set binding so Truth, Known(r),
+\* and the 0..N folded schedule are materialized once per state instead of
+\* re-evaluated by name inside nested quantifiers. Checks exact equivalents of
+\* ViewAgree, FreshInstalls, and RecoverableFast over finite domain 0..N.
+TraceFolded(val) ==
+    LET f[n \in 0..N] == IF n = 0 THEN Start ELSE FoldStep(f[n - 1], n - 1, val)
+    IN f
+
+TraceMemOf(f, s) == LET st == f[s] IN IF st.from <= s THEN st.nxt ELSE st.cur
+
+TraceInvariants ==
+    \A valT \in {Truth} :
+      \A fT \in {TraceFolded(valT)} :
+        \A memT \in {[t \in 0..N |-> TraceMemOf(fT, t)]} :
+          /\ \A r \in Replicas :
+               r \notin retired =>
+                 \A p \in {Prefix(log[r])} :
+                   \A valK \in {Known(r)} :
+                     \A fK \in {TraceFolded(valK)} :
+                       \A s \in Slots :
+                         (s \notin log[r] /\ s < p + LAG) => TraceMemOf(fK, s) = memT[s]
+          /\ \A pushes \in {LET g[n \in 0..N] ==
+                              IF n = 0 THEN 0
+                              ELSE g[n - 1] + (IF Schedules(fT[n - 1], n - 1, valT) THEN 1 ELSE 0)
+                            IN g} :
+               \A t \in Slots : fT[t + 1].from = t + LAG =>
+                 valT[t].k = "change" /\ valT[t].b = pushes[t]
+          /\ \A cur \in {fT[N]} :
+               \A suffix \in {LET suf[s \in 0..N] ==
+                                IF s = N THEN {memT[N], cur.cur, cur.nxt}
+                                ELSE {memT[s]} \cup suf[s + 1]
+                              IN suf} :
+                 \A s \in Slots : decided[s] # None =>
+                   \A D \in SUBSET Replicas :
+                     LET gone == retired \cup D
+                     IN \/ \E r \in Replicas \ gone : s \in dlog[r]
+                        \/ 2 * Cardinality(memT[s] \ gone) > Cardinality(memT[s])
+                        \/ \E E \in suffix[s] : ~(2 * Cardinality(D \cap E) < Cardinality(E))
+
 \* Violated once the whole trace is matched.
 Unfinished == i < Len(Trace)
 =============================================================================

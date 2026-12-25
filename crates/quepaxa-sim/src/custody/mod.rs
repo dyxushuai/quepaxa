@@ -18,7 +18,7 @@ use quepaxa::inspect::{self, DataIdView, DiskCustody};
 use crate::invariants::Epochs;
 
 /// Per-execution G6 custody checker across all replicas' durable disks.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Custody {
     disks: Vec<DiskCustody>,
     /// Per-disk contiguous decided prefix already synced into `decided_refs`.

@@ -76,9 +76,7 @@ impl State {
             self.deviations,
             self.crashes,
             (self.isolated, &self.directed_cuts),
-            &*self.ledger,
-            &*self.history,
-            &self.read_at,
+            (&*self.ledger, &*self.history, &*self.custody, &*self.required, &self.read_at),
         )
             .hash(&mut h);
         h.finish()
@@ -289,5 +287,69 @@ impl State {
                 .enumerate()
                 .filter(|(i, _)| self.down != Some(*i))
                 .all(|(_, n)| n.next_commit as usize == self.ledger.slots())
+    }
+}
+
+/// Test-only probe over internal [`State`] for fingerprint sensitivity checks.
+#[doc(hidden)]
+pub struct ModelProbe(State);
+
+impl std::fmt::Debug for ModelProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelProbe").field("depth", &self.0.depth).finish_non_exhaustive()
+    }
+}
+
+#[doc(hidden)]
+impl ModelProbe {
+    /// Initializes a probe state from `cfg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if initial replica setup fails.
+    pub fn new(cfg: &super::ModelConfig) -> Result<Self, String> {
+        super::initial(cfg).map(Self)
+    }
+
+    /// Current state fingerprint.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        self.0.fingerprint()
+    }
+
+    /// Updates `node`'s cached snapshot metadata and refreshes its fingerprint.
+    pub fn set_snapshot(&mut self, node: usize, snap: Option<(u64, Bytes)>) {
+        self.0.node_mut(node).snapshot = snap;
+        self.0.refresh_all_fps();
+    }
+
+    /// Updates `node`'s `installed_snapshot` flag and refreshes its fingerprint.
+    pub fn set_installed_snapshot(&mut self, node: usize, installed: bool) {
+        self.0.node_mut(node).installed_snapshot = installed;
+        self.0.refresh_all_fps();
+    }
+
+    /// Applies the first queued `Persisted` record batch directly to `custody` without mutating
+    /// replica state or the event queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if G6a custody fails on the queued records.
+    pub fn apply_queued_persist_to_custody(&mut self) -> Result<bool, String> {
+        let Some((node, records)) = self.0.events.iter().find_map(|e| match e {
+            Event::Persisted { node, data, .. } if !data.records.is_empty() => {
+                Some((*node, data.records.clone()))
+            }
+            _ => None,
+        }) else {
+            return Ok(false);
+        };
+        Arc::make_mut(&mut self.0.custody).on_append(node, &records)?;
+        Ok(true)
+    }
+
+    /// Appends a required client payload without modifying nodes or ledger.
+    pub fn push_required(&mut self, payload: Bytes) {
+        Arc::make_mut(&mut self.0.required).push(payload);
     }
 }

@@ -4,8 +4,8 @@ This runbook summarizes the deployment, WAL, and recovery requirements across `q
 
 ## Bootstrap vs. restart (anti-amnesia)
 
-- **Initial cluster genesis.** Call `Replica::bootstrap(cfg, now)` (`QPX_CONFIG_BOOTSTRAP=1` with `n_records == 0` in C FFI, or `--bootstrap` on an empty `--data` directory in `kv-tokio`).
-- **Crash recovery and restart.** Call `Replica::new(cfg, records, now)` (`QPX_CONFIG_BOOTSTRAP=0` with `n_records > 0` in C FFI, or omit `--bootstrap` in `kv-tokio`). Empty durable storage returns `InvalidConfig` to prevent amnesia restarts. Passing `--bootstrap` or `QPX_CONFIG_BOOTSTRAP=1` against non-empty storage also fails so a stale genesis flag cannot mask existing records.
+- **Initial cluster genesis.** Call `Replica::bootstrap(cfg, now)` (`qpx_replica_bootstrap` in C FFI, or `--bootstrap` on an empty `--data` directory in `kv-tokio`).
+- **Crash recovery and restart.** Call `Replica::new(cfg, records, now)` (`qpx_replica_new` with `n_records > 0` in C FFI, or omit `--bootstrap` in `kv-tokio`). Empty durable storage returns `InvalidConfig` (`QPX_ERR_INVALID_CONFIG`) to prevent amnesia restarts. Passing `--bootstrap` against non-empty storage also fails so a stale genesis flag cannot mask existing records.
 - **Lost disk recovery.** Never reuse an existing `NodeId` on an empty disk. Provision a new `NodeId`, remove the dead member, and join the replacement via `Replica::propose_reconfiguration`.
 
 ## Scheme A strict per-group FIFO persist acks (`quepaxa-multi`)
@@ -14,7 +14,7 @@ This runbook summarizes the deployment, WAL, and recovery requirements across `q
 
 - Each `GroupSlot` tracks a contiguous `next_persist_id` starting at `0` (matching core `Gate`).
 - `MultiShard::handle_persisted(now, batch_id)` validates every live, unfenced group entry in `batch_id` before consuming the batch; an out-of-order completion returns `Err(MultiError::OutOfOrderPersist { .. })` without advancing state or releasing `then` frames.
-- On `WalEngine` / disk write or `fsync` error, call `MultiShard::handle_storage_failed` (or `Replica::handle(now, Input::StorageFailed(id))`) so affected replicas fence immediately.
+- On `WalEngine` / disk write or `fsync` error, call `MultiShard::handle_storage_failed` (or `Replica::handle(now, Input::StorageFailed)`) so affected replicas fence immediately.
 
 ## `QWAL` v1 segments, GC, and `tombstones.bin` (`examples/kv-tokio`)
 
@@ -27,6 +27,6 @@ Multi-group hosts persist coalesced `PersistBatch` writes in `wal-<seq:016>.seg`
 
 ## 1.0 format compatibility policy
 
-Pre-1.0 versions (`<= 1.0.0-rc.2`) broke binary formats directly during audit hardening. Starting at `1.0.0`:
+Pre-1.0 versions (`<= 1.0.0-rc.3`) broke binary formats directly during audit hardening. Starting at `1.0.0`:
 - **Wire v5**, **Durable v4**, **CoreState v7**, **QWAL v1**, and **C ABI 2.0** are frozen.
 - Additive, backwards-compatible extensions use header extension blocks (`FLAG_HAS_EXT`), non-critical sub-message flags, or minor ABI increments.

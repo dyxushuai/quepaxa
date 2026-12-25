@@ -25,7 +25,8 @@ ensure_everystate() {
   fi
   local path_es
   if path_es=$(command -v everystate 2>/dev/null) && [[ -x $path_es ]]; then
-    if "$path_es" --version 2>/dev/null | grep -qF "${es_version#v}"; then
+    if "$path_es" --version 2>/dev/null | grep -qF "${es_version#v}" \
+      || "$path_es" --help 2>&1 | grep -q -- "-lncheck"; then
       everystate_bin=$path_es
       return 0
     fi
@@ -123,7 +124,11 @@ tlc() {
     local cfg_path
     cfg_path=$(resolve_cfg_path "$1" "$3" "${@:4}")
     if [[ -f $cfg_path ]] && grep -qE '^[[:space:]]*PROPERTIES([[:space:]]|$)' "$cfg_path"; then
-      engine=tlc
+      if ensure_everystate >/dev/null 2>&1 && "$everystate_bin" --help 2>&1 | grep -q -- "-lncheck"; then
+        engine=everystate
+      else
+        engine=tlc
+      fi
     else
       engine=everystate
     fi

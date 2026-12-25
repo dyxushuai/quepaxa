@@ -28,18 +28,18 @@ Checks safety invariants directly over the real Rust `Replica` state machine usi
 
 ## Coverage record and sync commit
 
-- **Sync commit:** `9b0c597` (verified against 21/21 `quepaxa-sim --profile sim --test model_check` on `2026-12-09`; move this SHA forward after any covered change is verified).
+- **Sync commit:** `707c1ba` (verified against 21/21 `quepaxa-sim --profile sim --test model_check` on `2026-12-25`, plus 1.0 audit-fix tree; move this SHA forward after any covered change is committed and verified).
 - **Covered implementation paths:**
   - `crates/quepaxa/src/proposer.rs` (`Proposer::new`, `Proposer::on_reply`, `Proposer::decide`)
   - `crates/quepaxa/src/proposal.rs`, `crates/quepaxa/src/recorder.rs`
   - `crates/quepaxa/src/replica/{gate.rs,rules.rs,log.rs,log_state.rs,log_state/replay.rs,custody.rs,custody/replica.rs,entries.rs,snapshot.rs,watch.rs}`
   - `crates/quepaxa/src/{schedule.rs,dedup.rs,wire.rs,durable.rs,core_state.rs}`
-  - Harness & invariants: `crates/quepaxa-sim/tests/model_check.rs`, `crates/quepaxa-sim/src/{model.rs,model/state.rs,model/steps.rs,invariants.rs}`
+  - Harness & invariants: `crates/quepaxa-sim/tests/model_check.rs`, `crates/quepaxa-sim/src/{model/mod.rs,model/state.rs,model/steps.rs,invariants/mod.rs}`
 
 Check whether covered paths changed since sync commit:
 
 ```bash
-git diff 9b0c597..HEAD -- \
+git diff 707c1ba..HEAD -- \
   crates/quepaxa/src/proposer.rs \
   crates/quepaxa/src/proposal.rs \
   crates/quepaxa/src/recorder.rs \

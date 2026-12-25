@@ -71,9 +71,17 @@ WakeData(r, b) ==
     /\ ddata' = [ddata EXCEPT ![r] = @ \cup {b}]
     /\ UNCHANGED <<created, data, prop, reg, decided, known, floor, down, crashes>>
 
-\* Checkpoint (replace: true) keeps every batch referenced by registers or held decided slots.
+\* Checkpoint (replace: true) drops unreferenced Data from disk while promoting
+\* newly referenced memory batches and keeping every batch referenced by registers
+\* or held decided slots >= floor[r]. Since ddata[r] \subseteq data[r] holds across
+\* all trace transitions, (1) reg[r][t] \subseteq new_ddata preserves RegDurable
+\* (G6a), and (2) for every t \in known[r] with t >= floor[r] previously covered
+\* durably (decided[t] \subseteq ddata[r] \subseteq data[r]), decided[t] \subseteq new_ddata
+\* holds, preserving Keeps(r, t) and DecidedContentDurable (G6b). Both RegDurable
+\* and DecidedContentDurable are checked at every trace state by ContentTrace.cfg.
 CheckpointDisk(r, new_ddata) ==
     /\ Live(r)
+    /\ ddata[r] \subseteq data[r]
     /\ new_ddata \subseteq ddata[r] \cup data[r]
     /\ \A t \in Slots : reg[r][t] \subseteq new_ddata
     /\ \A t \in known[r] : t >= floor[r] => (decided[t] \cap data[r]) \subseteq new_ddata
