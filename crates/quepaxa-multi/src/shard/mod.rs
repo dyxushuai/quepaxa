@@ -1,5 +1,6 @@
 //! Single-owner lock-free `MultiShard` coordinator (`FR-M1`..`FR-M16`).
 
+mod batch;
 mod config;
 mod drain;
 mod groups;
@@ -7,6 +8,9 @@ mod lifecycle;
 mod ops;
 
 pub use config::MultiShardConfig;
+
+pub(crate) const MAX_UNKNOWN_ACTIONS: usize = 1024;
+pub(crate) const MAX_NEXT_SLOT: u64 = (u64::MAX - (1 << 32)) + 1;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -182,12 +186,14 @@ pub(crate) struct GroupSlot {
     pub(crate) wire_cluster_id: [u8; 16],
     pub(crate) replica: Replica,
     pub(crate) role: GroupRole,
+    pub(crate) was_member: bool,
     pub(crate) priority: GroupPriority,
     pub(crate) max_in_flight_slots: u32,
     pub(crate) active: bool,
     pub(crate) scheduled_deadline: Option<Timestamp>,
     pub(crate) deferred_poll_at: Option<Timestamp>,
     pub(crate) staged_actions: VecDeque<MultiAction>,
+    pub(crate) delivered_emitted: u64,
     pub(crate) next_persist_id: u64,
     pub(crate) in_flight_props: BTreeMap<ProposalId, usize>,
     pub(crate) outstanding_bytes: u64,
@@ -212,7 +218,10 @@ impl GroupSlot {
     }
 
     pub(crate) fn has_urgent_observer_work(&self) -> bool {
-        !self.pending_reads.is_empty() || self.max_peer_commit > self.replica.commit_index()
+        !self.pending_reads.is_empty()
+            || self.max_peer_commit > self.replica.commit_index()
+            || self.replica.emitted_index() < self.replica.commit_index()
+            || self.replica.has_pending_recovery()
     }
 }
 
@@ -340,7 +349,7 @@ impl MultiShard {
             priority: slot.priority,
             is_idle: slot.replica.is_idle() && slot.staged_actions.is_empty(),
             commit_index: slot.replica.commit_index(),
-            emitted_index: slot.replica.emitted_index(),
+            emitted_index: slot.delivered_emitted,
             retained_slots: slot.replica.metrics().retained_slots,
             durable_bytes_since_compact: slot.durable_bytes_since_compact,
             in_flight_slots: slot.replica.in_flight_slots(),
@@ -355,19 +364,27 @@ impl MultiShard {
         self.slots.keys().filter_map(|&id| self.group_stats(id)).collect()
     }
 
-    /// Returns the emitted log index (`Replica::emitted_index`) for `group`.
+    /// Returns the delivered emitted log index for `group` (tracks `Commit` delivery via
+    /// [`MultiShard::poll_actions`] and adopted snapshots).
     #[must_use]
     pub fn group_emitted_index(&self, group: GroupId) -> Option<u64> {
-        self.slots.get(&group).map(|s| s.replica.emitted_index())
+        self.slots.get(&group).map(|s| s.delivered_emitted)
     }
 
-    /// Returns `(through, core_state)` covering `0..=through` for `group` when `emitted_index() > 0`,
-    /// ready to pass to [`MultiShard::compact_group`].
+    /// Returns `(through, core_state)` covering `0..=through` for `group` when `emitted_index > 0`
+    /// and all emitted `Commit`s up to `replica.emitted_index()` have been polled, ready to pass to
+    /// [`MultiShard::compact_group`].
     #[must_use]
     pub fn group_core_state(&self, group: GroupId) -> Option<(Slot, Bytes)> {
         let slot = self.slots.get(&group)?;
-        let emitted = slot.replica.emitted_index();
-        (emitted > 0).then(|| (Slot(emitted - 1), slot.replica.core_state()))
+        let emitted = slot.delivered_emitted;
+        if emitted == 0
+            || emitted != slot.replica.emitted_index()
+            || slot.staged_actions.iter().any(|a| matches!(a, MultiAction::Commit { .. }))
+        {
+            return None;
+        }
+        Some((Slot(emitted - 1), slot.replica.core_state()))
     }
 
     /// Returns the wire `cluster_id` used by `group` (incorporating any custom `leader_order`).

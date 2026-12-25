@@ -229,13 +229,23 @@ impl MultiShard {
         Ok(())
     }
 
-    pub(crate) fn on_group_committed(&mut self, group: GroupId, id: ProposalId, slot_idx: Slot) {
+    pub(crate) fn on_group_committed(
+        &mut self,
+        group: GroupId,
+        id: ProposalId,
+        slot_idx: Slot,
+        from_snapshot: bool,
+    ) {
         let Some(slot) = self.slots.get_mut(&group) else {
             return;
         };
         if let GroupLifecycle::Split(SplitState::Proposed { child, barrier_id }) = slot.lifecycle
             && barrier_id == id
         {
+            if from_snapshot {
+                self.emit_split_aborted(group, child, DropReason::Unresolved);
+                return;
+            }
             let core_state =
                 (slot.replica.emitted_index() == slot_idx.0 + 1).then(|| slot.replica.core_state());
             slot.lifecycle = GroupLifecycle::Split(SplitState::Ready {

@@ -76,6 +76,10 @@ fn drive_cluster(
             shards[dst].handle_message(now, msg).unwrap();
         }
     }
+    let end_now = Timestamp((start_ms + steps * 25) * MS);
+    for (i, shard) in shards.iter_mut().enumerate() {
+        collected[i].extend(persist_all(shard, end_now));
+    }
     collected
 }
 

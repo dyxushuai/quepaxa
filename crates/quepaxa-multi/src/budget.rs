@@ -121,6 +121,17 @@ impl SnapshotBudget {
         self.waiters.push_back(req);
     }
 
+    fn requeue_waiter(&mut self, req: SnapshotRequest) {
+        if let Some(existing) = self.waiters.iter_mut().find(|w| w.group == req.group && w.peer == req.peer) {
+            if req.through >= existing.through {
+                existing.through = req.through;
+                existing.estimated_bytes = req.estimated_bytes;
+            }
+            return;
+        }
+        self.waiters.push_front(req);
+    }
+
     /// Releases an active permit and returns all queued waiters that can now be admitted
     /// in strict FIFO order.
     pub fn release(&mut self, id: SnapshotPermitId) -> Vec<SnapshotPermit> {
@@ -158,7 +169,7 @@ impl SnapshotBudget {
         }
         let _ = self.active.remove(&id);
         self.inflight_bytes = without_old;
-        self.enqueue_waiter(SnapshotRequest {
+        self.requeue_waiter(SnapshotRequest {
             group: permit.group,
             peer: permit.peer,
             through: actual_through,
