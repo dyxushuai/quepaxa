@@ -165,7 +165,7 @@ impl Entries {
             self.take_back(seq, pieces, false, dedup, |s, p| {
                 // Its wait on the stuck disk must not count as an ordinary commit latency.
                 if let Piece::Entry(e) = &p
-                    && e.entry.origin == s.me
+                    && s.mine(e)
                     && let Some(out) = s.own.get_mut(&e.entry.id)
                 {
                     out.hedged = true;

@@ -6,7 +6,7 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use quepaxa::{Error, Replica, Timestamp};
+use quepaxa::{Action, Error, Replica, Timestamp};
 
 use crate::{
     QPX_ERR_CONCURRENT_CALL, QPX_ERR_INVALID_ARGUMENT, QPX_ERR_NOT_DRAINED, QPX_ERR_PANIC, QPX_ERR_POISONED,
@@ -127,6 +127,23 @@ pub(crate) unsafe fn mutate_out<T, U>(
 /// A mutating call: refuses while actions are undrained, then queues new actions.
 pub(crate) fn mutate(h: *mut qpx_replica, f: impl FnOnce(&mut Replica) -> Result<(), Error>) -> i32 {
     mutate_with(h, || Some(()), |r, ()| f(r))
+}
+
+/// Fencing / storage-failure call: succeeds even while actions are unpolled in `queue`,
+/// clearing borrowed `current` and discarding unpolled `Send`/`Persist` actions while
+/// preserving causal state-machine reports before invoking `f`.
+pub(crate) fn fence_mutate(h: *mut qpx_replica, f: impl FnOnce(&mut Replica) -> Result<(), Error>) -> i32 {
+    with(h, |h| {
+        h.current = None;
+        h.queue.retain(|a| !matches!(a, Action::Send(_) | Action::Persist { .. }));
+        let rc = match f(&mut h.replica) {
+            Ok(()) => QPX_OK,
+            Err(e) => code(e),
+        };
+        h.pull();
+        h.drained = h.queue.is_empty();
+        rc
+    })
 }
 
 /// Like [`mutate`], but parses caller-supplied slices inside [`with`] so `LAST_ERROR` is

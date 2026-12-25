@@ -757,7 +757,7 @@ fn rule_r_parking_waits_for_arrival_grace_before_fetching() {
     rep.watch.seed_reply_delay(NodeId(0), 100_000_000);
 
     // Park a RecordRequest from the leader referencing missing Data from peer 1.
-    let req = Body::RecordRequest { slot: Slot(0), step: 1, proposal: referencing() };
+    let req = Body::RecordRequest { slot: Slot(0), step: 4, proposal: referencing() };
     rep.handle(Timestamp(1_000_000), from_peer(0, 2, req)).unwrap();
     out.clear();
     rep.poll_actions(&mut out);

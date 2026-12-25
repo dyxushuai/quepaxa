@@ -74,6 +74,8 @@ pub(super) struct Custody {
     parked: BTreeMap<(Slot, NodeId), Parked>,
     /// Received forwards waiting briefly for out-of-order `Data` before entering `entries`.
     pending_forwards: Vec<PendingForward>,
+    /// Total encoded byte weight of staged `pending_forwards`.
+    pending_forwards_bytes: usize,
     /// Outstanding fetches, at most one per `DataId`.
     fetches: BTreeMap<DataId, InFlightFetch>,
     /// Decided slots in `log` still missing at least one referenced batch.
@@ -90,6 +92,7 @@ impl Custody {
             own_data: BTreeMap::new(),
             parked: BTreeMap::new(),
             pending_forwards: Vec::new(),
+            pending_forwards_bytes: 0,
             fetches: BTreeMap::new(),
             missing_log: BTreeMap::new(),
             waiting_proposers: BTreeMap::new(),
@@ -103,6 +106,11 @@ impl Custody {
 
     pub(super) fn get_checked(&self, r: Ref) -> Option<&Bytes> {
         self.store.get_checked(r)
+    }
+
+    #[inline]
+    pub(super) fn has_fetch(&self, id: DataId) -> bool {
+        self.fetches.contains_key(&id)
     }
 
     pub(super) fn check_ref(&self, r: Ref) -> Result<(), PinError> {
@@ -254,7 +262,7 @@ impl Custody {
             self.drop_proposer(slot, entries_has);
             return Ok(Vec::new());
         }
-        let Ok(missing) = self.check_refs(refs) else {
+        let Ok(missing) = self.try_evict_mismatched_refs(refs) else {
             self.drop_proposer(slot, entries_has);
             return Err(());
         };
@@ -292,24 +300,6 @@ impl Custody {
         if entry.hint.is_none() {
             entry.hint = hint;
         }
-    }
-
-    /// Evicts any local batch in `refs` whose length or CRC-32C disagrees with its reference,
-    /// clears any stale fetch for it, and returns all currently missing refs.
-    pub(super) fn evict_mismatched_refs(&mut self, refs: &[Ref]) -> Vec<Ref> {
-        let mut missing = Vec::new();
-        for &r in refs {
-            match self.store.check(r) {
-                Ok(()) => {}
-                Err(PinError::Mismatch) => {
-                    self.store.evict_mismatched(r.id);
-                    self.fetches.remove(&r.id);
-                    missing.push(r);
-                }
-                Err(PinError::Missing) => missing.push(r),
-            }
-        }
-        missing
     }
 
     #[inline]
@@ -426,27 +416,11 @@ impl Custody {
     pub(super) fn fence(&mut self) {
         self.parked.clear();
         self.pending_forwards.clear();
+        self.pending_forwards_bytes = 0;
         self.fetches.clear();
         self.missing_log.clear();
         self.waiting_proposers.clear();
         self.own_data.clear();
-    }
-
-    pub(super) fn serve_fetch(&self, slot: Slot, ids: Vec<DataId>, floor: u64) -> FetchServe {
-        if slot.0 > MAX_SLOT || ids.is_empty() {
-            return FetchServe::Rejected;
-        }
-        let mut data = Vec::new();
-        let mut missing = false;
-        for id in ids {
-            if let Some(bytes) = self.store.get(&id).cloned() {
-                data.push((id, bytes));
-            } else {
-                missing = true;
-            }
-        }
-        let compacted = (missing && slot.0 < floor).then(|| Slot(floor - 1));
-        FetchServe::Reply { data, compacted }
     }
 
     fn kept_internally(&self, id: DataId) -> bool {

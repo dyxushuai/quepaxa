@@ -321,6 +321,7 @@ fn pin_mismatch_releases_local_batch_and_keeps_e6() {
     let id = crate::batch::DataId { origin: NodeId(1), incarnation: 1, seq: 9 };
     let stored = Bytes::from_static(b"held-bytes");
     r.custody.insert_test_batch(id, stored.clone());
+    assert!(r.custody.keep_test_batch(id));
     let mismatch = crate::batch::Ref { id, len: stored.len() as u32, crc: crate::crc::crc32c(&stored) ^ 1 };
     let bad = Proposal {
         priority: 0,

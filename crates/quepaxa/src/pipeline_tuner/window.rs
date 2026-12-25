@@ -100,7 +100,7 @@ pub(super) struct PeerTracker {
     decided_ring: [(u64, Timestamp); DECIDED_RING],
     decided_valid: u64,
     first_recorded: Option<u64>,
-    /// Sorted by `NodeId` for deterministic `Hash` and fast bounded Kani verification.
+    /// Sorted by `NodeId` for deterministic `Hash` and bounded model checking.
     peers: Vec<(NodeId, PeerLag)>,
 }
 

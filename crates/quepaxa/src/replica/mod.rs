@@ -410,6 +410,8 @@ mod mutant_kill_tests;
 #[cfg(test)]
 mod observer_tests;
 #[cfg(test)]
+mod p1_audit_tests;
+#[cfg(test)]
 mod placement_tests;
 #[cfg(test)]
 mod proposing_tests;

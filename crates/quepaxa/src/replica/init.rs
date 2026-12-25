@@ -145,9 +145,11 @@ impl Replica {
             if let Some((origin, value)) = r.log_state.missing_decided_info(slot) {
                 let refs = batch::refs(&value);
                 r.custody.note_missing_slot(slot, None, refs.clone());
-                if let Ok(missing) = r.custody.check_refs(&refs)
-                    && !missing.is_empty()
-                {
+                let missing = match r.custody.check_refs(&refs) {
+                    Ok(missing) => missing,
+                    Err(()) => r.custody.evict_mismatched_refs(&refs),
+                };
+                if !missing.is_empty() {
                     r.fetch_refs(slot, origin, &missing);
                 }
             }

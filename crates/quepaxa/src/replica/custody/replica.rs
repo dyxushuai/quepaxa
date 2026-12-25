@@ -5,15 +5,139 @@ use alloc::vec::Vec;
 use bytes::Bytes;
 
 use super::fetch::{FetchTiming, ForwardStage};
-use super::{Disseminated, FetchServe, ForwardTarget};
+use super::{Custody, Disseminated, FetchServe, ForwardTarget};
 use crate::batch::{self, DataId, Item, Piece, Ref};
 use crate::codec::Body;
+use crate::content::PinError;
 use crate::crc::crc32c;
 use crate::durable::Record;
 use crate::proposal::Proposal;
 use crate::replica::Replica;
 use crate::schedule::Schedule;
 use crate::types::{MAX_SLOT, NodeId, Slot, Timestamp};
+
+impl Custody {
+    pub(in crate::replica) fn evict_mismatched_if_unpinned(&mut self, id: DataId) -> bool {
+        if self.store.evict_mismatched(id) {
+            self.fetches.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::replica) fn try_evict_mismatched_refs(&mut self, refs: &[Ref]) -> Result<Vec<Ref>, ()> {
+        let mut missing = Vec::new();
+        let mut to_evict = Vec::new();
+        for &r in refs {
+            match self.store.check(r) {
+                Ok(()) => {}
+                Err(PinError::Mismatch) => {
+                    if self.store.is_pinned(&r.id) {
+                        return Err(());
+                    }
+                    to_evict.push(r.id);
+                    missing.push(r);
+                }
+                Err(PinError::Missing) => missing.push(r),
+            }
+        }
+        for id in to_evict {
+            self.store.evict_mismatched(id);
+            self.fetches.remove(&id);
+        }
+        Ok(missing)
+    }
+
+    /// Evicts any unpinned local batch in `refs` whose length or CRC-32C disagrees with its
+    /// reference, clears any stale fetch for it, and returns all missing/evicted refs.
+    pub(in crate::replica) fn evict_mismatched_refs(&mut self, refs: &[Ref]) -> Vec<Ref> {
+        let mut missing = Vec::new();
+        for &r in refs {
+            match self.store.check(r) {
+                Ok(()) => {}
+                Err(PinError::Mismatch) => {
+                    if self.evict_mismatched_if_unpinned(r.id) {
+                        missing.push(r);
+                    }
+                }
+                Err(PinError::Missing) => missing.push(r),
+            }
+        }
+        missing
+    }
+
+    #[cfg(test)]
+    pub(super) fn serve_fetch(&self, slot: Slot, ids: Vec<DataId>, floor: u64) -> FetchServe {
+        self.serve_fetch_capped(slot, ids, floor, usize::MAX)
+    }
+
+    pub(super) fn serve_fetch_capped(
+        &self,
+        slot: Slot,
+        ids: Vec<DataId>,
+        floor: u64,
+        max_response_bytes: usize,
+    ) -> FetchServe {
+        if slot.0 > MAX_SLOT || ids.is_empty() {
+            return FetchServe::Rejected;
+        }
+        let mut seen = BTreeSet::new();
+        let mut data = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut missing = false;
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(bytes) = self.store.get(&id) {
+                if total_bytes.saturating_add(bytes.len()) > max_response_bytes {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                data.push((id, bytes.clone()));
+            } else {
+                missing = true;
+            }
+        }
+        let compacted = (missing && slot.0 < floor).then(|| Slot(floor - 1));
+        FetchServe::Reply { data, compacted }
+    }
+
+    #[cfg(any(test, quepaxa_model))]
+    pub(in crate::replica) fn check_fetch_slots(&self) -> Result<(), alloc::string::String> {
+        for (&id, f) in &self.fetches {
+            if f.slot.0 > MAX_SLOT {
+                return Err(alloc::format!("Q1: fetch {id:?} has out-of-range slot {}", f.slot.0));
+            }
+        }
+        if !self.pending_forwards.is_empty() {
+            let needed = self.needed_data_slots();
+            for pf in &self.pending_forwards {
+                for p in &pf.pieces {
+                    if let Piece::Ref(r) = *p {
+                        let expected = self.active_waiter_slot(r.id);
+                        if needed.get(&r.id).copied() != expected {
+                            return Err(alloc::format!(
+                                "Q1: needed_data_slots {:?} disagrees with active_waiter_slot {:?} for {:?}",
+                                needed.get(&r.id),
+                                expected,
+                                r.id
+                            ));
+                        }
+                        if expected.is_none() {
+                            return Err(alloc::format!(
+                                "Q1: pending_forwards ref {:?} missing from active_waiter_slot",
+                                r.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 fn fetch_ring_from(
     schedule: &Schedule,
@@ -71,13 +195,19 @@ impl Replica {
     }
 
     fn send_fetch_batches(&mut self, sends: Vec<(Slot, NodeId, Vec<DataId>)>, is_retry: bool) {
+        let max_ids = ((self.cfg.as_config().max_message_bytes as usize)
+            .saturating_sub(crate::codec::HEADER_LEN + 18)
+            / 20)
+            .max(1);
         for (slot, target, ids) in sends {
-            if is_retry {
-                self.metrics.fetch_retries += ids.len() as u64;
-            } else {
-                self.metrics.fetches += ids.len() as u64;
+            for chunk in ids.chunks(max_ids) {
+                if is_retry {
+                    self.metrics.fetch_retries += chunk.len() as u64;
+                } else {
+                    self.metrics.fetches += chunk.len() as u64;
+                }
+                self.send(target, Body::Fetch { slot, ids: chunk.to_vec() });
             }
-            self.send(target, Body::Fetch { slot, ids });
         }
     }
 
@@ -124,10 +254,14 @@ impl Replica {
         if slot.0 < committed || slot.0 >= committed + 4 * self.window() {
             return;
         }
+        let max_parked = (4 * self.window() as usize)
+            .saturating_mul(self.log_state.schedule().members(slot).len().max(1))
+            .max(64);
         let kept = {
             let entries = &self.entries;
-            self.custody
-                .park_request(slot, from, req_incarnation, step, proposal, |id| entries.contains_ref(id))
+            self.custody.park_request_capped(slot, from, req_incarnation, step, proposal, max_parked, |id| {
+                entries.contains_ref(id)
+            })
         };
         if kept {
             self.metrics.parked_requests += 1;
@@ -165,8 +299,9 @@ impl Replica {
         missing: &[Ref],
     ) {
         let cap = self.forward_cap();
+        let bcap = self.forward_bytes_cap();
         let timing = self.fetch_timing();
-        let stage = self.custody.stage_forward(from, seq, target, pieces, cap, timing);
+        let stage = self.custody.stage_forward_capped(from, seq, target, pieces, cap, bcap, timing);
         let grace = self.fetch_grace(from);
         match stage {
             ForwardStage::New => {
@@ -192,6 +327,11 @@ impl Replica {
         let _ = self.deliver_data(from, id, bytes, precomputed_crc);
     }
 
+    #[inline]
+    fn accepts_data(&self, id: DataId) -> bool {
+        self.is_known_sender(id.origin) || self.custody.has_fetch(id)
+    }
+
     fn deliver_data(
         &mut self,
         _from: NodeId,
@@ -199,7 +339,7 @@ impl Replica {
         bytes: Bytes,
         precomputed_crc: Option<u32>,
     ) -> bool {
-        if !self.is_known_sender(id.origin) {
+        if !self.accepts_data(id) {
             self.metrics.messages_rejected += 1;
             return false;
         }
@@ -211,7 +351,7 @@ impl Replica {
         for rf in wakeups.ready_forwards {
             let cap = self.forward_cap();
             let bcap = self.forward_bytes_cap();
-            let to_pending = matches!(rf.target, ForwardTarget::Pending);
+            let to_pending = self.forward_to_pending(rf.from);
             if self.entries.received_capped(rf.live_pieces, to_pending, cap, bcap, self.now) {
                 for live_id in rf.live_refs {
                     self.custody.keep_entry_ref(live_id);
@@ -244,7 +384,8 @@ impl Replica {
     }
 
     pub(in crate::replica) fn on_fetch(&mut self, from: NodeId, slot: Slot, ids: Vec<DataId>) {
-        match self.custody.serve_fetch(slot, ids, self.log_state.floor()) {
+        let max_response_bytes = (self.cfg.as_config().max_message_bytes as usize).saturating_mul(4);
+        match self.custody.serve_fetch_capped(slot, ids, self.log_state.floor(), max_response_bytes) {
             FetchServe::Rejected => self.metrics.messages_rejected += 1,
             FetchServe::Reply { data, compacted } => {
                 for (id, bytes) in data {
@@ -272,7 +413,7 @@ impl Replica {
             let Some(slot) = first.0.checked_add(i as u64) else { break };
             if self.log_state.can_learn(Slot(slot)) {
                 for r in batch::refs(&p.value) {
-                    if self.is_known_sender(r.id.origin)
+                    if self.accepts_data(r.id)
                         && let Some(bytes) = map.get(&r.id)
                         && bytes.len() == r.len as usize
                         && crc32c(bytes) == r.crc

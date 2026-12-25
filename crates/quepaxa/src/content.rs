@@ -111,14 +111,23 @@ impl Store {
         self.batches.get(id).map(|h| &h.bytes)
     }
 
-    /// Evicts local bytes stored under `id` after a length or CRC-32C mismatch so the
-    /// correct batch can be re-fetched from another holder.
-    pub fn evict_mismatched(&mut self, id: DataId) {
-        if let Some(held) = self.batches.remove(&id)
-            && !held.pinned(self.floor)
-        {
-            unloose(&mut self.loose, id.origin, held.bytes.len());
+    /// Evicts local unpinned bytes stored under `id` after a length or CRC-32C mismatch so
+    /// the correct batch can be re-fetched from another holder. Returns `true` if an unpinned
+    /// entry was evicted, or `false` if `id` is absent or pinned.
+    pub fn evict_mismatched(&mut self, id: DataId) -> bool {
+        if self.batches.get(&id).is_some_and(|h| h.pinned(self.floor)) {
+            return false;
         }
+        let Some(held) = self.batches.remove(&id) else {
+            return false;
+        };
+        unloose(&mut self.loose, id.origin, held.bytes.len());
+        true
+    }
+
+    /// Whether `id` is currently held and pinned (kept or referenced at/above `floor`).
+    pub fn is_pinned(&self, id: &DataId) -> bool {
+        self.batches.get(id).is_some_and(|h| h.pinned(self.floor))
     }
 
     /// Checks whether `r`'s batch is held and agrees with `r.len` and `r.crc`.
@@ -182,6 +191,9 @@ impl Store {
     /// Adds a received batch using a caller-verified CRC-32C (`debug_assert` checked).
     #[cfg(test)]
     pub fn insert_with_crc(&mut self, id: DataId, bytes: Bytes, crc: u32) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
         if !self.batches.contains_key(&id) {
             self.insert_raw_with_crc(id, bytes, Durability::Unwritten, crc);
             self.trim(id.origin);
@@ -195,6 +207,9 @@ impl Store {
     /// when newly inserted.
     pub fn insert_kept_with_crc(&mut self, id: DataId, bytes: Bytes, crc: u32) -> bool {
         debug_assert_eq!(crc, crc32c(&bytes));
+        if bytes.is_empty() {
+            return false;
+        }
         let floor = self.floor;
         if let Some(held) = self.batches.get_mut(&id) {
             if !held.pinned(floor) {

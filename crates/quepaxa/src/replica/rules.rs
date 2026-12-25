@@ -75,23 +75,23 @@ pub(super) fn check_rule_r(custody: &Custody, refs: &[Ref]) -> RuleRState {
     }
 }
 
-/// Validates piece references in an incoming `Forward` and drops already-committed pieces.
+/// Validates piece references in an incoming `Forward`, evicts unpinned mismatches for
+/// re-fetch, and drops already-committed pieces.
 pub(super) fn filter_forward_pieces(
     mut pieces: Vec<Piece>,
     dedup: &Dedup,
-    custody: &Custody,
+    custody: &mut Custody,
 ) -> Result<FilteredForward, ()> {
-    let mut refs = Vec::new();
-    let mut missing = Vec::new();
     for p in &pieces {
-        if let Piece::Ref(r) = *p {
-            match custody.check_ref(r) {
-                Ok(()) => {}
-                Err(PinError::Missing) => missing.push(r),
-                Err(PinError::Mismatch) => return Err(()),
-            }
+        if let Piece::Ref(r) = *p
+            && custody.check_ref(r) == Err(PinError::Mismatch)
+            && !custody.evict_mismatched_if_unpinned(r.id)
+        {
+            return Err(());
         }
     }
+    let mut refs = Vec::new();
+    let mut missing = Vec::new();
     pieces.retain(|p| match *p {
         Piece::Entry(ref i) => {
             let (o, inc, id) = i.key();
@@ -101,8 +101,9 @@ pub(super) fn filter_forward_pieces(
             if custody.ref_all_committed(dedup, r) {
                 false
             } else {
-                if custody.check_ref(r).is_ok() {
-                    refs.push(r.id);
+                match custody.check_ref(r) {
+                    Ok(()) => refs.push(r.id),
+                    Err(PinError::Missing | PinError::Mismatch) => missing.push(r),
                 }
                 true
             }
