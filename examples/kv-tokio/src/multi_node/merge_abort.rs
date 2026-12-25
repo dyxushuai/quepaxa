@@ -63,9 +63,23 @@ impl ShardWorker {
             self.deliver_merge_abort_decided(now, pa, true, false);
             return;
         }
+        if self.shard.is_group_tombstoned(target)
+            && !self.pending_absorbs.keys().any(|&(g, _)| g == target)
+            && !self.applier.contains_group(target)
+        {
+            self.deliver_merge_abort_decided(now, pa, true, false);
+            return;
+        }
         let payload = Bytes::from(Request::MergeAbort { source: source.0, attempt }.encode());
-        match self.shard.propose(now, target, payload) {
+        match self.shard.propose_during_merge(now, target, payload) {
             Ok(id) => drop(self.pending_target_aborts.insert((target, id), pa)),
+            Err(MultiError::Tombstoned(_)) => self.deliver_merge_abort_decided(now, pa, true, false),
+            Err(MultiError::UnknownGroup(_)) => {
+                let aborted = !self.pending_absorbs.keys().any(|&(g, _)| g == target)
+                    && !self.applier.contains_group(target)
+                    && self.shard.is_group_tombstoned(target);
+                self.deliver_merge_abort_decided(now, pa, aborted, false);
+            }
             Err(_) => self.deliver_merge_abort_decided(now, pa, false, false),
         }
     }

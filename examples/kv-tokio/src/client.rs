@@ -13,6 +13,8 @@ use crate::ops::{Applied, RangeReq, Request, Response};
 
 /// Default idle timeout before closing an inactive client line connection (K15).
 pub const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Maximum time a socket write or flush on a client/admin line connection may stall before closing.
+pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONSECUTIVE_AUTH_FAILURES: u8 = 5;
 const AUTH_FAILURE_DELAY: Duration = Duration::from_millis(200);
 
@@ -259,8 +261,22 @@ pub async fn serve_line_with_policy<E>(
 ) where
     E: From<(Cmd, oneshot::Sender<Reply>)> + Send + 'static,
 {
+    serve_line_with_timeouts(r, w, events, policy, CLIENT_WRITE_TIMEOUT).await;
+}
+
+pub(crate) async fn serve_line_with_timeouts<E>(
+    r: impl AsyncRead + Unpin,
+    w: impl AsyncWrite + Unpin + Send + 'static,
+    events: tmpsc::Sender<E>,
+    policy: AuthPolicy,
+    write_timeout: Duration,
+) where
+    E: From<(Cmd, oneshot::Sender<Reply>)> + Send + 'static,
+{
     let (tx, mut replies) = tmpsc::channel::<oneshot::Receiver<Reply>>(MAX_PIPELINE);
-    let writer = tokio::spawn(async move {
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
+    let mut writer = tokio::spawn(async move {
+        let _done = writer_done_tx;
         // Replies already available are written together; the buffer is flushed before
         // waiting on one that is not.
         let mut w = BufWriter::new(w);
@@ -268,15 +284,24 @@ pub async fn serve_line_with_policy<E>(
             let reply_line = match rx.try_recv() {
                 Ok(reply) => line(reply),
                 Err(TryRecvError::Empty) => {
-                    if w.flush().await.is_err() {
+                    if !matches!(tokio::time::timeout(write_timeout, w.flush()).await, Ok(Ok(()))) {
                         return;
                     }
                     rx.await.map_or_else(|_| "ERR node stopped".to_owned(), line)
                 }
                 Err(TryRecvError::Closed) => "ERR node stopped".to_owned(),
             };
-            let written = w.write_all(reply_line.as_bytes()).await.and(w.write_all(b"\n").await);
-            if written.is_err() || (replies.is_empty() && w.flush().await.is_err()) {
+            let write_res = tokio::time::timeout(write_timeout, async {
+                w.write_all(reply_line.as_bytes()).await?;
+                w.write_all(b"\n").await
+            })
+            .await;
+            if !matches!(write_res, Ok(Ok(()))) {
+                return;
+            }
+            if replies.is_empty()
+                && !matches!(tokio::time::timeout(write_timeout, w.flush()).await, Ok(Ok(())))
+            {
                 return;
             }
         }
@@ -287,11 +312,12 @@ pub async fn serve_line_with_policy<E>(
     let mut failed_auths: u8 = 0;
     loop {
         buf.clear();
-        let read_res = tokio::time::timeout(
-            policy.idle_timeout,
-            (&mut r).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut buf),
-        )
-        .await;
+        let mut line_reader = (&mut r).take(MAX_LINE as u64 + 1);
+        let read_res = tokio::select! {
+            biased;
+            _ = &mut writer_done_rx => break,
+            res = tokio::time::timeout(policy.idle_timeout, line_reader.read_until(b'\n', &mut buf)) => res,
+        };
         if !matches!(read_res, Ok(Ok(1..))) {
             break;
         }
@@ -305,7 +331,10 @@ pub async fn serve_line_with_policy<E>(
             // connection (macOS, Windows) and could discard the error.
             let mut sink = tokio::io::sink();
             let drain = tokio::io::copy(&mut r, &mut sink);
-            let _ = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(writer, drain) }).await;
+            let wait_limit = write_timeout.min(Duration::from_secs(1));
+            if tokio::time::timeout(wait_limit, async { tokio::join!(&mut writer, drain) }).await.is_err() {
+                writer.abort();
+            }
             return;
         }
         let text = buf.strip_suffix(b"\n").map_or(&buf[..], |l| l.strip_suffix(b"\r").unwrap_or(l));
@@ -361,7 +390,9 @@ pub async fn serve_line_with_policy<E>(
         }
     }
     drop(tx);
-    let _ = writer.await;
+    if tokio::time::timeout(write_timeout, &mut writer).await.is_err() {
+        writer.abort();
+    }
 }
 
 #[cfg(test)]

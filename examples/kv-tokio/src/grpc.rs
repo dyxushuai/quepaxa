@@ -9,7 +9,9 @@ use tonic::{Request as GrpcRequest, Response as GrpcResponse, Status};
 use crate::client::{Cmd, Failure, Reply};
 use crate::kv::{Entry, in_range};
 use crate::node::Ev;
-use crate::ops::{self, Applied, Cmp, Compare, RangeReq, Request, Response, Target};
+use crate::ops::{
+    self, Applied, Cmp, Compare, MAX_TXN_OPS, MAX_TXN_SCANS, RangeReq, Request, Response, Target,
+};
 use crate::pb::etcdserverpb::kv_server::Kv;
 use crate::pb::etcdserverpb::{
     CompactionRequest, CompactionResponse, DeleteRangeRequest, DeleteRangeResponse, PutRequest, PutResponse,
@@ -313,6 +315,17 @@ impl Kv for EtcdKv {
 
     async fn txn(&self, req: GrpcRequest<TxnRequest>) -> Result<GrpcResponse<TxnResponse>, Status> {
         let r = req.into_inner();
+        if r.compare.len() > MAX_TXN_OPS || r.success.len() > MAX_TXN_OPS || r.failure.len() > MAX_TXN_OPS {
+            return Err(Status::invalid_argument(format!(
+                "txn exceeds max {MAX_TXN_OPS} compares/ops per branch"
+            )));
+        }
+        let scan_count = |ops: &[RequestOp]| {
+            ops.iter().filter(|op| matches!(op.request, Some(request_op::Request::RequestRange(_)))).count()
+        };
+        if scan_count(&r.success).saturating_add(scan_count(&r.failure)) > MAX_TXN_SCANS {
+            return Err(Status::invalid_argument(format!("txn exceeds max {MAX_TXN_SCANS} range scans")));
+        }
         let compares = r.compare.iter().map(compare_req).collect::<Result<_, _>>()?;
         let success: Vec<Request> = r.success.iter().map(op_req).collect::<Result<_, _>>()?;
         let failure: Vec<Request> = r.failure.iter().map(op_req).collect::<Result<_, _>>()?;

@@ -11,20 +11,19 @@ use tokio::sync::{mpsc as tmpsc, oneshot};
 
 use super::ShardEv;
 use super::inbox::{CtrlMailbox, RecvStatus, SHARD_BATCH_CAP, ShardInbox, WalMailbox};
-use super::io_offload::{IoJob, IoOffloader};
+use super::io_offload::IoOffloader;
 use super::lifecycle::PendingSplit;
 use super::merge::PendingAbsorbStream;
 use super::merge_abort::PendingTargetAbort;
+use super::recovery::GenesisTracker;
 use super::snapshot_coord::SnapshotCoordinator;
 use crate::client::{Failure, Reply};
 use crate::multi_apply::{KeyRange, MultiApplier};
 use crate::ops::RangeReq;
 use crate::peer_io::router::send_outbound_batch;
-use crate::peer_io::{PeerFrame, Peers, SnapshotReassembler};
+use crate::peer_io::{Peers, SnapshotReassembler};
 use crate::sync::{Arc, Mutex};
 use crate::wal::WalEngine;
-
-const SNAPSHOT_COOLDOWN: Duration = Duration::from_secs(2);
 
 type PendingMergeFreezes = BTreeMap<GroupId, (ProposalId, GroupId, oneshot::Sender<Result<(), MultiError>>)>;
 type PendingMergeUnfreezes =
@@ -63,6 +62,8 @@ pub struct ShardWorker {
     pub(super) in_flight_child_splits: BTreeSet<(GroupId, GroupId)>,
     pub(super) compact_in_flight: BTreeSet<GroupId>,
     pub(super) snap_save_in_flight: BTreeSet<GroupId>,
+    pub(super) genesis_tracker: Option<Arc<GenesisTracker>>,
+    pub(super) pending_genesis_batches: BTreeMap<BatchPersistId, Vec<GroupId>>,
     actions: Vec<MultiAction>,
     drain_buf: Vec<MultiAction>,
     wal_reports: Vec<(BatchPersistId, bool)>,
@@ -119,6 +120,8 @@ impl ShardWorker {
             in_flight_child_splits: BTreeSet::new(),
             compact_in_flight: BTreeSet::new(),
             snap_save_in_flight: BTreeSet::new(),
+            genesis_tracker: None,
+            pending_genesis_batches: BTreeMap::new(),
             actions: Vec::with_capacity(128),
             drain_buf: Vec::with_capacity(128),
             wal_reports: Vec::with_capacity(64),
@@ -127,6 +130,10 @@ impl ShardWorker {
 
     pub(super) fn set_known_groups(&mut self, groups: Arc<Mutex<BTreeSet<GroupId>>>) {
         self.known_groups = groups;
+    }
+
+    pub(super) fn set_genesis_tracker(&mut self, tracker: Arc<GenesisTracker>) {
+        self.genesis_tracker = Some(tracker);
     }
 
     pub(super) fn reserve_known_group(&self, gid: GroupId) -> bool {
@@ -267,14 +274,34 @@ impl ShardWorker {
                 }
                 let _ = reply.send(res);
             }
-            ShardEv::SplitSeedSaved { now: ts, spec, kv, meta, marker, parent_group, ok, reply } => {
-                self.handle_split_seed_saved(ts, *spec, kv, meta, marker, parent_group, ok, reply);
+            ShardEv::SplitSeedSaved {
+                now: ts,
+                spec,
+                kv,
+                meta,
+                marker,
+                parent_group,
+                fence_parent_on_err,
+                ok,
+                reply,
+            } => {
+                self.handle_split_seed_saved_with_mode(
+                    ts,
+                    *spec,
+                    kv,
+                    meta,
+                    marker,
+                    parent_group,
+                    fence_parent_on_err,
+                    ok,
+                    reply,
+                );
             }
             ShardEv::ChildSplitSeedSaved { parent, child } => {
                 self.in_flight_child_splits.remove(&(parent, child));
             }
-            ShardEv::EnsureSplitChild { child, range, members } => {
-                self.handle_ensure_split_child(now, child, range, members);
+            ShardEv::EnsureSplitChild { parent, child, range, members, seed_kv } => {
+                self.handle_ensure_split_child(now, parent, child, range, members, seed_kv);
             }
             ShardEv::SplitGroup { parent, child, split_key, members, reply } => {
                 self.handle_split_group(now, parent, child, split_key, members, reply);
@@ -323,38 +350,10 @@ impl ShardWorker {
             ShardEv::RebalanceWindows { total_budget } => self.shard.rebalance_in_flight_slots(total_budget),
             ShardEv::SnapshotPermitReady { permit } => self.serve_snapshot_with_permit(permit),
             ShardEv::SnapshotSaved { group, through, core, bytes, saved } => {
-                self.compact_in_flight.remove(&group);
-                match saved {
-                    Ok(true) if self.shard.compact_group(now, group, through, core).is_ok() => {
-                        if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
-                            self.own_snapshots.insert(group, (through.0, bytes));
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => drop(self.shard.fence_group(now, group)),
-                }
+                self.handle_snapshot_saved(now, group, through, core, bytes, saved);
             }
             ShardEv::PeerSnapshotSaved { group, through, core, kv, meta, bytes, saved } => {
-                self.snap_save_in_flight.remove(&group);
-                match saved {
-                    Ok(true) => {
-                        if self.shard.install_snapshot(now, group, through, core) == Ok(true) {
-                            self.applier.install_snapshot(group, through.0, kv, meta.clone());
-                            self.update_group_range(group, Some(meta.range.clone()));
-                            self.set_group_frozen(group, meta.frozen_for_merge.is_some());
-                            self.reconcile_snapshot_lifecycle(now, &meta);
-                            self.snap_fetches.remove(&group);
-                            if self.own_snapshots.get(&group).is_none_or(|(prev, _)| through.0 >= *prev) {
-                                self.own_snapshots.insert(group, (through.0, bytes));
-                            }
-                            if let Some(ctrl) = self.ctrl_mailboxes.get(self.shard_id.0 as usize) {
-                                ctrl.note_snapshot_installed();
-                            }
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(_) => drop(self.shard.fence_group(now, group)),
-                }
+                self.handle_peer_snapshot_saved(now, group, through, core, kv, meta, bytes, saved);
             }
         }
     }
@@ -366,16 +365,21 @@ impl ShardWorker {
             return;
         }
         let now = self.now();
-        for (bid, ok) in self.wal_reports.drain(..) {
+        let mut reports = std::mem::take(&mut self.wal_reports);
+        for (bid, ok) in reports.drain(..) {
             if ok {
                 if matches!(self.shard.handle_persisted(now, bid), Err(MultiError::OutOfOrderPersist { .. }))
                 {
                     self.shard.fence_all(now);
+                } else {
+                    self.note_genesis_batch_persisted(bid);
                 }
             } else {
+                self.pending_genesis_batches.remove(&bid);
                 let _ = self.shard.handle_storage_failed(now, bid);
             }
         }
+        self.wal_reports = reports;
     }
 
     pub(super) fn drain_wal_and_actions(&mut self) {
@@ -399,12 +403,7 @@ impl ShardWorker {
     fn handle_action(&mut self, action: MultiAction) {
         let now = self.now();
         match action {
-            MultiAction::Persist(batch) => {
-                let bid = batch.id;
-                if self.wal.submit_batch(self.shard_id, batch).is_err() {
-                    let _ = self.shard.handle_storage_failed(now, bid);
-                }
-            }
+            MultiAction::Persist(batch) => self.submit_wal_persist_batch(now, batch),
             MultiAction::SendBatch(ob) => send_outbound_batch(&self.peers, ob),
             MultiAction::Commit { group, slot, entries } => {
                 let evs = self.applier.on_commit(group, slot.0, &entries);
@@ -434,37 +433,10 @@ impl ShardWorker {
                 self.handle_absorb_dropped(now, group, id);
             }
             MultiAction::RecommendCompact { group, through, .. } => {
-                if !self.compact_in_flight.contains(&group)
-                    && !self.pending_splits.contains_key(&group)
-                    && !self.in_flight_child_splits.iter().any(|&(p, _)| p == group)
-                    && let Some((expected_through, core)) = self.shard.group_core_state(group)
-                    && expected_through == through
-                    && let Some((kv, meta)) = self.applier.snapshot_kv_and_meta(group)
-                {
-                    self.compact_in_flight.insert(group);
-                    self.io_offload.submit(IoJob::SaveCompactSnapshot {
-                        shard_id: self.shard_id.0 as usize,
-                        group,
-                        through,
-                        core,
-                        kv,
-                        meta,
-                    });
-                }
+                self.handle_recommend_compact(group, through);
             }
             MultiAction::SnapshotNeeded { group, peer, through } => {
-                let now_inst = Instant::now();
-                if self
-                    .snap_fetches
-                    .get(&group)
-                    .is_none_or(|&(_, t)| now_inst.duration_since(t) >= SNAPSHOT_COOLDOWN)
-                {
-                    self.snap_fetches.insert(group, (peer.0, now_inst));
-                    let cid =
-                        self.shard.group_wire_cluster_id(group).unwrap_or_else(|| group.to_cluster_id());
-                    self.peers
-                        .send(peer.0, PeerFrame::GroupSnapshotRequest { cluster_id: cid, slot: through.0 });
-                }
+                self.handle_snapshot_needed(group, peer.0, through);
             }
             MultiAction::GroupRetired { group, .. } => {
                 let _ = self.shard.remove_group(group);

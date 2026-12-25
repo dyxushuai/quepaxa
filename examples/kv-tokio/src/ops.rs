@@ -126,6 +126,11 @@ pub struct Applied {
     pub response: Response,
 }
 
+/// Maximum compares or operations allowed per branch (`success` or `failure`) of a `Txn`.
+pub const MAX_TXN_OPS: usize = 128;
+/// Maximum range-scan operations allowed across a `Txn`.
+pub const MAX_TXN_SCANS: usize = 16;
+
 const RANGE: u8 = 1;
 const PUT: u8 = 2;
 const DELETE: u8 = 3;
@@ -311,8 +316,11 @@ impl Reader<'_> {
             PUT => Request::Put { key: self.bytes()?, value: self.bytes()?, prev_kv: self.flag()? },
             DELETE => Request::Delete { key: self.bytes()?, end: self.bytes()?, prev_kv: self.flag()? },
             TXN if txn_allowed => {
-                let n = self.u32()?;
-                let mut compares = Vec::new();
+                let n = self.u32()? as usize;
+                if n > MAX_TXN_OPS {
+                    return None;
+                }
+                let mut compares = Vec::with_capacity(n);
                 for _ in 0..n {
                     let key = self.bytes()?;
                     let cmp = match self.u8()? {
@@ -332,10 +340,14 @@ impl Reader<'_> {
                     compares.push(Compare { key, cmp, target });
                 }
                 let mut branch = || -> Option<Vec<Request>> {
-                    let n = self.u32()?;
-                    (0..n).map(|_| self.request(false)).collect()
+                    let n = self.u32()? as usize;
+                    (n <= MAX_TXN_OPS).then(|| (0..n).map(|_| self.request(false)).collect())?
                 };
                 let (success, failure) = (branch()?, branch()?);
+                let scans = |ops: &[Request]| ops.iter().filter(|r| matches!(r, Request::Range(_))).count();
+                if scans(&success).saturating_add(scans(&failure)) > MAX_TXN_SCANS {
+                    return None;
+                }
                 Request::Txn { compares, success, failure }
             }
             SPLIT if txn_allowed => {

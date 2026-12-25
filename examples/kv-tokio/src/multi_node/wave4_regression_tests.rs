@@ -329,9 +329,16 @@ fn p1_7_peer_snapshot_reconciles_absorbed_sources_and_completed_splits() {
             slot: 0,
             range: KeyRange { start: b"m".to_vec(), end: None },
             members: vec![NodeId(0)],
+            seed_kv: Kv::default(),
         },
     );
 
+    let (tx, mut rx) = tmpsc::channel(32);
+    worker.set_io_offload(Arc::new(IoOffloader::new(
+        dir.0.clone(),
+        Arc::new(Vec::new()),
+        Arc::new(vec![tx]),
+    )));
     worker.step(ShardEv::PeerSnapshotSaved {
         group: GroupId(1),
         through: Slot(0),
@@ -341,10 +348,15 @@ fn p1_7_peer_snapshot_reconciles_absorbed_sources_and_completed_splits() {
         bytes: Bytes::from_static(b"snap"),
         saved: Ok(true),
     });
+    worker.io_offload.shutdown();
+    while let Ok(ev) = rx.try_recv() {
+        worker.step(ev);
+    }
 
     assert!(!worker.shard.contains_group(GroupId(2)), "absorbed source 2 must be retired");
     assert!(!worker.applier.contains_group(GroupId(2)));
     assert!(worker.shard.contains_group(GroupId(3)), "split child 3 must be created");
+    assert!(seed_kv_path(&dir.0, GroupId(3)).exists(), "catch-up child seed_kv.bin must be persisted");
     assert_eq!(worker.applier.group_range(GroupId(3)), Some(KeyRange { start: b"m".to_vec(), end: None }));
     wal.shutdown();
 }
@@ -384,6 +396,7 @@ fn p1_8_oversized_member_split_rejected_before_commit_and_seed_never_deleted() {
         meta: GroupMeta::default(),
         marker: None,
         parent_group: GroupId(1),
+        fence_parent_on_err: true,
         ok: true,
         reply: Some(tx2),
     });

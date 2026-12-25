@@ -10,6 +10,10 @@ mod audit_tests;
 pub mod format;
 pub(crate) mod fsutil;
 #[cfg(all(test, not(feature = "shuttle")))]
+mod p0_gc_tests;
+#[cfg(all(test, target_os = "linux", feature = "io-uring", not(feature = "shuttle")))]
+mod p1_uring_tests;
+#[cfg(all(test, not(feature = "shuttle")))]
 mod prop_tests;
 pub(crate) mod recovery;
 #[cfg(all(test, not(feature = "shuttle")))]

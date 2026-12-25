@@ -30,6 +30,8 @@ mod multi_node;
 mod multi_turmoil_tests;
 mod node;
 mod ops;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod p1_hardening_tests;
 mod pb;
 mod peer_io;
 mod persist;
@@ -74,7 +76,9 @@ async fn main() {
         }
         Err(e) => exit_err(2, e),
     };
-    let mut cfg = config(&args);
+    let cfg = config(&args);
+    let max_batch_bytes = cfg.max_batch_bytes;
+    let mut cfg = cfg;
     let admit = args.admission_bytes.unwrap_or_else(|| node::admission_bytes(&cfg));
     let min_cache =
         u64::from(cfg.max_batch_bytes).saturating_mul(u64::from(cfg.max_in_flight_slots).saturating_mul(2));
@@ -158,7 +162,11 @@ async fn main() {
             let (endpoint, client_cfg) =
                 peer_io::quic::bind_endpoint(listen, &tls).unwrap_or_else(|e| exit_err(1, e));
             let peers = peer_io::quic::quic_peers(args.id, &endpoint, &client_cfg, &tls, all_addrs);
-            peer_io::quic::spawn_quic_inbound_sink(endpoint, PeerSink(events.clone()));
+            peer_io::quic::spawn_quic_inbound_sink_with_peers(
+                endpoint,
+                PeerSink(events.clone()),
+                configured_peers,
+            );
             peers
         }
     };
@@ -185,15 +193,12 @@ async fn main() {
     eprintln!("kv-tokio {}: peers on {listen} ({:?}), clients on {}", args.id, args.transport, args.client);
     let shutdown_events = events.clone();
     if let Some(addr) = args.etcd {
-        let service = grpc::KvServer::new(grpc::EtcdKv::new(events.clone(), cluster_id, args.id));
+        let service = grpc::KvServer::new(grpc::EtcdKv::new(events.clone(), cluster_id, args.id))
+            .max_decoding_message_size(grpc_max_decoding_message_size(max_batch_bytes));
         let mut grpc_shutdown = shutdown_rx.clone();
         eprintln!("kv-tokio {}: etcd v3 KV API on {addr}", args.id);
         tokio::spawn(async move {
-            if let Err(e) = tonic::transport::Server::builder()
-                .tcp_nodelay(true)
-                .initial_connection_window_size(Some(64 * 1024 * 1024))
-                .initial_stream_window_size(Some(8 * 1024 * 1024))
-                .concurrency_limit_per_connection(256)
+            if let Err(e) = grpc_server_builder()
                 .add_service(service)
                 .serve_with_shutdown(addr, async move { grpc_shutdown.wait().await })
                 .await
@@ -206,4 +211,20 @@ async fn main() {
     serve_line_listeners(client_listener, admin_listener, events, args.admin_token, shutdown_rx).await;
     let _ = shutdown_events.send(node::Ev::Shutdown).await;
     let _ = node_thread.join();
+}
+
+pub(crate) fn grpc_max_decoding_message_size(max_batch_bytes: u32) -> usize {
+    (max_batch_bytes as usize).saturating_add(256 * 1024).clamp(1 << 20, 16 << 20)
+}
+
+pub(crate) fn grpc_server_builder() -> tonic::transport::Server {
+    tonic::transport::Server::builder()
+        .tcp_nodelay(true)
+        .initial_connection_window_size(Some(64 * 1024 * 1024))
+        .initial_stream_window_size(Some(8 * 1024 * 1024))
+        .concurrency_limit_per_connection(256)
+        .timeout(std::time::Duration::from_secs(30))
+        .max_concurrent_streams(Some(256))
+        .http2_keepalive_interval(Some(std::time::Duration::from_secs(30)))
+        .http2_keepalive_timeout(Some(std::time::Duration::from_secs(10)))
 }

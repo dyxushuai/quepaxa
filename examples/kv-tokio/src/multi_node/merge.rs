@@ -9,6 +9,7 @@ use quepaxa_multi::{GroupId, MultiError, ShardId, shard_for_group};
 use tokio::sync::oneshot;
 
 use super::ShardEv;
+use super::io_offload::IoJob;
 use super::worker::ShardWorker;
 use crate::multi_apply::KeyRange;
 use crate::ops::Request;
@@ -67,7 +68,28 @@ impl ShardWorker {
         if let Some(map) = &self.frozen_groups {
             map.lock().expect("frozen groups lock poisoned").contains(&group)
         } else {
-            self.applier.frozen_merge_target(group).is_some()
+            self.pending_merge_freezes.contains_key(&group)
+                || self.applier.frozen_merge_target(group).is_some()
+        }
+    }
+
+    fn try_reserve_pending_freeze(&self, source: GroupId, target: GroupId) -> bool {
+        if let Some(map) = &self.frozen_groups {
+            let mut g = map.lock().expect("frozen groups lock poisoned");
+            if g.contains(&target) {
+                return false;
+            }
+            g.insert(source);
+            true
+        } else {
+            !self.pending_merge_freezes.contains_key(&target)
+                && self.applier.frozen_merge_target(target).is_none()
+        }
+    }
+
+    pub(super) fn release_pending_freeze(&self, group: GroupId) {
+        if self.applier.frozen_merge_info(group).is_none() {
+            self.set_group_frozen(group, false);
         }
     }
 
@@ -104,6 +126,10 @@ impl ShardWorker {
             let _ = reply.send(Err(MultiError::UnknownGroup(source)));
             return;
         }
+        if let Some((frozen_target, attempt)) = self.applier.frozen_merge_info(source) {
+            self.start_merge_drain_after_freeze(now, source, frozen_target, attempt, target, reply);
+            return;
+        }
         let Some(target_range) = self.lookup_group_range(target) else {
             let _ = reply.send(Err(MultiError::UnknownGroup(target)));
             return;
@@ -119,8 +145,8 @@ impl ShardWorker {
             ))));
             return;
         }
-        if let Some((frozen_target, attempt)) = self.applier.frozen_merge_info(source) {
-            self.start_merge_drain_after_freeze(now, source, frozen_target, attempt, target, reply);
+        if !self.try_reserve_pending_freeze(source, target) {
+            let _ = reply.send(Err(MultiError::GroupMerging(target)));
             return;
         }
         let payload = Bytes::from(
@@ -133,8 +159,22 @@ impl ShardWorker {
         );
         match self.shard.propose(now, source, payload) {
             Ok(id) => drop(self.pending_merge_freezes.insert(source, (id, target, reply))),
-            Err(e) => drop(reply.send(Err(e))),
+            Err(e) => {
+                self.release_pending_freeze(source);
+                let _ = reply.send(Err(e));
+            }
         }
+    }
+
+    fn abort_merge_with_reply(
+        &mut self,
+        now: Timestamp,
+        source: GroupId,
+        err: MultiError,
+        reply: oneshot::Sender<Result<(), MultiError>>,
+    ) {
+        self.pending_merges.insert(source, reply);
+        self.abort_merge(now, source, err);
     }
 
     pub(super) fn start_merge_drain_after_freeze(
@@ -147,15 +187,28 @@ impl ShardWorker {
         reply: oneshot::Sender<Result<(), MultiError>>,
     ) {
         if frozen_target != requested_target {
-            let _ = reply.send(Err(MultiError::LifecycleConflict(source)));
+            self.abort_merge_with_reply(now, source, MultiError::LifecycleConflict(source), reply);
+            return;
+        }
+        let Some(target_range) = self.lookup_group_range(requested_target) else {
+            self.abort_merge_with_reply(now, source, MultiError::UnknownGroup(requested_target), reply);
+            return;
+        };
+        if self.is_group_frozen(requested_target) {
+            self.abort_merge_with_reply(now, source, MultiError::GroupMerging(requested_target), reply);
+            return;
+        }
+        let source_range = self.applier.group_range(source).unwrap_or_default();
+        if !source_range.is_adjacent_to(&target_range) {
+            let err = MultiError::Replica(quepaxa::Error::OutOfRange(
+                "merge source and target ranges are not adjacent",
+            ));
+            self.abort_merge_with_reply(now, source, err, reply);
             return;
         }
         match self.shard.begin_merge_drain(now, source, requested_target) {
             Ok(()) => drop(self.pending_merges.insert(source, reply)),
-            Err(e) => {
-                self.pending_merges.insert(source, reply);
-                self.abort_merge(now, source, e);
-            }
+            Err(e) => self.abort_merge_with_reply(now, source, e, reply),
         }
     }
 
@@ -166,7 +219,10 @@ impl ShardWorker {
                 Some((frozen, attempt)) => {
                     self.start_merge_drain_after_freeze(now, group, frozen, attempt, target, reply);
                 }
-                None => drop(reply.send(Err(MultiError::InvalidLifecycleState(group)))),
+                None => {
+                    self.release_pending_freeze(group);
+                    let _ = reply.send(Err(MultiError::InvalidLifecycleState(group)));
+                }
             }
         }
     }
@@ -178,6 +234,7 @@ impl ShardWorker {
             .is_some_and(|(fid, _, _)| *fid == id || reason == DropReason::Fenced)
         {
             let (_, _, reply) = self.pending_merge_freezes.remove(&group).expect("checked present");
+            self.release_pending_freeze(group);
             let err = if reason == DropReason::Fenced {
                 MultiError::Fenced
             } else {
@@ -218,9 +275,18 @@ impl ShardWorker {
         let freeze_reply = self.pending_merge_freezes.remove(&source).map(|(_, _, r)| r);
         let merge_reply = self.pending_merges.remove(&source);
         let abort_reply = self.pending_merge_aborts.remove(&source).and_then(|(_, r)| r);
+        self.insert_known_group(source);
         let had_group = self.shard.contains_group(source) || self.applier.contains_group(source);
         let res = if !had_group {
-            Ok(())
+            self.set_group_frozen(source, false);
+            self.shard.tombstone_group(source);
+            if self.wal.mark_group_removed(source).is_err() {
+                self.shard.fence_all(now);
+                Err(MultiError::Fenced)
+            } else {
+                self.io_offload.submit(IoJob::RemoveGroupFiles { group: source });
+                Ok(())
+            }
         } else {
             let mut r = if merge_reply.is_some() {
                 match self.shard.complete_merge_remove(source) {
@@ -411,6 +477,19 @@ impl ShardWorker {
         }
         if let Some(reply) = reply {
             let _ = reply.send(res);
+        }
+    }
+}
+
+impl Drop for ShardWorker {
+    fn drop(&mut self) {
+        if let Some(map) = &self.frozen_groups {
+            let mut g = map.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &group in self.pending_merge_freezes.keys() {
+                if self.applier.frozen_merge_info(group).is_none() {
+                    g.remove(&group);
+                }
+            }
         }
     }
 }

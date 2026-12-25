@@ -304,6 +304,23 @@ impl Node {
                     Err(e) => eprintln!("kv-tokio: cannot save snapshot ({e}); not compacting"),
                 }
             }
+            Ev::PeerSnapshotSaved { through, core, kv, bytes, saved } => {
+                self.snapshots.finish_peer_save();
+                match saved {
+                    Ok(true) if self.replica.install_snapshot(now, Slot(through), core) == Ok(true) => {
+                        self.to_apply.push(Job::Install(kv));
+                        self.applied = through + 1;
+                        self.snapshots.mark_installed(through);
+                        self.snapshots.record_saved_if_newest(through, bytes);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        eprintln!("kv-tokio: cannot save the received snapshot ({e}); fencing this replica");
+                        let _ = self.persist.fence_last_id();
+                        self.replica.fence();
+                    }
+                }
+            }
         }
         self.drain();
     }
@@ -394,27 +411,16 @@ impl Node {
         }
     }
 
-    /// Adopts a peer's snapshot. The replica validates it first (its checkpoint persist is
-    /// only queued); the application snapshot is then saved, and only if that succeeds may
-    /// the checkpoint compact the log.
+    /// Validates a peer snapshot without mutating state and offloads its durable write.
     fn install(&mut self, bytes: Bytes) {
-        let Some(snap) = decode_snapshot(&bytes) else { return };
-        let now = self.now();
-        let through = snap.through;
-        if self.replica.install_snapshot(now, Slot(through), snap.core) != Ok(true) {
+        if self.snapshots.is_peer_saving() {
             return;
         }
-        // Adopt the state before draining: commits after `through` apply on top of it.
-        self.to_apply.push(Job::Install(snap.kv));
-        self.applied = through + 1;
-        self.snapshots.mark_installed(through);
-        self.drain();
-        if let Err(e) = self.snapshots.save_installed(through, bytes) {
-            eprintln!("kv-tokio: cannot save the received snapshot ({e}); fencing this replica");
-            if let Some(_last) = self.persist.fence_last_id() {
-                let _ = self.replica.handle(now, Input::StorageFailed);
-            }
+        let Some(snap) = decode_snapshot(&bytes) else { return };
+        if self.replica.can_install_snapshot(Slot(snap.through), &snap.core) != Ok(true) {
+            return;
         }
+        self.snapshots.begin_peer_save(snap, bytes, self.events.clone());
     }
 
     /// Takes every pending action; persists wait for `persist.flush()`.
@@ -482,6 +488,8 @@ impl Node {
 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod incarnation_tests;
+#[cfg(all(test, not(feature = "shuttle")))]
+mod p0_install_tests;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 #[cfg(all(test, not(feature = "shuttle")))]

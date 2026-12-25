@@ -2,6 +2,8 @@
 //! streams (`Control`, `Consensus`, `Bulk`, `Snapshot`), zero-copy `write_chunks`, and
 //! bounded `BytesMut` slab reading.
 
+mod inbound;
+
 use std::io;
 use std::marker::PhantomData;
 use std::net::SocketAddr;
@@ -10,11 +12,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
+use quinn::{ClientConfig, Connection, Endpoint, SendStream, ServerConfig, TransportConfig};
 use rustls::pki_types::CertificateDer;
+use tokio::sync::Mutex;
 #[cfg(all(test, not(feature = "shuttle")))]
 use tokio::sync::mpsc as tmpsc;
-use tokio::sync::{Mutex, Semaphore};
+
+#[cfg(all(test, not(feature = "shuttle")))]
+pub(crate) use inbound::{MAX_QUIC_UNI_STREAMS_PER_CONN, QuicInboundPolicy, spawn_quic_inbound_with_policy};
 
 #[cfg(all(test, not(feature = "shuttle")))]
 use super::PriorityRx;
@@ -22,8 +27,8 @@ use super::lane::{Lane, LaneStream, run_bulk_lane, run_frame_lane, spawn_peer_li
 use super::router::InboundSink;
 use super::tls::{TlsConfig, peer_certs_match_node_id, tls_server_name};
 use super::{
-    DialMode, FramePacing, FrameSlab, MAX_INBOUND_PEER_CONNS, PEER_IDLE_READ_TIMEOUT, PEER_PRE_AUTH_TIMEOUT,
-    PeerFrame, Peers, Prefaced, QXTP_LEN, STALL, StreamRole, Unprefaced, decode_preface, encode_preface,
+    DialMode, FramePacing, PeerFrame, Peers, Prefaced, QXTP_LEN, STALL, StreamRole, Unprefaced,
+    encode_preface,
 };
 
 fn transport_config(is_client: bool) -> TransportConfig {
@@ -69,7 +74,7 @@ struct PeerConn {
 }
 
 #[cfg(all(test, not(feature = "shuttle")))]
-pub(super) async fn test_run_quic_lane(
+pub(crate) async fn test_run_quic_lane(
     endpoint: &Endpoint,
     client_cfg: &ClientConfig,
     tls: &TlsConfig,
@@ -156,7 +161,7 @@ struct QuicRoleWriter<S = Unprefaced> {
 
 impl QuicRoleWriter<Unprefaced> {
     async fn open(conn: &Connection, role: StreamRole) -> Option<Self> {
-        let stream = conn.open_uni().await.ok()?;
+        let stream = tokio::time::timeout(STALL, conn.open_uni()).await.ok()?.ok()?;
         Some(Self { stream, role, _state: PhantomData })
     }
 
@@ -299,47 +304,23 @@ pub fn quic_peers(
     peers
 }
 
-async fn handle_uni_stream<S: InboundSink>(conn: Connection, mut recv: RecvStream, sink: Arc<S>) {
-    let mut hdr = [0u8; QXTP_LEN + 4];
-    let Ok(Ok(_)) = tokio::time::timeout(PEER_PRE_AUTH_TIMEOUT, recv.read_exact(&mut hdr)).await else {
-        return;
-    };
-    let preface: &[u8; QXTP_LEN] = hdr[..QXTP_LEN].try_into().expect("8 bytes");
-    let Ok(role) = decode_preface(preface) else {
-        conn.close(0u32.into(), b"invalid QXTP preface");
-        return;
-    };
-    if !role.is_quic() {
-        conn.close(0u32.into(), b"unexpected QXTP stream role");
-        return;
-    }
-    let from = u32::from_le_bytes(hdr[QXTP_LEN..].try_into().expect("4 bytes"));
-    let certs = conn.peer_identity().and_then(|id| id.downcast::<Vec<CertificateDer<'static>>>().ok());
-    if !peer_certs_match_node_id(certs.as_deref().map(|v| &**v), from) {
-        conn.close(0u32.into(), b"peer cert SAN URI mismatch");
-        return;
-    }
-    FrameSlab::new().read_frames_into(&mut recv, from, &*sink, PEER_IDLE_READ_TIMEOUT).await;
+/// Accepts incoming QUIC peer connections and unidirectional streams into `sink` with pre-auth
+/// admission control and dedicated slot reservation for `configured_peers` (KV-H6).
+pub fn spawn_quic_inbound_sink_with_peers<S: InboundSink>(
+    endpoint: Endpoint,
+    sink: S,
+    configured_peers: impl IntoIterator<Item = u32>,
+) {
+    inbound::spawn_quic_inbound_with_policy(
+        endpoint,
+        sink,
+        configured_peers,
+        inbound::QuicInboundPolicy::default(),
+    );
 }
 
 /// Accepts incoming QUIC peer connections and unidirectional streams into `sink` (K7, K15).
+#[cfg(all(test, not(feature = "shuttle")))]
 pub fn spawn_quic_inbound_sink<S: InboundSink>(endpoint: Endpoint, sink: S) {
-    let sink = Arc::new(sink);
-    let conn_cap = Arc::new(Semaphore::new(MAX_INBOUND_PEER_CONNS));
-    tokio::spawn(async move {
-        while let Some(incoming) = endpoint.accept().await {
-            let Ok(permit) = conn_cap.clone().try_acquire_owned() else {
-                incoming.refuse();
-                continue;
-            };
-            let sink = Arc::clone(&sink);
-            tokio::spawn(async move {
-                let _permit = permit;
-                let Ok(conn) = incoming.await else { return };
-                while let Ok(recv) = conn.accept_uni().await {
-                    tokio::spawn(handle_uni_stream(conn.clone(), recv, Arc::clone(&sink)));
-                }
-            });
-        }
-    });
+    spawn_quic_inbound_sink_with_peers(endpoint, sink, []);
 }

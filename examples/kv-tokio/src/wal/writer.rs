@@ -313,7 +313,6 @@ impl<B: WalBackend> WalWriter<B> {
             if !pinned.is_empty() {
                 if !should_relocate_pinned(
                     &self.segments,
-                    &self.group_pins,
                     &self.group_live_bytes,
                     &pinned,
                     self.cfg.segment_size,

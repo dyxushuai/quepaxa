@@ -156,37 +156,31 @@ proptest! {
         }
     }
 
-    /// `should_relocate_pinned` returns `false` whenever relocating `pinned` would write at least
-    /// as many segments as could be reclaimed before the next pin or head.
+    /// `should_relocate_pinned` returns `true` when `pinned_bytes < 3/4 * segment_size` or when
+    /// relocated segments are strictly fewer than `reclaimable_to_head`, and `false` otherwise
+    /// (preventing net-zero relocation churn without deadlocking on neighboring-segment pins).
     #[test]
     fn should_relocate_pinned_prevents_net_zero_relocation_churn(
         n_segs in 2usize..=16,
-        pinned_bytes in 64 * 1024u64..=1024 * 1024,
-        other_pin_offset in 1usize..=16,
+        pinned_bytes in 1024u64..=1024 * 1024,
+        _other_pin_offset in 1usize..=16,
     ) {
         let seg_size = 64 * 1024u64;
         let segments: VecDeque<u64> = (1..=(n_segs as u64)).collect();
         let head_seq = n_segs as u64;
-        let mut group_pins = BTreeMap::new();
-        group_pins.insert(GroupId(1), 1);
         let mut group_live_bytes = BTreeMap::new();
         group_live_bytes.insert(GroupId(1), pinned_bytes);
-        if other_pin_offset < n_segs {
-            group_pins.insert(GroupId(2), (other_pin_offset as u64) + 1);
-            group_live_bytes.insert(GroupId(2), 1024);
-        }
         let pinned = BTreeSet::from([GroupId(1)]);
         let decision = should_relocate_pinned(
             &segments,
-            &group_pins,
             &group_live_bytes,
             &pinned,
             seg_size,
             head_seq,
         );
-        let max_reloc = seg_size / 2;
-        let reloc_segs = pinned_bytes.div_ceil(max_reloc) as usize;
-        let reclaimable = other_pin_offset.min(n_segs - 1);
-        prop_assert_eq!(decision, reloc_segs < reclaimable);
+        let reloc_segs = pinned_bytes.div_ceil(seg_size) as usize;
+        let reclaimable_to_head = n_segs - 1;
+        let expected = pinned_bytes < seg_size.saturating_mul(3) / 4 || reloc_segs < reclaimable_to_head;
+        prop_assert_eq!(decision, expected);
     }
 }

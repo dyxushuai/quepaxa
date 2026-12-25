@@ -4,10 +4,13 @@
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use tokio::sync::mpsc as tmpsc;
 
+use super::inbox::Ev;
 use crate::apply::Job;
 use crate::peer_io::{MAX_FRAME, PeerFrame, Peers, SNAPSHOT_CHUNK_BYTES, SnapshotReassembler};
-use crate::storage::SnapshotWriter;
+use crate::storage::{Snapshot, SnapshotWriter};
+use crate::sync::thread;
 
 /// Minimum interval between snapshot requests so repeated `Action::SnapshotNeeded` events
 /// from multiple peers do not flip the expected sender mid-transfer.
@@ -31,6 +34,7 @@ pub struct Snapshots {
     own: Option<(u64, Bytes)>,
     incoming: Option<SnapshotReassembler>,
     save: SnapshotSave,
+    peer_save: Option<thread::JoinHandle<()>>,
     fetch: SnapshotFetch,
     every: u64,
     last: u64,
@@ -43,6 +47,7 @@ impl Snapshots {
             own: None,
             incoming: None,
             save: SnapshotSave::Idle,
+            peer_save: None,
             fetch: SnapshotFetch::Idle,
             every,
             last: 0,
@@ -94,11 +99,28 @@ impl Snapshots {
         SnapshotReassembler::accept_chunk(&mut self.incoming, through, offset, total_len, data)
     }
 
-    pub fn save_installed(&mut self, through: u64, bytes: Bytes) -> Result<(), std::io::Error> {
-        if self.writer.save(through, &bytes)? {
-            self.own = Some((through, bytes));
+    pub fn is_peer_saving(&self) -> bool {
+        self.peer_save.is_some()
+    }
+
+    pub fn begin_peer_save(&mut self, snap: Snapshot, bytes: Bytes, events: tmpsc::Sender<Ev>) {
+        if self.peer_save.is_some() {
+            return;
         }
-        Ok(())
+        let writer = self.writer.clone();
+        let through = snap.through;
+        let core = snap.core;
+        let kv = snap.kv;
+        self.peer_save = Some(thread::spawn(move || {
+            let saved = writer.save(through, &bytes).map_err(|e| e.to_string());
+            let _ = events.blocking_send(Ev::PeerSnapshotSaved { through, core, kv, bytes, saved });
+        }));
+    }
+
+    pub fn finish_peer_save(&mut self) {
+        if let Some(handle) = self.peer_save.take() {
+            let _ = handle.join();
+        }
     }
 
     pub fn finish_save(&mut self) {
@@ -136,6 +158,12 @@ impl Snapshots {
     #[cfg(all(test, not(feature = "shuttle")))]
     pub fn own_through(&self) -> Option<u64> {
         self.own.as_ref().map(|(t, _)| *t)
+    }
+}
+
+impl Drop for Snapshots {
+    fn drop(&mut self) {
+        self.finish_peer_save();
     }
 }
 
