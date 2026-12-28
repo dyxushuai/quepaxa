@@ -13,6 +13,8 @@ Repository automation scripts for running the PR fast-lane verification suite, m
 - `scripts/check.sh release X.Y.Z` `[check.sh:release]`, `[check.sh:version_of]`: Verifies `origin/main` `Cargo.toml` version matches `X.Y.Z`, pushes `origin/main` to `refs/heads/release/X.Y.Z`, and dispatches `ci.yml` and `nightly.yml` workflows via `gh`.
 - `scripts/check.sh tag X.Y.Z` `[check.sh:tag]`, `[check.sh:run_of]`: Checks that `ci.yml` and `nightly.yml` `workflow_dispatch` runs on `release/X.Y.Z` both report `success` on `origin/release/X.Y.Z`, then creates and pushes annotated tag `vX.Y.Z`.
 - `scripts/heavy <command> [args...]` `[heavy:flock]`: Runs a heavy command under an exclusive `flock` lock.
+- `scripts/build_llms_txt.py [--write|--check]` `[build_llms_txt.py:main]`: Builds `llms-full.txt`, `site/llms.txt`, and `site/llms-full.txt`, and validates `llms.txt`, Markdown local links, `CITATION.cff`, `codemeta.json`, `site/index.html` metadata and JSON-LD, `site/sitemap.xml`, `site/robots.txt`, `1280x640` PNG social previews, sync status, and ASCII dash hygiene.
+- `scripts/verify_content.py` / `scripts/test_verify_content.py`: Enforces content-placement contracts (`PLACE-01`, `PLACE-02`, `META-01`, `INV-01`) and version sync (`VER-01`) across `Cargo.toml`, `CITATION.cff`, `codemeta.json`, `README.md`, and `site/index.html`, with regression fixtures.
 
 ## Invariants
 - `[check.sh:set]` / `[heavy:set]`: Both scripts enforce `set -euo pipefail`.

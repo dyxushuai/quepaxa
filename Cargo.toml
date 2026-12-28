@@ -8,6 +8,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dyxushuai/quepaxa"
+homepage = "https://dyxushuai.github.io/quepaxa/"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

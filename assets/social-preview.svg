@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="quepaxa: 1-RTT QuePaxa consensus in Rust">
+  <rect width="1280" height="640" fill="#ffffff"/>
+  <rect x="0" y="0" width="1280" height="8" fill="#0f766e"/>
+
+  <text x="88" y="138" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="84" font-weight="700" fill="#0f172a" letter-spacing="-3.5">quepaxa<tspan fill="#0f766e">.</tspan></text>
+  <text x="88" y="196" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="27" font-weight="400" fill="#475569">1-RTT QuePaxa consensus in Rust. Sans-IO, no_std, C ABI 2.0.</text>
+  <text x="88" y="234" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="27" font-weight="400" fill="#475569">Zero election stalls. TLAPS and Verus verified.</text>
+
+  <line x1="88" y1="286" x2="1192" y2="286" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <rect x="88" y="328" width="1104" height="232" rx="12" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <text x="128" y="388" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="600" fill="#0f172a">LAN 50k PUT/s p50</text>
+  <rect x="372" y="366" width="8" height="14" rx="2" fill="#0f766e"/>
+  <rect x="372" y="386" width="540" height="14" rx="2" fill="#94a3b8"/>
+  <text x="932" y="394" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" font-weight="600" fill="#0f172a">6.3 vs 1,813 ms</text>
+
+  <text x="128" y="458" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="600" fill="#0f172a">Leader SIGKILL gap</text>
+  <rect x="372" y="436" width="55" height="14" rx="2" fill="#0f766e"/>
+  <rect x="372" y="456" width="540" height="14" rx="2" fill="#94a3b8"/>
+  <text x="932" y="464" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" font-weight="600" fill="#0f172a">53 vs 519 ms (0 err)</text>
+
+  <text x="128" y="528" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="21" font-weight="600" fill="#0f172a">200ms SIGSTOP p99</text>
+  <rect x="372" y="506" width="61" height="14" rx="2" fill="#0f766e"/>
+  <rect x="372" y="526" width="540" height="14" rx="2" fill="#94a3b8"/>
+  <text x="932" y="534" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="19" font-weight="600" fill="#0f172a">22.7 vs 201.9 ms</text>
+
+  <rect x="910" y="100" width="12" height="12" rx="2" fill="#0f766e"/>
+  <text x="930" y="113" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="500" fill="#475569">quepaxa</text>
+  <rect x="1032" y="100" width="12" height="12" rx="2" fill="#94a3b8"/>
+  <text x="1052" y="113" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="18" font-weight="500" fill="#475569">OpenRaft 0.10.1</text>
+</svg>
