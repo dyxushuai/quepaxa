@@ -19,8 +19,8 @@ jobs:
         include:
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, zig: true }
           - { os: ubuntu-24.04, target: aarch64-unknown-linux-gnu, zig: true }
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: macos-15, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: aarch64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-apple-darwin }
           - { os: windows-2025, target: x86_64-pc-windows-msvc }
           - { os: windows-2025, target: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
@@ -34,12 +34,20 @@ jobs:
         with:
           tool: cargo-zigbuild
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: matrix.zig
+        if: matrix.zig || endsWith(matrix.target, '-apple-darwin')
+        with:
+          version: ${{ endsWith(matrix.target, '-apple-darwin') && '0.15.2' || 'latest' }}
+      - name: Install Mach-O inspection tools
+        if: endsWith(matrix.target, '-apple-darwin')
+        run: sudo apt-get update -qq && sudo apt-get install -y llvm
       - name: Build (Linux artifacts require only glibc 2.28)
         shell: bash
         run: |
+          target="${{ matrix.target }}"
           if [ "${{ matrix.zig }}" = true ]; then
             cargo zigbuild --release -p quepaxa-ffi --target ${{ matrix.target }}.2.28
+          elif [[ "$target" == *-apple-darwin ]]; then
+            scripts/build-darwin.sh "$target"
           else
             cargo build --release -p quepaxa-ffi --target ${{ matrix.target }}
           fi
@@ -99,7 +107,7 @@ jobs:
           ver="${ver//\//-}"
           name="quepaxa-ffi-${ver}-android"
           mkdir -p "$name/include"
-          cp -r jniLibs "$name/"
+          cp -R jniLibs "$name/"
           cp crates/quepaxa-ffi/include/quepaxa.h "$name/include/"
           cp LICENSE-MIT LICENSE-APACHE README.md "$name/"
           tar czf "$name.tar.gz" "$name"
@@ -109,28 +117,65 @@ jobs:
           path: "*.tar.gz"
 
   ios:
-    runs-on: macos-15
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
         with:
           targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
-      - name: Build and assemble an XCFramework
+      - name: Build iOS device and simulator archives
         run: |
           for t in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
-            cargo build --release -p quepaxa-ffi --target $t
+            cargo rustc --locked --release -p quepaxa-ffi --lib --crate-type staticlib --target "$t"
           done
-          mkdir -p sim headers
-          lipo -create target/aarch64-apple-ios-sim/release/libquepaxa_ffi.a \
-                       target/x86_64-apple-ios/release/libquepaxa_ffi.a -output sim/libquepaxa_ffi.a
+          mkdir headers sim
           cp crates/quepaxa-ffi/include/quepaxa.h headers/
+      - name: Assemble QuePaxa with Apple xcodebuild
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          enable-network: "false"
+          toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+          toolchain-extras-asset: ""
+          command: |
+            set -eu
+            cd /work/workspace
+            xcodebuild -version
+            xcodebuild -showsdks
+            xcrun lipo -create target/aarch64-apple-ios-sim/release/libquepaxa_ffi.a \
+              target/x86_64-apple-ios/release/libquepaxa_ffi.a -output sim/libquepaxa_ffi.a
+            xcodebuild -create-xcframework \
+              -library target/aarch64-apple-ios/release/libquepaxa_ffi.a -headers headers \
+              -library sim/libquepaxa_ffi.a -headers headers -output QuePaxa.xcframework
+      - name: Verify architectures, libraries and headers
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+
+          root = Path("QuePaxa.xcframework")
+          libs = plistlib.loads((root / "Info.plist").read_bytes())["AvailableLibraries"]
+          expected = {"": ["arm64"], "simulator": ["arm64", "x86_64"]}
+          for lib in libs:
+              assert lib["SupportedPlatform"] == "ios"
+              variant = lib.get("SupportedPlatformVariant", "")
+              assert sorted(lib["SupportedArchitectures"]) == expected.pop(variant)
+              folder = root / lib["LibraryIdentifier"]
+              source = Path("sim" if variant else "target/aarch64-apple-ios/release")
+              assert (folder / lib["LibraryPath"]).read_bytes() == (source / "libquepaxa_ffi.a").read_bytes()
+              header = folder / lib["HeadersPath"] / "quepaxa.h"
+              assert header.read_bytes() == Path("headers/quepaxa.h").read_bytes()
+              print(lib["LibraryIdentifier"], "verified")
+          assert not expected
+          PY
+      - name: Package iOS
+        run: |
           ver="${GITHUB_REF_NAME#v}"
-          ver="${ver//\//-}"
-          name="quepaxa-ffi-${ver}-ios"
-          xcodebuild -create-xcframework \
-            -library target/aarch64-apple-ios/release/libquepaxa_ffi.a -headers headers \
-            -library sim/libquepaxa_ffi.a -headers headers \
-            -output "$name/QuePaxa.xcframework"
+          name="quepaxa-ffi-${ver//\//-}-ios"
+          mkdir "$name"
+          mv QuePaxa.xcframework "$name/"
           cp LICENSE-MIT LICENSE-APACHE README.md "$name/"
           zip -qr "$name.zip" "$name"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -190,7 +235,7 @@ jobs:
           merge-multiple: true
       - name: Generate SHA256SUMS
         run: |
-          (cd dist && sha256sum * > SHA256SUMS)
+          (cd dist && sha256sum -- * > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Attest build provenance
         uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
