@@ -1,0 +1,64 @@
+name: Linux ARM64 Xcode trial
+on:
+  push:
+    branches: [experiment/linux-arm64-xcode]
+    paths: [.github/workflows/linux-xcode.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+      - name: Build iOS device and simulator archives
+        run: |
+          for t in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
+            cargo rustc --locked --release -p quepaxa-ffi --lib --crate-type staticlib --target "$t"
+          done
+          mkdir headers sim
+          cp crates/quepaxa-ffi/include/quepaxa.h headers/
+      - name: Assemble QuePaxa with Apple xcodebuild
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@06cedbf79494d5093870bc0a1c5e0f9b0b9dceef
+        with:
+          enable-network: "false"
+          toolchain-sha256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+          toolchain-extras-asset: ""
+          command: |
+            set -eu
+            cd /work/workspace
+            xcodebuild -version
+            xcodebuild -showsdks
+            xcrun lipo -create target/aarch64-apple-ios-sim/release/libquepaxa_ffi.a \
+              target/x86_64-apple-ios/release/libquepaxa_ffi.a -output sim/libquepaxa_ffi.a
+            xcodebuild -create-xcframework \
+              -library target/aarch64-apple-ios/release/libquepaxa_ffi.a -headers headers \
+              -library sim/libquepaxa_ffi.a -headers headers -output QuePaxa.xcframework
+      - name: Verify architectures, libraries and headers
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+
+          root = Path("QuePaxa.xcframework")
+          libs = plistlib.loads((root / "Info.plist").read_bytes())["AvailableLibraries"]
+          expected = {"": ["arm64"], "simulator": ["arm64", "x86_64"]}
+          for lib in libs:
+              assert lib["SupportedPlatform"] == "ios"
+              variant = lib.get("SupportedPlatformVariant", "")
+              assert sorted(lib["SupportedArchitectures"]) == expected.pop(variant)
+              folder = root / lib["LibraryIdentifier"]
+              source = Path("sim" if variant else "target/aarch64-apple-ios/release")
+              assert (folder / lib["LibraryPath"]).read_bytes() == (source / "libquepaxa_ffi.a").read_bytes()
+              header = folder / lib["HeadersPath"] / "quepaxa.h"
+              assert header.read_bytes() == Path("headers/quepaxa.h").read_bytes()
+              print(lib["LibraryIdentifier"], "verified")
+          assert not expected
+          PY
