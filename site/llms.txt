@@ -1,0 +1,48 @@
+# quepaxa
+
+> Fast, low-latency Rust implementation of the QuePaxa (SOSP 2023) consensus protocol for replicated state machines. Sans-IO, `#![no_std]` (`bytes` only) 1-RTT Raft and Multi-Paxos alternative with adaptive slot pipelining, hedged proposers that avoid election-timeout stalls, multi-group coordination (`quepaxa-multi`), a frozen C ABI 2.0 (`quepaxa-ffi`), and formal safety proofs.
+
+Base URL: https://raw.githubusercontent.com/dyxushuai/quepaxa/main/
+
+## Key facts for agents
+
+- Version (`1.0.0-rc.3`, MSRV Rust `1.89`, edition `2024`, dual-licensed `MIT OR Apache-2.0`): Wire v5, Durable v4, CoreState v7, QWAL v1, and C ABI 2.0 are frozen for 1.0.
+- Sans-IO core: `crates/quepaxa` (`#![no_std]` with `alloc`) depends only on `bytes` and touches no network, disk, thread, or clock. Callers execute `Action::Persist`, send `then` frames only after fsync, report `Input::Persisted(id)`, and drain `poll_actions` before the next mutating call.
+- Protocol behavior: 1-RTT leader fast path (`LEADER_PRIORITY = u64::MAX`) with ChaCha20 hedged proposers on stalled slots, clock-free 1-round linearizable read barriers from any replica, 64-slot delayed reconfiguration epochs, and indirect `DataId` batches above `inline_batch_bytes` (default `1 KiB`).
+- Multi-group (`quepaxa-multi`): single-owner lock-free `MultiShard` with zero-copy routing on `cluster_id[0..8]`, `0` idle wakeups and `0.001%` CPU across `1,024` idle groups, Scheme A strict FIFO cross-group `PersistBatch` WAL coalescing (`148.56x` to `228.40x` commits per fsync), `SnapshotBudget`, and online Split/Merge.
+- C ABI 2.0 (`quepaxa-ffi`): exports `qpx_*` handles (`include/quepaxa.h`) with prebuilt desktop and mobile archives (Linux, macOS, Windows, Android 16 KB pages, iOS XCFramework).
+- Verified benchmarks (single-host 16-vCPU VM, host `ext4` fsync, emulated WAN): LAN 50k PUT/s achieves `6.3 ms` p50 / `12.6 ms` p99 with `0` errors (`1,813 ms` p50 on OpenRaft `0.10.1`); LAN leader `SIGKILL` at 5k/s has `0` errors and `53 ms` median gap (`2,417` errors, `519 ms` gap on OpenRaft); LAN `SIGSTOP` 200 ms x 4 hits `22.7 ms` p99; single-node 32-group `io_uring` WAL reaches `165k-169k commits/s`.
+- Out of scope: Byzantine or untrusted voting members, vote-only witness nodes, and turnkey database daemon features (`examples/kv-tokio` is a reference runtime with `publish = false`). OpenRaft leads on 90% GET LAN reads (leader-heartbeat reads) and 5-region 4 KiB WAN writes (inline log).
+- Verification: TLA+/TLAPS specs and Rust trace validation, Verus deductive proofs, deterministic simulation (`quepaxa-sim` with `--cfg=quepaxa_model`), delay-bounded model checking, Bolero fuzzing, Miri on `quepaxa-ffi`, seeded-bug canaries, and `cargo-mutants` baselines.
+
+## Start here
+
+- [README](README.md): Project overview, 4-surface matrix, Mermaid architecture diagram, 5-step Quickstart, benchmarks, comparison, and documentation map.
+- [Frequently asked questions](docs/faq.md): Direct answers on election-free failover, OpenRaft/etcd tradeoffs, sans-IO `no_std`, reads, C ABI, multi-group scaling, and verification.
+
+## Architecture and comparisons
+
+- [Architecture and design](docs/architecture.md): Layered crate DAG, timing-free safety core (`FR1` to `FR4`), persist-before-send `Gate`, fast path, multi-group `MultiShard`, and verification layers.
+- [How quepaxa compares](docs/comparison.md): Side-by-side matrix against OpenRaft `0.10.1` and etcd `v3.7.2`, benchmark summaries, and when not to use quepaxa.
+
+## Reference and operations
+
+- [CLI and API reference](docs/cli-and-api.md): Rust core, `quepaxa-multi`, C ABI 2.0 (`qpx_*`), `examples/kv-tokio` CLI flags and line commands, and `scripts/check.sh`.
+- [Operations and multi-group runbook](docs/operations.md): Shard topology, inbound QoS, snapshot throttling, and deployment guidance.
+- [Durability and WAL runbook](docs/durability.md): Bootstrap vs. restart anti-amnesia contract, Scheme A FIFO persist acks, and recovery rules.
+- [Transport, mTLS, and QUIC](docs/transport.md): Peer transport framing, certificate URI SANs, and 4-class QoS queues.
+
+## Formats, verification, and metadata
+
+- [Binary formats](docs/formats.md): Frozen Wire v5, Durable v4, CoreState v7, and QWAL v1 specifications.
+- [Paper tradeoffs](docs/paper-tradeoffs.md): Deliberate deviations and production extensions compared to the SOSP 2023 QuePaxa paper.
+- [ADR 0002: persist-before-send](docs/adr/0002-persist-before-send.md): Structural durability gate rationale.
+- [Glossary](GLOSSARY.md): Canonical terminology across `quepaxa`, `quepaxa-multi`, `quepaxa-ffi`, and `kv-tokio`.
+- [Security policy](SECURITY.md): Threat model, CRC-32C scope vs. cryptographic authentication, and vulnerability reporting.
+- [Contributing](CONTRIBUTING.md): Environment setup, `scripts/check.sh` lanes, and PR guidelines.
+- [CITATION.cff](CITATION.cff) and [codemeta.json](codemeta.json): Machine-readable citation and software metadata.
+
+## Optional
+
+- [Full documentation bundle](llms-full.txt): Single concatenated Markdown file combining README, architecture, CLI/API, comparison, FAQ, operations, durability, and security docs.
+- [Benchmarks archive](docs/benchmarks.md): Full LAN, WAN, etcd, OpenRaft, and SOSP 2023 paper reproduction tables.

@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 readme = "../../README.md"
 exclude = ["src/**/README.md"]
 documentation = "https://docs.rs/quepaxa-multi"

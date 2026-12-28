@@ -1,0 +1,61 @@
+{
+  "@context": "https://doi.org/10.5063/schema/codemeta-2.0",
+  "@type": "SoftwareSourceCode",
+  "name": "quepaxa",
+  "description": "Fast, low-latency QuePaxa consensus in Rust. Sans-IO, no_std 1-RTT Raft and Multi-Paxos alternative with zero election-timeout stalls, multi-group coordinator (quepaxa-multi), frozen C ABI 2.0 (quepaxa-ffi), and TLAPS/Verus formal proofs.",
+  "version": "1.0.0-rc.3",
+  "dateModified": "2026-12-28",
+  "license": [
+    "https://spdx.org/licenses/MIT.html",
+    "https://spdx.org/licenses/Apache-2.0.html"
+  ],
+  "codeRepository": "https://github.com/dyxushuai/quepaxa",
+  "url": "https://dyxushuai.github.io/quepaxa/",
+  "programmingLanguage": [
+    "Rust",
+    "C"
+  ],
+  "operatingSystem": [
+    "Linux",
+    "macOS",
+    "Windows",
+    "Android",
+    "iOS"
+  ],
+  "applicationCategory": "DeveloperApplication",
+  "author": [
+    {
+      "@type": "Person",
+      "name": "dyxushuai",
+      "url": "https://github.com/dyxushuai"
+    }
+  ],
+  "featureList": [
+    "Sans-IO no_std (alloc) QuePaxa consensus core depending only on bytes",
+    "1-RTT leader fast path with adaptive slot pipelining and hedged proposers with zero election-timeout stalls",
+    "Clock-free 1-round linearizable reads from any replica without leader leases",
+    "Structural persist-before-send durability gate and 64-slot delayed reconfiguration epochs",
+    "Multi-group coordinator (quepaxa-multi) with zero-copy routing, 0 idle wakeups across 1,024 groups, cross-group WAL batching, SnapshotBudget, and online Split/Merge",
+    "Frozen C ABI 2.0 (quepaxa-ffi) with prebuilt libraries for Linux, macOS, Windows, Android, and iOS",
+    "Verified by TLA+/TLAPS specs, Verus proofs, deterministic simulation, delay-bounded model checking, Bolero fuzzing, and Miri"
+  ],
+  "keywords": [
+    "quepaxa",
+    "consensus",
+    "consensus-algorithm",
+    "paxos",
+    "raft",
+    "distributed-systems",
+    "replicated-log",
+    "state-machine-replication",
+    "rust",
+    "sans-io",
+    "no-std",
+    "c-abi",
+    "multi-group",
+    "formal-verification",
+    "tla-plus",
+    "verus",
+    "deterministic-simulation"
+  ]
+}

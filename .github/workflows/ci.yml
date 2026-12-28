@@ -28,6 +28,7 @@ jobs:
       pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      docs: ${{ steps.filter.outputs.docs }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
@@ -43,6 +44,23 @@ jobs:
               - 'deny.toml'
               - 'scripts/check.sh'
               - 'verification/**'
+              - '.github/workflows/ci.yml'
+            docs:
+              - 'README.md'
+              - 'CONTRIBUTING.md'
+              - 'SECURITY.md'
+              - 'GLOSSARY.md'
+              - 'CITATION.cff'
+              - 'codemeta.json'
+              - 'llms.txt'
+              - 'llms-full.txt'
+              - 'docs/**'
+              - 'site/**'
+              - 'assets/**'
+              - 'Cargo.toml'
+              - 'scripts/build_llms_txt.py'
+              - 'scripts/verify_content.py'
+              - 'scripts/test_verify_content.py'
               - '.github/workflows/ci.yml'
 
   lint:
@@ -357,12 +375,26 @@ jobs:
           RUSTFLAGS: -D warnings --cfg=quepaxa_model
         run: cargo nextest run --cargo-profile sim -p quepaxa-sim --test placement --test disk_faults --test leader_loss --test compound_gray_faults --no-fail-fast
 
+  docs-seo:
+    needs: changes
+    if: needs.changes.outputs.docs == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Validate LLMEO, SEO, metadata, and content contracts
+        run: |
+          python3 scripts/build_llms_txt.py --check
+          python3 scripts/test_verify_content.py
+
   ci-ok:
     if: always()
-    needs: [changes, lint, test, scenarios-smoke, package, msrv, no-std, deny, ffi, miri, tier1, wasm, android, ios, semver, canaries]
+    needs: [changes, lint, test, scenarios-smoke, package, docs-seo, msrv, no-std, deny, ffi, miri, tier1, wasm, android, ios, semver, canaries]
     runs-on: ubuntu-24.04
     steps:
       - uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # release/v1
         with:
-          allowed-skips: lint, test, scenarios-smoke, package, msrv, no-std, deny, ffi, miri, tier1, wasm, android, ios, semver, canaries
+          allowed-skips: lint, test, scenarios-smoke, package, docs-seo, msrv, no-std, deny, ffi, miri, tier1, wasm, android, ios, semver, canaries
           jobs: ${{ toJSON(needs) }}

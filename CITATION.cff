@@ -1,0 +1,53 @@
+cff-version: 1.2.0
+message: "If you use quepaxa in research or engineering systems, please cite it using this metadata."
+title: "quepaxa: Fast, low-latency 1-RTT sans-IO QuePaxa consensus in Rust"
+type: software
+version: 1.0.0-rc.3
+date-released: 2026-12-28
+license: "MIT OR Apache-2.0"
+repository-code: "https://github.com/dyxushuai/quepaxa"
+url: "https://dyxushuai.github.io/quepaxa/"
+abstract: >-
+  quepaxa is a fast, low-latency Rust implementation of the QuePaxa (SOSP 2023)
+  consensus protocol. It provides a timing-free, sans-IO, no_std replicated log
+  core depending only on bytes, a single-owner multi-group coordinator
+  (quepaxa-multi) with cross-group WAL batching and online Split/Merge, a
+  frozen C ABI 2.0 (quepaxa-ffi) with desktop and mobile prebuilt libraries,
+  and a reference Tokio KV runtime (kv-tokio). Safety is verified with
+  TLA+/TLAPS proofs, Verus deductive proofs, deterministic simulation,
+  delay-bounded model checking, fuzzing, Miri, and mutation baselines.
+authors:
+  - alias: dyxushuai
+keywords:
+  - quepaxa
+  - consensus
+  - consensus-algorithm
+  - paxos
+  - raft
+  - distributed-systems
+  - replicated-log
+  - state-machine-replication
+  - rust
+  - sans-io
+  - no-std
+  - c-abi
+  - multi-group
+  - formal-verification
+  - tla-plus
+  - verus
+  - deterministic-simulation
+references:
+  - type: conference-paper
+    title: "QuePaxa: Escaping the Tyranny of Timeouts in Consensus"
+    authors:
+      - family-names: Tennage
+        given-names: Pasindu
+      - family-names: Deshpande
+        given-names: Anshuman
+      - family-names: Kokoris-Kogias
+        given-names: Eleftherios
+      - family-names: Ford
+        given-names: Bryan
+    collection-title: "Proceedings of the 29th Symposium on Operating Systems Principles (SOSP '23)"
+    year: 2023
+    url: "https://bford.info/pub/os/quepaxa/quepaxa.pdf"
