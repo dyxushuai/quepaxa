@@ -53,6 +53,8 @@ jobs:
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf
+        with:
+          path: site
 
       - name: Deploy Pages
         id: deployment
