@@ -50,10 +50,20 @@
     return ok;
   }
 
+  var liveStatus = document.getElementById('copy-status');
+  function announce(msg) {
+    if (!liveStatus) return;
+    liveStatus.textContent = '';
+    setTimeout(function () {
+      liveStatus.textContent = msg;
+    }, 10);
+  }
+
   function showCopied(btn) {
     btn.textContent = 'Copied';
     btn.setAttribute('data-copied', 'true');
     btn.setAttribute('aria-label', 'Command copied');
+    announce('Command copied to clipboard');
     setTimeout(function () {
       btn.textContent = 'Copy';
       btn.removeAttribute('data-copied');
@@ -64,6 +74,7 @@
   function showFailed(btn) {
     btn.textContent = 'Select';
     btn.setAttribute('aria-label', 'Copy unavailable; select text manually');
+    announce('Clipboard unavailable; select command text manually');
     setTimeout(function () {
       btn.textContent = 'Copy';
       btn.setAttribute('aria-label', 'Copy command');
@@ -72,6 +83,9 @@
 
   var pres = document.querySelectorAll('#quickstart pre');
   Array.prototype.forEach.call(pres, function (pre) {
+    if (pre.scrollWidth > pre.clientWidth) {
+      pre.setAttribute('tabindex', '0');
+    }
     var wrap = document.createElement('div');
     wrap.className = 'code-wrap';
     pre.parentNode.insertBefore(wrap, pre);
