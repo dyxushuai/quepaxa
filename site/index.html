@@ -8,6 +8,10 @@
   <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1">
   <link rel="canonical" href="https://dyxushuai.github.io/quepaxa/">
   <link rel="alternate" type="text/plain" title="LLMs Context Index" href="llms.txt">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#070a0d" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)">
+  <noscript><style>[role="tabpanel"][hidden]{display:block!important;margin-top:1rem;} .tablist{display:none;}</style></noscript>
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="quepaxa">
   <meta property="og:title" content="quepaxa: Fast 1-RTT Sans-IO Consensus Engine in Rust">
@@ -35,7 +39,7 @@
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows, Android, iOS",
         "softwareVersion": "1.0.0-rc.3",
-        "dateModified": "2026-12-28",
+        "dateModified": "2026-12-29",
         "programmingLanguage": ["Rust", "C"],
         "license": [
           "https://spdx.org/licenses/MIT.html",
@@ -179,6 +183,7 @@
     :root {
       color-scheme: dark;
       --bg: #070a0d;
+      --nav-bg: rgba(7, 10, 13, 0.84);
       --surface: #0e141a;
       --surface-2: #151e26;
       --border: rgba(255, 255, 255, 0.1);
@@ -195,6 +200,7 @@
       :root {
         color-scheme: light;
         --bg: #f8fafc;
+        --nav-bg: rgba(248, 250, 252, 0.88);
         --surface: #ffffff;
         --surface-2: #f1f5f9;
         --border: rgba(15, 23, 42, 0.12);
@@ -207,13 +213,18 @@
       }
     }
     * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
+    html {
+      scroll-behavior: smooth;
+      scroll-padding-top: 76px;
+      overflow-x: clip;
+    }
     body {
       margin: 0;
       font-family: var(--font-sans);
       background: var(--bg);
       color: var(--text);
       line-height: 1.6;
+      overflow-x: clip;
     }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
@@ -292,9 +303,10 @@
       position: sticky;
       top: 0;
       z-index: 10;
-      background: var(--bg);
+      background: var(--nav-bg);
       border-bottom: 1px solid var(--border);
-      backdrop-filter: blur(8px);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
     }
     nav .wrap {
       display: flex;
@@ -363,6 +375,32 @@
     .bar-track { background: var(--surface-2); border-radius: 4px; height: 10px; margin-bottom: 4px; overflow: hidden; }
     .bar-fill-qpx { background: var(--accent); height: 100%; border-radius: 4px; }
     .bar-fill-ref { background: var(--bar-ref); height: 100%; border-radius: 4px; }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1rem;
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin: 0 0 0.9rem;
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 0.4rem; }
+    .legend-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+    .doc-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 0.85rem;
+    }
+    .doc-card {
+      display: block;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.95rem 1.05rem;
+      color: var(--text);
+    }
+    .doc-card:hover { border-color: var(--accent); text-decoration: none; }
+    .doc-card strong { display: block; font-size: 0.96rem; margin-bottom: 0.25rem; color: var(--accent); }
+    .doc-card span { display: block; font-size: 0.86rem; color: var(--muted); }
     table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
     th, td { text-align: left; padding: 0.65rem 0.7rem; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
@@ -392,6 +430,10 @@
       header.hero { padding: 2.2rem 0 1.8rem; }
       h1 { max-width: 100%; }
     }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      .skip-link { transition: none; }
+    }
   </style>
 </head>
 <body>
@@ -403,6 +445,7 @@
         <a href="#benchmarks">Benchmarks</a>
         <a href="#architecture">Architecture</a>
         <a href="#quickstart">Quickstart</a>
+        <a href="#docs">Docs</a>
         <a href="#faq">FAQ</a>
         <a href="llms.txt">llms.txt</a>
         <a href="https://github.com/dyxushuai/quepaxa">GitHub</a>
@@ -454,7 +497,9 @@
       <h2>Benchmarks vs. OpenRaft and etcd</h2>
       <p class="sub">
         Comparative measurements with fsynced ext4 storage and emulated WAN links.
-        Rerun on your own hardware before capacity planning.
+        Rerun on your own hardware before capacity planning. See
+        <a href="https://github.com/dyxushuai/quepaxa/blob/main/docs/benchmarks.md">full benchmark tables</a>
+        and <a href="https://github.com/dyxushuai/quepaxa/blob/main/docs/comparison.md">tradeoff analysis</a>.
       </p>
       <div class="tablist" role="tablist" aria-label="Benchmark views">
         <button class="tab-btn" role="tab" id="tab-lan" aria-selected="true" aria-controls="panel-lan" type="button">LAN &amp; Failover</button>
@@ -467,6 +512,10 @@
         <div class="grid-2">
           <div class="card">
             <h3>Tail latency and failover (vs. OpenRaft 0.10.1)</h3>
+            <div class="legend" aria-hidden="true">
+              <span class="legend-item"><span class="legend-swatch" style="background: var(--accent);"></span>quepaxa</span>
+              <span class="legend-item"><span class="legend-swatch" style="background: var(--bar-ref);"></span>OpenRaft 0.10.1</span>
+            </div>
             <div class="bar-row">
               <div class="bar-meta"><span>LAN 50k PUT/s p50</span><span><strong>6.3 ms</strong> vs. 1,813 ms</span></div>
               <div class="bar-track"><div class="bar-fill-qpx" style="width: 1.5%;"></div></div>
@@ -624,7 +673,7 @@ cargo add quepaxa-multi quepaxa bytes</code></pre>
         </div>
         <div class="card step">
           <h3>Run the single-replica propose, persist, and commit loop</h3>
-          <p class="sub" style="margin-bottom: 0;">Bootstrap a <code>Replica</code>, propose an entry, drain <code>poll_actions</code>, persist <code>Action::Persist</code> records, report <code>Input::Persisted(id)</code>, and observe <code>Action::Commit</code>.</p>
+          <p class="sub" style="margin-bottom: 0;">Bootstrap a <code>Replica</code>, propose an entry, drain <code>poll_actions</code>, persist <code>Action::Persist</code> records, report <code>Input::Persisted(id)</code>, and observe <code>Action::Commit</code>. Inspect the runnable <a href="https://github.com/dyxushuai/quepaxa/blob/main/crates/quepaxa/examples/cluster.rs">cluster example</a> and <a href="https://github.com/dyxushuai/quepaxa/blob/main/docs/durability.md">durability contract</a>.</p>
         </div>
         <div class="card step">
           <h3>Run the three-replica in-memory examples</h3>
@@ -656,6 +705,47 @@ cargo run -p quepaxa --example membership</code></pre>
           <li><strong>Large (&gt;= 4 KiB) WAN writes:</strong> inline Raft replication outperformed indirect <code>DataId</code> fetching on the 5-region 4 KiB WAN test.</li>
           <li><strong>Turnkey database daemon:</strong> <code>quepaxa</code> is an embeddable library; <code>kv-tokio</code> is a reference runtime, not a managed server product.</li>
         </ul>
+      </div>
+    </section>
+
+    <section id="docs">
+      <h2>Documentation and runbooks</h2>
+      <p class="sub">
+        Diataxis guides, protocol specs, and machine-readable context files.
+      </p>
+      <div class="doc-grid">
+        <a class="doc-card" href="https://github.com/dyxushuai/quepaxa/blob/main/docs/architecture.md">
+          <strong>Architecture</strong>
+          <span>Crate DAG, timing-free core, persist-before-send gate, and MultiShard design.</span>
+        </a>
+        <a class="doc-card" href="https://github.com/dyxushuai/quepaxa/blob/main/docs/cli-and-api.md">
+          <strong>CLI and API reference</strong>
+          <span>Rust core, quepaxa-multi, C ABI 2.0 (qpx_*), and kv-tokio commands.</span>
+        </a>
+        <a class="doc-card" href="https://github.com/dyxushuai/quepaxa/blob/main/docs/comparison.md">
+          <strong>Comparison and limits</strong>
+          <span>Side-by-side matrix against OpenRaft and etcd, plus when not to use.</span>
+        </a>
+        <a class="doc-card" href="https://github.com/dyxushuai/quepaxa/blob/main/docs/operations.md">
+          <strong>Operations runbook</strong>
+          <span>Shard topology, inbound QoS, snapshot throttling, and deployment.</span>
+        </a>
+        <a class="doc-card" href="https://github.com/dyxushuai/quepaxa/blob/main/docs/durability.md">
+          <strong>Durability and WAL</strong>
+          <span>Anti-amnesia bootstrap vs. restart contract and Scheme A FIFO acks.</span>
+        </a>
+        <a class="doc-card" href="https://github.com/dyxushuai/quepaxa/blob/main/docs/formats.md">
+          <strong>Binary formats</strong>
+          <span>Frozen Wire v5, Durable v4, CoreState v7, and QWAL v1 specs.</span>
+        </a>
+        <a class="doc-card" href="https://github.com/dyxushuai/quepaxa/blob/main/docs/faq.md">
+          <strong>FAQ (Markdown)</strong>
+          <span>Source copy matching the structured FAQPage published here.</span>
+        </a>
+        <a class="doc-card" href="https://github.com/dyxushuai/quepaxa/blob/main/SECURITY.md">
+          <strong>Security policy</strong>
+          <span>Threat model, CRC-32C scope, and vulnerability reporting.</span>
+        </a>
       </div>
     </section>
 
@@ -715,59 +805,6 @@ cargo run -p quepaxa --example membership</code></pre>
       </div>
     </div>
   </footer>
-  <script>
-    (function () {
-      var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
-      function activate(tab, focus) {
-        tabs.forEach(function (t) {
-          var sel = t === tab;
-          t.setAttribute('aria-selected', sel ? 'true' : 'false');
-          t.setAttribute('tabindex', sel ? '0' : '-1');
-          var panel = document.getElementById(t.getAttribute('aria-controls'));
-          if (panel) panel.hidden = !sel;
-        });
-        if (focus) tab.focus();
-      }
-      tabs.forEach(function (tab, idx) {
-        tab.addEventListener('click', function () { activate(tab, false); });
-        tab.addEventListener('keydown', function (e) {
-          if (e.key === 'ArrowRight') {
-            e.preventDefault();
-            activate(tabs[(idx + 1) % tabs.length], true);
-          } else if (e.key === 'ArrowLeft') {
-            e.preventDefault();
-            activate(tabs[(idx - 1 + tabs.length) % tabs.length], true);
-          }
-        });
-      });
-
-      var pres = document.querySelectorAll('#quickstart pre');
-      Array.prototype.forEach.call(pres, function (pre) {
-        var wrap = document.createElement('div');
-        wrap.className = 'code-wrap';
-        pre.parentNode.insertBefore(wrap, pre);
-        wrap.appendChild(pre);
-        var btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'copy-btn';
-        btn.textContent = 'Copy';
-        btn.setAttribute('aria-label', 'Copy command');
-        btn.addEventListener('click', function () {
-          var text = pre.textContent || '';
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(text).then(function () {
-              btn.textContent = 'Copied';
-              btn.setAttribute('data-copied', 'true');
-              setTimeout(function () {
-                btn.textContent = 'Copy';
-                btn.removeAttribute('data-copied');
-              }, 1400);
-            });
-          }
-        });
-        wrap.appendChild(btn);
-      });
-    })();
-  </script>
+  <script src="site.js" defer></script>
 </body>
 </html>

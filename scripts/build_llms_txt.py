@@ -7,7 +7,9 @@ import argparse
 import html
 import json
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
@@ -54,6 +56,9 @@ NO_DASH_FILES = (
     "codemeta.json",
     "assets/social-preview.svg",
     "site/index.html",
+    "site/404.html",
+    "site/site.js",
+    "site/favicon.svg",
     "site/robots.txt",
     "site/sitemap.xml",
     "site/llms.txt",
@@ -103,16 +108,29 @@ class _HeadAndLdParser(HTMLParser):
         self.body_text_parts: list[str] = []
         self.in_body = False
         self.skip_depth = 0
+        self.h1_count = 0
+        self.inline_exec_scripts = 0
+        self.local_refs: list[str] = []
+        self.has_noscript = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         amap = {k.lower(): (v or "") for k, v in attrs}
         t = tag.lower()
         if t == "title":
             self.in_title = True
+        elif t == "h1":
+            self.h1_count += 1
+        elif t == "noscript":
+            self.has_noscript = True
         elif t == "script":
-            if amap.get("type", "").lower() == "application/ld+json":
+            stype = amap.get("type", "").lower()
+            if stype == "application/ld+json":
                 self.in_ld = True
                 self.ld_parts = []
+            elif amap.get("src"):
+                self.local_refs.append(amap["src"])
+            else:
+                self.inline_exec_scripts += 1
             self.skip_depth += 1
         elif t == "style":
             self.skip_depth += 1
@@ -124,6 +142,12 @@ class _HeadAndLdParser(HTMLParser):
                 self.metas[key.lower()] = amap.get("content", "")
         elif t == "link":
             self.links.append(amap)
+            if amap.get("href"):
+                self.local_refs.append(amap["href"])
+        elif t == "a" and amap.get("href"):
+            self.local_refs.append(amap["href"])
+        elif t == "img" and amap.get("src"):
+            self.local_refs.append(amap["src"])
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -225,26 +249,58 @@ def _check_site(root: Path, errors: list[str]) -> None:
     if not idx.is_file():
         errors.append("[site] missing site/index.html")
     else:
+        raw_html = idx.read_text(encoding="utf-8")
         parser = _HeadAndLdParser()
-        parser.feed(idx.read_text(encoding="utf-8"))
+        parser.feed(raw_html)
         title = "".join(parser.title_parts).strip()
         if not title:
             errors.append("[site] missing <title>")
+        elif not (10 <= len(title) <= 75):
+            errors.append(f"[site] <title> length {len(title)} outside 10..75")
+        if parser.h1_count != 1:
+            errors.append(f"[site] expected exactly 1 <h1>, found {parser.h1_count}")
         desc = parser.metas.get("description", "")
         if not desc:
             errors.append("[site] missing meta description")
-        elif len(desc) > 160:
-            errors.append(f"[site] meta description length {len(desc)} exceeds 160 chars")
-        if not any(lk.get("rel", "").lower() == "canonical" and lk.get("href") for lk in parser.links):
-            errors.append("[site] missing canonical link")
-        for key in ("og:title", "og:description", "og:image", "twitter:card"):
+        elif not (55 <= len(desc) <= 160):
+            errors.append(f"[site] meta description length {len(desc)} outside 55..160")
+        canon = next((lk.get("href", "") for lk in parser.links if lk.get("rel", "").lower() == "canonical"), "")
+        if canon != CANONICAL_URL:
+            errors.append(f"[site] canonical '{canon}' != '{CANONICAL_URL}'")
+        if parser.metas.get("og:url", "") != CANONICAL_URL:
+            errors.append(f"[site] og:url '{parser.metas.get('og:url', '')}' != '{CANONICAL_URL}'")
+        if not any("icon" in lk.get("rel", "").lower().split() and lk.get("href") for lk in parser.links):
+            errors.append("[site] missing favicon <link rel=\"icon\">")
+        for key in (
+            "og:title",
+            "og:description",
+            "og:image",
+            "og:image:width",
+            "og:image:height",
+            "og:image:alt",
+            "twitter:card",
+        ):
             if not parser.metas.get(key):
                 errors.append(f"[site] missing meta tag '{key}'")
+        if parser.inline_exec_scripts > 0:
+            errors.append(f"[site] found {parser.inline_exec_scripts} executable inline <script> tag(s); move to site.js")
+        if re.search(r"transition\s*:\s*all\b", raw_html, re.I):
+            errors.append("[site] forbidden 'transition: all' declaration")
+        if "prefers-reduced-motion" not in raw_html:
+            errors.append("[site] missing @media (prefers-reduced-motion: reduce)")
+        if not parser.has_noscript:
+            errors.append("[site] missing <noscript> fallback for JS-gated tab panels")
+        for ref in parser.local_refs:
+            if ref.startswith(("http://", "https://", "mailto:", "#", "//")):
+                continue
+            rel_ref = ref.split("#", 1)[0].split("?", 1)[0]
+            if rel_ref and not (root / "site" / rel_ref).is_file():
+                errors.append(f"[site] broken local asset/link in site/index.html: '{ref}'")
         if not parser.ld_blocks:
             errors.append("[site] missing JSON-LD block")
         else:
             types: set[str] = set()
-            faq_qs: list[str] = []
+            faq_pairs: list[tuple[str, str]] = []
             for blk in parser.ld_blocks:
                 try:
                     obj = json.loads(blk)
@@ -261,19 +317,43 @@ def _check_site(root: Path, errors: list[str]) -> None:
                     if t == "FAQPage":
                         for ent in node.get("mainEntity", []):
                             q = str(ent.get("name", "")).strip()
+                            a = str((ent.get("acceptedAnswer") or {}).get("text", "")).strip()
                             if q:
-                                faq_qs.append(q)
+                                faq_pairs.append((q, a))
             for req in ("SoftwareApplication", "FAQPage", "HowTo"):
                 if req not in types:
                     errors.append(f"[site] JSON-LD missing @type '{req}'")
             body_norm = " ".join(html.unescape("".join(parser.body_text_parts)).split())
-            for q in faq_qs:
+            for q, a in faq_pairs:
                 if q not in body_norm:
                     errors.append(f"[site] FAQPage question not visible in HTML body: {q}")
+                if a and a not in body_norm:
+                    errors.append(f"[site] FAQPage answer not visible in HTML body for: {q}")
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from verify_content import verify_content_contracts
 
             errors.extend(verify_content_contracts(root))
+
+    for req_file in (".nojekyll", "favicon.svg", "site.js"):
+        if not (root / "site" / req_file).is_file():
+            errors.append(f"[site] missing site/{req_file}")
+
+    site_js = root / "site" / "site.js"
+    node_bin = shutil.which("node")
+    if site_js.is_file() and node_bin:
+        proc = subprocess.run([node_bin, "--check", str(site_js)], text=True, capture_output=True, check=False)
+        if proc.returncode != 0:
+            errors.append(f"[site] node --check site/site.js failed: {proc.stderr.strip()}")
+
+    p404 = root / "site" / "404.html"
+    if not p404.is_file():
+        errors.append("[site] missing site/404.html")
+    else:
+        txt404 = p404.read_text(encoding="utf-8")
+        if "noindex" not in txt404.lower():
+            errors.append("[site] site/404.html missing noindex robots meta")
+        if "application/ld+json" in txt404.lower():
+            errors.append("[site] site/404.html must not emit JSON-LD")
 
     _check_png_dimensions(root / "assets" / "social-preview.png", (1280, 640), errors)
     _check_png_dimensions(root / "site" / "og-image.png", (1280, 640), errors)
@@ -287,6 +367,8 @@ def _check_site(root: Path, errors: list[str]) -> None:
             locs = [el.text or "" for el in tree.iter() if el.tag.endswith("loc")]
             if CANONICAL_URL not in locs:
                 errors.append("[site] sitemap missing canonical root URL")
+            if any("404.html" in loc for loc in locs):
+                errors.append("[site] sitemap must not include 404.html")
         except ET.ParseError as exc:
             errors.append(f"[site] invalid sitemap XML: {exc}")
 

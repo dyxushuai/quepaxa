@@ -35,6 +35,28 @@ LANDING_FORBIDDEN: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("non_test", re.compile(r"\bnon-test\b", re.I)),
 )
 
+BANNED_COPY_TERMS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bseamless(?:ly)?\b", re.I),
+    re.compile(r"\belevate\b", re.I),
+    re.compile(r"\breimagined\b", re.I),
+    re.compile(r"\bdelve\b", re.I),
+    re.compile(r"\bshowcase\b", re.I),
+    re.compile(r"\blandscape\b", re.I),
+    re.compile(r"\bvibrant\b", re.I),
+    re.compile(r"\bboasts\b", re.I),
+    re.compile(r"\bserves as\b", re.I),
+    re.compile(r"\bstands as\b", re.I),
+    re.compile(r"\bnot just\b", re.I),
+    re.compile(r"\bcrucial\b", re.I),
+    re.compile(r"\badditionally\b", re.I),
+    re.compile(r"\bfoster\b", re.I),
+    re.compile(r"\bpivotal\b", re.I),
+    re.compile(r"\bunderscore\b", re.I),
+    re.compile(r"\btestament\b", re.I),
+    re.compile(r"\butilize\b", re.I),
+    re.compile(r"\bleverage\b", re.I),
+)
+
 ALLOW_RE = re.compile(r"<!--\s*content-allow\s+([A-Z0-9-]+)\s*:\s*[^-]+-->")
 URL_RE = re.compile(r"https?://[^\s)>\]]+")
 CODE_SPAN_RE = re.compile(r"`[^`\n]+`")
@@ -77,6 +99,11 @@ def check_landing_html(raw_html: str, rel_path: str) -> list[str]:
                 f"[META-01] {rel_path}: landing page contains internal/audit phrase ({label}: '{m.group(0)}')"
             )
 
+    for pat in BANNED_COPY_TERMS:
+        m = pat.search(scan_prose)
+        if m:
+            errors.append(f"[SLOP-01] {rel_path}: contains banned copy term ('{m.group(0)}')")
+
     return errors
 
 
@@ -116,6 +143,11 @@ def check_readme_prose(markdown: str, rel_path: str) -> list[str]:
         inv_hits = [k for k, pat in INVENTORY_CATEGORIES if pat.search(trimmed)]
         if len(inv_hits) >= 2 and not _has_allow(prev_line, "INV-01"):
             errors.append(f"[INV-01] {rel_path}: mixes {len(inv_hits)} inventory counts ({', '.join(inv_hits)})")
+
+        for pat in BANNED_COPY_TERMS:
+            m = pat.search(prose)
+            if m and not _has_allow(prev_line, "SLOP-01"):
+                errors.append(f"[SLOP-01] {rel_path}: contains banned copy term ('{m.group(0)}')")
 
         prev_line = raw
     return errors
@@ -182,7 +214,51 @@ def check_version_sync(root: Path) -> list[str]:
                             )
             except json.JSONDecodeError as exc:
                 errors.append(f"[VER-01] site/index.html invalid JSON-LD: {exc}")
+        body_no_script = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", raw_html, flags=re.S | re.I)
+        visible_text = re.sub(r"<[^>]+>", " ", body_no_script)
+        if f"v{expected}" not in visible_text:
+            errors.append(f"[VER-01] site/index.html visible body missing version 'v{expected}'")
 
+    return errors
+
+
+def check_faq_parity(root: Path) -> list[str]:
+    errors: list[str] = []
+    faq_md = root / "docs" / "faq.md"
+    idx = root / "site" / "index.html"
+    if not faq_md.is_file() or not idx.is_file():
+        return errors
+
+    md_qs = [
+        line[3:].strip()
+        for line in faq_md.read_text(encoding="utf-8").splitlines()
+        if line.startswith("## ")
+    ]
+    raw_html = idx.read_text(encoding="utf-8")
+    m = re.search(
+        r'<script\s+type="application/ld\+json"\s*>(.*?)</script>',
+        raw_html,
+        flags=re.S | re.I,
+    )
+    if not m:
+        return errors
+    try:
+        obj = json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return errors
+
+    ld_qs: list[str] = []
+    for node in obj.get("@graph", [obj]):
+        if node.get("@type") == "FAQPage":
+            for ent in node.get("mainEntity", []):
+                q = str(ent.get("name", "")).strip()
+                if q:
+                    ld_qs.append(q)
+
+    if md_qs != ld_qs:
+        errors.append(
+            f"[FAQ-01] docs/faq.md questions ({len(md_qs)}) != site/index.html FAQPage ({len(ld_qs)})"
+        )
     return errors
 
 
@@ -197,4 +273,5 @@ def verify_content_contracts(root: Path) -> list[str]:
         errors.extend(check_readme_prose(readme.read_text(encoding="utf-8"), "README.md"))
 
     errors.extend(check_version_sync(root))
+    errors.extend(check_faq_parity(root))
     return errors
